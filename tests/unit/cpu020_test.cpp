@@ -1616,7 +1616,10 @@ void testSpeedSteps(CpuModel model) {
     for (int n = is060 ? Cpu020::SPEED060_MIN : 100; n <= Cpu020::SPEED_MAX; n++) {
         c.setSpeed(n);
         const double eff = is060 ? 100.0 * Cpu020::SUB / c.unit060_ : 100.0 * c.baseCost_ / c.cost_;
-        const bool ok = eff >= prev && eff >= n && eff < n * 1.005 && c.speed() == (int)eff;
+        // 指定より大きくなる幅: 68060 は SPEED_MAX (6400) まで 0.5% 未満。68030 は 1 サイクルのコストが 3/5 なので、
+        // 3200 までは 0.5% 未満、そこから SPEED_MAX までは 0.84% 未満 (コストが 120 のとき 1/120)
+        const double tol = is060 || n <= 3200 ? 1.005 : 1.0084;
+        const bool ok = eff >= prev && eff >= n && eff < n * tol && c.speed() == (int)eff;
         if (!ok && bad++ < 5) printf("  setSpeed(%d): effective %.3f%%, speed() %d\n", n, eff, c.speed());
         prev = eff;
     }

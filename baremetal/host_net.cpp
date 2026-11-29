@@ -1,6 +1,10 @@
 // ベアメタル版のネットワークの口 (説明は host_net.h)
 #include "host_net.h"
 
+#ifdef PIX68K_WIFI
+#include <wlan/bcm4343.h>
+#include <wlan/hostap/wpa_supplicant/wpasupplicant.h>
+#endif
 #include <circle/net/error.h>
 #include <circle/net/in.h>
 #include <circle/net/ipaddress.h>
@@ -19,7 +23,18 @@
 #ifdef NO_BUSY_WAIT
 #error "host_net.cpp assumes the SD card and NVMe drivers do not yield (NO_BUSY_WAIT must not be defined)"
 #endif
+// Pi 3 / Zero 2 W の Wi-Fi (#425) は EMMC (Arasan) を使う。SD カードは SDHOST で読む (Circle の sysconfig.h の既定)。
+// NO_SDHOST や REALTIME で SD カードも EMMC に移ると、2 つのドライバが同じコントローラを取り合う
+#if defined(PIX68K_WIFI) && RASPPI <= 3 && !defined(USE_SDHOST)
+#error "PIX68K_WIFI on the Pi 3 needs USE_SDHOST (the Wi-Fi uses the EMMC controller)"
+#endif
 
+#include "platform/wifi_cfg_edit.h"
+#include "platform/wifi_psk.h"
+#include "platform/wifi_config.h"
+#ifdef PIX68K_WIFI
+#include "platform/wifi_wpa.h"
+#endif
 #include "platform/key_type.h"
 #include "platform/net_config.h"
 #include "platform/boot_drive.h"
@@ -31,6 +46,11 @@
 #include "platform/net_http.h"
 #include "platform/serial_ring.h"
 #include "platform/sha256.h"
+#include "platform/mdns.h"
+#include "mdns_task.h"
+#ifdef PIX68K_OTA
+#include "ota_net.h"
+#endif
 
 static const char FromNet[] = "net";
 static const char FromHttp[] = "httpd";
@@ -279,8 +299,9 @@ void CSerialTask::Serve(CSocket* c) {
 class CHttpTask : public CTask {
 public:
     CHttpTask(CNetSubSystem* net, CLogger& logger, CHostNetEnv& env, const char* allow, const char* token,
-              const char* name, const CSysLogTask* syslog)
-        : m_pNet(net), m_Logger(logger), m_Env(env), m_Allow(allow), m_Token(token), m_Name(name), m_pSysLog(syslog) {
+              const char* name, const CSysLogTask* syslog, const CMdnsTask* mdns)
+        : m_pNet(net), m_Logger(logger), m_Env(env), m_Allow(allow), m_Token(token), m_Name(name), m_pSysLog(syslog),
+          m_pMdns(mdns) {
         SetName(FromHttp);
     }
     void Run() override;
@@ -298,7 +319,9 @@ private:
     void GetFile(const char* path, bool head);
     bool HashFile(const char* path, char hex[65], unsigned& bytes); // false なら応答を送った
     void GetSha256(const char* path);
+    bool RefuseSecret(const char* path);
     void SwitchKernel();
+    void UpdateApply();
     const char* KernelInUse(const char* path); // path が、config.txt の kernel= と組の、もう一方の名前でなければ、断る理由
     void ListDir(const char* drivePath, const char* path, bool head);
     void PutFile(const char* path);
@@ -325,6 +348,7 @@ private:
     const char* m_Token;
     const char* m_Name; // net_name= (Host: に来てよい名前)
     const CSysLogTask* m_pSysLog; // syslog= がなければ nullptr
+    const CMdnsTask* m_pMdns;     // mdns=off なら nullptr
     CSocket* m_pConn = nullptr;
     platform::HttpHeadReader m_Head;
     platform::HttpRequest m_Req;
@@ -472,7 +496,7 @@ void CHttpTask::Handle(CSocket* c, const u8 ip[4]) {
     {
         u8 self[4];
         m_pNet->GetConfig()->GetIPAddress()->CopyTo(self);
-        switch (platform::checkHost(m_Req, self, m_Name)) {
+        switch (platform::checkHost(m_Req, self, m_Name, m_pMdns != nullptr ? m_pMdns->Name() : nullptr)) {
         case platform::HostCheck::OK: break;
         case platform::HostCheck::MISSING: SendText(400, "Host: is required\n"); goto done;
         case platform::HostCheck::OTHER:
@@ -500,6 +524,12 @@ void CHttpTask::Handle(CSocket* c, const u8 ip[4]) {
     if (write && mixer && m_Token[0] == 0) {
         SendText(403, "changing the mixer needs net_token= in pix68k.cfg\n");
         goto done;
+    }
+    if ((files || sha256) && m != M::DELETE) { // 消すのは許す (パスワードを SD カードから除くため)
+        char decoded[256], path[256]; // 読めないパスは、下で 400 にする
+        if (platform::urlDecode(p + (files ? 6 : 7), decoded, sizeof decoded) &&
+            platform::normalizeFilePath(decoded, path, sizeof path) && RefuseSecret(path))
+            goto done;
     }
     if (files) {
         char decoded[256], path[256];
@@ -583,6 +613,11 @@ void CHttpTask::Handle(CSocket* c, const u8 ip[4]) {
     } else if (strcmp(p, "/version") == 0 && (m == M::GET || m == M::HEAD)) {
         CString text;
         m_Env.netVersion(text);
+        if (m_pMdns != nullptr && m_pMdns->Name()[0] != 0) {
+            CString line;
+            line.Format("mdns=%s.local\n", m_pMdns->Name());
+            text.Append(line);
+        }
         SendText(200, text);
     } else if (strcmp(p, "/screen.ppm") == 0 && (m == M::GET || m == M::HEAD)) {
         GetScreen(m == M::HEAD);
@@ -590,6 +625,14 @@ void CHttpTask::Handle(CSocket* c, const u8 ip[4]) {
                (m == M::GET || m == M::HEAD)) {
         GetScreen(m == M::HEAD, strcmp(p, "/ts6bga.ppm") == 0 ? 1 : 2);
     } else if (strcmp(p, "/reboot") == 0 && m == M::POST) {
+        // ?tryboot=1: 次の 1 回だけ、ファームウェアが config.txt の代わりに tryboot.txt で起動する (機種ごとに tryboot を
+        // 確かめるためのもの。config.txt の代わりのファイルで起動させるので、POST /config/kernel と同じく net_token= が要る)。
+        // トークンは profile.sel を書く前に見る (断った要求の組み合わせが次の起動に残らないように)
+        const bool tryboot = platform::queryHas(m_Req.query, "tryboot");
+        if (tryboot && m_Token[0] == 0) {
+            SendText(403, "net_token= is required for tryboot\n");
+            goto done;
+        }
         // ?profile=名前 なら、次の起動をその組み合わせ (pix68k-<名前>.cfg) にする (platform/boot_profile.h)
         char profile[64];
         const bool hasProfile = platform::queryHas(m_Req.query, "profile");
@@ -604,6 +647,8 @@ void CHttpTask::Handle(CSocket* c, const u8 ip[4]) {
         m_Env.netEndHeavy();
         switch (pr) {
         case platform::ProfileRequest::OK:
+            // ファームウェアに tryboot を頼むのは再起動の直前 (ディスクを書き戻せずに再起動を断ったあとに、頼んだことが残らないように)
+            if (tryboot) m_Env.netUpdateWritten(true);
             SendText(202, "rebooting\n");
             m_Env.netRequestReboot();
             break;
@@ -618,6 +663,42 @@ void CHttpTask::Handle(CSocket* c, const u8 ip[4]) {
         }
     } else if (strcmp(p, "/config/kernel") == 0 && m == M::POST) {
         SwitchKernel();
+#ifdef PIX68K_OTA
+    } else if (strcmp(p, "/update/check") == 0 && m == M::POST) {
+        // Pi が、配っている場所 (GitHub の Releases) に HTTPS でつなぎ、最新の版を調べる (#438。ota_net.h)。?fetch=1 なら
+        // zip を取って確かめる (書かない)。?time=秒 は証明書の期限を確かめる時刻 (なければ NTP に聞く)。
+        // 終わるまでほかの要求は待たされる。書くのは POST /update/apply (そちらは ?time= を受けない)
+        char value[16];
+        unsigned long long when = 0;
+        bool badTime = false;
+        if (platform::queryHas(m_Req.query, "time")) {
+            badTime = !platform::queryValue(m_Req.query, "time", value, sizeof value) || value[0] == 0 || strlen(value) > 10;
+            for (const char* c = value; !badTime && *c; c++) {
+                if (*c < '0' || *c > '9') badTime = true;
+                else when = when * 10 + (unsigned)(*c - '0');
+            }
+            if (when == 0 || when > 0xffffffffull) badTime = true;
+        }
+        const char* name = platform::releaseKernelName((unsigned)RASPPI); // 配布している zip の中の名前
+        if (badTime) {
+            SendText(400, "time= is seconds since 1970 (1 to 4294967295)\n");
+        } else if (name == nullptr) {
+            SendText(501, "not supported on this model\n");
+        } else {
+            // fetch=1 のときだけ zip を取る
+            const bool fetch = platform::queryValue(m_Req.query, "fetch", value, sizeof value) && strcmp(value, "1") == 0;
+            CString text;
+            OtaCheckResult result;
+            // 置き場 (zip とカーネル) を確保する前に、空きを確かめる (足りなければ out of memory で失敗する)
+            const OtaEnv env = {&m_Env, nullptr, [](void* e, size_t bytes) { return ((CHostNetEnv*)e)->netCanAllocate((unsigned)bytes); }, nullptr};
+            // netBeginHeavy() では囲まない: OtaRun() は待つたびに主タスクに譲るので、主ループが持つ囲み (ServiceHostNet()) と
+            // 対がずれる。主ループの囲みの中で動くので、TLS の計算と zip の展開の間の画面は合成するコアが写す
+            const bool ok = OtaRun(m_pNet, fetch ? OtaMode::FETCH : OtaMode::CHECK, name, (unsigned)when, nullptr, result, &text, &env);
+            SendText(ok ? 200 : 502, text);
+        }
+    } else if (strcmp(p, "/update/apply") == 0 && m == M::POST) {
+        UpdateApply();
+#endif
     } else if (strcmp(p, "/type") == 0 && m == M::POST) {
         Type();
     } else if (strcmp(p, "/key") == 0 && m == M::POST) {
@@ -671,6 +752,16 @@ void CHttpTask::Handle(CSocket* c, const u8 ip[4]) {
             help.Append(st);
         } else {
             help.Append("syslog: off\n");
+        }
+        if (m_pMdns == nullptr) {
+            help.Append("mdns: off\n");
+        } else {
+            CString st;
+            if (m_pMdns->failed()) st = "mdns: cannot listen on 224.0.0.251:5353 (see GET /log)\n";
+            else if (m_pMdns->Name()[0] == 0) st = "mdns: probing\n";
+            else st.Format("mdns: answering as %s.local, %u replies sent, %u name conflicts\n", m_pMdns->Name(),
+                           m_pMdns->answered(), m_pMdns->conflicts());
+            help.Append(st);
         }
         SendText(200, help);
     } else {
@@ -812,6 +903,65 @@ void CHttpTask::GetSha256(const char* path) {
 // POST /config/kernel?from=名前&to=名前&sha256=値: config.txt の、この機種の kernel= の値を from から to に替える。
 // 替えられるのは決まった 2 つの名前の間だけで、to のファイルの SHA-256 が sha256= と同じときだけ
 // (platform/config_kernel.h)。ほかの行、ほかのファイルは書かない
+#ifdef PIX68K_OTA
+// POST /update/apply: 最新の版が動いている版より新しければ、取って SD カードに書き、再起動する (#438。設定メニューの
+// 「Update」と同じ)。?file=/パス&sha256=値 なら、GitHub からではなく、SD カードに置いたカーネルのファイルで更新する (試験用。
+// 版の前後は見ない)。ファイルの SHA-256 が sha256= と同じで、tryboot で試す機種 (か pix68k_update_tryboot=1) のときだけ:
+// 中身を確かめる手段が送った人の申告だけなので、壊れていたり別の機種のものだったりしても、電源を入れ直せば前の版に戻る
+// 形でしか書かない。config.txt が変わるので、POST /config/kernel と同じく net_token= がなければ断る。証明書を確かめる時刻は NTP だけ
+void CHttpTask::UpdateApply() {
+    if (m_Token[0] == 0) {
+        SendText(403, "net_token= is required for this\n");
+        return;
+    }
+    if (m_Env.netBusy()) {
+        SendText(503, "the settings menu is open; try again later\n");
+        return;
+    }
+    OtaWriteEnv w;
+    if (const char* why = m_Env.netUpdateEnv(w)) {
+        CString msg;
+        msg.Format("%s\n", why);
+        SendText(409, msg);
+        return;
+    }
+    char file[200] = "", sha256[80] = "";
+    const bool fromFile = platform::queryHas(m_Req.query, "file");
+    if (fromFile && (!platform::queryValue(m_Req.query, "file", file, sizeof file) || file[0] != '/' || strstr(file, "..") != nullptr)) {
+        SendText(400, "file= is a path on the boot drive, starting with /\n");
+        return;
+    }
+    if (fromFile && (!platform::queryValue(m_Req.query, "sha256", sha256, sizeof sha256) || !platform::ota_apply_detail::isHex64(sha256))) {
+        SendText(400, "sha256= (64 lowercase hex digits) is required with file=\n");
+        return;
+    }
+    if (fromFile && !w.tryboot) {
+        SendText(409, "file= works only where the new version is tried once (tryboot); see pix68k_update_tryboot= in docs/baremetal.md\n");
+        return;
+    }
+    const char* name = platform::releaseKernelName((unsigned)RASPPI);
+    if (name == nullptr) {
+        SendText(501, "not supported on this model\n");
+        return;
+    }
+    CString text;
+    OtaCheckResult result;
+    const OtaEnv env = {&m_Env, nullptr, [](void* e, size_t bytes) { return ((CHostNetEnv*)e)->netCanAllocate((unsigned)bytes); }, nullptr};
+    const bool ok = fromFile ? OtaApplyFile(file, sha256, name, w, result, &text, &env)
+                             : OtaRun(m_pNet, OtaMode::UPDATE, name, 0, &w, result, &text, &env);
+    if (!ok || !result.written) {
+        SendText(502, text);
+        return;
+    }
+    // 書き終えた。少しあとに再起動する (ディスクと SRAM を書き戻してから。書き戻せなければ再起動しない: そのときは
+    // 次の再起動で、試すはずだった版は使われず、前の版が後始末をする)
+    m_Env.netUpdateWritten(w.tryboot);
+    text.Append("rebooting\n");
+    SendText(202, text);
+    m_Env.netRequestReboot();
+}
+#endif
+
 void CHttpTask::SwitchKernel() {
     if (m_Token[0] == 0) {
         SendText(403, "net_token= is required for this\n");
@@ -955,6 +1105,20 @@ bool CHttpTask::RefuseImage(const char* path, bool upload) {
     }
 }
 
+// Wi-Fi のパスワードのあるファイルなら (決められないときも)、断りの応答を送って true
+bool CHttpTask::RefuseSecret(const char* path) {
+    platform::ImageCheck c = platform::wifiSecretName(path);
+    if (c == platform::ImageCheck::UNKNOWN) { // 別名かもしれない
+        m_Env.netBeginHeavy();
+        c = m_Env.netSecretFile(path);
+        m_Env.netEndHeavy();
+    }
+    if (c == platform::ImageCheck::FREE) return false;
+    if (c == platform::ImageCheck::IN_USE) SendText(403, "the Wi-Fi settings cannot be accessed over the network\n");
+    else SendText(503, "cannot check this file (SD card read error?)\n");
+    return true;
+}
+
 // ファイルを消す (DELETE)。ディレクトリと、X68000 が使っているディスクのイメージは断る
 void CHttpTask::DeleteFile(const char* path) {
     const char* drive = m_Env.netDrive();
@@ -1085,16 +1249,22 @@ void CHttpTask::PutFile(const char* path) {
     m_Env.netBeginHeavy();
     const bool dir = CUploadFs().isDirectory(full);
     FRESULT r = dir ? FR_OK : f_open(&m_File, part, FA_WRITE | FA_CREATE_ALWAYS);
-    // 置き先が /pix68k の直下で、/pix68k がまだなければ、作ってやり直す。LAN から起動する機械の SD カードには
-    // bootcode.bin しかないことがあり (Pi 2、#302)、/pix68k がないと、SD カードを抜かずには ROM も pix68k.cfg も
-    // 置けなかった。ほかのディレクトリは作らない (URL の打ち間違いでディレクトリができないように。下の 404 になる)
-    if (r == FR_NO_PATH && strncmp(path, "/pix68k/", 8) == 0 && strchr(path + 8, '/') == nullptr) {
-        CString made;
-        made.Format("%s/pix68k", drive);
-        if (f_mkdir(made) == FR_OK) {
-            m_Logger.Write(FromHttp, LogNotice, "created the directory /pix68k");
-            r = f_open(&m_File, part, FA_WRITE | FA_CREATE_ALWAYS);
+    // 置き先が /pix68k か /pix68k/wifi の直下で、そのディレクトリがまだなければ、作ってやり直す。LAN から起動する機械の
+    // SD カードには bootcode.bin しかないことがあり (Pi 2、#302)、/pix68k がないと、SD カードを抜かずには ROM も pix68k.cfg も
+    // 置けなかった。/pix68k/wifi は、有線で動いている機械に Wi-Fi のファームウェアを置くため (#451)。
+    // ほかのディレクトリは作らない (URL の打ち間違いでディレクトリができないように。下の 404 になる)
+    const char* dirs[2];
+    const int ndirs = r == FR_NO_PATH ? platform::putDirsToMake(path, dirs) : 0;
+    if (ndirs > 0) {
+        bool made = true;
+        for (int i = 0; i < ndirs && made; i++) {
+            CString d;
+            d.Format("%s%s", drive, dirs[i]);
+            const FRESULT mr = f_mkdir(d);
+            if (mr == FR_OK) m_Logger.Write(FromHttp, LogNotice, "created the directory %s", dirs[i]);
+            else made = mr == FR_EXIST;
         }
+        if (made) r = f_open(&m_File, part, FA_WRITE | FA_CREATE_ALWAYS);
     }
     m_Env.netEndHeavy();
     if (dir) {
@@ -1239,7 +1409,9 @@ void CHttpTask::GetLog(bool head) {
 }
 
 void CHttpTask::GetScreen(bool head, unsigned source) {
-    const unsigned capacity = source ? 2048u * 1024u * 3u : kScreenBytes;
+    // トークンを確かめた要求は、設定メニューを重ねた Pi の画面 (1920×1080 など) を写すことがあるので、大きく取る (#449)
+    const bool withMenu = source == 0 && m_Token[0] != 0 && platform::sameToken(m_Token, m_Req.token);
+    const unsigned capacity = source || withMenu ? 2048u * 1024u * 3u : kScreenBytes;
     if (m_ScreenCapacity < capacity) {
         u8* replacement = new u8[capacity];
         if (replacement) {
@@ -1249,7 +1421,7 @@ void CHttpTask::GetScreen(bool head, unsigned source) {
     int w = 0, h = 0;
     const bool ok = m_pScreen && (source
         ? m_Env.netSnapshotTs6bga(m_pScreen, m_ScreenCapacity, w, h, source == 2)
-        : m_Env.netSnapshotScreen(m_pScreen, m_ScreenCapacity, w, h));
+        : m_Env.netSnapshotScreen(m_pScreen, m_ScreenCapacity, w, h, withMenu));
     if (!ok) {
         SendText(503, "no screen yet\n");
         return;
@@ -1346,6 +1518,11 @@ bool CHttpTask::KeyState() { return m_Env.netKeyReport(m_KeyMods, m_Keys); }
 // 本体の文字を 1 文字ずつ、押して 40ms、離して 40ms で打つ (X68000 のキーボードの受け取りに間に合う間隔)。
 // 打つ間、/key で押したままのキーは離しておく
 void CHttpTask::Type() {
+    // 打った文字 (設定メニューで打つ Wi-Fi のパスワードのこともある) を、終わったらバッファから消す (#449)
+    struct Wipe {
+        char* p;
+        ~Wipe() { platform::secureWipe(p, MAX_TYPE + 1); }
+    } wipe{m_pType};
     unsigned n = 0;
     if (!ReadBody(m_pType, MAX_TYPE, n)) {
         SendText(413, "the body is too long (4096 bytes at most)\n");
@@ -1540,6 +1717,11 @@ bool CHostNet::Configure(const platform::Settings& s, CKernelOptions& options) {
         if (strcmp(net, "off") != 0) m_Logger.Write(FromNet, LogWarning, "pix68k_net=%s: use on or off", net);
         return false;
     }
+    const char* wifi = get("pix68k_wifi", s.wifi ? "on" : "off");
+    m_bWifi = strcmp(wifi, "on") == 0;
+    if (!m_bWifi && strcmp(wifi, "off") != 0) m_Logger.Write(FromNet, LogWarning, "pix68k_wifi=%s: use on or off", wifi);
+    // 設定メニューに出す理由 (cmdline.txt の pix68k_wifi= が pix68k.cfg の wifi= に勝つ)
+    m_WifiWhy = !m_bWifi && s.wifi ? WifiWhy::CMDLINE_OFF : WifiWhy::OFF;
     const char* ip = get("pix68k_net_ip", s.netIp);
     if (ip[0] != 0) {
         int prefix = -1;
@@ -1564,6 +1746,12 @@ bool CHostNet::Configure(const platform::Settings& s, CKernelOptions& options) {
         // 読めない並びは誰も通さない (allowListHas())。書いた人が気づくように警告する
         m_Logger.Write(FromNet, LogWarning, "net_allow=%s: cannot read; nobody is allowed", m_Allow);
     }
+    // Wi-Fi は、家の外の網 (テザリングなど) でも使う。書き込みの口をアドレスだけで守らせない
+    if (m_bWifi && m_Token[0] == 0) {
+        m_Logger.Write(FromNet, LogWarning, "wifi=on: needs net_token=; using the Ethernet");
+        m_bWifi = false;
+        m_WifiWhy = WifiWhy::NO_TOKEN;
+    }
     // RS-232C の TCP (rs232c=tcp:PORT)。リングは X68000 を動かす前に CKernel が作ってつないでいる
     m_pSerialLink = m_Env.netSerialLink();
     if (m_pSerialLink != nullptr) {
@@ -1582,21 +1770,148 @@ bool CHostNet::Configure(const platform::Settings& s, CKernelOptions& options) {
         m_bSysLog = platform::parseIpv4Port(sl, m_SysLogIp, m_SysLogPort, 514);
         if (!m_bSysLog) m_Logger.Write(FromNet, LogWarning, "syslog=%s: not an address like 192.168.1.2:514", sl);
     }
+    // mDNS (#421)。名前は 1 つのラベル (英数字と -、63 文字まで) でなければ使わない
+    const char* md = get("pix68k_mdns", s.mdns ? "on" : "off");
+    m_bMdns = strcmp(md, "on") == 0;
+    if (!m_bMdns && strcmp(md, "off") != 0) m_Logger.Write(FromNet, LogWarning, "pix68k_mdns=%s: use on or off", md);
+    if (m_bMdns && !platform::mdns::validLabel(m_Name)) {
+        m_Logger.Write(FromNet, LogWarning, "net_name=%s: cannot be used as a .local name (letters, digits and -); mDNS is off",
+                       m_Name);
+        m_bMdns = false;
+    }
     return true;
+}
+
+// Wi-Fi のファームウェアを読み込む。使えなければ false (有線を使う)。SSID とパスワードはログに出さない
+bool CHostNet::StartWifi() {
+#ifdef PIX68K_WIFI
+    const char* drive = m_Env.netDrive();
+    if (drive == nullptr) {
+        m_Logger.Write(FromNet, LogWarning, "wifi=on: no boot drive");
+        m_WifiWhy = WifiWhy::NO_DRIVE;
+        return false;
+    }
+    static CString conf, dir; // CWPASupplicant と CBcm4343Device が使い続ける
+    conf.Format("%s%s", drive, platform::WIFI_CONFIG_FILE);
+    dir.Format("%s%s", drive, platform::WIFI_FIRMWARE_DIR);
+    FILINFO fi;
+    const FRESULT confStat = f_stat(conf, &fi);
+    if (confStat != FR_OK && confStat != FR_NO_FILE) {
+        m_Logger.Write(FromNet, LogWarning, "wifi=on: cannot look at %s (FRESULT %d)", (const char*)conf, (int)confStat);
+        m_WifiWhy = WifiWhy::NO_DRIVE;
+        return false;
+    }
+    if (confStat == FR_NO_FILE) {
+        // 設定メニュー (#449) が置き換える途中で止まっていれば、書き終えた写しを戻す。なければ網のない設定を作り、
+        // 設定メニューで網を探して足せるようにする。
+        // 写しは書き終えたものだけを戻す (初めて書く途中で電源が切れたものは、network={ が閉じていないことがある)。
+        // 書きかけなら wifi.cfg.bad に名前を替えて残す (PC で直せるように)。読めない、名前を替えられないなどの失敗では、
+        // どのファイルにも触らずに Wi-Fi を始めない (正しい写しを、網のない設定で隠さないように)
+        CString tmp;
+        tmp.Format("%s%s", drive, platform::WIFI_CONFIG_TMP);
+        const FRESULT tmpStat = f_stat(tmp, &fi);
+        if (tmpStat != FR_OK && tmpStat != FR_NO_FILE) {
+            m_Logger.Write(FromNet, LogWarning, "wifi=on: cannot look at %s (FRESULT %d)", (const char*)tmp, (int)tmpStat);
+            m_WifiWhy = WifiWhy::NO_DRIVE;
+            return false;
+        }
+        FIL f;
+        bool restored = false;
+        if (tmpStat == FR_OK) {
+            static char text[platform::WIFI_CFG_MAX];
+            bool read = true, complete = false;
+            if (fi.fsize <= sizeof text) { // それより大きいものはメニューが書いたものではない
+                UINT got = 0;
+                read = false;
+                if (f_open(&f, tmp, FA_READ | FA_OPEN_EXISTING) == FR_OK) {
+                    read = f_read(&f, text, (UINT)fi.fsize, &got) == FR_OK && got == fi.fsize;
+                    f_close(&f);
+                }
+                complete = read && platform::wifiCfgComplete(text, got);
+            }
+            platform::secureWipe(text, sizeof text); // 途中まで読めたときも消す
+            if (!read) {
+                m_Logger.Write(FromNet, LogWarning, "wifi=on: cannot read %s", (const char*)tmp);
+                m_WifiWhy = WifiWhy::NO_DRIVE;
+                return false;
+            }
+            if (complete) {
+                if (f_rename(tmp, conf) != FR_OK) {
+                    m_Logger.Write(FromNet, LogWarning, "wifi=on: cannot restore %s from %s", (const char*)conf,
+                                   (const char*)tmp);
+                    m_WifiWhy = WifiWhy::NO_DRIVE;
+                    return false;
+                }
+                m_Logger.Write(FromNet, LogNotice, "wifi=on: restored %s from %s", (const char*)conf, (const char*)tmp);
+                restored = true;
+            } else {
+                CString bad;
+                bad.Format("%s%s", drive, platform::WIFI_CONFIG_BAD);
+                f_unlink(bad);
+                const bool moved = f_rename(tmp, bad) == FR_OK;
+                m_Logger.Write(FromNet, LogWarning, "wifi=on: %s was not complete; %s", (const char*)tmp,
+                               moved ? "renamed it to wifi.cfg.bad" : "cannot rename it");
+                if (!moved) {
+                    m_WifiWhy = WifiWhy::NO_DRIVE;
+                    return false;
+                }
+            }
+        }
+        if (!restored) {
+            static const char kEmpty[] = "country=JP\n";
+            UINT done = 0;
+            if (f_open(&f, conf, FA_WRITE | FA_CREATE_NEW) != FR_OK) {
+                m_Logger.Write(FromNet, LogWarning, "wifi=on: no %s", (const char*)conf);
+                m_WifiWhy = WifiWhy::NO_DRIVE;
+                return false;
+            }
+            const bool ok = f_write(&f, kEmpty, sizeof kEmpty - 1, &done) == FR_OK && done == sizeof kEmpty - 1;
+            if (f_close(&f) != FR_OK || !ok) {
+                m_Logger.Write(FromNet, LogWarning, "wifi=on: cannot write %s", (const char*)conf);
+                m_WifiWhy = WifiWhy::NO_DRIVE;
+                return false;
+            }
+            m_Logger.Write(FromNet, LogNotice, "wifi=on: no %s; made one with no network (add one in the settings menu)",
+                           (const char*)conf);
+        }
+    }
+    m_pWlan = new CBcm4343Device(dir);
+    const u64 t0 = CTimer::GetClockTicks64();
+    if (m_pWlan == nullptr || !m_pWlan->Initialize()) {
+        m_Logger.Write(FromNet, LogWarning, "wifi=on: cannot start the Wi-Fi chip (firmware in %s or %s/pix68k/?)",
+                       (const char*)dir, drive);
+        m_WifiWhy = WifiWhy::CHIP;
+        return false;
+    }
+    m_Logger.Write(FromNet, LogNotice, "Wi-Fi firmware started (%u ms)",
+                   (unsigned)((CTimer::GetClockTicks64() - t0) / (CLOCKHZ / 1000)));
+    m_pWpa = new CWPASupplicant(conf);
+    return m_pWpa != nullptr;
+#else
+    m_Logger.Write(FromNet, LogWarning, "wifi=on: not in this build; using the Ethernet");
+    m_WifiWhy = WifiWhy::NOT_BUILT;
+    return false;
+#endif
 }
 
 bool CHostNet::Start() {
     m_pScheduler = new CScheduler;
+    if (m_pScheduler != nullptr && m_bWifi) m_bWifiActive = StartWifi();
+    const TNetDeviceType type = m_bWifiActive ? NetDeviceTypeWLAN : NetDeviceTypeEthernet;
     if (m_bDhcp) {
-        m_pNet = new CNetSubSystem(0, 0, 0, 0, m_Name);
+        m_pNet = new CNetSubSystem(0, 0, 0, 0, m_Name, type);
     } else {
-        m_pNet = new CNetSubSystem(m_Ip, m_Mask, m_bGw ? m_Gw : nullptr, m_bDns ? m_Dns : nullptr, m_Name);
+        m_pNet = new CNetSubSystem(m_Ip, m_Mask, m_bGw ? m_Gw : nullptr, m_bDns ? m_Dns : nullptr, m_Name, type);
     }
     // 待たない: USB の Ethernet は、つながったら CNetSubSystem のタスクが見つける
     if (m_pScheduler == nullptr || m_pNet == nullptr || !m_pNet->Initialize(FALSE)) {
         m_Logger.Write(FromNet, LogError, "cannot start TCP/IP (no Ethernet controller?)");
         return false;
     }
+#ifdef PIX68K_WIFI
+    // TCP/IP のタスクのあとに動き始める (MAC アドレスを使う)
+    if (m_bWifiActive && !m_pWpa->Initialize()) m_Logger.Write(FromNet, LogWarning, "wifi=on: cannot start wpa_supplicant");
+#endif
     m_StartTicks = CTimer::GetClockTicks64();
     if (m_bDhcp)
         m_Logger.Write(FromNet, LogNotice, "TCP/IP started (DHCP, host name %s)", m_Name);
@@ -1612,6 +1927,22 @@ bool CHostNet::Start() {
 void CHostNet::CheckRunning() {
     if (m_bRunning || m_pNet == nullptr) return;
     if (!m_pNet->IsRunning()) {
+#ifdef PIX68K_WIFI
+        // 60 秒たっても一度もアドレスが決まらず、有線のリンクがつながっていれば、有線に切り替える (戻らない)。
+        // ケーブルがなければ Wi-Fi を待ち続ける (スマホのテザリングを後から始めてもつながるように)
+        const u64 now = CTimer::GetClockTicks64();
+        // 設定メニューの Wi-Fi のページを開いている間は切り替えない (網を選んでいる途中で Wi-Fi が使えなくなるので)
+        if (m_bWifiActive && !m_bWifiHold && now - m_StartTicks > 60 * (u64)CLOCKHZ && now >= m_NextEthernetCheck) {
+            m_NextEthernetCheck = now + 5 * (u64)CLOCKHZ;
+            if (m_pNet->GetNetDeviceLayer()->UseEthernetIfUp()) {
+                m_bWifiActive = false;
+                m_WifiWhy = WifiWhy::FALLBACK;
+                // mDNS はアドレスが決まってから作るので、今はまだない。作る順が変わったときのため (#422)
+                if (m_pMdns != nullptr) m_pMdns->RequestRejoin();
+                m_Logger.Write(FromNet, LogWarning, "no Wi-Fi address in 60 s; using the Ethernet");
+            }
+        }
+#endif
         if (!m_bWaitLogged && CTimer::GetClockTicks64() - m_StartTicks > 10 * (u64)CLOCKHZ) {
             m_Logger.Write(FromNet, LogWarning, "no link or no DHCP answer yet (still trying)");
             m_bWaitLogged = true;
@@ -1630,7 +1961,10 @@ void CHostNet::CheckRunning() {
     } else {
         m_Logger.Write(FromNet, LogNotice, "syslog is off (syslog= in pix68k.cfg or pix68k_syslog= in cmdline.txt)");
     }
-    m_pHttp = new CHttpTask(m_pNet, m_Logger, m_Env, m_Allow, m_Token, m_Name, m_pSysLog);
+    // mDNS (#421)。HTTP の口が Host: の .local を確かめるので、先に作る
+    if (m_bMdns) m_pMdns = new CMdnsTask(m_pNet, m_Logger, m_Name, true);
+    else m_Logger.Write(FromNet, LogNotice, "mDNS is off (mdns= in pix68k.cfg or pix68k_mdns= in cmdline.txt)");
+    m_pHttp = new CHttpTask(m_pNet, m_Logger, m_Env, m_Allow, m_Token, m_Name, m_pSysLog, m_pMdns);
     if (m_pSerialLink != nullptr) m_pSerial = new CSerialTask(m_pNet, m_Logger, m_pSerialLink, m_SerialPort, m_Allow);
 }
 
@@ -1653,7 +1987,18 @@ void CHostNet::Service(unsigned waitUs) {
     }
     for (;;) {
         m_pScheduler->Yield();
+#ifdef PIX68K_WIFI
+        // 有線に切り替えたあと、Wi-Fi で届いたフレームを捨てる (誰も読まないと、溜まり続ける)
+        if (m_pWlan != nullptr && !m_bWifiActive) {
+            static u8 frame[FRAME_BUFFER_SIZE];
+            unsigned n;
+            while (m_pWlan->ReceiveFrame(frame, &n)) {}
+        }
+#endif
         CheckRunning();
+#ifdef PIX68K_WIFI
+        ServiceWifiReconnect();
+#endif
         const u64 now = CTimer::GetClockTicks64();
         if (now >= end) break;
         // 0.1ms ごとにタスクを見る。ネットワークのタスクを見る合間は wfe で眠らせず、空回りで待つ
@@ -1668,4 +2013,120 @@ void CHostNet::Service(unsigned waitUs) {
         const u64 left = (end - now) / (CLOCKHZ / 1000000);
         m_Env.netSpinUs(left < 100 ? (unsigned)left + 1 : 100);
     }
+}
+
+// ---- 設定メニューの Wi-Fi のページ (#449) ----
+
+void CHostNet::GetWifiState(platform::WifiState& s) const {
+    s = platform::WifiState();
+    s.ip = IPv4();
+    if (!m_bWifiActive) {
+        switch (m_WifiWhy) {
+        case WifiWhy::OFF:
+            s.reason = "Wi-Fi is off";
+            s.restartHelps = true;
+            break;
+        case WifiWhy::CMDLINE_OFF: s.reason = "pix68k_wifi=off in cmdline.txt"; break;
+        case WifiWhy::NO_TOKEN: s.reason = "Wi-Fi needs net_token= in pix68k.cfg"; break;
+        case WifiWhy::NO_DRIVE: s.reason = "cannot use wifi.cfg (see /log)"; break;
+        case WifiWhy::CHIP: s.reason = "Wi-Fi chip did not start (firmware?)"; break;
+        case WifiWhy::FALLBACK: s.reason = "using the Ethernet; Restart to try Wi-Fi"; break;
+        case WifiWhy::NOT_BUILT: s.reason = "no Wi-Fi in this kernel"; break;
+        }
+        return;
+    }
+#ifdef PIX68K_WIFI
+    const pix68k_wpa_snapshot* w = pix68k_wpa_get();
+    if (!w->running) {
+        s.reason = "wpa_supplicant stopped (wifi.cfg error?)";
+        return;
+    }
+    s.live = true;
+    s.connected = w->state == PIX68K_WPA_COMPLETED;
+    s.connectedSeq = w->connected_seq;
+    s.reloadSeq = w->reload_seq;
+    s.reloadFailed = w->reload_failed != 0;
+    s.scanning = w->scanning != 0;
+    if (w->ssid_len <= sizeof s.ssid) {
+        memcpy(s.ssid, w->ssid, w->ssid_len);
+        s.ssidLen = w->ssid_len;
+    }
+    s.level = w->level;
+    if (!s.connected) s.ip = 0;
+#endif
+}
+
+int CHostNet::WifiScanResults(platform::WifiScanEntry* out, int max) const {
+#ifdef PIX68K_WIFI
+    if (!m_bWifiActive) return 0;
+    const pix68k_wpa_snapshot* w = pix68k_wpa_get();
+    int n = 0;
+    for (int i = 0; i < w->bss_count && i < PIX68K_WPA_MAX_BSS && n < max; i++) {
+        const pix68k_wpa_bss& b = w->bss[i];
+        if (b.ssid_len == 0 || b.ssid_len > sizeof out[n].ssid) continue;
+        out[n] = platform::WifiScanEntry();
+        memcpy(out[n].ssid, b.ssid, b.ssid_len);
+        out[n].ssidLen = b.ssid_len;
+        out[n].security = b.security;
+        out[n].level = b.level;
+        n++;
+    }
+    return n;
+#else
+    (void)out;
+    (void)max;
+    return 0;
+#endif
+}
+
+bool CHostNet::WifiScan() {
+#ifdef PIX68K_WIFI
+    if (!m_bWifiActive || !pix68k_wpa_get()->running) return false;
+    pix68k_wpa_request_scan();
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool CHostNet::WifiReconnect() {
+#ifdef PIX68K_WIFI
+    if (!m_bWifiActive || !pix68k_wpa_get()->running) return false;
+    m_WifiConnectedSeq = pix68k_wpa_get()->connected_seq;
+    m_WifiReloadSeq = pix68k_wpa_get()->reload_seq;
+    m_bWifiReconnecting = true;
+    // まだ一度もアドレスが決まっていなければ、有線に切り替えるまでの 60 秒を数え直す
+    m_StartTicks = CTimer::GetClockTicks64();
+    pix68k_wpa_request_reload();
+    m_Logger.Write(FromNet, LogNotice, "Wi-Fi: reloading wifi.cfg (settings menu)");
+    return true;
+#else
+    return false;
+#endif
+}
+
+void CHostNet::WifiHold(bool hold) {
+    if (m_bWifiHold && !hold) m_StartTicks = CTimer::GetClockTicks64();
+    m_bWifiHold = hold;
+}
+
+// つなぎ直しを頼んだあと、つながったら DHCP を取り直す (別の網なら、前のアドレスは使えない)
+void CHostNet::ServiceWifiReconnect() {
+#ifdef PIX68K_WIFI
+    if (!m_bWifiReconnecting || !m_bWifiActive) return;
+    const pix68k_wpa_snapshot* w = pix68k_wpa_get();
+    if (w->reload_seq != m_WifiReloadSeq && w->reload_failed) {
+        // 読めなかった (手で書いた行の誤りなど)。wpa_supplicant は前の設定のままで、つなぎ直さない
+        m_bWifiReconnecting = false;
+        m_Logger.Write(FromNet, LogWarning, "Wi-Fi: cannot read wifi.cfg; keeping the previous settings");
+        return;
+    }
+    if (w->connected_seq == m_WifiConnectedSeq) return;
+    m_bWifiReconnecting = false;
+    m_Logger.Write(FromNet, LogNotice, "Wi-Fi: connected after reloading wifi.cfg%s", m_bDhcp ? "; restarting DHCP" : "");
+    // 前の網の ARP の表 (ゲートウェイの MAC など) を捨てる。同じアドレスのゲートウェイでも機械は別のことがある
+    pix68k_arp_flush = 1;
+    if (m_bDhcp) pix68k_dhcp_restart = 1;
+    if (m_pMdns != nullptr) m_pMdns->RequestRejoin();
+#endif
 }

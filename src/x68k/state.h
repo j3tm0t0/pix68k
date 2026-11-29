@@ -16,7 +16,8 @@
 //   +44  外付け SCSI ボードの ROM の CRC-32 (ボードがなければ 0)
 //   +48  中身の大きさ (64 ビット)、+56 中身の CRC-32、
 //   +60  つないでいる拡張ボード (bit0 数値演算プロセッサボード、bit1 まーきゅりーゆにっと、bit2 Neptune-X、bit3 MIDI ボード、
-//        bit4 2 枚目の数値演算プロセッサボード (版 16 から)、bit5 TS-6BGA、bit6 TS-6BGA が $EF0000 (版 17 から))
+//        bit4 2 枚目の数値演算プロセッサボード (版 16 から)、bit5 TS-6BGA、bit6 TS-6BGA が $EF0000 (版 17 から)、
+//        bit7 スプライトのメモリの増設 (版 23 から))
 //   +64  中身 (各部の状態を決まった順に並べたもの。メモリは 4KB ごとに、全部 0 なら省く)
 // 機種、メモリの大きさ、クロック、ROM (IPL、内蔵 SCSI、外付け SCSI ボード)、拡張ボードのどれかが違えば読まない (Machine を作り直してから読むこと)。
 //
@@ -40,7 +41,7 @@ class Machine;
 class Sound;
 class Video;
 
-static constexpr uint32_t STATE_VERSION = 22; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
+static constexpr uint32_t STATE_VERSION = 23; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
                                              // 4: SPC の、TEMP に入れるバイトの読み込みを待っているか (Spc::tempPending_)
                                              // 5: 68000 の速さを変えて動かしたときの時間の端数 (Machine::speedFrac_)
                                              // 6: 68000 のバスのウェイトと DRAM リフレッシュの端数 (Machine の TIME の最後)
@@ -62,6 +63,8 @@ static constexpr uint32_t STATE_VERSION = 22; // 3: 拡張ボード (+60 と、�
                                              //     1/12800 サイクル (Cpu020::SUB) になった。14 までは読むときに 16 倍する
                                              // 16: 2 枚目の数値演算プロセッサボード ($E9E080)。+60 の bit4 と、中身の "FPU2"
                                              //     (1 枚目の "FPUB" の次。2 枚目があるときだけ)。0 枚か 1 枚なら並びは 15 と同じ
+// 23: スプライトのメモリの増設 (Video::setSpriteRam())。+60 の bit7 と、増設しているときだけ Video の最後に拡張側の SRAM 32KB。
+//     増設していなければ並びは 22 と同じ (拡張側は全部 $FF で、ステートには入れない)
 // 22: 並びは 21 と同じ。システムポートのコントラストを画面に反映する (Video には SysPort の値を入れる)。21 までの 0 は、
 //     電源投入時の値とみなす (SysPort::state())
 // 21: まーきゅりーゆにっとの PCM を 62.5kHz に直すフィルタの履歴 ("MERC" の最後。Mercury::state())。20 までを読んだら、
@@ -74,6 +77,7 @@ static constexpr uint32_t STATE_VERSION = 22; // 3: 拡張ボード (+60 と、�
 // 17: TS-6BGA の VRAM とレジスタ、+60 の bit5 (接続) と bit6 ($EF0000)。
 static constexpr uint32_t STATE_REWRITTEN_SCSI = 12;
 static constexpr uint32_t STATE_CONTRAST = 22;
+static constexpr uint32_t STATE_SPRITE_RAM = 23;
 static constexpr uint32_t STATE_REWRITTEN_ADPCM = 13;
 static constexpr uint32_t STATE_SCC_RS232C = 14;
 static constexpr uint32_t STATE_CPU020_SUB = 15;
@@ -101,17 +105,18 @@ static constexpr size_t STATE_HEADER_SIZE = 64;
 //   (Machine::rebaseTime()。#165。前は、ステートを読まずに 50MHz で 333 日動かし続けると、あふれて止まった)。
 //   版 14 までは 1/800 サイクルの単位で、上限は 2^53 サイクルだった (読むときに今の単位と上限に直す)
 static constexpr uint64_t STATE_CPU_CYCLES_MAX = 1ull << 62;
-// 68030 / 68060 の上限と余裕は、2^49 と 2^40 をそれぞれ 480 と 240 の倍数に切り下げた値にする。X68030 と 060turbo の本体の I/O の
-// 読み書きは、CPU の時刻を 1.6 マイクロ秒 (25MHz の 40 サイクル、50MHz の 80 サイクル、75MHz の 120 サイクル) で割った余りで待ち時間を決める
-// (Config::busArea の period)。戻す量 (上限の半分の倍数 - 余裕) が 240 サイクルの倍数なら、時刻を直しても余りは変わらず、
-// 続きは同じに動く (2^48 を 240 で割った余りは 16 なので、切り下げなければ区切りの位置がずれる)
-// 区切りの位置が保たれるのは、既定の 1600ns (25 / 50 / 75MHz) のように、周期が 240 サイクルの約数の場合。ほかの値を
+// 68030 / 68060 の上限と余裕は、2^49 と 2^40 をそれぞれ 960 と 480 の倍数に切り下げた値にする。X68030 と 060turbo の本体の I/O の
+// 読み書きは、CPU の時刻を 1.6 マイクロ秒 (25MHz の 40 サイクル、50MHz の 80 サイクル、75MHz の 120 サイクル、100MHz の 160 サイクル) で割った余りで待ち時間を決める
+// (Config::busArea の period)。戻す量 (上限の半分の倍数 - 余裕) が 480 サイクル (40、80、120、160 の最小公倍数) の倍数なら、
+// 時刻を直しても余りは変わらず、続きは同じに動く (2^48 を 480 で割った余りは 256 なので、切り下げなければ区切りの位置がずれる)。
+// 100MHz を足す前 (#430 より前) は 240 サイクルだった。上限と余裕の値が少し変わっただけで、ステートの並びは変わらない
+// 区切りの位置が保たれるのは、既定の 1600ns (25 / 50 / 75 / 100MHz) のように、周期が 480 サイクルの約数の場合。ほかの値を
 // 入れたとき (x68k_boot の --bus-sync や --bus-area) は、約数とは限らないので、時刻を戻すと位置がずれることがある
 // (Machine::busSyncKeepsPhase() で分かる)
-static constexpr uint64_t STATE_TIME_SHIFT_UNIT = 240;
+static constexpr uint64_t STATE_TIME_SHIFT_UNIT = 480;
 static constexpr uint64_t STATE_CPU020_CYCLES_MAX = (1ull << 49) / (2 * STATE_TIME_SHIFT_UNIT) * (2 * STATE_TIME_SHIFT_UNIT);
 static constexpr uint64_t STATE_CPU_TIME_PAST = (1ull << 40) / STATE_TIME_SHIFT_UNIT * STATE_TIME_SHIFT_UNIT;
-// 時刻を戻す処理は、どれも「上限の半分の倍数 - 余裕」だけ戻す (stateKeptTime())。この 2 つが 240 の倍数であること
+// 時刻を戻す処理は、どれも「上限の半分の倍数 - 余裕」だけ戻す (stateKeptTime())。この 2 つが 480 の倍数であること
 static_assert(STATE_CPU020_CYCLES_MAX / 2 % STATE_TIME_SHIFT_UNIT == 0 && STATE_CPU_TIME_PAST % STATE_TIME_SHIFT_UNIT == 0,
               "the time shift must keep the phase of Config::busArea");
 // 読んだ時刻 t を、使う時刻に直す。limit は上限、past は今より前の時刻のための余裕 (どちらも t と同じ単位)。

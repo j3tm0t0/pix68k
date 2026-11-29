@@ -24,6 +24,7 @@
 //   BG データエリア (0 = $EBC000、1 = $EBE000)。解像度のレジスタ ($EB0810) の HRES が 0 なら BG は 8x8 ドットの
 //   パターンで 2 面 (実画面 512x512)、1 なら 16x16 ドットで BG0 だけ (実画面 1024x1024)。
 //   BG のデータとスプライトの第 3 ワード: bit15 上下反転、bit14 左右反転、bit11-8 色コードの上位 4 ビット、bit7-0 パターン番号。
+//   スプライトのメモリを増設しているとき (sprite_ram=64k) の、パターンと BG のデータの選び方は video.h の setSpriteRam()。
 //   パターン (PCG、$EB8000 から) は 8x8 ドットが 8 ロングワードで、ロングワードの最上位の 4 ビットが左端。
 //   16x16 ドットのパターン n は 8x8 ドットのパターン 4n..4n+3 を組み合わせる。
 //   スプライトは 128 個で、いつも 16x16 ドット。座標 (16,16) が画面の左上。第 4 ワードの下位 2 ビットが
@@ -490,7 +491,9 @@ bool Renderer::buildSpriteLine(int y, int w) {
     // スプライトどうしは、優先度 (第 4 ワード) によらず、番号の小さいスプライトの不透明なドットが勝つ。優先度は、勝ったドットが
     // BG の前か後ろかを決めるだけ (スプライトのドットを選んでから BG と重ねる)。番号の小さい順に、すでに不透明なドットがある所を
     // 除いて見えるドットを決め (occ)、そのあと BG との重なりの順 (1..3) ごとに描く
-    const uint8_t* pcg = mem + 0x8000;
+    // スプライトのメモリの増設 (video.h の setSpriteRam())。[1] は拡張側で、増設していなければ全部 $FF
+    const uint8_t* const bank[2] = {video_.spriteBank(0), video_.spriteBank(1)};
+    const uint8_t* pcg = bank[0]; // BG のパターンはいつも標準側
     uint8_t occ[MAX_WIDTH + 2 * MARGIN];
     if (total) memset(occ, 0, (size_t)sw + 2 * MARGIN);
     struct Visible {
@@ -508,7 +511,7 @@ bool Renderer::buildSpriteLine(int y, int w) {
         int row = line + 16 - (int)(be16(s + 2) & 1023);
         if (attr & 0x8000) row = 15 - row;
         uint64_t left, rightDots;
-        pattern16(pcg, attr & 0xff, row, (attr & 0x4000) != 0, left, rightDots);
+        pattern16(bank[(s[7] >> 2) & 1], attr & 0xff, row, (attr & 0x4000) != 0, left, rightDots);
         uint8_t* o = occ + MARGIN + x;
         const uint64_t occLeft = load64(o), occRight = load64(o + 8);
         Visible& v = vis[visCount++];
@@ -530,7 +533,8 @@ bool Renderer::buildSpriteLine(int y, int w) {
         }
     };
     auto drawBg = [&](int n) {
-        const uint8_t* data = mem + 0xc000 + ((control >> (n ? 4 : 1)) & 1) * 0x2000;
+        // BG のデータは、bit2 (BG0) / bit5 (BG1) で標準側か拡張側、bit1 / bit4 でその中の位置 ($EBC000 か $EBE000 に当たる所)
+        const uint8_t* data = bank[(control >> (n ? 5 : 2)) & 1] + 0x4000 + ((control >> (n ? 4 : 1)) & 1) * 0x2000;
         const int scrollX = be16(mem + 0x800 + n * 4), scrollY = be16(mem + 0x802 + n * 4);
         const int shift = wide ? 4 : 3;
         const int tile = 1 << shift, size = 64 << shift;

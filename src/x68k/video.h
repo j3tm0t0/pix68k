@@ -4,6 +4,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <string.h>
 
 #include "x68k/video_journal.h"
 
@@ -36,6 +37,7 @@ inline uint32_t paletteToRgb(uint16_t word) {
 
 class Video {
 public:
+    Video() { clearSpriteExt(); }
     void state(StateIO& s); // 状態の保存と復元 (x68k/state.h、state.cpp)
     void copyStateFrom(const Video& from); // x68k::copyVideoState()
     static constexpr uint32_t TVRAM_SIZE = 0x80000;  // 128KB x 4 プレーン
@@ -98,14 +100,53 @@ public:
     const uint16_t* color64kHigh() const { return colors_.high; }
     const uint16_t* color64kLow() const { return colors_.low; }
 
-    uint8_t spriteRead(uint32_t offset) const { return sprite_[offset & (SPRITE_SIZE - 1)]; }
+    // スプライトのメモリの増設 (CYNTHIA の 2 組目のチップセレクト XPC1/PCS1 に、PCG と BG のデータ用の SRAM 32KB を足す改造。
+    // pix68k.cfg の sprite_ram=64k)。足した SRAM を「拡張側」、もとからある $EB8000-$EBFFFF の SRAM を「標準側」と呼ぶ。
+    // どちらを使うかは、用途ごとに別のビットで選ぶ (0 が標準側、1 が拡張側):
+    //   スプライトの第 4 ワード ($EB0006 + 8n) の bit2   そのスプライトのパターン
+    //   BG コントロール ($EB0808) の bit10                CPU から $EB8000-$EBFFFF に見える側
+    //   同 bit5 / bit2                                    BG1 / BG0 が使う BG のデータ (BG のパターンはいつも標準側)
+    // 根拠: XEiJ の説明のページ (feature.htm の「フルパターンメモリ」の節。ソースは読んでいない)、紅茶羊羹さんと
+    // GIMONS さんの投稿 (#434 のコメントにまとめた)。
+    // off (既定) は改造していない実機と同じ: 拡張側には何もつながっていないので、どこを読んでも $FF が返り、書いても残らない。
+    // スプライトの bit2 を 1 にすると、パターンが全部 $F の塗りつぶしの四角 (豆腐) になる。BG のデータを拡張側にすると、
+    // 全部のブロックが $FFFF (上下左右反転、色コードの上位 15、標準側のパターン 255) になる。
+    // off のときも拡張側の配列 (全部 $FF) を同じ手順で読むので、描く側と CPU からの読み出しに on / off の分岐はない
+    // (拡張側への書き込みだけ、off なら捨てる)。
+    // ビットを 1 にしないソフト (増設より前のソフト) の動きは、on でも off でも変わらない。
+    // 切り替えは Machine を動かす前に (Machine::setSpriteRam())。拡張側の中身は、on なら reset() で 0 にする
+    static constexpr uint32_t SPRITE_RAM_SIZE = 0x8000;
+    static constexpr uint32_t SPRITE_CONTROL = 0x808;  // BG コントロールの上位バイトの位置
+    static constexpr uint8_t SPRITE_CONTROL_CPU = 0x04; // その bit2 (語の bit10): CPU から見える側
+    bool spriteRam() const { return spriteRam_; }
+    void setSpriteRam(bool on) {
+        if (on == spriteRam_) return;
+        if (journal_) journal_->push(VideoJournal::make(VideoJournal::OP_CONTROL, VideoJournal::CTL_SPRITE_RAM, on));
+        spriteRam_ = on;
+        clearSpriteExt();
+    }
+    // chip が 0 なら標準側 (sprite() + 0x8000)、1 なら拡張側の先頭 (SPRITE_RAM_SIZE バイト。$EB8000 に当たる位置が先頭)。
+    // sprite_ram=32k のときの拡張側は、全部 $FF (何もつながっていない)
+    const uint8_t* spriteBank(unsigned chip) const { return (chip & 1) ? spriteExt_ : sprite_ + 0x8000; }
+
+    uint8_t spriteRead(uint32_t offset) const {
+        const uint32_t at = offset & (SPRITE_SIZE - 1);
+        if (at >= 0x8000 && spriteCpuExt_) return spriteExt_[at - 0x8000];
+        return sprite_[at];
+    }
     void spriteWrite(uint32_t offset, uint8_t v) {
         if (journal_) journal_->push(VideoJournal::make(VideoJournal::OP_SPRITE, offset, v));
         const uint32_t at = offset & (SPRITE_SIZE - 1);
+        if (at >= 0x8000) {
+            if (!spriteCpuExt_) sprite_[at] = v;
+            else if (spriteRam_) spriteExt_[at - 0x8000] = v; // 増設していなければ、書いても残らない
+            return;
+        }
         // Only Y and priority affect which scanlines can contain a sprite.
         if (at < 0x400 && ((at & 7) == 2 || (at & 7) == 3 || (at & 7) == 7) && sprite_[at] != v)
             spriteRowsWrites_++;
         sprite_[at] = v;
+        if (at == SPRITE_CONTROL) updateSpriteCpuBank();
     }
     const uint8_t* sprite() const { return sprite_; }
     uint32_t spriteRowsGeneration() const { return spriteRowsWrites_; }
@@ -175,6 +216,13 @@ private:
     uint16_t gvram_[GVRAM_SIZE / 2];
     uint8_t palette_[PALETTE_SIZE];
     uint8_t sprite_[SPRITE_SIZE];
+    // スプライトのメモリの増設 (setSpriteRam())。写し (copyStateFrom()) が中身ごと写るよう、配列で持つ
+    // 増設していないときは全部 $FF (何もつながっていない所を読んだ値)
+    uint8_t spriteExt_[SPRITE_RAM_SIZE];
+    bool spriteRam_ = false;
+    bool spriteCpuExt_ = false; // CPU から拡張側が見えているか (BG コントロールの bit10。ステートには書かない)
+    void updateSpriteCpuBank() { spriteCpuExt_ = (sprite_[SPRITE_CONTROL] & SPRITE_CONTROL_CPU) != 0; }
+    void clearSpriteExt() { memset(spriteExt_, spriteRam_ ? 0 : 0xff, sizeof spriteExt_); }
     // palette_ から作る表 (updatePaletteWord()、rebuildPaletteTables())。ステートには、この順に書く
     struct ColorTables {
         uint16_t word[513]; // 語の値。512 は色 0 (どの番号にも当たらない)

@@ -1593,6 +1593,89 @@ void testSecondBoardState() {
     CHECK_EQ(strcmp(err, "expansion boards differ"), 0);
 }
 
+
+// スプライトのメモリの増設 (sprite_ram=64k、#434) のステート: 版 23 で、ヘッダの +60 の bit7 と、拡張側の SRAM 32KB が入る
+void testSpriteRamState() {
+    printf("sprite ram state\n");
+    Rom rom;
+    rom.code({0x4e71});
+    static Rom rom2, rom3, rom4;
+    rom2 = rom3 = rom4 = rom;
+    const uint8_t fc = m68k::FC_SUPER_DATA;
+    static uint8_t buf[1 << 24], plain[1 << 24];
+    size_t n = 0, plainSize = 0;
+    const char* err = nullptr;
+
+    // 増設していない Machine のステートは、版 22 と同じ並び (大きさが同じで、+60 の bit7 は 0)
+    x68k::Machine off;
+    runRom(off, rom);
+    off.write8(0xeb8000, 0x11, fc);
+    off.write8(0xeb8001, 0x22, fc);
+    off.write8(0xeb0808, 0x06, fc); // 拡張側を選ぶと、読めるのは $FF で、書いても残らない
+    CHECK_EQ(off.read8(0xeb8000, fc), 0xff);
+    off.write8(0xeb8001, 0x99, fc);
+    CHECK_EQ(x68k::saveState(off, plain, sizeof plain, plainSize), true);
+    CHECK_EQ(plain[8], x68k::STATE_VERSION);
+    CHECK_EQ(plain[60] & 128, 0);
+    size_t old = 0;
+    CHECK_EQ(x68k::saveState(off, buf, sizeof buf, old, 22), true);
+    CHECK_EQ(old, plainSize);
+    CHECK_EQ(memcmp(buf + x68k::STATE_HEADER_SIZE, plain + x68k::STATE_HEADER_SIZE, old - x68k::STATE_HEADER_SIZE), 0);
+    // 版 22 のステートは、増設していない Machine に読める
+    x68k::Machine off2;
+    runRom(off2, rom2);
+    CHECK_EQ(x68k::loadState(off2, buf, old, err), true);
+    CHECK_EQ(off2.read8(0xeb8001, fc), 0xff); // 選ぶビットも戻る
+    off2.write8(0xeb0808, 0x02, fc);
+    CHECK_EQ(off2.read8(0xeb8001, fc), 0x22);
+
+    // 増設した Machine: 標準側と拡張側、CPU から見える側のビットが戻る
+    x68k::Machine a;
+    a.setSpriteRam(true);
+    runRom(a, rom3);
+    a.write8(0xeb8000, 0x11, fc);
+    a.write8(0xeb0808, 0x06, fc);
+    CHECK_EQ(a.read8(0xeb8000, fc), 0);
+    a.write8(0xeb8000, 0x33, fc);
+    a.write8(0xebffff, 0x44, fc);
+    CHECK_EQ(x68k::saveState(a, buf, sizeof buf, n), true);
+    CHECK_EQ(buf[60], 128);
+    CHECK_EQ(n > plainSize, true);
+    CHECK_EQ(x68k::stateSize(a), n);
+    // 上限 (0 のページを省かないときの大きさ) は、拡張側の 32KB と、その長さの欄の分だけ増える
+    CHECK_EQ(x68k::stateSizeBound(a) - x68k::stateSizeBound(off) - x68k::Video::SPRITE_RAM_SIZE < 64, true);
+    x68k::Machine b;
+    b.setSpriteRam(true);
+    runRom(b, rom4);
+    b.write8(0xeb8000, 0x77, fc);
+    CHECK_EQ(x68k::loadState(b, buf, n, err), true);
+    CHECK_EQ(b.read8(0xeb8000, fc), 0x33); // 拡張側が見えたまま
+    CHECK_EQ(b.read8(0xebffff, fc), 0x44);
+    b.write8(0xeb0808, 0x02, fc);
+    CHECK_EQ(b.read8(0xeb8000, fc), 0x11);
+    // ワード単位の読み書きでも同じ
+    b.write16(0xeb0808, 0x0600, fc);
+    b.write16(0xeb8002, 0x5566, fc);
+    CHECK_EQ(b.read16(0xeb8002, fc), 0x5566);
+    b.write16(0xeb0808, 0x0200, fc);
+    CHECK_EQ(b.read16(0xeb8002, fc), 0);
+    CHECK_EQ(b.read16(0xeb0808, fc), 0x0200);
+    CHECK_EQ(b.read8(0xebffff, fc), 0);
+
+    // 増設の有無が違う Machine には読まない。増設した Machine は、版 22 の並びでは保存できない
+    CHECK_EQ(x68k::loadState(off2, buf, n, err), false);
+    CHECK_EQ(strcmp(err, "expansion boards differ"), 0);
+    CHECK_EQ(x68k::loadState(b, plain, plainSize, err), false);
+    CHECK_EQ(strcmp(err, "expansion boards differ"), 0);
+    size_t m = 0;
+    CHECK_EQ(x68k::saveState(a, buf, sizeof buf, m, 22), false);
+    // 版 22 のファイルで bit7 を立てたもの (作ったもの) は読まない
+    CHECK_EQ(x68k::saveState(off, buf, sizeof buf, old, 22), true);
+    buf[60] |= 128;
+    CHECK_EQ(x68k::loadState(b, buf, old, err), false);
+    CHECK_EQ(strcmp(err, "expansion boards differ"), 0);
+}
+
 } // namespace
 
 int main() {
@@ -1617,6 +1700,7 @@ int main() {
     testMercuryOpnState();
     testBoardState();
     testSecondBoardState();
+    testSpriteRamState();
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

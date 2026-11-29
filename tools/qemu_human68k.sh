@@ -38,7 +38,7 @@
 # (pix68k_net_probe=1) に、QEMU のゲートウェイ (10.0.2.2) から X68000 宛ての答えが届くことを確かめる。
 # HOSTNET=1 を指定すると、pix68k.cfg に net=on (ネットワークの口。baremetal/host_net.h) を書き、QEMU に USB の Ethernet
 # (-device usb-net と -netdev user。ゲストのポート 80 をホストの 127.0.0.1:$HOSTNET_HTTP_PORT に転送) をつなぐ。
-# DHCP でアドレスが決まること、curl でファイルの読み書き (4MB のファイルを書いて読み直す)、使っているディスクのイメージの
+# DHCP でアドレスが決まること、curl でファイルの読み書き (4MB のファイルを書いて読み直す。/pix68k/wifi がなければ作ること)、使っているディスクのイメージの
 # 書き換えを断ること、トークンがなければ書けないこと、/log、/thermal、/screen.ppm、/type、/key、syslog (ホストの UDP の
 # $HOSTNET_SYSLOG_PORT で受ける) を確かめ、最後に /reboot で再起動を頼む。NEPTUNE=1 と同時には使えない
 # (ネットワークの口は動かさない。そのことをログで確かめる)。SCREEN_PPM_COPY=out.ppm なら、DIR のあとに取った /screen.ppm を写す。
@@ -416,6 +416,13 @@ size=4194304" ] && echo 'ok: SHA-256 of 4MB' || { echo 'NG: SHA-256'; cat "$WORK
     check "$(code -H "$TOK" -T "$WORK/up2.txt" "$URL/files/PIX68K//$(echo "$IMAGE_FILE" | tr 'A-Z' 'a-z')")" 409 'PUT the image in use (other case, //)'
     check "$(code -H "$TOK" -H 'Transfer-Encoding: chunked' -T "$WORK/up2.txt" "$URL/files/pix68k/te.txt")" 400 'PUT with Transfer-Encoding'
     check "$(code -H "$TOK" -T "$WORK/up2.txt" "$URL/files/nodir/x.txt")" 404 'PUT into a missing directory'
+    # /pix68k/wifi だけは、なければ作る (Wi-Fi のファームウェアを置くため。#451)。その下の階層とほかのディレクトリは作らない
+    check "$(code -H "$TOK" -T "$WORK/up2.txt" "$URL/files/pix68k/wifi/a/x.txt")" 404 'PUT into /pix68k/wifi/a/ (missing)'
+    check "$(code -H "$TOK" -T "$WORK/up2.txt" "$URL/files/pix68k/nodir/x.txt")" 404 'PUT into /pix68k/nodir/ (missing)'
+    check "$(code -H "$TOK" -T "$WORK/up2.txt" "$URL/files/pix68k/wifi/x.txt")" 201 'PUT into /pix68k/wifi/ (made)'
+    check "$(code -H "$TOK" "$URL/files/pix68k/wifi/x.txt")" 200 'GET /pix68k/wifi/x.txt'
+    cmp -s "$WORK/body" "$WORK/up2.txt" && echo 'ok: /pix68k/wifi/x.txt' || { echo 'NG: /pix68k/wifi/x.txt'; fail=1; }
+    check "$(code -H "$TOK" -X DELETE "$URL/files/pix68k/wifi/x.txt")" 200 'DELETE /pix68k/wifi/x.txt'
     check "$(code -H "$TOK" --path-as-is -T "$WORK/up2.txt" "$URL/files/pix68k/../x.txt")" 400 'PUT with ..'
     check "$(code -H "$TOK" "$URL/files/pix68k/nofile")" 404 'GET a missing file'
     check "$(code "$URL/log")" 200 'GET /log'

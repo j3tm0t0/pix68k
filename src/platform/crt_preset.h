@@ -46,9 +46,9 @@ enum VideoScale : int {
     VIDEO_SCALE_FULL = 3,    // 画面全体に引き伸ばす
     VIDEO_SCALE_COUNT = 4,
 };
-// video_scale= を書いていないときの値。ベアメタル版の Pi 2 だけ integer (960x540 のフレームバッファを GPU が 2 倍するので、
+// video_scale= を書いていないときの値。ベアメタル版の Pi 2 と Pi Zero / Pi 1 だけ integer (960x540 のフレームバッファを GPU が 2 倍するので、
 // 4:3 に伸ばすと写す量が増え、縦横比も整数倍でなくなる)。ほかは aspect (#365)
-#if defined(RASPPI) && RASPPI == 2
+#if defined(RASPPI) && RASPPI <= 2
 inline constexpr int kDefaultVideoScale = VIDEO_SCALE_INTEGER;
 #else
 inline constexpr int kDefaultVideoScale = VIDEO_SCALE_ASPECT;

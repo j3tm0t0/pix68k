@@ -21,6 +21,13 @@ namespace event_wait {
 // (19.2MHz を 1MHz にする値) にしていて、Circle の CTimer は、この値と CNTFRQ = 19.2MHz を確かめたうえで、カウンタを
 // そのまま us として使う (lib/timer.cpp)。CNTFRQ の 19.2MHz は実際の周波数と違うので、CLOCKHZ から周期を決める
 // (1MHz で 32us。実機のログの時刻が外の時計と合うことは確かめた)。レジスタは CP15 の c14 (CNTKCTL は mrc / mcr p15, 0, <r>, c14, c1, 0) で、ビットの並びは同じ
+//
+// Raspberry Pi Zero / Zero W / Pi 1 (BCM2835、ARM1176) の CPU には汎用タイマがない (CNTKCTL を読むと未定義命令の例外に
+// なる)。イベントストリームは使わず、待つ間は時刻を見ながら回る (#432。enableStream() が 0 を返す)
+#if RASPPI == 1
+inline unsigned enableStream() { return 0; }
+inline void disableStream() {}
+#else
 #if AARCH == 64
 typedef u64 Reg;
 inline u64 counterHz() {
@@ -61,6 +68,7 @@ inline void disableStream() {
     k &= ~(Reg)(1u << 2); // EVNTEN = 0
     writeCntkctl(k);
 }
+#endif // RASPPI == 1
 
 // 時刻 (CTimer::GetClockTicks64()) が deadline になるまで wfe で眠る。
 // イベントストリームが有効なら、deadline を過ぎてから周期 1 つ分以内に戻る

@@ -23,7 +23,7 @@ struct Settings {
     static constexpr size_t PATH_SIZE = 128;
     char fd[2][PATH_SIZE] = {}; // fd0= / fd1= (空なら、ベアメタル版は /pix68k/fd<N>.{xdf,dim,d88} を探す)
     char hd0[PATH_SIZE] = {};   // hd0= (SASI ID 0)
-    int clockMHz = 16;          // clock= (68000 では 10 か 16、68060 では 50 か 75。clockFor() が CPU に合わせて読む)
+    int clockMHz = 16;          // clock= (68000 では 10 か 16、68060 では 50、75、100。clockFor() が CPU に合わせて読む)
     int cpu = 68000;            // cpu= (68000、68030、68060)
     int ramMB = 4;              // ram= (本体のメモリ、1..12)
     int highMemMB = 0;          // high_mem= (X68030 のハイメモリ)
@@ -47,6 +47,7 @@ struct Settings {
     int mercury = 0;            // mercury= (まーきゅりーゆにっと)
     char mercuryRhythm[PATH_SIZE] = {}; // mercury_rhythm= (まーきゅりーゆにっとの YMF288 のリズムの WAV を置いたディレクトリ)
     int neptune = 0;            // neptune= (ネットワークボード Neptune-X)
+    int spriteRam = 0;          // sprite_ram= (32k なら 0、64k なら 1。スプライトのメモリの増設。PCG を 512 個にする改造。x68k::Video::setSpriteRam())
     char neptuneMac[PATH_SIZE] = {};  // neptune_mac= (ボードの MAC アドレス。空なら x68k::Neptune::DEFAULT_MAC)
     char neptuneLink[PATH_SIZE] = {}; // neptune_link= (フレームの送受信の先。空なら環境の既定。parseNeptuneLink())
     char rs232c[PATH_SIZE] = {};      // rs232c= (RS-232C の相手。空か off ならつながない。parseRs232c())
@@ -71,6 +72,7 @@ struct Settings {
     char writeProtect[PATH_SIZE] = {}; // write_protect= (ベアメタル版だけ。書き込み禁止にするディスク。「fd1,sc0」のように並べる)
     // ネットワークの口 (ベアメタル版だけ。baremetal/host_net.h、platform/net_config.h)
     int net = 0;                // net= (on なら TCP/IP を動かし、HTTP の口と syslog を使う)
+    int wifi = 0;               // wifi= (試作。on なら有線の代わりに Wi-Fi を使う。platform/wifi_config.h、#407)
     char netIp[PATH_SIZE] = {}; // net_ip= (「192.168.1.50/24」。空なら DHCP)
     char netGw[PATH_SIZE] = {}; // net_gw= (固定の IP のときのゲートウェイ)
     char netDns[PATH_SIZE] = {}; // net_dns= (固定の IP のときの DNS サーバ)
@@ -78,6 +80,7 @@ struct Settings {
     char netAllow[PATH_SIZE] = {}; // net_allow= (受け付ける送り元。「192.168.1.0/24,10.0.0.5」)
     char netToken[PATH_SIZE] = {}; // net_token= (書く操作に要るトークン)
     char syslog[PATH_SIZE] = {}; // syslog= (ログを送る先。「192.168.1.2」か「192.168.1.2:514」)
+    int mdns = 1;               // mdns= (net=on のとき、mDNS で <net_name>.local に答え、HTTP の口を DNS-SD で出す。#421)
     // 画面の出し方 (platform/crt_preset.h、platform/crt_effect.h)。公開版 v0.1.0 の scale= と scanline= は、
     // 読み終えてから resolveLegacySettings() がこの 2 つに読み替える
     // video_filter= (ブラウン管のように見せる効果。CRT_SCANLINE、CRT_CURVE、CRT_MASK を重ねた数。既定は効果なし)
@@ -144,7 +147,7 @@ struct SettingKey {
 };
 
 namespace settings_detail {
-static const int kClockValues[] = {10, 16, 50, 75, -1}; // 50 と 75 は cpu=68060 のとき
+static const int kClockValues[] = {10, 16, 50, 75, 100, -1}; // 50、75、100 は cpu=68060 のとき
 static const int kCpuValues[] = {68000, 68030, 68060, -1};
 static const char* const kHatChoices[] = {"auto", "0", "1", nullptr};
 static const int kHatValues[] = {-1, 0, 1};
@@ -168,6 +171,9 @@ static const char* const kVolumeChoices[] = {"off", "-40", "-39", "-38", "-37", 
 static const int kVolumeValues[] = {-128, -40, -39, -38, -37, -36, -35, -34, -33, -32, -31, -30, -29, -28, -27, -26, -25, -24, -23, -22, -21, -20, -19, -18, -17, -16, -15, -14, -13, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 static const char* const kMidiUartFamilyChoices[] = {"gs", "mt32", nullptr};
 static const int kMidiUartFamilyValues[] = {0, 1};
+// sprite_ram= はスプライトのメモリの量。32k が改造なし (0)、64k が増設した本体 (1)
+static const char* const kSpriteRamChoices[] = {"32k", "64k", nullptr};
+static const int kSpriteRamValues[] = {0, 1};
 } // namespace settings_detail
 
 #define PIX68K_OFF(m) offsetof(Settings, m)
@@ -177,14 +183,14 @@ static const SettingKey kSettingKeys[] = {
     {"fd0",          SettingKey::PATH,   PIX68K_OFF(fd[0]),           0, 0,   nullptr, nullptr, nullptr,                                                          false, true},
     {"fd1",          SettingKey::PATH,   PIX68K_OFF(fd[1]),           0, 0,   nullptr, nullptr, nullptr,                                                          false, true},
     {"hd0",          SettingKey::PATH,   PIX68K_OFF(hd0),             0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
-    {"clock",        SettingKey::INT,    PIX68K_OFF(clockMHz),        10, 75, settings_detail::kClockValues, nullptr, nullptr,                                    true,  true},
+    {"clock",        SettingKey::INT,    PIX68K_OFF(clockMHz),        10, 100, settings_detail::kClockValues, nullptr, nullptr,                                    true,  true},
     {"cpu",          SettingKey::INT,    PIX68K_OFF(cpu),             68000, 68060, settings_detail::kCpuValues, nullptr, nullptr,                                true,  true},
     {"ram",          SettingKey::INT,    PIX68K_OFF(ramMB),           1, 12,  nullptr, nullptr, nullptr,                                                          true,  true},
     {"high_mem",     SettingKey::INT,    PIX68K_OFF(highMemMB),       0, 16,  nullptr, nullptr, nullptr,                                                          true,  true},
     {"local_mem",    SettingKey::INT,    PIX68K_OFF(localMemMB),      0, 256, nullptr, nullptr, nullptr,                                                          true,  true},
     {"max_speed",    SettingKey::ONOFF,  PIX68K_OFF(maxSpeed),        0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
-    {"speed060",     SettingKey::INT,    PIX68K_OFF(speed060),        5, 3200, nullptr, nullptr, nullptr,                                                         true,  true},
-    {"max_speed_limit", SettingKey::INT, PIX68K_OFF(maxSpeedLimit),   0, 3200, nullptr, nullptr, nullptr,                                                         true,  true},
+    {"speed060",     SettingKey::INT,    PIX68K_OFF(speed060),        5, x68k::Machine::SPEED_MAX, nullptr, nullptr, nullptr,                                                         true,  true},
+    {"max_speed_limit", SettingKey::INT, PIX68K_OFF(maxSpeedLimit),   0, x68k::Machine::SPEED_MAX, nullptr, nullptr, nullptr,                                                         true,  true},
     {"bus_sync_sprite", SettingKey::ONOFF, PIX68K_OFF(busSyncSprite), 0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"render_core",  SettingKey::ONOFF,  PIX68K_OFF(renderCore),      0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sound_core",   SettingKey::ONOFF,  PIX68K_OFF(soundCore),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
@@ -209,6 +215,7 @@ static const SettingKey kSettingKeys[] = {
     {"neptune",      SettingKey::ONOFF,  PIX68K_OFF(neptune),         0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"neptune_mac",  SettingKey::PATH,   PIX68K_OFF(neptuneMac),      0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"neptune_link", SettingKey::PATH,   PIX68K_OFF(neptuneLink),     0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"sprite_ram",   SettingKey::CHOICE, PIX68K_OFF(spriteRam),       0, 0,   nullptr, settings_detail::kSpriteRamChoices, settings_detail::kSpriteRamValues, true,  true},
     {"rs232c",       SettingKey::PATH,   PIX68K_OFF(rs232c),          0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"fuk",          SettingKey::PATH,   PIX68K_OFF(fuk),             0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"fuk_lead",     SettingKey::INT,    PIX68K_OFF(fukLead),         0, 200000, nullptr, nullptr, nullptr,                                                       true,  true},
@@ -233,6 +240,7 @@ static const SettingKey kSettingKeys[] = {
     {"experimental_usb_fdd_write", SettingKey::PATH, PIX68K_OFF(usbFddWrite), 0, 0, nullptr, nullptr, nullptr,                                                    true,  false},
     {"write_protect", SettingKey::PATH,  PIX68K_OFF(writeProtect),    0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"net",          SettingKey::ONOFF,  PIX68K_OFF(net),             0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
+    {"wifi",         SettingKey::ONOFF,  PIX68K_OFF(wifi),            0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"net_ip",       SettingKey::PATH,   PIX68K_OFF(netIp),           0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"net_gw",       SettingKey::PATH,   PIX68K_OFF(netGw),           0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"net_dns",      SettingKey::PATH,   PIX68K_OFF(netDns),          0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
@@ -240,6 +248,7 @@ static const SettingKey kSettingKeys[] = {
     {"net_allow",    SettingKey::PATH,   PIX68K_OFF(netAllow),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"net_token",    SettingKey::PATH,   PIX68K_OFF(netToken),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"syslog",       SettingKey::PATH,   PIX68K_OFF(syslog),          0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
+    {"mdns",         SettingKey::ONOFF,  PIX68K_OFF(mdns),            0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"video_filter", SettingKey::FLAGS,  PIX68K_OFF(videoFilter),     0, 0,   nullptr, kVideoFilterNames, kVideoFilterBits, false, true, kVideoFilterExclusive},
     {"video_scale",  SettingKey::CHOICE, PIX68K_OFF(videoScale),      0, 0,   nullptr, settings_detail::kVideoScaleChoices, settings_detail::kVideoScaleValues,   false, true},
     {"osd",          SettingKey::CHOICE, PIX68K_OFF(osd),             0, 0,   nullptr, settings_detail::kOsdChoices,   settings_detail::kOsdValues,               false, true},

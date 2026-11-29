@@ -159,8 +159,9 @@ public:
     Menu* menu = nullptr;
     bool partial = false;
     int floppyWriteUnit() const override { return 3; }
-    void listFiles(MenuFileKind kind, MenuFileList& list) override {
+    bool listFiles(MenuFileKind kind, const char*, MenuFileList& list) override {
         if (MenuFileList::matches("LONG.XDF", kind)) list.add("LONG.XDF");
+        return true;
     }
     bool prepareFloppyWrite(const char* name, FloppyWriteInfo& info, MenuText& msg) override {
         (void)msg;

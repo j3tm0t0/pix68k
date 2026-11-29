@@ -3,6 +3,8 @@
 #   - ほかのオプションの値の "--profile" (--type "--profile") を --profile と取り違えない (--config がないと断られていた)
 #   - --config の隣に pix68k-<名前>.cfg がなければ、終了コード 2 で終わる
 #   - あれば受け付けて、テストパターンを出して終わる
+#   - --sprite-ram の値に "--config" / "--profile" を書いたら、それを設定ファイルや組み合わせとして読まず、
+#     --sprite-ram の値の誤りとして終了コード 2 で終わる (#456)
 # 使い方: profile_args_test.sh <pix68k>
 set -u
 BIN=$1
@@ -27,6 +29,19 @@ run --config "$WORK/pix68k.cfg" --profile t1 --type "--profile"
 rc=$?
 if [ $rc != 0 ] || ! grep -q "showing the test pattern" "$WORK/out.txt"; then
     cat "$WORK/out.txt"; echo "NG: --profile t1: exit $rc"; ng=1
+fi
+# --sprite-ram の値 (#456)。--config の値はないファイルにする (前の作りは先にそれを設定ファイルとして読もうとした)
+for v in --config --profile; do
+    run --sprite-ram "$v" "$WORK/nothere.cfg"
+    rc=$?
+    if [ $rc != 2 ] || ! grep -q -- "--sprite-ram: must be 32k or 64k: $v" "$WORK/out.txt"; then
+        cat "$WORK/out.txt"; echo "NG: --sprite-ram $v: exit $rc (want 2 and the --sprite-ram message)"; ng=1
+    fi
+done
+run --sprite-ram 64k
+rc=$?
+if [ $rc != 0 ] || ! grep -q "showing the test pattern" "$WORK/out.txt"; then
+    cat "$WORK/out.txt"; echo "NG: --sprite-ram 64k: exit $rc"; ng=1
 fi
 [ $ng = 0 ] && echo "OK: --profile arguments"
 exit $ng

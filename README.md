@@ -20,7 +20,7 @@ The documentation is in Japanese. License: GPLv3.
   - Raspberry Pi 400 (Raspberry Pi 4 Model B と同じカーネルで動かす。まだ正式には対応していない。実機では、起動、HDMI の画面、Ethernet を確かめた。ゲームの動作は一部しか確かめていない)
   - Raspberry Pi 5 (実機で確かめている)
   - QEMU の raspi3b でも動く (試験用)
-- 機種: X68000 (68000、10MHz / 16MHz)、X68030 (68030 25MHz と 68882)、060turbo (X68030 に 68060 50MHz / 75MHz を載せた構成)
+- 機種: X68000 (68000、10MHz / 16MHz)、X68030 (68030 25MHz と 68882)、060turbo (X68030 に 68060 50MHz / 75MHz / 100MHz を載せた構成。100MHz は実機にない速さ)
 - 周辺機器: FD、SASI と SCSI のハードディスク、CD-ROM、OPM と ADPCM の音、マウス、ジョイスティック、数値演算プロセッサボード、
   まーきゅりーゆにっと、ネットワークボード Neptune-X、RS-232C、MIDI ボード CZ-6BM1 (SoundFont、MT-32、SC-55mkII、実機の音源。MIDI は動作を保証しない試験的な機能)
 - ホスト版: macOS と Linux で SDL2 を使って動く版。開発と試験に使う ([ソースからビルドする](#ソースからビルドする))
@@ -35,7 +35,8 @@ The documentation is in Japanese. License: GPLv3.
 4. SD カードを Raspberry Pi に挿し、HDMI のモニタと USB のキーボードをつないで電源を入れる。HDMI に X68000 の画面が出る
 
 zip には、Raspberry Pi 2 / 3 / 4 / 400 / 5 用のカーネル、Raspberry Pi のファームウェア、`config.txt`、`cmdline.txt` が入っている。
-4 つのカーネルを同じ SD カードに入れてあり、`config.txt` の `[pi2]` `[pi3]` `[pi3+]` `[pi4]` `[pi5]` の節で、機種に合うものをファームウェアが選ぶ。
+4 つのカーネルを同じ SD カードに入れてあり、`config.txt` の `[pi2]` `[pi3]` `[pi3+]` `[pi02]` `[pi4]` `[pi5]` の節で、機種に合うものをファームウェアが選ぶ (`[pi02]` は Zero 2 W で、Pi 3 と同じカーネルを使う)。
+Raspberry Pi 3 / Zero 2 W、4 / 400、5 のカーネルには Wi-Fi (試作) が入っていて、`pix68k.cfg` で `wifi = on` にしたときだけ使う (既定は off で、有線を使う)。Wi-Fi のファームウェアは zip に入っていない。SD カードの `/pix68k/wifi/` か `/pix68k/` の直下に置く。有線で動いていれば HTTP の PUT でも置ける (置き方は [config-reference.md](docs/config-reference.md) の `wifi`)。
 FD0 から起動するには、`pix68k/fd0.xdf` を置くか、`pix68k/pix68k.cfg` にイメージの名前を書く。
 
 ```
@@ -95,13 +96,13 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `fd0`、`fd1` | ファイル名 | ベアメタル版は `fd0.xdf` などを探す。ホスト版はなし | フロッピーディスクのイメージ。空で書くとドライブを空にする。USB-FDD の実物のディスクを読むには、ベアメタル版は `usb-fdd:` (2 台あれば `usb-fdd:0` と `usb-fdd:1`) と書く。ホスト版は `usb-fdd:` を使わず、Linux に限り `-0 /dev/sda` のようにデバイスを渡す ([docs/disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
 | `hd0` | ファイル名 | ベアメタル版は `hd0.hdf`。ホスト版はなし | SASI ID 0 のハードディスク (ベアメタル版は 48MB まで) ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
 | `cpu` | `68000`、`68030`、`68060` | `68000` | 機種。68030 は X68030、68060 は 060turbo | ○ |
-| `clock` | `10`、`16` / `50`、`75` | `16` / `50` | CPU のクロック (MHz)。68000 は 10 か 16、68060 は 50 か 75。68030 は 25 で固定 | ○ |
+| `clock` | `10`、`16` / `50`、`75`、`100` | `16` / `50` | CPU のクロック (MHz)。68000 は 10 か 16、68060 は 50、75、100 のどれか。68030 は 25 で固定 | ○ |
 | `ram` | `1`〜`12` | `4` | 本体のメモリ (MB) | ○ |
 | `high_mem` | `0`〜`16` | `0` | X68030 のハイメモリ (MB) ([x68030.md](docs/x68030.md)) | ○ |
 | `local_mem` | `0`〜`256` | `128` | 060turbo のローカルメモリ (MB) ([060turbo.md](docs/060turbo.md)) | ○ |
 | `max_speed` | `on`、`off` | `off` | 最高速モード。実時間に間に合う範囲で CPU をいちばん速く動かす ([060turbo.md](docs/060turbo.md)) | ○ |
-| `speed060` | `5`〜`3200` | `100` | 060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %) | ○ |
-| `max_speed_limit` | `0`〜`3200` | `0` (上限なし) | 060turbo の最高速モードの上限 (`speed060` と同じ単位) | ○ |
+| `speed060` | `5`〜`6400` | `100` | 060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %) | ○ |
+| `max_speed_limit` | `0`〜`6400` | `0` (上限なし) | 060turbo の最高速モードの上限 (`speed060` と同じ単位) | ○ |
 | `bus_sync_sprite` | `on`、`off` | `off` | X68030 と 060turbo で、スプライト ($EB0000-$EBFFFF) の読み書きも I/O と同じ 1.6 マイクロ秒ごとの区切りにそろえる。測っていない仮定の値で、`on` にすると Outrun (CBX68) のスプライトが崩れる ([060turbo.md](docs/060turbo.md)) | ○ |
 | `sram_memsize` | `fix`、`keep` | `fix` | `fix` は起動のたびに SRAM のメインメモリの容量を `ram` に合わせる | ○ |
 | `scsi_ex` | `on`、`off` | `off` | 外付け SCSI ボード ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
@@ -118,6 +119,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `neptune` | `on`、`off` | `off` | ネットワークボード Neptune-X | ○ |
 | `neptune_mac` | MAC アドレス、`pi` (ベアメタル版だけ) | `02:68:6b:00:00:01` | Neptune-X の MAC アドレス。`pi` は Raspberry Pi の MAC アドレスを使う。ホスト版で `pi` を書くと、`neptune=on` のときは正しくない MAC アドレスとして終了する | ○ |
 | `neptune_link` | `eth`、`echo` など | ベアメタル版は `eth`、ホスト版は `echo` | Neptune-X のフレームの送受信先 | ○ |
+| `sprite_ram` | `32k`、`64k` | `32k` | スプライトのメモリの量。`64k` でスプライトのメモリを増設した状態にする (PCG のパターンを 256 個から 512 個にする本体の改造。[video.md](docs/video.md) の「スプライトのメモリの増設」) | ○ |
 | `rs232c` | `off`、`tcp:PORT` | `off` | RS-232C を TCP につなぐ。ベアメタル版は `net=on` が要る | ○ |
 | `fuk` | `off`、`on`、ホスト版は `PORT_A,PORT_B` も | `off` | USB につないだ FUK (ふろっぴU君。実物の FDC と FDD) を、内蔵の FDC の代わりに使う。ベアメタル版は Pi 4 と Pi 5 だけ。使っている間は `fd0`、`fd1` を使わず、ステートは保存できない ([fuk.md](docs/fuk.md)) | ○ |
 | `fuk_lead` | `0`〜`200000` | `0` | FUK の DMA の Read のデータを渡し始めるまでの遅れ (マイクロ秒)。`0` は 1 フレーム + その 1/8 を上限に自動で決める ([fuk.md](docs/fuk.md) の「Read のデータを渡す時刻」) | ○ |
@@ -285,7 +287,7 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
 ## ネットワークの口
 
 ベアメタル版で `net=on` にすると、Raspberry Pi の有線 LAN で HTTP (80 番) のサーバと syslog の送信を動かす。
-SD カードを抜かずに、カーネルや設定の入れ替え、再起動、ログと画面の取得、キー入力、画面へのメッセージの表示ができる。Wi-Fi は使えない。
+SD カードを抜かずに、カーネルや設定の入れ替え、再起動、ログと画面の取得、キー入力、画面へのメッセージの表示ができる。Raspberry Pi 3 / Zero 2 W、4 / 400、5 では Wi-Fi でも使える (試作。`wifi = on`)。
 
 ```sh
 curl http://pix68k/log                                  # ログ
@@ -312,7 +314,7 @@ tools/build_baremetal.sh 3          # Raspberry Pi 3     → build/baremetal-ras
 tools/build_baremetal.sh 4          # Raspberry Pi 4 / 400 → build/baremetal-raspi4/app/kernel8-rpi4.img
 tools/build_baremetal.sh 5          # Raspberry Pi 5     → build/baremetal-raspi5/app/kernel_2712.img
 tools/build_baremetal.sh 3 --qemu   # QEMU 用の Raspberry Pi 3 版。tools/qemu_smoke.sh で起動を確かめる
-tools/make_release.sh v1.0          # 4 つをビルドし、配る zip を build/release/pix68k-v1.0.zip に作る (試しなら --allow-dirty)
+tools/make_release.sh v1.0          # 4 つをビルドし (Pi 3 / 4 / 5 版は Wi-Fi 入り)、配る zip を build/release/pix68k-v1.0.zip に作る (試しなら --allow-dirty)
 ```
 
 Linux (Ubuntu) では `sudo apt install gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-system-arm mtools rsync zip unzip curl` を入れ、
@@ -327,6 +329,7 @@ QEMU での試験、カーネルの大きさの上限などは [baremetal.md](do
 2. `config.txt` をルートに置く。Circle の `boot/config64.txt` をもとにし、`[pi4]` の節の `armstub=armstub8-rpi4.bin` の行を消し、
    `[pi5]` の節に `framebuffer_depth=32` と `framebuffer_ignore_alpha=1` を書く (ないと Raspberry Pi 5 では何も出ずに止まる)。
    最初の節 (`[pi3]` など) より前に `disable_overscan=1` を書く (ないと、ファームウェアが画面の縁を空けて X68000 の画面が小さくなることがある。[baremetal.md](docs/baremetal.md) の「ファームウェアの設定」)
+   Zero 2 W で使うときは、`[pi02]` の節に `hdmi_drive=2` を書く (ないと HDMI から音が出ないことがある。同じく「ファームウェアの設定」)
 3. カーネル (`kernel8.img`、`kernel8-rpi4.img`、`kernel_2712.img`) をルートに置く。Raspberry Pi 2 は `kernel7.img` で、`config.txt` に `[pi2]` の節が要る ([baremetal.md](docs/baremetal.md) の「Raspberry Pi 2」)
 
 公開リポジトリ (j3tm0t0/pix68k) に `v` で始まるタグを push すると、`.github/workflows/release.yml` が GitHub のホストの runner で
@@ -520,6 +523,10 @@ ymfm の著作権表示、条件、免責の全文は `src/x68k/opm.h` と `src/
 ソース一式には、Munt を差し替えてリンクし直す手順も含まれる: `external/munt/mt32emu` を別の版の libmt32emu (または
 手を加えたもの) に替え、ホスト版は README の「ビルドとテスト (ホスト)」の手順、ベアメタル版は `tools/build_baremetal.sh`
 でビルドし直す。`NOTICE` と `external/munt/mt32emu/COPYING.LESSER.txt` も一緒に置く。
+
+ベアメタル版の Pi 3 / Zero 2 W、4 / 400、5 のカーネルは、Wi-Fi のために Circle の `addon/wlan` (Plan 9 のドライバをもとにしたもの。
+ライセンスは `external/circle/addon/wlan/Plan9License`) と、その submodule の hostap (wpa_supplicant、BSD。全文は
+`external/circle/addon/wlan/hostap/README`) をリンクしている。配布の zip では `licenses/` に入れ、`NOTICE` にも書いた。
 
 `external/nuked-sc55` は [Nuked-SC55](https://github.com/nukeykt/Nuked-SC55) (コミット cc801b26) から、マイコンと PCM の LSI の
 エミュレーションのファイルだけを写したもの (SDL の画面と音、MIDI の入力、`main()` は入れていない)。ライセンスは GPL 2 以降

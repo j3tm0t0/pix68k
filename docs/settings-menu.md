@@ -16,6 +16,21 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   ホスト版は SDL のゲームコントローラの Guide と Back で同じように動く
 - 項目:
   - FD0 / FD1: `/pix68k/` にあるフロッピーディスクのイメージ (`.xdf`、`.dim`、`.d88`、`.hdm`、`.2hd`) の一覧から選ぶと、すぐに入れ替える。一覧の先頭の [Eject] で取り出す。読めないイメージを選んだときは、入っているディスクはそのまま
+  - イメージの一覧 (FD0 / FD1、Write XDF、HD0、CD-ROM、SC0〜SC6 で共通。#419): 起動したドライブ (SD カードか USB メモリ) のフォルダを出入りして選べる。はじめは `/pix68k/` を出し、[..] で `pix68k` と同じ階層 (ドライブの `/`) にも上がれる。
+    - 一覧の 1 行目は見出し、2 行目は今いるフォルダ (`/pix68k/games/` など。枠の幅に入らなければ頭を「…」にして後ろを出す)。その下に [Eject] (か [None]、[Cancel])、
+      フォルダの中なら [..] (一つ上へ)、フォルダ (`name/`)、ファイルの順に並ぶ。フォルダとファイルは、それぞれ大文字と小文字を区別せずに名前の順
+    - Enter か → でフォルダに入る。[..] の Enter、← か Backspace で一つ上に戻る (戻ったら、出てきたフォルダを選んでいる)。ドライブの `/` で ← か Backspace を押すと主のページに戻る。
+      Esc (ゲームパッドの B) はフォルダの中でも主のページに戻る。フォルダは何段でも入れるが、ドライブの `/` より上には出ない
+    - 選んだファイルは、`/pix68k/` の下なら `/pix68k/` からの相対パス (`games/GAME.XDF`)、ほかは `/` から始まるパス (`/games/GAME.XDF`) で設定に入る。USB メモリから起動したときは、`/pix68k/` の外のイメージは書き込み禁止になる ([baremetal.md](baremetal.md))。「Save settings」でそのまま `pix68k.cfg` に書き、次の起動でも同じイメージを使う。主のページにはファイルの名前だけを出す
+    - 一覧を開くと、そのドライブに入っている (選んである) イメージのフォルダから始め、そのイメージを選んでいる。入っていなければ、同じ種類 (フロッピーディスク、HD0、CD-ROM、SCSI のハードディスク) の一覧で前に開いていたフォルダから
+      (電源を切るまで覚えている)。初めて開くときと、そのフォルダがなくなっていたときは `/pix68k/` から
+    - 出さないもの: 隠しとシステムの属性のファイルとフォルダ、`.` で始まる名前 (macOS が作る `._GAME.XDF` や `.Spotlight-V100`、`.Trashes`)、`System Volume Information` と `$RECYCLE.BIN`、ドライブの `/` の `overlays/` (Raspberry Pi のファームウェアのフォルダ。ファームウェアのほかのファイル (`start4.elf`、`*.dtb`、`kernel*.img` など) はイメージの拡張子でないので出ない)、
+      置き換えの一時ファイル (`.new`、`.part`、`.old`)、その種類の拡張子でないファイル。フォルダは中を見ずに出すので、イメージのないフォルダも出る (入ると「no image files found」)
+    - 1 つのフォルダに出すのは、フォルダとファイルを合わせて 512 個まで (名前の順に並べて先頭から 512 個。フォルダが先に残る)。超えたら状態の行に「too many files; the first 512 are listed」と出す。
+      ↑↓ は 1 行、PageUp / PageDown は 10 行、Home / End は先頭 / 最後に動く
+    - 名前は 95 バイト (フォルダは / を含めて) まで、設定に入れるパス (上の相対パスか `/` から始まるパス) は 127 バイトまで (UTF-8 の日本語は 1 字 3 バイト)。超えるものは、切ると別のファイルを指すので出さず、
+      状態の行に「names that are too long are not listed」と出す。枠の幅に入らない名前は、最後を「…」にして出す
+    - 一覧は、開いたときとフォルダを出入りしたときだけ読む (描くたびには読まない)
   - Save FD0 image / Save FD1 image (ベアメタル版で、そのドライブに USB-FDD から読んだ実物のディスクが入っているときだけ出る): ディスクを
     `/pix68k/FD-<CRC-32>.XDF` (例: `FD-602F7858.XDF`) に書き出す。同じ名前のファイルがあれば、書き出し済みとして何もしない (上書きしない)。書いたあと読み戻して確かめる。
     書き出したイメージは FD0 / FD1 の一覧に出る。実物のディスクには書かない
@@ -31,6 +46,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     - MIDI out (MIDI board が on のとき): MIDI の行き先 (`midi_out`、SoundFont / UART / none / MT-32 / SC-55)。次の起動から。その環境で使えないもの
       (Raspberry Pi 2 / 3 のビルドの SC-55、`--midi-dump` を付けていないホスト版の UART) は選べない。SoundFont や ROM のファイル名 (`midi_sf2` など)、
       Neptune-X の MAC アドレスと送受信の先はメニューでは変えられないので、pix68k.cfg に書く (ファイル名を書いていない行き先を選ぶと、要るキーを出す)
+    - Sprite RAM: スプライトのメモリの量 (`sprite_ram`)。32KB (改造なし) か 64KB (増設した本体)。拡張ボードではなく本体の改造だが、このページに置いた。次の起動から ([video.md](video.md) の「スプライトのメモリの増設」)
   - Display: Enter で画面の出し方のページに入る (Esc か Back で戻る)。主のページには「aspect + scanline,curve」のようにまとめて出す。
     どの項目も変えるとすぐに反映する (保存するには Save settings)
     - Scale: 画面の拡大の仕方 (`video_scale`、off / integer / aspect / full)
@@ -40,7 +56,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     - Bezel: モニタの枠 (`video_filter` の `cz-600de` / `cz-600db`)。off、cz-600de (グレー)、cz-600db (黒) の順に替える。ベアメタル版だけに出す。
       初めて選んだときに起動したドライブの `/pix68k/bezel-cz-600de.bin` などを読み、読めなければ選ばない。枠があるときは、主のページの Display は
       「cz-600de + scanline,curve,mask」のように、拡大の代わりに枠の名前を出す (枠はガラスの部分に写し、Scale を使わない)
-  - Sound mixer: Enter で音のミキサーのページに入る (Esc か Back で戻る。#300)。この項目と Gamepad setup で、主のページは 68000 のベアメタル版で 32 行 (Roll back と、書き込みを許したときの Write XDF が出ていれば、1 つにつき 1 行増える) になり、
+  - Sound mixer: Enter で音のミキサーのページに入る (Esc か Back で戻る。#300)。この項目と Gamepad setup で、主のページは 68000 のベアメタル版で 32 行 (Check for update、Update、Roll back と、書き込みを許したときの Write XDF が出ていれば、1 つにつき 1 行増える) になり、
     960x540 (Raspberry Pi 2 の既定。出せるのは 31 行) では 1 行、768x512 では 2 行 (増えた分だけさらに) あふれて、選んでいる行に合わせて動かして出す。主のページには、0 dB から変えた音量の数を出す (「default」か「2 changed」)。
     ページの見出しの下に、いまの設定で使える音源を 1 行で出す (「OPM ADPCM MERC(PCM+OPN3) MIDI:MT-32 CD」。#310。MIDI の音源を用意できなければ「MIDI:MT-32 (no ROM)」、「MIDI:SF2 (no SF2)」、「MIDI:MT-32 (failed)」)
     - OPM、ADPCM、Mercury PCM、YMF288、MIDI、CD、Master: 音源ごとの音量と全体の音量 (`vol_opm`、`vol_adpcm`、`vol_mercury`、`vol_ymf288`、
@@ -51,14 +67,83 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
       Master の行の % は、全部を足して Master を掛けたあと、16 ビットに止める前の最大。ページの下には、同じ期間に足して 16 ビットを超えて止めたフレームの数を出す
       (フェーダーを決める目安。メニューを開いている間は音が止まっているので、変えた結果を見るには、メニューを閉じて 10 秒ほど鳴らしてから開き直す)
   - OSD: 画面の右上の数字 (`osd`、off / on / fps)。ベアメタル版は余白が足りなければ on でも X68000 の画面に重ねる (ホスト版は fps のときだけ重ねる)。メニューを開いている間は出さず、on か fps にしてメニューを閉じると 1〜2 秒で出る (数え直すため)。保存するには Save settings を選ぶ
+  - Wi-Fi (Wi-Fi を入れたカーネル (`PIX68K_WIFI=1` でビルドしたもの。配布の Pi 3 / Zero 2 W、Pi 4 / Pi 400、Pi 5 のカーネルは v0.2.6 から全部。#444) だけに出る。#449): Enter で Wi-Fi のページに入る (Esc か Back で戻る)。主のページには、つないでいる SSID か、「not connected」「not running」「off」を出す。
+    ページの見出しの下に、接続の状態を 1 行で出す (「connected: SSID -52 dBm 192.168.1.20」、つなぐ途中なら「connecting: SSID」、Wi-Fi を使っていなければ理由)。開いている間は 0.5 秒ごとに描き直す。
+    理由は「Wi-Fi is off」(`wifi=off`)、「Wi-Fi needs net=on in pix68k.cfg」、「Wi-Fi needs net_token= in pix68k.cfg」、「pix68k_wifi=off in cmdline.txt」、「Wi-Fi chip did not start (firmware?)」(ファームウェアは `/pix68k/wifi/` か `/pix68k/` の直下に置く。HTTP の PUT で置ける。[config-reference.md](config-reference.md) の `wifi`)、
+    「using the Ethernet; Restart to try Wi-Fi」(60 秒つながらず有線に切り替えたあと) など。`net=` と `net_token=` はメニューでは変えられない
+    - Wi-Fi: `wifi` の on / off。Restart で反映する
+    - Find networks: 周りの網を探して、強い順に並べる (SSID ごとに 1 行。信号の強さ (dBm)、暗号の種類 (open、WPA2、WPA3、PMF、WEP、802.1X)、保存してあれば saved)。Wi-Fi が動いているときだけ使える。
+      数秒で結果が増える。[Rescan] で探し直す。保存していない網を選ぶとパスワードの入力へ、保存してある網を選ぶと Connect now / Change password / Delete のページへ進む。
+      WPA2 (と WPA) とパスワードなしの網だけを選べる。WPA3 だけの網、PMF が必須の網、WEP、802.1X は「… networks are not supported」と出す
+    - Add by name: SSID を手で打って足す (SSID を知らせないアクセスポイント用。`scan_ssid=1` を付け、パスワードを変えても残す)。パスワードを空にすると、パスワードなしの網として足す
+    - Saved networks: `wifi.cfg` の `network={...}` の SSID を並べる。選ぶと Connect now / Change password / Delete。Delete は Enter を 2 回押すと消す
+    - Reconnect: `wifi.cfg` を読み直してつなぎ直す。つながったら状態の行に「connected」と出す。`wifi.cfg` を読めなければ (手で書いた行の誤りなど)「wifi.cfg error; kept the previous settings」と出し、前の設定のままにする
+    - Restart: 主のページの Restart と同じ
+    パスワードの入力のページは、SSID (Add by name のときだけ打てる)、Password、Keyboard、Save and connect、Cancel の行。文字は USB キーボードで打つ (Backspace で 1 字消す、Enter で次の行、Esc で取り消す)。
+    パスワードは画面に `*` だけを出し、保存するか、取り消すか、メニューを閉じたらメモリから消す。ログにも出さない。Keyboard (←→ で替える) はキー配列で、US か JIS (記号の位置が違う)。
+    はじめは Pi 400 の日本語版なら JIS、ほかは US。`POST /type` で打つ文字は JIS の打ち方なので、Keyboard を JIS にすればそのまま入る。
+    パスワードは 8 から 63 文字 (64 桁の 16 進なら、その値を PSK として使う)。
+    保存すると `/pix68k/wifi.cfg` を書き換える。ほかの行 (`country=`、コメント、手で書いた設定) と、ほかの網の `network={...}` はそのまま残し、同じ SSID の `network={...}` は置き換える。`country=` がなければ `country=JP` を頭に足す。
+    パスワードは平文では書かず、`wpa_passphrase` と同じ計算 (PBKDF2-HMAC-SHA1) で作った 64 桁の 16 進を `psk=` に書く。書いた `network={...}` には、ほかより大きい `priority=` を付ける
+    (Connect now も、その網の `priority=` をいちばん大きくする)。前の網は消さないので、新しい網につながらないとき (パスワードの間違いなど) は、wpa_supplicant が前の網に戻り、状態の行に「could not join; connected to another saved network」と出す。
+    書いている途中で電源が切れても前の内容が残るよう、`wifi.cfg.new` に書いてから置き換える (この名前も HTTP から読めない)。`wifi.cfg` がなく、書きかけの `wifi.cfg.new` (`network={` が `}` で閉じていないなど) だけが残っていたら、それは使わずに `wifi.cfg.bad` に名前を替えて残す (PC で直せるように。この名前も HTTP から読めない)。
+    Wi-Fi が動いていれば、保存したらすぐにつなぎ直し (再起動は要らない)、つながったら、前の網で覚えた MAC アドレス (ARP) を捨て、DHCP でアドレスを取り直す (`net_ip=` で固定したときは取り直さない)。
+    Wi-Fi が動いていなければ、`wifi` を on にして「saved; Restart to use Wi-Fi」と出し、カーソルを Restart に置く。
+    Wi-Fi のページを開いている間は、60 秒つながらなくても有線に切り替えない (閉じてから 60 秒待つ)。`wifi=on` で `wifi.cfg` がないときは、`network={...}` のない `wifi.cfg` (`country=JP` の 1 行) を作って Wi-Fi を始める (ここで網を足せるように)
   - State slot、Save state、Load state: ステートの保存と読み込み (下を参照)
   - Reset: X68000 をリセットする (電源を入れ直したときと同じ)
   - Save settings: pix68k.cfg に書く。変えた項目の行だけを書き換え (なければ最後に足す)、ほかの行、注釈、知らないキー、改行の形 (CRLF) はそのまま残す。
     書いている途中で電源が切れても前の設定が残るよう、`pix68k.new` に書いてから `pix68k.cfg` と置き換える
+  - Check for update (ベアメタル版で、ネットワークにつながっているときだけ出る。#438): Pi が GitHub の Releases (`github.com/j3tm0t0/pix68k`) に HTTPS でつなぎ、
+    最新の正式な版を調べる。調べるだけで、何も書かない。Enter を押すと状態の行に進み具合が出て、ふつう 1〜6 秒で結果が出る: 新しい版があれば「v0.2.6 is available (running v0.2.5)」、
+    同じなら「up to date (v0.2.5 is the latest release)」、動いている版のほうが新しければ (beta など)「running v0.3.0-beta.1, newer than the latest release v0.2.5」、
+    動いているのが nightly や手元でビルドした版で前後を比べられなければ「the latest release is v0.2.5 (running …)」。項目の横にも「v0.2.6 available」のように残る (メニューを閉じても、電源を切るまで。次に調べて失敗すると消える)。
+    調べている間、メニューのキーは受け付けない (閉じることもできない)。外につながらないときは 30 秒ほどで諦める。名前は引けるのに 443 番への接続だけが返事なしで捨てられるネットワークでは、約 3 分かかる (その間も画面は動いていて、進み具合が出たままになる)。
+    項目を出すかどうかは、メニューを開いたときにネットワークにつながっているかで決まる (開いている間は変わらない)。
+    調べられなければ「cannot check: 理由」(つながらない、時刻を取れない、証明書を確かめられない、など)。
+    相手が本物の GitHub かは TLS の証明書で確かめる。証明書の期限を見るために時刻が要るので、先に NTP (`pool.ntp.org` など) に聞く。時刻が取れないか、このカーネルを作った日時より前なら、つながない。
+    カーネルに入っているルート証明書は 8 つ (`src/platform/ota_trust_anchors.h`)。GitHub が認証局を替えるか TLS 1.2 をやめると調べられなくなる (そのときは新しい版を PC から入れる)。
+    QEMU (raspi3b) と Pi 4 の実機 (有線) で確かめた。ほかの機種の実機と Wi-Fi 経由は、まだ確かめていない。`PIX68K_OTA=0` でビルドしたカーネルと、deploy で起動したときには、この項目はない
+  - Update (Check for update で新しい版が見つかり、SD カードから起動しているときだけ出る。#438): その版を GitHub から取り、SD カードに書いて、再起動する。PC は要らない。
+    Enter のあと、はじめは「No」で、「Yes, update and restart」を選ぶと始まる。状態の行に「downloading  4.2 / 12.6 MB」「writing  1.2 / 4.2 MB」のように進み具合が出て、書き終えると再起動する
+    (有線の Pi 4 で 10 秒ほど)。始める前にディスクを書き戻す (書き戻せないときは、Restart と同じく 1 回目は断り、続けてもう一度「Yes」を選ぶと書き戻さずに進む)。設定は保存しない。
+    することは PC の `pix68kcli update` と同じ: 配布の zip (v0.2.6 で 13MB ほど) を取り、SHA256SUMS と照合し、中のこの機種のカーネルを、config.txt の `kernel=` が指していないほうの名前
+    (`kernel8.img` で動いているなら `pix68k8.img`) に書き、読み直して確かめる。前の版のカーネルは残り、あとで Roll back で戻せる。失敗したときは「not updated: 理由」と出て、何も切り替わらない。
+    v0.2.6 からは、Pi 3 / Zero 2 W、Pi 4 / Pi 400、Pi 5 の配布のカーネルに Wi-Fi が入っているので、Wi-Fi でつないでいる Pi を更新しても Wi-Fi のまま使える (#444。v0.2.5 までの配布のカーネルには入っていない)
+    切り替え方は機種で違う。確かめるページの状態の行に、どちらかが出る:
+    - 「the new version is tried once; …」: 新しい版を 1 回だけ試す (ファームウェアの tryboot)。config.txt はまだ変えず、`tryboot.txt` (config.txt の `kernel=` だけを新しい名前にした写し) と
+      `/pix68k/update-pending.txt` (途中だという記録) を書いて再起動する。新しい版が起動して 30 秒動くと、新しい版が自分で config.txt の `kernel=` を書き換えて本採用にし、画面に「updated to v0.2.6」と出す
+      (それまでは「trying v0.2.6 (keep the power on)」)。新しい版が起動しなかったときは、電源を入れ直すと前の版で起動し、「update to v0.2.6 did not start; still v0.2.5」と出る (書いた 2 つのファイルは前の版が消す)。
+      本採用になる前に電源を切ったときと、Pi が自分で再起動したとき (ウォッチドッグなど) は、前の版に戻る (tryboot は 1 回の起動にしか使われない)。
+      30 秒たつ前でも、利用者が再起動を頼んだとき (設定メニューの Restart、Ctrl+Alt+Delete (起動の組み合わせのメニューでも)、`POST /reboot`) は、新しい版が動いて操作を受け付けたとみて、
+      再起動の直前に本採用にする (`POST /update/check` が動いている間は、終わるまで再起動を待つ)。本採用に失敗したとき (SD カードに書けないなど) はそのまま再起動し、前の版で起動する
+      (理由はログにだけ残る)。`POST /reboot?tryboot=1` (試験用) は本採用にせず、頼まれたとおり `tryboot.txt` で起動する。Pi 3A+ で、試している最中の `POST /reboot` (起動から約 20 秒)、設定メニューの Restart、Ctrl+Alt+Delete のどれでも、本採用にしてから再起動し、新しい版で起動することを確かめた。`POST /reboot?tryboot=1` を試しの最中に送ったときは確かめていない。
+      試している間は、新しい版がウォッチドッグを上限の 15 秒で動かし、動いている間は延ばし続け、本採用にしたら止める。新しい版が固まると、
+      約 15 秒で Pi が再起動し、前の版で起動する (人の手は要らない)。SD カードをマウントするより前に固まったときは、ウォッチドッグがまだ動いていないので、電源を入れ直す
+    - 「WARNING: if the new version does not start, fix config.txt on a PC」: すぐ config.txt の `kernel=` を書き換える (`pix68kcli update --no-tryboot` と同じ)。新しい版が起動しなければ、SD カードを PC に入れて
+      config.txt の `kernel=` を元の名前に戻す (書き換える前の config.txt は `/pix68k/config.txt.bak` にある)。新しい版がメニューまで動けば、Roll back で戻せる
+    tryboot を使うのは、SD カードから起動して、試しの起動、本採用、前の版に戻ることを実機で確かめた機種だけ。**今は Pi 3A+ / 3B+、Zero 2 W、Pi 4、Pi 400、Pi 5 で、ほかの機種 (Pi 2、Pi 3B) は「すぐ書き換える」になる**。
+    2026-11-29 に、SD カードから起動して `POST /update/apply?file=` で次を確かめた (#452): 書き込み、試しの起動、30 秒後の本採用 (この機種の最後の見出しの `kernel=` の書き換えと `update.txt`)、
+    そのあとのふつうの再起動で新しい版のまま、試している版が固まる (`pix68k_update_trial_hang=`) と約 15 秒でウォッチドッグが再起動し、前の版で起動して記録が消えること。
+    Zero 2 W と Pi 400 は Wi-Fi でつなぎ、どの再起動のあとも Wi-Fi でつながり直した。Pi 3B+、Pi 4、Pi 5 は有線で、ふだんは LAN から起動している試験機を一時的に SD カードから起動させて試した
+    (このときは書く側の cmdline.txt に `pix68k_update_tryboot=1` を書いた。試す側と本採用の処理は機種の表を見ない)。Pi 5 では、機種の表のままで tryboot になることと、試している最中に電源ボタンを 12 秒押して電源を切り、入れ直すと前の版で起動して記録が消えることも確かめた (5V の電源はつないだまま)。ほかの機種の電源の入れ直しは試していない。
+    Pi 4 / Pi 400 / Pi 5 では、tryboot を使うのは EEPROM のブートローダなので、`tryboot.txt` を読まない古いブートローダだと、新しい版で一度も起動せずに毎回「did not start」になる
+    (前の版のまま動くので害はない)。そのときは EEPROM を更新するか、cmdline.txt に `pix68k_update_tryboot=0` を書いて「すぐ書き換える」にする。
+    Zero 2 W は `[pi0]` `[pi0w]` `[pi02]` を読み、`[pi3]` は読まないので、config.txt の `[pi02]` に `kernel=` が要る (v0.2.6 の zip の config.txt には書いてある。
+    それより前の config.txt のままだと、書き換える場所を決められず断る)。
+    Pi 3A+ (SD カードから起動、Wi-Fi) では、`POST /update/apply?file=` で次を確かめた: 書き込み、試しの起動、30 秒後の本採用
+    (config.txt の `[pi3+]` の `kernel=` の書き換えと `update.txt`)。cmdline.txt に `pix68k_update_tryboot=` を書かなくても tryboot で試す。
+    書き換えるのは、この機種で最後に当てはまる見出しの `kernel=` だけ。Pi 3A+ は `[pi3]` と `[pi3+]` の両方に当てはまり、後ろの `[pi3+]` を書き換えるので、
+    `[pi3]` の `kernel=` は書き換えず、元の値のまま残る (Pi 3B+ も同じ)。ファームウェアは後ろの `[pi3+]` の値を使うので、起動するカーネルには影響しない。試している版が固まる (`pix68k_update_trial_hang=`) と、
+    約 15 秒でウォッチドッグが再起動し、前の版で起動して記録が消える。電源の入れ直しは試していない。Wi-Fi 越しに GitHub から zip を取ること (`POST /update/check?fetch=1`、v0.2.5 の 11MB を 58 秒) も確かめたが、
+    GitHub の版での書き込みは確かめていない (配っている版は、試したあとの切り替えに対応していないので、tryboot では書かない)。
+    QEMU (raspi3b) で、ダウンロードから書き込み、config.txt の書き換えまでと、記録からの本採用と後始末を確かめた。
+    SD カードから起動したときだけ使える (USB メモリと NVMe から起動したときは項目が出ない。LAN から起動してデータ用の SD カードを挿しているときは項目が出る。書く前に、SD カードの config.txt が指すカーネルの版とコミットが動いている版と同じかを確かめ、違えば書かずに断る。同じ版を LAN と SD カードの両方に置いているときは見分けられず、SD カードを書き換える)。config.txt に `include` や条件付きの見出しの中の `kernel=` があるときなど、書き換える場所を判断できないときは断る
   - Roll back (ベアメタル版で、`pix68kcli update` で更新したあと、前の版に戻せるときだけ出る): config.txt の `kernel=` を前の版に戻し、再起動する。
     はじめは「No」で、「Yes」を選ぶと、ディスクを書き戻し、前の版のファイルの SHA-256 が更新したときと同じことを確かめてから、値だけを書き換える
     (`POST /config/kernel` と同じ)。SD カードから起動していて、更新した版 (か、更新のあと再起動していない前の版) が動いているときだけ。
     設定は保存しない。ディスクを書き戻せないときは、Restart と同じく 1 回目は断り、続けてもう一度「Yes」を選ぶと書き戻さずに進む。
+    `POST /update/apply` が SD カードに書いている間は「an update is being written」と出して断る。
     Pi 400 (英語キーボード、SD カードから起動) で、設定メニューの「No」では何も起きず、「Yes」と、起動の組み合わせのメニューでは前の版に戻ることを確かめた。ほかの機種と、断るときの表示は、まだ確かめていない。書き換えている最中に電源が切れると、config.txt が壊れることがある。起動の組み合わせのメニューが出るときは、その一番下にも出る
     (「Roll back pix68k to v0.2.4」のように出す。Enter のあと、はじめは No。↑↓ で選んで Enter。待ち時間で選ばれることはない。
     戻せなければ理由を出してメニューに戻る。組み合わせがなければ起動のメニューは出ないので、設定メニューから戻す)。画面もキーボードも動かない版からは、この方法では戻せない
@@ -136,7 +221,7 @@ MIDI ボード / 外付け SCSI ボードの動作の途中のすべての区切
 起動したあとの場面 (ユーザモードの計算、グラフィックと OPM、フロッピーディスクの読み込み) の途中で保存し、4 秒ほど動かして比べる。
 
 ホスト版: `--config FILE` で設定ファイルを読むと、メニューの「Save settings」はそのファイルに書く。ディスクのイメージの一覧は `--image-dir` (既定は設定ファイルの
-ディレクトリ、なければ `~/.cache/pix68k/disk`) から作る。「Restart」は設定ファイルに書かずに、選んだ設定で X68000 を作り直す。
+ディレクトリ、なければ `~/.cache/pix68k/disk`) から作る (一覧の根がドライブの `/` の代わりに `--image-dir` になり、そこから始める。下のフォルダにも入れるが、`--image-dir` より上には出ない。`.` で始まる名前は出さない。フォルダのシンボリックリンクはたどるので、`--image-dir` の外のフォルダをリンクで置いて使える)。「Restart」は設定ファイルに書かずに、選んだ設定で X68000 を作り直す。
 メニューを開いている間は画面を 768x512 に引き伸ばしてメニューを重ねる。`--press menu,down,enter --press-after 600` のように、試験用にキーを押せる。
 
 ## ゲームパッドのボタンの並びを決める (Gamepad setup)

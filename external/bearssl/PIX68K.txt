@@ -1,0 +1,13 @@
+BearSSL (https://bearssl.org/、MIT License。LICENSE.txt)。Pi だけで更新する機能 (#438) の TLS に使う。
+
+取ってきた元: https://www.bearssl.org/git/BearSSL のコミット 7bea48e5e850ab4cafbe68d3765cdaba13a86d6f (2026-04-06)
+入れたもの: inc/、src/、LICENSE.txt、README.txt。中身は変えていない。
+入れていないもの: ビルドの仕組み (Makefile、mk/、conf/)、道具と試験 (tools/、test/、samples/)、T0 のコンパイラ (T0/、T0Comp.exe)。
+  src/ の *.t0 から *.c を作り直すには、元のリポジトリの T0 のコンパイラが要る (作った *.c は src/ に入っている)。
+
+ビルド: baremetal/Makefile が src/ の *.c を全部コンパイルして libbearssl.a にし、使うものだけがカーネルに入る。
+ホストでは CMakeLists.txt が同じソースから bearssl のライブラリを作る (tools/ota_probe が使う)。
+OS から時刻と乱数を取る部分は、ベアメタル版では使わない (BR_USE_UNIX_TIME=0 など。時刻と乱数の種は呼ぶ側が渡す)。
+
+信じるルート証明書の表 (src/platform/ota_trust_anchors.h) は、元のリポジトリを make してできる build/brssl で作る
+(tools/gen_ota_trust_anchors.sh)。

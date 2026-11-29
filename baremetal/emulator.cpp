@@ -4,6 +4,7 @@
 #include <circle/util.h>
 
 #include "event_wait.h"
+#include "single_core.h"
 #include "platform/disk_sync.h"
 #include "x68k/max_speed.h"
 #include "x68k/state.h"
@@ -27,7 +28,7 @@ bool InputRing::pop(uint32_t& v) {
 }
 
 // コア 2 とコア 3 を起こす (記録がないと wfe で眠る)
-static void wakeCores() { asm volatile("dsb ish; sev" ::: "memory"); }
+static void wakeCores() { CoreSevSync(); }
 // コア 1 がコア 2 / 3 を待った時間を測る時計 (us)。待つときにだけ読む
 static uint64_t waitClock() { return CTimer::GetClockTicks64(); }
 
@@ -332,6 +333,9 @@ void Emulator::run() {
         uint32_t ev;
         while (input_.pop(ev)) dispatchInput(ev);
         m.runFrame(); // 表示期間の終わりで publishFrame() が呼ばれる
+        // コアが 1 つの機種 (#432): 表示期間のない画面 (CRTC の R06 = R07 など) ではラスタごとの pollYield() が呼ばれないので、
+        // フレームの終わりでも時刻を見て、主ループに戻る (ほかの機種では何もしない)
+        single_core::pollYield();
         // まとめている音のクロック数を、実時間を待つ前にコア 3 に見せる (待つ間にコア 3 が音を作れるように)
         m.sound().flushJournal();
         if (tsFrames_ && m.ts6bga()->dirty()) {
@@ -372,6 +376,7 @@ void Emulator::run() {
             }
             uint64_t t;
             while ((t = CTimer::GetClockTicks64()) < deadline) {
+                single_core::yieldToMain(); // コアが 1 つの機種: 待つ間は主ループを動かす (ほかの機種では何もしない)
             }
             lateUs = (uint32_t)(t - deadline);
         } else if (wallUs - emuUs > CLOCKHZ / 4) {
@@ -401,7 +406,10 @@ void Emulator::pauseHere() {
     if (soundCoreActive()) soundJournal_.flush();
     __atomic_store_n(&pausedAck_, 1u, __ATOMIC_RELEASE);
     // コア 0 の主ループは 2ms ごとに sev を出すので、wfe で待つ
-    while (__atomic_load_n(&pauseReq_, __ATOMIC_ACQUIRE)) asm volatile("wfe" ::: "memory");
+    while (__atomic_load_n(&pauseReq_, __ATOMIC_ACQUIRE)) {
+        if (single_core::ON) single_core::yieldToMain(); // コアが 1 つの機種: 主ループに戻って、再開を待つ
+        else asm volatile("wfe" ::: "memory");
+    }
     // コア 0 が止めている間に記録を入れたかもしれないので、コア 2 / 3 に見せる
     if (renderCoreActive()) journal_.publish();
     if (soundCoreActive()) soundJournal_.publish();

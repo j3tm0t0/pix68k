@@ -33,8 +33,8 @@ public:
         OP_RASTER = 6,  // LineListener::onRaster(offset)
         OP_CONTROL = 7, // offset が CTL_*
     };
-    // CTL_VDISP: beginVerticalDisplay()。CTL_CONTRAST: setContrast(値)
-    enum Control : uint32_t { CTL_RESET = 0, CTL_FRAME_END = 1, CTL_VDISP = 2, CTL_CONTRAST = 3 };
+    // CTL_VDISP: beginVerticalDisplay()。CTL_CONTRAST: setContrast(値)。CTL_SPRITE_RAM: setSpriteRam(値)
+    enum Control : uint32_t { CTL_RESET = 0, CTL_FRAME_END = 1, CTL_VDISP = 2, CTL_CONTRAST = 3, CTL_SPRITE_RAM = 4 };
     static constexpr unsigned BATCH = 256; // これだけたまったら、ラスタの区切りを待たずに読み手に見せる
 
     static uint32_t make(uint32_t op, uint32_t offset, uint32_t v) { return op << 29 | (offset & 0x1fffff) << 8 | (v & 0xff); }
@@ -120,15 +120,22 @@ private:
     void* wakeContext_ = nullptr;
     uint64_t (*clock_)() = nullptr;
     Stats stats_;
+    // 書き手と読み手が別のコアで使うものを、キャッシュの別の行に置く。ARMv6 (Raspberry Pi Zero の ARM1176。コアは 1 つ)
+    // では 32 バイトにする: キャッシュの 1 行が 32 バイトで、Circle のヒープも 32 バイトまでしかそろえない (#432)
+#if defined(__ARM_ARCH) && __ARM_ARCH <= 6
+    static constexpr unsigned LINE = 32;
+#else
+    static constexpr unsigned LINE = 64;
+#endif
     // 読み手だけが使う
-    alignas(64) unsigned tail_ = 0;
+    alignas(LINE) unsigned tail_ = 0;
     const uint32_t* rbuf_ = nullptr;
     unsigned rsize_ = 0, rmask_ = 0;
     // 両方が読み書きする
-    struct alignas(64) Shared {
+    struct alignas(LINE) Shared {
         unsigned head = 0;
-        alignas(64) unsigned tail = 0;
-        alignas(64) unsigned stopped = 0;
+        alignas(LINE) unsigned tail = 0;
+        alignas(LINE) unsigned stopped = 0;
     } shared_;
 };
 

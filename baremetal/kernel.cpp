@@ -141,6 +141,10 @@ boolean CKernel::Initialize() {
     // X68000 を動かし始めてから ScanUsb() で行う
     MountBootDrive();
     m_BootTicks[BootMounted] = CTimer::GetClockTicks64();
+#ifdef PIX68K_OTA
+    // tryboot で試している新しい版なら、ウォッチドッグを動かす (固まったら再起動し、config.txt の前の版で起動する。update_menu.cpp)
+    StartTrialWatchdog();
+#endif
     KeepAlive();
     return TRUE;
 }
@@ -250,7 +254,7 @@ void CKernel::SetPixelOrderBgr() {
 // オプションを書いていなければ警告を出さずに、ふつうのフレームバッファにする。やめるには pix68k_gpu_scale=1 と書く
 boolean CKernel::InitScreen() {
     const char* opt = m_Options.GetAppOptionString("pix68k_gpu_scale", nullptr);
-#if RASPPI == 2
+#if RASPPI <= 2
     if (opt == nullptr) {
         opt = "2";
         m_GpuScaleByDefault = true;
@@ -453,9 +457,10 @@ void CKernel::LogOverscan() {
                    tag.top, tag.bottom, tag.left, tag.right);
 }
 
-// deploy のときは、初期化の途中でもウォッチドッグを延長する (初期化全体が 15 秒を超えてもリセットされないように)
+// deploy のときと、tryboot で更新を試しているときは、初期化の途中でもウォッチドッグを延長する (初期化全体が 15 秒を超えても
+// リセットされないように)
 void CKernel::KeepAlive() {
-    if (m_DeploySeconds != 0) m_Watchdog.Start(CBcmWatchdog::MaxTimeoutSeconds);
+    if (WatchdogOn()) m_Watchdog.Start(CBcmWatchdog::MaxTimeoutSeconds);
 }
 
 // NVMe (Pi 5 だけ) と SD カードの boot パーティション (FAT) をマウントし、読み書きするドライブ (boot ドライブ) を仮に決める。
@@ -881,7 +886,7 @@ void CKernel::FinishDeploy(bool timeUp) {
 }
 
 // コア 0 のタイマの割り込みから 100Hz で呼ばれ、すべてのコアに sev を送る (StartEventStream())
-static void SevFromTimer() { asm volatile("dsb ish; sev" ::: "memory"); }
+static void SevFromTimer() { CoreSevSync(); }
 
 // コア 0 でイベントストリームを有効にし、届くかを確かめる (ほかのコアを起動する前に呼ぶ)。
 // 2ms 眠って戻った回数を数え、周期から見込んだ回数の半分に届かなければ使わない (待つ間は前と同じく空回りする)。
@@ -891,6 +896,10 @@ static void SevFromTimer() { asm volatile("dsb ish; sev" ::: "memory"); }
 void CKernel::StartEventStream() {
     if (m_Options.GetAppOptionDecimal("pix68k_wfe", 1) == 0) {
         m_Logger.Write(FromKernel, LogNotice, "event stream: off (pix68k_wfe=0); waiting cores spin");
+        return;
+    }
+    if (single_core::ON) {
+        m_Logger.Write(FromKernel, LogNotice, "event stream: none on this CPU; one core runs the main loop and the X68000 in turn");
         return;
     }
     const unsigned period = event_wait::enableStream();
@@ -940,7 +949,12 @@ extern "C" void __wrap_InterruptHandler(void) {
 // 呼ぶのはどれもコア 0 (主ループ、ネットワークのタスク、SoundFont などを読む合間、起動の組み合わせのメニュー)
 void CKernel::IdleUntil(u64 deadline) {
     const u64 t0 = CTimer::GetClockTicks64(), irq0 = s_Core0IrqTicks;
-    if (m_EventStreamUs != 0)
+    if (single_core::ON) {
+        // コアが 1 つの機種: 待つ間に X68000 を動かす (single_core.h)。X68000 の文脈がまだないか、X68000 も待って
+        // いれば、すぐ戻ってくるので、時刻を見ながら回る
+        do single_core::runOther(deadline);
+        while (CTimer::GetClockTicks64() < deadline);
+    } else if (m_EventStreamUs != 0)
         event_wait::sleepUntil(deadline);
     else
         while (CTimer::GetClockTicks64() < deadline) {
@@ -952,7 +966,14 @@ void CKernel::IdleUntil(u64 deadline) {
 // これも待った時間として数える
 void CKernel::SpinUs(unsigned us) {
     const u64 t0 = CTimer::GetClockTicks64(), irq0 = s_Core0IrqTicks;
-    CTimer::SimpleusDelay(us);
+    if (single_core::ON) {
+        // コアが 1 つの機種 (#432): 空回りせず、待つ間に X68000 を動かす (IdleUntil() と同じ)
+        const u64 end = t0 + (u64)us * (CLOCKHZ / 1000000);
+        do single_core::runOther(end);
+        while (CTimer::GetClockTicks64() < end);
+    } else {
+        CTimer::SimpleusDelay(us);
+    }
     AddCore0Idle(t0, irq0);
 }
 
@@ -1094,12 +1115,24 @@ void CKernel::ReportCpu(const char* from) {
 
 // ネットワークの口の GET /version (版とビルド)
 void CKernel::netVersion(CString& out) {
-    out.Format("version=%s\ncommit=%s\nraspi=%u\nmodel=%s\ndrive=%s\n", PIX68K_VERSION, PIX68K_COMMIT, (unsigned)RASPPI,
+    // wifi= は Wi-Fi を入れてビルドしたカーネル (PIX68K_WIFI=1。配布の Pi 3 / 4 / 5 版は v0.2.6 から全部。#444) なら 1。
+    // Wi-Fi でつながっているかではない
+#ifdef PIX68K_WIFI
+    const unsigned wifi = 1;
+#else
+    const unsigned wifi = 0;
+#endif
+    out.Format("version=%s\ncommit=%s\nraspi=%u\nmodel=%s\ndrive=%s\nwifi=%u\n", PIX68K_VERSION, PIX68K_COMMIT, (unsigned)RASPPI,
                CMachineInfo::Get()->GetMachineName(),
-               m_BootDrive != nullptr ? m_BootDrive : "none");
+               m_BootDrive != nullptr ? m_BootDrive : "none", wifi);
 }
 
 const char* const* CKernel::netConfigSections() {
+    static const char* const kPi0[] = {"pi0", nullptr};
+    static const char* const kPi0W[] = {"pi0", "pi0w", nullptr};
+    // Raspberry Pi の config.txt の文書: [pi02] (Zero 2 W) は [pi0w] と [pi0] も読む。[pi3] は読まない
+    static const char* const kZero2W[] = {"pi0", "pi0w", "pi02", nullptr};
+    static const char* const kPi1[] = {"pi1", nullptr};
     static const char* const kPi2[] = {"pi2", nullptr};
     static const char* const kPi3[] = {"pi3", nullptr};
     static const char* const kPi3Plus[] = {"pi3", "pi3+", nullptr};
@@ -1107,9 +1140,19 @@ const char* const* CKernel::netConfigSections() {
     static const char* const kPi400[] = {"pi4", "pi400", nullptr};
     static const char* const kPi5[] = {"pi5", nullptr};
     switch (CMachineInfo::Get()->GetMachineModel()) {
+    case MachineModelZero: return kPi0;
+    case MachineModelZeroW: return kPi0W;
+    case MachineModelZero2W: return kZero2W;
+    case MachineModelA:
+    case MachineModelBRelease1MB256:
+    case MachineModelBRelease2MB256:
+    case MachineModelBRelease2MB512:
+    case MachineModelAPlus:
+    case MachineModelBPlus: return kPi1;
     case MachineModel2B: return kPi2;
     case MachineModel3B: return kPi3;
-    case MachineModel3BPlus: return kPi3Plus;
+    case MachineModel3BPlus:
+    case MachineModel3APlus: return kPi3Plus; // ファームウェアは 3A+ でも [pi3] と [pi3+] を読む
     case MachineModel4B: return kPi4;
     case MachineModel400: return kPi400;
     case MachineModel5: return kPi5;
@@ -1210,7 +1253,7 @@ TShutdownMode CKernel::RunM0() {
         UpdateUsbDevices();
         // Circle のスピンロックは wfe で待ち、解放するときに sev を出さない。QEMU では待っているコアが
         // 起きないことがあるので (実機は排他モニタの解除で起きる)、ここで定期的に起こす
-        asm volatile("sev");
+        CoreSev();
         unsigned mask = __atomic_load_n(&m_Cores.startedMask, __ATOMIC_RELAXED);
         if (mask != lastMask) {
             m_Logger.Write(FromKernel, LogNotice, "secondary cores started: mask=%X", mask);
@@ -1225,23 +1268,28 @@ TShutdownMode CKernel::RunM0() {
         m_Screen.Rotor(0, count);
         // Ctrl + Alt + Delete で再起動する (X68000 を動かしていないので、書き戻すものはない)
         // POST /reboot?profile= の書き込みに失敗して once が残っているかもしれず、取り消せなければ再起動しない
-        if (m_RebootRequest.take() && CancelProfileChoiceForRestart("Ctrl+Alt+Delete")) {
+        if (!RestartMustWait() && m_RebootRequest.take() && CancelProfileChoiceForRestart("Ctrl+Alt+Delete")) {
             m_Logger.Write(FromKernel, LogNotice, "restarting (Ctrl+Alt+Delete)");
             if (m_DeploySeconds != 0) FinishDeploy(false);
+            PrepareRestart(); // 試している更新の本採用と、POST /update/apply か /reboot?tryboot=1 で頼まれた tryboot (update_menu.cpp)
             return ShutdownReboot;
         }
+        if (WatchdogOn() && count % 100 == 0) KeepAlive();
         if (m_DeploySeconds != 0) {
-            if (count % 100 == 0) KeepAlive();
             if (count >= deployTicks) {
                 CancelProfileChoice();
                 FinishDeploy();
                 return ShutdownReboot;
             }
         }
-        if (NetRebootDue()) {
+        if (!RestartMustWait() && NetRebootDue()) {
             m_Logger.Write(FromKernel, LogNotice, "restarting (requested over the network)");
+            PrepareRestart();
             return ShutdownReboot;
         }
+#ifdef PIX68K_OTA
+        ServiceUpdateTrial(); // X68000 を動かせなくても、試している更新の仕上げか後始末はする
+#endif
         ControlFan();
         // 10ms 待つ。ネットワークの口を動かしていれば、待つ間にそのタスクを動かす (なければ IdleUntil() で眠る)
         ServiceHostNet(10000);

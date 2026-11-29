@@ -399,9 +399,39 @@ void testTwoOverlays() {
     }
 }
 
+// メニューの下書きをフレームバッファに写す (copyFrame()。#282)。w x h の画素がそのまま入り、1 行の残り (pitch の余り)
+// と h 行より下は書かない。16 バイトと 64 バイトの書き込みはそろった番地だけ。下書きの 1 行の大きさはフレームバッファと
+// 同じときも違うときも写せる
+void testCopyFrame(int w, int h, size_t fbPitch, size_t srcPitch) {
+    printf("copy frame %dx%d, pitch %zu from %zu\n", w, h, fbPitch, srcPitch);
+    const int rows = h + 2;
+    std::vector<uint8_t> fbBuf(fbPitch * rows + 16), srcBuf(srcPitch * h + 16);
+    uint8_t* fb = fbBuf.data() + (16 - ((uintptr_t)fbBuf.data() & 15)) % 16;
+    uint8_t* src = srcBuf.data() + (16 - ((uintptr_t)srcBuf.data() & 15)) % 16;
+    memset(fb, 0x5a, fbPitch * rows);
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++) {
+            const uint32_t v = (uint32_t)(x * 7 + y * 131) * 0x010203u | 0xff000000u;
+            memcpy(src + (size_t)y * srcPitch + (size_t)x * 4, &v, 4);
+        }
+    CheckingStore::reset();
+    platform::copyFrame<CheckingStore>(fb, fbPitch, src, srcPitch, w, h);
+    CHECK_EQ(CheckingStore::misaligned, 0);
+    long bad = 0;
+    for (int y = 0; y < rows; y++)
+        for (size_t b = 0; b < fbPitch; b++) {
+            const uint8_t want = y < h && b < (size_t)w * 4 ? src[(size_t)y * srcPitch + b] : 0x5a;
+            bad += fb[(size_t)y * fbPitch + b] != want;
+        }
+    CHECK_EQ(bad, 0);
+}
+
 } // namespace
 
 int main() {
+    testCopyFrame(1920, 1080, 1920 * 4, 1920 * 4);
+    testCopyFrame(1366, 768, 1366 * 4 + 4, 1366 * 4 + 4); // 16 バイトにそろわない行 (行の頭を 4 バイトずつ書く)
+    testCopyFrame(123, 77, 128 * 4, 123 * 4);             // フレームバッファの 1 行が幅より大きい
     testFactors();
     testTwoOverlays();
     testPresent(256, 256, 1600, 1200, 1600 * 4, true);

@@ -10,6 +10,7 @@ using namespace platform;
 
 static const char* const kPi400[] = {"pi4", "pi400", nullptr};
 static const char* const kPi3B[] = {"pi3", nullptr};
+static const char* const kZero2W[] = {"pi0", "pi0w", "pi02", nullptr}; // baremetal/kernel.cpp の CKernel::netConfigSections() と同じ
 
 static void find(const char* cfg, const char* want) {
     const ConfigKernel k = findConfigKernel(cfg, strlen(cfg), kPi400);
@@ -51,13 +52,33 @@ int main() {
                           "kernel=a.img \n", "kernel=sub/a.img\n", "kernel=\n", "kernel\n", "[pi4\nkernel=a.img\n", "", "\n"})
         find(c, nullptr);
 
+    // Zero 2 W は [pi02] (と [pi0] [pi0w]) を読み、[pi3] は読まない。配布の config.txt (tools/make_release.sh) の並び
+    {
+        const char* rel = "arm_64bit=1\n[pi3]\nkernel=kernel8.img\n[pi3+]\nkernel=kernel8.img\n"
+                          "[pi02]\nkernel=kernel8.img\nhdmi_drive=2\n[pi4]\nkernel=kernel8-rpi4.img\n[all]\n";
+        const ConfigKernel k = findConfigKernel(rel, strlen(rel), kZero2W);
+        CHECK_EQ(k.error == nullptr && k.offset == (size_t)(strstr(rel, "[pi02]\nkernel=") - rel) + 14, true);
+        // [pi02] に kernel= がない (11/26 より前の config.txt) と決められない
+        const char* old = "arm_64bit=1\n[pi3]\nkernel=kernel8.img\n[all]\n[pi02]\nhdmi_drive=2\n[all]\n";
+        CHECK_EQ(findConfigKernel(old, strlen(old), kZero2W).error != nullptr, true);
+        // [pi0] と [pi0w] も Zero 2 W に当てはまる。どれもあれば、最後のものが使われる
+        for (const char* c : {"[pi0]\nkernel=a.img\n", "[pi0w]\nkernel=a.img\n", "[pi02]\nkernel=a.img\n",
+                              "[pi02]\nkernel=x.img\n[pi0]\nkernel=y.img\n[pi0w]\nkernel=a.img\n[pi3]\nkernel=z.img\n"}) {
+            const ConfigKernel z = findConfigKernel(c, strlen(c), kZero2W);
+            CHECK_EQ(z.error == nullptr && z.length == 5 && memcmp(c + z.offset, "a.img", 5) == 0, true);
+        }
+    }
+
     // 名前は機種ごとの 2 つだけで、長さが同じ
     for (unsigned r = 2; r <= 5; r++) {
         const char* a = r == 2 ? "kernel7.img" : r == 3 ? "kernel8.img" : r == 4 ? "kernel8-rpi4.img" : "kernel_2712.img";
         const char* b = otherKernelName(r, a);
         CHECK_EQ(b != nullptr && strlen(a) == strlen(b) && strcmp(a, b) != 0, true);
         CHECK_EQ(strcmp(otherKernelName(r, b), a), 0);
+        CHECK_EQ(strcmp(releaseKernelName(r), a), 0); // 配布している zip の中の名前は組の 1 つめ
     }
+    CHECK_EQ(releaseKernelName(1) == nullptr && releaseKernelName(6) == nullptr, true);
+    CHECK_EQ(otherKernelName(6, "kernel8.img") == nullptr, true);
     CHECK_EQ(otherKernelName(3, "kernel7.img") == nullptr, true);
     CHECK_EQ(otherKernelName(3, "x.img") == nullptr, true);
 

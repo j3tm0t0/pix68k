@@ -143,8 +143,11 @@ void testSettings() {
     CHECK_EQ((int)applySetting(s, "speed060", "30"), (int)SettingResult::OK);
     CHECK_EQ(s.speed060, 30);
     CHECK_EQ((int)applySetting(s, "speed060", "4"), (int)SettingResult::BAD_VALUE);
-    CHECK_EQ((int)applySetting(s, "speed060", "3201"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "speed060", "6401"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ(s.speed060, 30);
+    CHECK_EQ((int)applySetting(s, "speed060", "6400"), (int)SettingResult::OK); // 上限 (Machine::SPEED_MAX)
+    CHECK_EQ(s.speed060, x68k::Machine::SPEED_MAX);
+    CHECK_EQ((int)applySetting(s, "speed060", "30"), (int)SettingResult::OK);
     CHECK_EQ(s.busSyncSprite, 0); // 既定はそろえない (#218)
     CHECK_EQ((int)applySetting(s, "bus_sync_sprite", "on"), (int)SettingResult::OK);
     CHECK_EQ(s.busSyncSprite, 1);
@@ -154,6 +157,10 @@ void testSettings() {
     CHECK_EQ((int)applySetting(s, "max_speed_limit", "100"), (int)SettingResult::OK);
     CHECK_EQ(s.maxSpeedLimit, 100);
     CHECK_EQ((int)applySetting(s, "max_speed_limit", "-1"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "max_speed_limit", "6401"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "max_speed_limit", "6400"), (int)SettingResult::OK);
+    CHECK_EQ(s.maxSpeedLimit, x68k::Machine::SPEED_MAX);
+    CHECK_EQ((int)applySetting(s, "max_speed_limit", "100"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(s, "keyboard", "pi400"), (int)SettingResult::OK);
     CHECK_EQ(s.keyboard, 2);
     CHECK_EQ((int)applySetting(s, "hat", "1"), (int)SettingResult::OK);
@@ -389,6 +396,26 @@ void testSettings() {
         CHECK_EQ(formatSetting(f, *fk, fv, sizeof fv), 1);
         CHECK_EQ(strcmp(fv, "off"), 0);
     }
+    // スプライトのメモリの量 (#456): 32k (既定、改造なし) と 64k (増設した本体)。on / off は受け付けない
+    {
+        Settings sp;
+        CHECK_EQ(sp.spriteRam, 0);
+        CHECK_EQ((int)applySetting(sp, "sprite_ram", "64k"), (int)SettingResult::OK);
+        CHECK_EQ(sp.spriteRam, 1);
+        CHECK_EQ((int)applySetting(sp, "sprite_ram", "on"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ((int)applySetting(sp, "sprite_ram", "64K"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ((int)applySetting(sp, "sprite_ram", "128k"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ(sp.spriteRam, 1); // 不正な値では変わらない
+        char sv[8];
+        const platform::SettingKey* sk = platform::findSettingKey("sprite_ram");
+        CHECK_EQ(sk != nullptr && sk->restart && sk->host, 1);
+        CHECK_EQ(formatSetting(sp, *sk, sv, sizeof sv), 1);
+        CHECK_EQ(strcmp(sv, "64k"), 0);
+        CHECK_EQ((int)applySetting(sp, "sprite_ram", "32k"), (int)SettingResult::OK);
+        CHECK_EQ(sp.spriteRam, 0);
+        CHECK_EQ(formatSetting(sp, *sk, sv, sizeof sv), 1);
+        CHECK_EQ(strcmp(sv, "32k"), 0);
+    }
     // MIDI ボード
     CHECK_EQ(s.midi, 0); // 既定は off
     CHECK_EQ(s.midiOut, 0);
@@ -558,9 +585,11 @@ void testSettings() {
     CHECK_EQ(cfg2.cpuHz, 10000000u);
     CHECK_EQ(cfg2.localMemSize, 0u);
 
-    // clock= は CPU ごとに読む: 68060 は 50 (既定) か 75、68000 は 10 か 16 (既定)。合わない値はその CPU の既定
+    // clock= は CPU ごとに読む: 68060 は 50 (既定)、75、100、68000 は 10 か 16 (既定)。合わない値はその CPU の既定
     Settings e;
     CHECK_EQ((int)applySetting(e, "clock", "75"), (int)SettingResult::OK);
+    CHECK_EQ((int)applySetting(e, "clock", "100"), (int)SettingResult::OK);
+    CHECK_EQ((int)applySetting(e, "clock", "125"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ((int)applySetting(e, "clock", "50"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(e, "clock", "60"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ((int)applySetting(e, "clock", "25"), (int)SettingResult::BAD_VALUE);
@@ -569,6 +598,9 @@ void testSettings() {
     CHECK_EQ(Settings::clockFor(68030, 10), 25);
     CHECK_EQ(Settings::clockFor(68060, 16), 50); // 既定の clock=16 のままの cpu=68060 は 50MHz
     CHECK_EQ(Settings::clockFor(68060, 75), 75);
+    CHECK_EQ(Settings::clockFor(68060, 100), 100);
+    CHECK_EQ(Settings::clockFor(68000, 100), 16);
+    CHECK_EQ(Settings::clockFor(68030, 100), 25);
     if (x68k::Config::has020()) {
         Settings f;
         applySetting(f, "cpu", "68060");
@@ -581,6 +613,11 @@ void testSettings() {
         f.toConfig(cfg4);
         CHECK_EQ(cfg4.cpuHz, 75000000u);
         CHECK_EQ(cfg4.busWait060, 9);
+        applySetting(f, "clock", "100");
+        x68k::Config cfg100;
+        f.toConfig(cfg100);
+        CHECK_EQ(cfg100.cpuHz, 100000000u);
+        CHECK_EQ(cfg100.busWait060, 12);
         applySetting(f, "cpu", "68000");
         x68k::Config cfg5;
         f.toConfig(cfg5);

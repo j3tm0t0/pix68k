@@ -12,7 +12,7 @@
 // (SettingKey::restart) は、動いている値と違えば「*」を付け、「Restart」で反映する。
 // 拡張ボードと画面の出し方は別のページにある (主のページの「Boards」「Display」で Enter。Esc か「Back」で戻る)。主のページの行を増やすと
 // 768x512 に入りきらず、下の状態の行が出なくなるため。FPU board、Mercury Unit、Neptune-X、MIDI board は on / off を
-// 切り替える。MIDI の行き先 (MIDI out) は、MIDI ボードをつないだときだけ出し、この環境で選べないもの (MenuHost::hasMidiOut()) は飛ばす。
+// 切り替える。Sprite RAM (スプライトのメモリの増設。sprite_ram=) も、本体の改造だがこのページに置く。MIDI の行き先 (MIDI out) は、MIDI ボードをつないだときだけ出し、この環境で選べないもの (MenuHost::hasMidiOut()) は飛ばす。
 // 音源の ROM や SoundFont のファイル名はメニューでは変えない (pix68k.cfg に書く)。
 // ディスクの入れ替えと取り出し、リセット、ステートの保存と読み込みは、選んだときに MenuHost に頼む。
 // 画面の出し方は別のページにある (主のページの「Display」で Enter。値は「aspect + scanline,curve」のようにまとめて出す)。
@@ -208,41 +208,85 @@ private:
     size_t size_, len_ = 0;
 };
 
+} // namespace platform
+
+#include "platform/menu_wifi.h"
+
+namespace platform {
+
 // ---------------------------------------------------------------- ファイルの一覧
 
 enum class MenuFileKind { FLOPPY, HARD_DISK, CDROM, SCSI_DISK };
 
-// ファイル名の一覧 (名前で並べる)。メモリは使うときに new で確保する
+// 1 つのフォルダの中の、フォルダとファイルの名前の一覧 (フォルダを先に、それぞれ名前で並べる)。
+// フォルダの名前は最後に / を付けて持つ。メモリ (MAX x NAME、約 49KB) は使うときに new で確保し、使い回す。
+// MAX を超えたら、並べて先頭から MAX 個を残す (読んだ順によらず、フォルダは残る)。full() が true になる。
+// 名前が NAME バイトに入らないか、一覧の根からのパス (clear() の prefix + 名前) が Settings::PATH_SIZE に入らないものは、
+// 切ると別のファイルを指すので出さない (数を skipped() で返す)。UTF-8 の日本語の名前は 1 字 3 バイトなので、31 字まで
 class MenuFileList {
 public:
     static constexpr int MAX = 512;
     static constexpr size_t NAME = 96;
     ~MenuFileList() { delete[] names_; }
-    void clear() { count_ = 0; }
-    // 足す。いっぱいなら (メモリが足りなければ) false。NAME バイトに入らない長い名前は、切ると別のファイルを指すので
-    // 足さずに true を返す (UTF-8 の日本語の名前は 1 字 3 バイトなので、31 字まで)
-    bool add(const char* name) {
-        if (strlen(name) >= NAME) return true;
+    // 空にする。prefix は、一覧のフォルダの、根からのパスのバイト数 ("games/" なら 6)
+    void clear(size_t prefix = 0) {
+        count_ = 0;
+        truncated_ = false;
+        skipped_ = 0;
+        prefix_ = prefix;
+    }
+    // 足す (dir ならフォルダ)。メモリが足りなければ false (読むのをやめる)。長すぎる名前や、MAX を超えて並びの後ろに
+    // なるものは足さずに true を返す
+    bool add(const char* name, bool dir = false) {
+        const size_t len = strlen(name) + (dir ? 1 : 0);
+        if (name[0] == 0 || len >= NAME || prefix_ + len >= Settings::PATH_SIZE) {
+            if (name[0] != 0) skipped_++;
+            return true;
+        }
         if (names_ == nullptr) {
             names_ = new char[MAX][NAME];
             if (names_ == nullptr) return false;
         }
-        if (count_ >= MAX) return false;
-        copyString(names_[count_], NAME, name);
-        // 大文字と小文字を区別せずに並べる (挿入ソート)
-        int i = count_++;
-        while (i > 0 && less(names_[i], names_[i - 1])) {
-            char tmp[NAME];
-            memcpy(tmp, names_[i], NAME);
-            memcpy(names_[i], names_[i - 1], NAME);
-            memcpy(names_[i - 1], tmp, NAME);
-            i--;
+        char entry[NAME];
+        copyString(entry, NAME, name);
+        if (dir) {
+            entry[len - 1] = '/';
+            entry[len] = 0;
         }
+        // 入れる位置 (同じ並びのものの後ろ)
+        int lo = 0, hi = count_;
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (less(entry, names_[order_[mid]])) hi = mid;
+            else lo = mid + 1;
+        }
+        int slot, moved;
+        if (count_ < MAX) {
+            slot = count_;
+            moved = count_ - lo;
+            count_++;
+        } else {
+            truncated_ = true;
+            if (lo >= MAX) return true;
+            slot = order_[MAX - 1]; // 並びの最後のものを捨てて、その場所を使う
+            moved = MAX - 1 - lo;
+        }
+        memmove(&order_[lo + 1], &order_[lo], (size_t)moved * sizeof order_[0]);
+        order_[lo] = (uint16_t)slot;
+        memcpy(names_[slot], entry, NAME);
         return true;
     }
     int count() const { return count_; }
-    const char* name(int i) const { return names_[i]; }
-    bool full() const { return count_ >= MAX; }
+    // i 番目の名前 (フォルダは最後に /)
+    const char* name(int i) const { return names_[order_[i]]; }
+    bool isDir(int i) const {
+        const char* n = name(i);
+        return n[strlen(n) - 1] == '/';
+    }
+    // MAX を超えて、出していないものがある
+    bool full() const { return truncated_; }
+    // 長すぎて出していない名前の数
+    int skipped() const { return skipped_; }
 
     // 名前がこの種類のイメージの拡張子か (大文字と小文字は区別しない)
     static bool matches(const char* name, MenuFileKind kind) {
@@ -261,6 +305,8 @@ public:
         }
         return false;
     }
+    // 大文字と小文字を区別せずに同じ名前か (FAT の名前を比べる)
+    static bool sameName(const char* a, const char* b) { return lowerEq(a, b); }
 
 private:
     static char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c; }
@@ -269,20 +315,70 @@ private:
             if (lower(*a) != lower(*b)) return false;
         return *a == *b;
     }
-    // バイトは符号なしで比べる (UTF-8 の日本語の名前を、英数字の名前のあとに並べる)
+    // フォルダを先に。そのあとは大文字と小文字を区別せずに、バイトは符号なしで比べる (UTF-8 の日本語の名前を、
+    // 英数字の名前のあとに並べる)。大文字と小文字だけが違う名前 (ホスト版) は、バイトの順にする
     static bool less(const char* a, const char* b) {
+        const size_t na = strlen(a), nb = strlen(b);
+        const bool da = na > 0 && a[na - 1] == '/', db = nb > 0 && b[nb - 1] == '/';
+        if (da != db) return da;
+        const char* p = a;
+        const char* q = b;
+        for (; *p && *q; p++, q++)
+            if (lower(*p) != lower(*q)) return (uint8_t)lower(*p) < (uint8_t)lower(*q);
+        if (*p != *q) return *p == 0;
         for (; *a && *b; a++, b++)
-            if (lower(*a) != lower(*b)) return (uint8_t)lower(*a) < (uint8_t)lower(*b);
-        return *a == 0 && *b != 0;
+            if (*a != *b) return (uint8_t)*a < (uint8_t)*b;
+        return false;
     }
     char (*names_)[NAME] = nullptr;
+    uint16_t order_[MAX];
     int count_ = 0;
+    bool truncated_ = false;
+    int skipped_ = 0;
+    size_t prefix_ = 0;
 };
+
+// ベアメタル版の一覧の根 (起動したドライブの /) と設定の値の間の直し方。設定の値は、/pix68k/ の下なら /pix68k/ からの
+// 相対パス (games/x.dim)、ほかは / から始まるパス (/games/x.dim)。一覧の根からのパスは pix68k/games/x.dim、games/x.dim
+struct MenuDriveRoot {
+    static constexpr const char* HOME = "pix68k/";
+    static constexpr size_t HOME_LEN = 7;
+    static bool toList(const char* value, char* out, size_t size) {
+        MenuText t(out, size);
+        if (value[0] == '/') t.add(value + 1);
+        else t.add(HOME).add(value);
+        return true;
+    }
+    static void fromList(const char* path, char* out, size_t size) {
+        MenuText t(out, size);
+        // /pix68k/ の下 (FAT なので大文字と小文字は区別しない)
+        bool home = true;
+        for (size_t i = 0; i < HOME_LEN && home; i++) {
+            char c = path[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            home = c == HOME[i];
+        }
+        if (home) t.add(path + HOME_LEN);
+        else t.add("/").add(path);
+    }
+};
+
+// 一覧に出すものを決めて list に足す (ホスト版とベアメタル版で同じ決まり)。hidden は隠しかシステムの属性 (FAT)。
+// 「.」で始まる名前 (macOS の ._ のファイル、.Spotlight-V100 や .Trashes のフォルダ、. と ..) と、Windows が作るフォルダは
+// 出さない。フォルダは中を見ずに出す。ファイルは kind の拡張子のものだけ。読むのをやめるとき (メモリが足りない) は false
+inline bool menuAddEntry(MenuFileList& list, MenuFileKind kind, const char* name, bool dir, bool hidden) {
+    if (hidden || name[0] == '.' || name[0] == 0) return true;
+    if (dir) {
+        if (MenuFileList::sameName(name, "System Volume Information") || MenuFileList::sameName(name, "$RECYCLE.BIN")) return true;
+        return list.add(name, true);
+    }
+    return !MenuFileList::matches(name, kind) || list.add(name);
+}
 
 // ---------------------------------------------------------------- 環境に頼むこと
 
 // メニューの操作の種類 (MenuHost::beginAction())。書き戻せずに断った操作を、続けてもう一度選んだかを見るため
-enum MenuAction { MENU_ACTION_OTHER = 0, MENU_ACTION_RESTART = 1, MENU_ACTION_EJECT = 2 /* + ドライブの番号 */, MENU_ACTION_ROLLBACK = 8 /* EJECT の後ろ */ };
+enum MenuAction { MENU_ACTION_OTHER = 0, MENU_ACTION_RESTART = 1, MENU_ACTION_EJECT = 2 /* + ドライブの番号 */, MENU_ACTION_ROLLBACK = 8 /* EJECT の後ろ */, MENU_ACTION_UPDATE = 9 };
 
 // 書き戻せずに断った操作を、ほかの操作をはさまずに続けてもう一度選んだら、書き戻さずに進める (データを捨てて抜ける)。
 // 環境 (MenuHost) が持ち、beginAction() で begin() を、断ったときに arm() を呼ぶ
@@ -326,8 +422,24 @@ public:
     // 操作 (値の変更、ディスクの入れ替え、保存、Restart など) の前に呼ぶ。action は MenuAction。
     // カーソルの移動と、ファイルの一覧を開く / 閉じるのは操作に数えない
     virtual void beginAction(int action) { (void)action; }
-    // kind のイメージのファイルを list に足す
-    virtual void listFiles(MenuFileKind kind, MenuFileList& list) = 0;
+    // 一覧の根 (ベアメタル版は起動したドライブの /、ホスト版は --image-dir) の下のフォルダ dir ("" なら根、でなければ
+    // "pix68k/games/" のように / で終わる相対パス。.. は含まない) にある、kind のイメージのファイルとフォルダを list に足す
+    // (menuAddEntry())。フォルダを開けなければ false
+    virtual bool listFiles(MenuFileKind kind, const char* dir, MenuFileList& list) = 0;
+    // 一覧の根の名前 (フォルダの行に、いまのフォルダの前に付けて出す。/ で終わる)
+    virtual const char* imageRootName() { return "/"; }
+    // 一覧を初めて開くフォルダ (根からの相対パス。ベアメタル版は "pix68k/")
+    virtual const char* imageHomeDir() { return ""; }
+    // 設定の値 (イメージのパス) を、一覧の根からの相対パスにして out に入れる (根の中でなければ false)。
+    // 一覧を開いたときに、入っているイメージのフォルダから始めるため
+    virtual bool toListPath(const char* value, char* out, size_t size) {
+        if (value[0] == '/') return false;
+        copyString(out, size, value);
+        return true;
+    }
+    // 一覧の根からの相対パスを、設定の値にする (ベアメタル版は /pix68k/ の下なら /pix68k/ からの相対パス、
+    // ほかは / から始まるパス)
+    virtual void fromListPath(const char* path, char* out, size_t size) { copyString(out, size, path); }
     // フロッピーディスクを入れ替える (name が空なら取り出す)。失敗したら false と msg (英語の短い文)
     virtual bool insertDisk(int drive, const char* name, MenuText& msg) = 0;
     // いまドライブに入っているイメージの名前 (なければ空)
@@ -404,6 +516,8 @@ public:
     virtual bool hasPadSetup() const { return false; }
     // メニューで選んだ。メニューは閉じるので、閉じたあとに画面を開く
     virtual void startPadSetup() {}
+    // Wi-Fi のページ (#449。platform/menu_wifi.h)。Wi-Fi を入れたカーネルだけが返す (nullptr なら項目を出さない)
+    virtual WifiHost* wifiHost() { return nullptr; }
     // ドライブに入っているのが、実物のフロッピーディスクドライブ (USB-FDD) から読んだディスクか (platform/real_floppy.h)。
     // そうなら、メニューに「Save FD<N> image」を出す
     virtual bool hasRealFloppy(int drive) const {
@@ -455,6 +569,21 @@ public:
     virtual void cancelFloppyWrite() {}
     // 更新 (#369) で残した前の版の名前。戻せなければ nullptr (項目を出さない)。rollBack() が true なら再起動する
     virtual const char* rollbackVersion() const { return nullptr; }
+    // Pi だけで更新する機能 (#438) の「Check for update」。調べられる (ネットワークが使える) なら hasUpdateCheck()。
+    // updateInfo() は、最後に調べた結果を項目の横に出す短い文 ("v0.2.6 available" など。まだなら nullptr)。
+    // 調べるのは数秒かかるので、選んだときは「調べている」と出すだけにし、環境が画面を描いたあとで
+    // Menu::takeUpdateCheck() を見て調べ、Menu::updateChecked() で結果を渡す
+    virtual bool hasUpdateCheck() const { return false; }
+    virtual const char* updateInfo() const { return nullptr; }
+    // 調べて新しい版があったら、その版の名前 (「Update」の項目を出す。なければ nullptr)。updateNote() は、確かめるページに出す
+    // 注意書き (新しい版が起動しなかったときにどうなるか)。startUpdate() は更新を始める: 始められたら true で、
+    // 進み具合と結果は環境が Menu::updateChecked() で出し、書き終えたら Menu::restartAfterUpdate() を呼ぶ
+    virtual const char* updateVersion() const { return nullptr; }
+    virtual const char* updateNote() const { return ""; }
+    virtual bool startUpdate(MenuText& msg) {
+        (void)msg;
+        return false;
+    }
     virtual bool rollBack(MenuText& msg) {
         (void)msg;
         return false;
@@ -498,11 +627,23 @@ public:
         status_.clear();
         status_.add(HELP);
         restartPending_ = false;
+        updateCheckPending_ = false;
         midiHint_ = nullptr;
+        if (WifiHost* w = host_.wifiHost()) wifi_.refresh(*w);
     }
     void close() {
         cancelWrite();
+        leaveWifi();
         open_ = false;
+    }
+    // 開いている間、環境が 0.5 秒ごとに呼ぶ。描き直すなら true (Wi-Fi のページは様子と走査の結果を読み直す)
+    bool tick() {
+        if (!open_ || page_ != WIFI) return false;
+        if (WifiHost* w = host_.wifiHost()) {
+            wifi_.refresh(*w);
+            wifi_.settle(status_);
+        }
+        return true;
     }
     // 長くかかる操作 (実物のディスクへの書き込み) の進みを状態の行に出す。呼んだあとで描き直す
     void showProgress(const char* text) {
@@ -512,12 +653,33 @@ public:
     bool isOpen() const { return open_; }
     // 「Restart」が選ばれた (ホスト版は閉じたあとに作り直す)
     bool restartRequested() const { return restartPending_; }
+    // 「Check for update」を選んだあと、1 回だけ true (環境は、画面を描いてから調べる)
+    bool takeUpdateCheck() {
+        const bool wanted = updateCheckPending_;
+        updateCheckPending_ = false;
+        return wanted;
+    }
+    // 調べた結果や、更新の進み具合 (状態の行に出す文)
+    void updateChecked(const char* text) {
+        status_.clear();
+        status_.add(text);
+    }
+    // 更新を書き終えた: メニューを閉じて再起動する (Restart と同じ。設定は保存しない)
+    void restartAfterUpdate() {
+        restartPending_ = true;
+        open_ = false;
+    }
     const Settings& pending() const { return pending_; }
     const char* status() const { return status_.str(); }
 
-    // キーを押した (USB HID の usage)。閉じたら false
-    bool key(uint8_t u) {
+    // キーを押した (USB HID の usage。mods は修飾キーのビット。Shift は Wi-Fi のパスワードの入力だけが見る)。閉じたら false
+    bool key(uint8_t u, uint8_t mods = 0) {
         if (!open_) return false;
+        if (page_ == WIFI) {
+            wifiKey(u, (mods & 0x22) != 0);
+            if (!open_) leaveWifi();
+            return open_;
+        }
         if (page_ == FILES) {
             fileKey(u);
             return open_;
@@ -644,6 +806,7 @@ public:
     const char* currentLabel() const {
         if (page_ == FILES) return "files";
         if (page_ == WRITE) return writeYes_ ? "Yes" : "No";
+        if (page_ == WIFI) return wifi_.currentLabel(labelBuf_, sizeof labelBuf_);
         return label(item(cursor_));
     }
     // テスト用: 選んでいる項目の値の文字 (メニューの行の、名前の右に出すもの)。buf に入れて返す
@@ -653,24 +816,28 @@ public:
         return t.str();
     }
     bool inFileList() const { return page_ == FILES; }
+    bool inWifi() const { return page_ == WIFI; }
+    const MenuWifi& wifiForTest() const { return wifi_; }
     // いまのページの行 (試験用。MAX_ROWS 行まで)。hl はカーソルの行
     int linesForTest(char (*lines)[LINE_BYTES], int& hl) const { return buildLines(lines, hl); }
     int stateSlot() const { return slot_; }
 
 private:
-    enum Page { MAIN, FILES, BOARDS, DISPLAY, MIXER, WRITE, ROLLBACK };
+    enum Page { MAIN, FILES, BOARDS, DISPLAY, MIXER, WRITE, ROLLBACK, UPDATE, WIFI };
     enum Item {
         I_FD0, I_FD1, I_FD0_DUMP, I_FD1_DUMP, I_UFD_WRITE, I_HD0, I_CD, I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED,
         I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_BOARDS, I_DISPLAY, I_MIXER, I_OSD, I_OSD_BARS, I_PAD_SETUP,
-        I_SLOT, I_SAVE_STATE, I_LOAD_STATE, I_RESET, I_SAVE_SETTINGS, I_ROLLBACK, I_RESTART, I_CLOSE,
+        I_WIFI, I_SLOT, I_SAVE_STATE, I_LOAD_STATE, I_RESET, I_SAVE_SETTINGS, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_CLOSE,
         // ここから拡張ボードのページの項目
-        I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_MIDI, I_MIDI_OUT, I_BACK,
+        I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_MIDI, I_MIDI_OUT, I_SPRITE_RAM, I_BACK,
         // ここから画面の出し方のページの項目
         I_SCALE, I_SCANLINE, I_CURVE, I_MASK, I_BEZEL, I_DISPLAY_BACK,
         // ここから音のミキサーのページの項目 (I_VOL_OPM からの並びは Settings::volume と同じ)
         I_VOL_OPM, I_VOL_ADPCM, I_VOL_MERCURY, I_VOL_YMF288, I_VOL_MIDI, I_VOL_CD, I_VOL_MASTER, I_MIXER_BACK,
         // 前の版に戻してよいかを尋ねるページ (はじめは No)
-        I_ROLLBACK_NO, I_ROLLBACK_YES, I_COUNT
+        I_ROLLBACK_NO, I_ROLLBACK_YES,
+        // 更新してよいかを尋ねるページ (はじめは No)
+        I_UPDATE_NO, I_UPDATE_YES, I_COUNT
     };
     static constexpr int MAX_ROWS = 40;
     static constexpr int FOOTER = 2; // どのページも、最後の 2 行は「*」の説明 (か空行) と状態の行
@@ -706,13 +873,16 @@ private:
         case I_OSD_BARS: return host_.hasOsdBars();
         case I_MIXER: return host_.hasMixer();
         case I_ROLLBACK: return host_.rollbackVersion() != nullptr;
+        case I_UPDATE_CHECK: return host_.hasUpdateCheck();
+        case I_UPDATE_APPLY: return host_.hasUpdateCheck() && host_.updateVersion() != nullptr;
         case I_PAD_SETUP: return host_.hasPadSetup();
+        case I_WIFI: return host_.wifiHost() != nullptr;
         default: return true;
         }
     }
     // 項目を出すページ
     static Page pageOf(Item it) {
-        return it >= I_ROLLBACK_NO ? ROLLBACK : it >= I_VOL_OPM ? MIXER : it >= I_SCALE ? DISPLAY : it >= I_FPU_BOARD ? BOARDS : MAIN;
+        return it >= I_UPDATE_NO ? UPDATE : it >= I_ROLLBACK_NO ? ROLLBACK : it >= I_VOL_OPM ? MIXER : it >= I_SCALE ? DISPLAY : it >= I_FPU_BOARD ? BOARDS : MAIN;
     }
     // いま開いているページに出す項目か
     bool shown(Item it) const { return usable(it) && pageOf(it) == page_; }
@@ -726,17 +896,18 @@ private:
             if (!shown((Item)i)) continue;
             if (index-- == 0) return (Item)i;
         }
-        return page_ == BOARDS ? I_BACK : page_ == DISPLAY ? I_DISPLAY_BACK : page_ == MIXER ? I_MIXER_BACK : page_ == ROLLBACK ? I_ROLLBACK_NO : I_CLOSE;
+        return page_ == BOARDS ? I_BACK : page_ == DISPLAY ? I_DISPLAY_BACK : page_ == MIXER ? I_MIXER_BACK : page_ == ROLLBACK ? I_ROLLBACK_NO : page_ == UPDATE ? I_UPDATE_NO : I_CLOSE;
     }
     const char* label(Item it) const {
         static const char* const kLabels[I_COUNT] = {
             "FD0", "FD1", "Save FD0 image", "Save FD1 image", "Write XDF", "HD0 (SASI)", "CD-ROM", "CPU", "Clock", "RAM", "High memory", "Local memory", "Max speed",
             "SCSI board", "SC0", "SC1", "SC2", "SC3", "SC4", "SC5", "SC6", "Boards", "Display", "Sound mixer", "OSD", "OSD bars", "Gamepad setup",
-            "State slot", "Save state", "Load state", "Reset", "Save settings", "Roll back", "Restart", "Close",
-            "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "Back",
+            "Wi-Fi", "State slot", "Save state", "Load state", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Restart", "Close",
+            "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "Sprite RAM", "Back",
             "Scale", "Scanlines", "Curve", "Mask", "Bezel", "Back",
             "OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back",
             "No", "Yes, roll back and restart",
+            "No", "Yes, update and restart",
         };
         return kLabels[it];
     }
@@ -764,6 +935,7 @@ private:
         case I_NEPTUNE: return "neptune";
         case I_MIDI: return "midi";
         case I_MIDI_OUT: return "midi_out";
+        case I_SPRITE_RAM: return "sprite_ram";
         case I_SCALE: return "video_scale";
         case I_SCANLINE:
         case I_CURVE:
@@ -778,6 +950,7 @@ private:
         case I_VOL_CD: return "vol_cd";
         case I_VOL_MASTER: return "vol_master";
         case I_OSD_BARS: return "osd_bars";
+        case I_WIFI: return "wifi";
         default: return nullptr;
         }
     }
@@ -824,7 +997,7 @@ private:
             break;
         case I_CLOCK:
             t.add((long)pending_.effectiveClockMHz()).add(" MHz");
-            if (pending_.cpu == 68060 && pending_.effectiveClockMHz() == 75) t.add(" (overclock)");
+            if (pending_.cpu == 68060 && pending_.effectiveClockMHz() > 50) t.add(" (overclock)");
             break;
         case I_RAM:
             t.add((long)pending_.ramMB).add(" MB");
@@ -859,6 +1032,8 @@ private:
             if (pending_.mercury) t.add("Mercury ");
             if (pending_.neptune) t.add("Neptune ");
             if (pending_.midi) t.add("MIDI ");
+            // 全部つないでも枠の幅 (COLS) に入るよう、短い名前にする (「FPUx2 Mercury Neptune MIDI SPR 」で 31 字)
+            if (pending_.spriteRam) t.add("SPR ");
             if ((int)strlen(t.str()) == before) t.add("(none)");
             break;
         }
@@ -873,6 +1048,9 @@ private:
             break;
         case I_MIDI:
             t.add(pending_.midi ? "on" : "off");
+            break;
+        case I_SPRITE_RAM: // スプライトのメモリの量。64KB は増設した本体 (PCG 512 個)
+            t.add(pending_.spriteRam ? "64KB" : "32KB");
             break;
         case I_MIDI_OUT:
             t.add(midiOutName(pending_.midiOut));
@@ -936,8 +1114,17 @@ private:
         case I_ROLLBACK:
             if (host_.rollbackVersion() != nullptr) t.add("to ").add(host_.rollbackVersion());
             break;
+        case I_UPDATE_CHECK:
+            if (host_.updateInfo() != nullptr) t.add(host_.updateInfo());
+            break;
+        case I_UPDATE_APPLY:
+            if (host_.updateVersion() != nullptr) t.add("to ").add(host_.updateVersion());
+            break;
         case I_SLOT:
             t.add((long)slot_);
+            break;
+        case I_WIFI:
+            wifi_.summary(running_, t);
             break;
         default:
             break;
@@ -970,11 +1157,15 @@ private:
             }
             line("");
             line(status_.str());
+        } else if (page_ == WIFI) {
+            int rows = 0;
+            wifi_.build(pending_, running_, [&](const char* s) { line(s); }, hl, rows, status_.str());
         } else if (page_ != FILES) {
             line(page_ == BOARDS    ? "Expansion boards  (Esc: back)"
                  : page_ == DISPLAY ? "Display  (Esc: back)"
                  : page_ == MIXER   ? "Sound mixer  (Left / Right: 1 dB, Esc: back)"
                  : page_ == ROLLBACK ? "Roll back to the previous version?  (Esc: back)"
+                 : page_ == UPDATE ? "Update to the new version?  (Esc: back)"
                                     : "pix68k menu  (X68000 is paused)");
             // ミキサーのページは、見出しの下に使える音源を 1 行出す (なければ空行)
             line(page_ == MIXER && mixerKnown_ ? mixer_.sources : "");
@@ -1014,10 +1205,10 @@ private:
             else t.add("HD0: ");
             t.add("choose an image");
             line(t.str());
-            line("");
+            line(folderLine_); // いまのフォルダ (loadDir() で作る)
             // 行の数には上限 (MAX_ROWS) があるので、選んでいる名前が入る範囲だけを行にする
-            // (見出し 2 行と、後ろの空行、状態、「no image files」の 3 行を除いた分)
-            const int total = files_.count() + 1;
+            // (見出しとフォルダの 2 行と、後ろの空行、状態、「no image files」の 3 行を除いた分)
+            const int total = fileRows();
             const int cap = MAX_ROWS - 5;
             int first = 0;
             if (total > cap) {
@@ -1030,7 +1221,8 @@ private:
                 t.clear();
                 if (i == 0 && fileWrite_) t.add(" [Cancel]");
                 else if (i == 0) t.add(fileKind_ == MenuFileKind::FLOPPY ? " [Eject]" : " [None]");
-                else t.add(" ").add(files_.name(i - 1));
+                else if (isUpRow(i)) t.add(" [..]");
+                else t.add(" ").add(files_.name(fileEntry(i)));
                 if (i == fileCursor_) hl = n;
                 line(t.str());
             }
@@ -1054,9 +1246,17 @@ private:
             break;
         }
         case I_CLOCK:
-            // 68000 は 10 と 16、68060 は 50 と 75 を切り替える (clock= は CPU ごとに読み替える。Settings::clockFor())
-            if (pending_.cpu == 68060) pending_.clockMHz = pending_.effectiveClockMHz() == 50 ? 75 : 50;
-            else pending_.clockMHz = pending_.effectiveClockMHz() == 10 ? 16 : 10;
+            // 68000 は 10 と 16 を切り替え、68060 は 50、75、100 を順に回る (clock= は CPU ごとに読み替える。
+            // Settings::clockFor())
+            if (pending_.cpu == 68060) {
+                static const int kClocks060[] = {50, 75, 100};
+                const int count = (int)(sizeof kClocks060 / sizeof kClocks060[0]);
+                int i = 0;
+                while (i < count - 1 && kClocks060[i] != pending_.effectiveClockMHz()) i++;
+                pending_.clockMHz = kClocks060[(i + dir + count) % count];
+            } else {
+                pending_.clockMHz = pending_.effectiveClockMHz() == 10 ? 16 : 10;
+            }
             break;
         case I_RAM:
             pending_.ramMB = clamp(pending_.ramMB + dir, 1, 12);
@@ -1081,6 +1281,9 @@ private:
             break;
         case I_NEPTUNE:
             pending_.neptune = !pending_.neptune;
+            break;
+        case I_SPRITE_RAM:
+            pending_.spriteRam = !pending_.spriteRam;
             break;
         case I_MIDI:
             pending_.midi = !pending_.midi;
@@ -1253,12 +1456,14 @@ private:
             status_.clear();
         // ファイルの一覧を開くのは操作に数えない (FD の取り出しは一覧の中で選ぶ)。値を変える項目は change() が呼ぶ
         if (it == I_SAVE_STATE || it == I_LOAD_STATE || it == I_RESET || it == I_SAVE_SETTINGS || it == I_CLOSE ||
-            it == I_FD0_DUMP || it == I_FD1_DUMP || it == I_ROLLBACK_NO)
+            it == I_FD0_DUMP || it == I_FD1_DUMP || it == I_ROLLBACK_NO || it == I_UPDATE_CHECK || it == I_UPDATE_NO)
             host_.beginAction(MENU_ACTION_OTHER);
         else if (it == I_RESTART)
             host_.beginAction(MENU_ACTION_RESTART);
         else if (it == I_ROLLBACK_YES)
             host_.beginAction(MENU_ACTION_ROLLBACK);
+        else if (it == I_UPDATE_YES)
+            host_.beginAction(MENU_ACTION_UPDATE);
         switch (it) {
         case I_FD0:
         case I_FD1:
@@ -1298,11 +1503,31 @@ private:
             mixerKnown_ = host_.soundInfo(mixer_);
             enterPage(MIXER);
             break;
+        case I_WIFI:
+            if (WifiHost* w = host_.wifiHost()) {
+                enterPage(WIFI);
+                wifi_.enter(*w, status_);
+            }
+            break;
         case I_BACK:
         case I_DISPLAY_BACK:
         case I_MIXER_BACK:
         case I_ROLLBACK_NO:
+        case I_UPDATE_NO:
             leavePage();
+            break;
+        case I_UPDATE_APPLY:
+            enterPage(UPDATE);
+            status_.add(host_.updateNote());
+            break;
+        case I_UPDATE_YES:
+            // 始められたら、このページのまま進み具合を出す (環境が updateChecked() で書き、キーは環境が受け付けない)。
+            // 始められなければ、理由を出して主のページに戻る
+            if (!host_.startUpdate(status_)) leavePage();
+            break;
+        case I_UPDATE_CHECK:
+            updateCheckPending_ = true;
+            status_.add("checking for a new version (a few seconds)...");
             break;
         case I_ROLLBACK:
             enterPage(ROLLBACK);
@@ -1338,10 +1563,7 @@ private:
             if (host_.saveSettings(pending_, status_) && status_.str()[0] == 0) status_.add("settings saved");
             break;
         case I_RESTART:
-            if (host_.restart(pending_, status_)) {
-                restartPending_ = true;
-                open_ = false;
-            }
+            doRestart();
             break;
         case I_CLOSE:
             open_ = false;
@@ -1352,27 +1574,202 @@ private:
         }
     }
 
+    void doRestart() {
+        if (host_.restart(pending_, status_)) {
+            restartPending_ = true;
+            open_ = false;
+        }
+    }
+    // Wi-Fi のページのキー
+    void wifiKey(uint8_t u, bool shift) {
+        WifiHost* w = host_.wifiHost();
+        if (w == nullptr) {
+            leavePage();
+            return;
+        }
+        // beginAction() は Restart のときだけ呼ぶ (ほかのキーで呼ぶと、書き戻せずに断った Restart の 2 度押しが数えられない)
+        switch (wifi_.key(*w, pending_, running_, u, shift, status_)) {
+        case MenuWifi::LEAVE:
+            leaveWifi();
+            break;
+        case MenuWifi::CLOSE:
+            open_ = false;
+            break;
+        case MenuWifi::RESTART:
+            host_.beginAction(MENU_ACTION_RESTART);
+            leaveWifi();
+            doRestart();
+            break;
+        case MenuWifi::STAY:
+            break;
+        }
+    }
+    // Wi-Fi のページを出る (閉じるときも): 打ったパスワードと読んだ設定を消す
+    void leaveWifi() {
+        if (page_ != WIFI) {
+            wifi_.wipe();
+            return;
+        }
+        wifi_.wipe();
+        if (WifiHost* w = host_.wifiHost()) w->wifiPageOpen(false);
+        page_ = MAIN;
+        cursor_ = mainCursor_;
+    }
+
+    // ---- ファイルの一覧 ----
+    // 一覧の根からのパスの大きさ。設定の値 (PATH_SIZE) に、/pix68k/ からの相対パスと根からのパスの違い (pix68k/) を足す
+    static constexpr size_t LIST_PATH = Settings::PATH_SIZE + 16;
+    // 行: 0 は [Eject] / [None] / [Cancel]、根でなければ 1 が [..] (上へ)、そのあとにフォルダ、ファイル
+    int upRows() const { return dir_[0] ? 1 : 0; }
+    int fileRows() const { return 1 + upRows() + files_.count(); }
+    bool isUpRow(int row) const { return row == 1 && upRows() == 1; }
+    // 行の、files_ の中の番号 (名前の行でなければ -1)
+    int fileEntry(int row) const {
+        const int i = row - 1 - upRows();
+        return i >= 0 && i < files_.count() ? i : -1;
+    }
+
+    // path (設定の値) のフォルダ (最後の / まで) を out に入れる。根の外を指すもの (/ で始まる、.. を含む) は空
+    static void folderOf(const char* path, char* out, size_t size) {
+        out[0] = 0;
+        if (path == nullptr || path[0] == '/' || path[0] == '\\') return;
+        size_t end = 0;
+        for (size_t i = 0; path[i]; i++) {
+            if (path[i] == '\\') return;
+            if (path[i] == '/') {
+                const size_t start = end;
+                // 空の名前 (//)、. と .. のフォルダは使わない
+                if (i == start || (i - start == 1 && path[start] == '.') ||
+                    (i - start == 2 && path[start] == '.' && path[start + 1] == '.'))
+                    return;
+                end = i + 1;
+            }
+        }
+        if (end >= size) return;
+        memcpy(out, path, end);
+        out[end] = 0;
+    }
+
+    // フォルダ dir の一覧を作る。開けなければ false (一覧は空になる)
+    bool loadDir(const char* dir) {
+        // 名前の長さの上限は、設定の値にしたときのフォルダの長さで決める
+        char value[LIST_PATH];
+        host_.fromListPath(dir, value, sizeof value);
+        files_.clear(strlen(value));
+        if (!host_.listFiles(fileKind_, dir, files_)) {
+            files_.clear(0);
+            return false;
+        }
+        copyString(dir_, sizeof dir_, dir);
+        copyString(lastDir_[(int)fileKind_], sizeof lastDir_[0], dir);
+        lastDirSet_[(int)fileKind_] = true;
+        makeFolderLine();
+        status_.clear();
+        if (files_.full()) status_.add("too many files; the first ").add((long)MenuFileList::MAX).add(" are listed");
+        else if (files_.skipped()) status_.add("names that are too long are not listed");
+        return true;
+    }
+    // フォルダの行 (一覧の根の名前 + いまのフォルダ)。COLS 桁に入らなければ、頭を「…」にして後ろを出す
+    void makeFolderLine() {
+        char full[1280]; // ホスト版の根 (--image-dir) は長いことがある。後ろの今のフォルダが切れないように
+        MenuText f(full, sizeof full);
+        f.add(host_.imageRootName()).add(dir_);
+        uint16_t cells[sizeof full];
+        const int cols = COLS - 1; // 行の頭の空白の分
+        const char* s = full;
+        bool cut = false;
+        // 頭から 1 字ずつ落とし、「…」(2 桁) と合わせて入るところを探す (UTF-8 の字の切れ目で)
+        while (*s && layoutLine(s, cells, (int)sizeof full - 1) > (cut ? cols - 2 : cols)) {
+            s++;
+            while (((uint8_t)*s & 0xc0) == 0x80) s++;
+            cut = true;
+        }
+        MenuText t(folderLine_, sizeof folderLine_);
+        t.add(" ");
+        if (cut) t.add("\xe2\x80\xa6"); // …
+        t.add(s);
+    }
+
     void openFiles(MenuFileKind kind, int drive) {
         fileKind_ = kind;
         fileDrive_ = drive;
         fileWrite_ = false;
-        files_.clear();
-        host_.listFiles(kind, files_);
         fileCursor_ = 0;
-        // いま選んでいるイメージに合わせる
+        // いま選んでいるイメージのフォルダから始める (なければ、この種類の一覧で前に開いていたフォルダ)
         const char* cur = kind == MenuFileKind::FLOPPY      ? pending_.fd[drive]
                           : kind == MenuFileKind::CDROM     ? pending_.cd
                           : kind == MenuFileKind::SCSI_DISK ? pending_.sc[drive]
                                                             : pending_.hd0;
-        for (int i = 0; i < files_.count(); i++)
-            if (strcmp(files_.name(i), baseName(cur)) == 0) fileCursor_ = i + 1;
+        char relBuf[LIST_PATH];
+        const bool hasRel = cur[0] && host_.toListPath(cur, relBuf, sizeof relBuf);
+        const char* rel = hasRel ? relBuf : nullptr;
+        char start[LIST_PATH];
+        if (rel) folderOf(rel, start, sizeof start);
+        else copyString(start, sizeof start, lastDirSet_[(int)kind] ? lastDir_[(int)kind] : host_.imageHomeDir());
+        // 開けなければ、初めのフォルダ (/pix68k/)、根の順に試す
+        if (!loadDir(start) && (strcmp(start, host_.imageHomeDir()) == 0 || !loadDir(host_.imageHomeDir())) &&
+            (!start[0] || !loadDir(""))) {
+            clearDir(); // 根も開けない: 空の一覧
+        }
         page_ = FILES;
-        status_.clear();
-        if (files_.full()) status_.add("too many files; some are not listed");
+        // いま選んでいるイメージに合わせる
+        if (rel && strcmp(start, dir_) == 0) fileCursor_ = findRow(baseName(rel), false);
+    }
+
+    // 根も開けない (ドライブを抜いたなど): 空の一覧を根として出す
+    void clearDir() {
+        dir_[0] = 0;
+        makeFolderLine();
+    }
+    // カーソルの行のフォルダに入る
+    void enterFolder() {
+        const int e = fileEntry(fileCursor_);
+        if (e < 0 || !files_.isDir(e)) return;
+        char prev[LIST_PATH], next[LIST_PATH];
+        copyString(prev, sizeof prev, dir_);
+        MenuText t(next, sizeof next);
+        t.add(dir_).add(files_.name(e)); // MenuFileList::add() で、入る長さのものだけにしてある
+        char shown[MenuFileList::NAME];
+        copyString(shown, sizeof shown, files_.name(e));
+        if (!loadDir(next)) {
+            // 読み直して、入れなかったフォルダを選ぶ (消えていれば、行の範囲に収める)
+            const int at = fileCursor_;
+            if (!loadDir(prev) && !loadDir("")) clearDir();
+            fileCursor_ = findRow(shown, true);
+            if (fileCursor_ == 0) fileCursor_ = at < fileRows() ? at : fileRows() - 1;
+            status_.clear();
+            status_.add("cannot open ").add(shown);
+            return;
+        }
+        fileCursor_ = files_.count() > 0 ? 2 : 1; // 中の最初の名前 (なければ [..])
+    }
+    // 一つ上のフォルダに戻り、出てきたフォルダにカーソルを置く
+    void leaveFolder() {
+        if (!dir_[0]) return;
+        char child[MenuFileList::NAME], parent[LIST_PATH];
+        size_t n = strlen(dir_) - 1; // 最後の /
+        size_t s = n;
+        while (s > 0 && dir_[s - 1] != '/') s--;
+        copyString(child, sizeof child, dir_ + s); // "name/"
+        copyString(parent, sizeof parent, dir_);
+        parent[s] = 0;
+        if (!loadDir(parent) && !loadDir("")) clearDir();
+        fileCursor_ = findRow(child, true);
+    }
+    // 名前 (フォルダなら / で終わる) の行 (なければ 0)。同じ名前を先に、なければ大文字と小文字を区別せずに探す
+    // (FAT では設定の値と大文字小文字が違っても同じファイル。ホスト版では大文字小文字だけが違うファイルもある)
+    int findRow(const char* name, bool dir) const {
+        int loose = 0;
+        for (int i = 0; i < files_.count(); i++) {
+            if (files_.isDir(i) != dir) continue;
+            if (strcmp(files_.name(i), name) == 0) return i + 1 + upRows();
+            if (loose == 0 && MenuFileList::sameName(files_.name(i), name)) loose = i + 1 + upRows();
+        }
+        return loose;
     }
 
     void fileKey(uint8_t u) {
-        const int total = files_.count() + 1;
+        const int total = fileRows();
         switch (u) {
         case menu_key::UP:
             fileCursor_ = (fileCursor_ + total - 1) % total;
@@ -1393,12 +1790,27 @@ private:
             fileCursor_ = total - 1;
             break;
         case menu_key::ENTER:
-        case menu_key::KP_ENTER:
-            chooseFile();
+        case menu_key::KP_ENTER: {
+            const int e = fileEntry(fileCursor_);
+            if (isUpRow(fileCursor_)) leaveFolder();
+            else if (e >= 0 && files_.isDir(e)) enterFolder();
+            else chooseFile();
             break;
-        case menu_key::ESC:
+        }
+        case menu_key::RIGHT:
+            enterFolder();
+            break;
         case menu_key::BACKSPACE:
         case menu_key::LEFT:
+            // フォルダの中なら一つ上へ。根なら主のページに戻る
+            if (dir_[0]) {
+                leaveFolder();
+                break;
+            }
+            page_ = MAIN;
+            status_.clear();
+            break;
+        case menu_key::ESC:
             page_ = MAIN;
             status_.clear();
             break;
@@ -1455,7 +1867,17 @@ private:
     }
 
     void chooseFile() {
-        const char* name = fileCursor_ == 0 ? "" : files_.name(fileCursor_ - 1);
+        // 設定の値 (一覧の根からのパスを fromListPath() で直したもの。MenuFileList::add() で PATH_SIZE に入るものだけにしてある)
+        char path[Settings::PATH_SIZE] = "";
+        const int e = fileEntry(fileCursor_);
+        if (e < 0 && fileCursor_ != 0) return; // [..] か、名前のない行 (取り出しにしない)
+        if (e >= 0) {
+            char listPath[LIST_PATH];
+            MenuText p(listPath, sizeof listPath);
+            p.add(dir_).add(files_.name(e));
+            host_.fromListPath(listPath, path, sizeof path);
+        }
+        const char* name = path;
         status_.clear();
         if (fileWrite_) {
             host_.beginAction(MENU_ACTION_OTHER);
@@ -1518,6 +1940,7 @@ private:
     MenuHost& host_;
     bool open_ = false;
     bool restartPending_ = false;
+    bool updateCheckPending_ = false; // 「Check for update」を選んだ (takeUpdateCheck())
     Page page_ = MAIN;
     MenuHost::SoundInfo mixer_ = {}; // ミキサーのページを開いたときの音の様子
     bool mixerKnown_ = false;
@@ -1528,6 +1951,10 @@ private:
     Settings running_, pending_;
     MenuFileList files_;
     MenuFileKind fileKind_ = MenuFileKind::FLOPPY;
+    char dir_[LIST_PATH] = {};        // 一覧のフォルダ (一覧の根からの相対パス。"" か / で終わる)
+    char lastDir_[4][LIST_PATH] = {}; // 種類 (MenuFileKind) ごとに、前に開いていたフォルダ
+    bool lastDirSet_[4] = {};
+    char folderLine_[LINE_BYTES] = {};          // 一覧の 2 行目 (いまのフォルダ)
     int fileDrive_ = 0;
     bool fileWrite_ = false; // ファイルの一覧は、実物のディスクに書くイメージを選ぶもの
     MenuHost::FloppyWriteInfo writeInfo_;
@@ -1535,6 +1962,8 @@ private:
     int fileCursor_ = 0;
     char statusBuf_[LINE_BYTES];
     MenuText status_;
+    MenuWifi wifi_;
+    mutable char labelBuf_[LINE_BYTES] = {};
 };
 
 } // namespace platform

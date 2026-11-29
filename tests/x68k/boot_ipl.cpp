@@ -27,7 +27,7 @@
 //   --bus-area 名前=pre,period,post: 場所の種類ごとの待ち (ns。Config::busArea。--bus-sync と --bus-sync-areas のあとに
 //         当てる)。名前は Config::busAreaName() (gvram tvram crtc palette video mfp rtc opm io sprite bgctrl pcg bg ext など)。名前のあとに .r か .w を付けると
 //         読みか書きだけを変える。値は 0 から 1000000 (1 ミリ秒)。何回でも書ける (例: --bus-area pcg=750,0,0 --bus-area rtc.r=0,1600,0)
-//   --clock MHz: CPU のクロック (MHz)。68000 は 10 か 16 (既定、XVI)、68060 は 50 (既定) か 75
+//   --clock MHz: CPU のクロック (MHz)。68000 は 10 か 16 (既定、XVI)、68060 は 50 (既定)、75、100
 //   --cpu 68000|68030: 68030 なら X68030 (25MHz、68882)。IPL ROM の既定は IPLROM30.DAT になり、
 //                      --scsi-rom がなければ内蔵 SCSI の ROM を IPL ROM から作る
 //   --ipl ファイル: IPL ROM のファイル (既定は ROM のディレクトリの IPLROM.DAT / IPLROM30.DAT)
@@ -449,7 +449,7 @@ int main(int argc, char** argv) {
         }
     }
     if (clockMHz && !config.setClockMHz(clockMHz)) {
-        fprintf(stderr, "%s: --clock %d: not for this CPU (68000: 10, 16; 68060: 50, 75)\n", argv[0], clockMHz);
+        fprintf(stderr, "%s: --clock %d: not for this CPU (68000: 10, 16; 68060: 50, 75, 100)\n", argv[0], clockMHz);
         return 2;
     }
     static uint8_t ipl[x68k::Machine::IPL_SIZE], cg[x68k::Machine::CG_SIZE];

@@ -28,16 +28,18 @@ run() {
   cat out.txt
 }
 want() { grep -qF -- "$1" out.txt || { echo "NG: $1"; exit 1; }; }
+# 設定ファイルと --image-dir は絶対パスにするので、メニューが出すパスも絶対パスになる (#419)
+wantre() { grep -qE -- "$1" out.txt || { echo "NG: $1"; exit 1; }; }
 
 # X68030 の項目: FD0 FD1 HD0 CD-ROM ...。CD-ROM の一覧は (none)、BROKEN.CUE、GAME2.ISO、TEST.CUE
 run 200 menu,down,down,down,enter,home,down,down,enter,esc
 want 'images/TEST.CUE (300 blocks, 2 tracks, 1 audio), CD-ROM'
-want 'menu: CD-ROM: images/GAME2.ISO'
+wantre 'menu: CD-ROM: /.*/images/GAME2\.ISO$'
 # 取り出す
 run 200 menu,down,down,down,enter,home,enter,esc
 want 'menu: CD-ROM: ejected'
 # 読めない CUE シートは入れない
 run 200 menu,down,down,down,enter,home,down,enter,esc
-want 'menu: CD-ROM: images/BROKEN.CUE: cannot read images/NONE.BIN'
+wantre 'menu: CD-ROM: /.*/images/BROKEN\.CUE: cannot read /.*/images/NONE\.BIN$'
 grep -qF 'menu: CD-ROM: ejected' out.txt && { echo "NG: the medium was removed"; exit 1; }
 echo OK

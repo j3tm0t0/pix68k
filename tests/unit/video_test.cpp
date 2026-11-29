@@ -1768,6 +1768,266 @@ void testContrast() {
 
 } // namespace
 
+
+// ---- スプライトのメモリの増設 (sprite_ram=64k。video.h の Video::setSpriteRam()、#434) ----
+// 標準側と拡張側に違うパターンを置く。CPU から見える側は BG コントロールの bit10 で選ぶ
+static const uint16_t kCpuExt = 0x0400;
+
+// CPU から見える側の切り替え、スプライトごとのパターンの選択、BG のデータの選択
+void testSpriteRam() {
+    printf("sprite ram\n");
+    S.v.setSpriteRam(true);
+    S.init();
+    CHECK_EQ(S.v.spriteRam(), true); // reset() では外れない
+    S.mode256x256();
+    S.vc(2, 0x0040);
+    // 16x16 のパターン 1 (8x8 の 4): 標準側は色 1、拡張側は色 2
+    S.pcg8(4, 0, 0x10000000);
+    S.sp16(0x808, 0x0200 | kCpuExt);
+    CHECK_EQ(S.v.spriteRead(0x8000 + 4 * 32), 0); // 拡張側ははじめ 0 で、標準側に書いた値は見えない
+    S.pcg8(4, 0, 0x20000000);
+    CHECK_EQ(S.v.spriteRead(0x8000 + 4 * 32), 0x20);
+    // レジスタ ($EB0000-$EB7FFF) は切り替わらない
+    CHECK_EQ(S.v.spriteRead(0x808), 0x06);
+    S.sp16(0x808, 0x0200);
+    CHECK_EQ(S.v.spriteRead(0x8000 + 4 * 32), 0x10);
+    CHECK_EQ(S.v.sprite()[0x8000 + 4 * 32], 0x10);
+    CHECK_EQ(S.v.spriteBank(1)[4 * 32], 0x20);
+
+    // スプライト: 第 4 ワードの bit2 が 0 なら標準側、1 なら拡張側のパターン。CPU から見える側には関係しない
+    S.sprite(0, 0, 0, 0x0301, 3);
+    CHECK_EQ(S.at(0, 0), S.T(0x31));
+    S.sprite(0, 0, 0, 0x0301, 3 | 4);
+    CHECK_EQ(S.at(0, 0), S.T(0x32));
+    S.sp16(0x808, 0x0200 | kCpuExt);
+    CHECK_EQ(S.at(0, 0), S.T(0x32));
+    S.sprite(0, 0, 0, 0x0301, 3);
+    CHECK_EQ(S.at(0, 0), S.T(0x31));
+    S.sp16(0x808, 0x0200);
+    // 2 枚のスプライトで、標準側と拡張側を同じラインに出す (512 個を同時に使える)
+    S.sprite(1, 16, 0, 0x0301, 3 | 4);
+    CHECK_EQ(S.at(0, 0), S.T(0x31));
+    CHECK_EQ(S.at(16, 0), S.T(0x32));
+    // 拡張側を使うスプライトも、表示しない (下位 2 ビットが 0) なら出ない
+    S.sprite(1, 16, 0, 0x0301, 4);
+    CHECK_EQ(S.at(16, 0), S.T(0));
+    S.sprite(0, 0, 0, 0x0301, 0);
+
+    // BG: データは bit2 (BG0) / bit5 (BG1) で標準側か拡張側。パターンはいつも標準側
+    S.pcg8(5, 0, 0x30000000);     // 標準側のパターン 5
+    S.bgCell(0, 0, 0, 0x0104);    // 標準側のエリア 0: パターン 4
+    S.bgCell(1, 0, 0, 0x0204);    // 標準側のエリア 1
+    S.sp16(0x808, 0x0200 | kCpuExt);
+    S.pcg8(5, 0, 0x40000000);     // 拡張側のパターン 5 (BG からは使われない)
+    S.bgCell(0, 0, 0, 0x0505);    // 拡張側のエリア 0: パターン 5
+    S.bgCell(1, 0, 0, 0x0605);    // 拡張側のエリア 1
+    S.sp16(0x808, 0x0200 | 0x01);
+    CHECK_EQ(S.at(0, 0), S.T(0x11));
+    S.sp16(0x808, 0x0200 | 0x01 | 0x04); // BG0 が拡張側のエリア 0。パターン 5 は標準側の色 3
+    CHECK_EQ(S.at(0, 0), S.T(0x53));
+    S.sp16(0x808, 0x0200 | 0x01 | 0x04 | 0x02); // 拡張側のエリア 1
+    CHECK_EQ(S.at(0, 0), S.T(0x63));
+    S.sp16(0x808, 0x0200 | 0x08); // BG1 が標準側のエリア 0
+    CHECK_EQ(S.at(0, 0), S.T(0x11));
+    S.sp16(0x808, 0x0200 | 0x08 | 0x20); // BG1 が拡張側のエリア 0
+    CHECK_EQ(S.at(0, 0), S.T(0x53));
+    S.sp16(0x808, 0x0200 | 0x08 | 0x20 | 0x10); // 拡張側のエリア 1
+    CHECK_EQ(S.at(0, 0), S.T(0x63));
+    // BG0 のビットは BG1 に、BG1 のビットは BG0 に関係しない
+    S.sp16(0x808, 0x0200 | 0x01 | 0x20);
+    CHECK_EQ(S.at(0, 0), S.T(0x11));
+    S.sp16(0x808, 0x0200 | 0x08 | 0x04);
+    CHECK_EQ(S.at(0, 0), S.T(0x11));
+    // CPU から拡張側が見えていても、BG が使う側は変わらない
+    S.sp16(0x808, 0x0200 | 0x01 | kCpuExt);
+    CHECK_EQ(S.at(0, 0), S.T(0x11));
+
+    // 16x16 ドットの BG (512 ドットの画面) も同じ
+    S.init();
+    S.vc(2, 0x0040);
+    S.pcg8(8, 0, 0x30000000);  // 標準側の 16x16 のパターン 2
+    S.bgCell(0, 0, 0, 0x0101); // 標準側: パターン 1 (中身は空)
+    S.sp16(0x808, 0x0200 | kCpuExt);
+    S.pcg8(8, 0, 0x40000000);
+    S.bgCell(0, 0, 0, 0x0702); // 拡張側: パターン 2
+    S.sp16(0x808, 0x0200 | 0x01);
+    CHECK_EQ(S.at(0, 0), S.T(0));
+    S.sp16(0x808, 0x0200 | 0x01 | 0x04);
+    CHECK_EQ(S.at(0, 0), S.T(0x73));
+
+    // リセットで拡張側は 0 になり、CPU から見える側は標準側に戻る
+    S.sp16(0x808, 0x0200 | kCpuExt);
+    S.v.reset();
+    CHECK_EQ(S.v.spriteRam(), true);
+    CHECK_EQ(S.v.spriteBank(1)[8 * 32], 0);
+    S.v.spriteWrite(0x8000, 0x12);
+    CHECK_EQ(S.v.sprite()[0x8000], 0x12);
+
+    // 写し (コア 2 の Video) にも、増設の有無と拡張側の中身が写る
+    S.sp16(0x808, 0x0200 | kCpuExt);
+    S.v.spriteWrite(0x8001, 0x34);
+    static Video copy;
+    copy.reset();
+    x68k::copyVideoState(S.v, copy);
+    CHECK_EQ(copy.spriteRam(), true);
+    CHECK_EQ(copy.spriteBank(1)[1], 0x34);
+    CHECK_EQ(copy.spriteRead(0x8001), 0x34);
+    copy.spriteWrite(0x8002, 0x56); // 写しに書いても、元は変わらない
+    CHECK_EQ(S.v.spriteBank(1)[2], 0);
+
+    // 外すと拡張側は何もつながっていない状態 ($FF) になる
+    S.v.setSpriteRam(false);
+    CHECK_EQ(S.v.spriteRead(0x8001), 0xff);
+    S.sp16(0x808, 0x0200);
+    CHECK_EQ(S.v.spriteRead(0x8000), 0x12);
+    S.sp16(0x808, 0x0200 | kCpuExt);
+    S.v.setSpriteRam(true);
+    CHECK_EQ(S.v.spriteRead(0x8001), 0); // 付け直したときは 0 から
+    S.v.setSpriteRam(false);
+    S.v.reset();
+}
+
+// 増設していないとき (既定) は、改造していない実機と同じ: 拡張側は読むと $FF、書いても残らない。
+// スプライトは塗りつぶしの四角 (豆腐)、BG のデータは全部 $FFFF になる (XEiJ の説明のページ。video.h)
+void testSpriteRamOff() {
+    printf("sprite ram off\n");
+    static Video fresh; // reset() の前から $FF
+    CHECK_EQ(fresh.spriteRam(), false);
+    CHECK_EQ(fresh.spriteBank(1)[0], 0xff);
+    S.init();
+    CHECK_EQ(S.v.spriteRam(), false);
+    S.mode256x256();
+    S.vc(2, 0x0040);
+    S.pcg8(4, 0, 0x12345678);
+    // CPU から: bit10 を 1 にすると、$EB8000-$EBFFFF のどこを読んでも $FF。書いても、どちらの側にも入らない
+    S.sp16(0x808, 0x0200 | kCpuExt);
+    CHECK_EQ(S.v.spriteRead(0x808), 0x06); // レジスタは書いた値が読める
+    CHECK_EQ(S.v.spriteRead(0x8000 + 4 * 32), 0xff);
+    CHECK_EQ(S.v.spriteRead(0xffff), 0xff);
+    S.pcg8(4, 0, 0x9abcdef0);
+    S.bgCell(0, 0, 0, 0x0104);
+    CHECK_EQ(S.v.spriteRead(0x8000 + 4 * 32), 0xff);
+    CHECK_EQ(S.v.spriteRead(0xc000), 0xff);
+    S.sp16(0x808, 0x0200);
+    CHECK_EQ(S.v.spriteRead(0x8000 + 4 * 32), 0x12);
+    CHECK_EQ(S.v.spriteRead(0xc000), 0);
+    for (uint32_t k = 0; k < Video::SPRITE_RAM_SIZE; k += 0x555) CHECK_EQ(S.v.spriteBank(1)[k], 0xff);
+
+    // スプライト: bit2 が 0 なら今までどおり、1 なら 16x16 の全部のドットが色コード 15 (豆腐)
+    S.sprite(0, 20, 0, 0x0301, 3);
+    CHECK_EQ(S.at(20, 0), S.T(0x31));
+    CHECK_EQ(S.at(21, 0), S.T(0x32));
+    CHECK_EQ(S.at(20, 1), S.T(0));
+    S.sprite(0, 20, 0, 0x0301, 3 | 4);
+    for (int y = 0; y < 16; y += 5)
+        for (int x = 0; x < 16; x += 3) CHECK_EQ(S.at(20 + x, y), S.T(0x3f));
+    CHECK_EQ(S.at(19, 0), S.T(0));
+    CHECK_EQ(S.at(36, 0), S.T(0));
+    CHECK_EQ(S.at(20, 16), S.T(0));
+    S.sprite(0, 20, 0, 0x0301, 0);
+
+    // BG: データを拡張側にすると、どのブロックも $FFFF (上下左右反転、色コードの上位 15、標準側のパターン 255)
+    S.bgCell(0, 0, 0, 0x0104);
+    S.sp16(0x808, 0x0200 | 0x01);
+    CHECK_EQ(S.at(0, 0), S.T(0x11));
+    S.sp16(0x808, 0x0200 | 0x01 | 0x04);
+    CHECK_EQ(S.at(0, 0), S.T(0)); // パターン 255 は空
+    S.pcg8(255, 7, 0x00000005);   // 右下のドット。反転して、各ブロックの左上に出る
+    CHECK_EQ(S.at(0, 0), S.T(0xf5));
+    CHECK_EQ(S.at(8, 0), S.T(0xf5));
+    CHECK_EQ(S.at(248, 248), S.T(0xf5));
+    CHECK_EQ(S.at(1, 0), S.T(0));
+    S.sp16(0x808, 0x0200 | 0x01 | 0x04 | 0x02); // 拡張側のもう 1 つのエリアも同じ
+    CHECK_EQ(S.at(0, 0), S.T(0xf5));
+    S.sp16(0x808, 0x0200 | 0x08 | 0x20); // BG1
+    CHECK_EQ(S.at(0, 0), S.T(0xf5));
+    S.sp16(0x808, 0x0200 | 0x08);
+    CHECK_EQ(S.at(0, 0), S.T(0x11));
+
+    // リセットしても拡張側は $FF のまま
+    S.v.reset();
+    CHECK_EQ(S.v.spriteBank(1)[0], 0xff);
+    CHECK_EQ(S.v.spriteBank(1)[Video::SPRITE_RAM_SIZE - 1], 0xff);
+}
+
+// 合成を別のコアで行うとき: 増設の有無と、CPU から見える側を切り替えながらの書き込みが、記録から写しに同じに入る
+void testSpriteRamJournal() {
+    printf("sprite ram journal\n");
+    static Video source, shadow;
+    static uint32_t ring[1 << 10];
+    static Renderer renderer{shadow};
+    x68k::VideoJournal journal;
+    journal.init(ring, 10);
+    x68k::VideoReplayer replayer(journal, shadow, renderer);
+    source.reset();
+    shadow.reset();
+    source.setJournal(&journal);
+    source.setSpriteRam(true);
+    source.spriteWrite(0x8010, 0x11);
+    source.spriteWrite(0x808, 0x06);
+    source.spriteWrite(0x8010, 0x22);
+    source.spriteWrite(0xc000, 0x33);
+    source.spriteWrite(0x808, 0x02);
+    source.spriteWrite(0x8011, 0x44);
+    journal.publish();
+    while (replayer.step()) {
+    }
+    CHECK_EQ(shadow.spriteRam(), true);
+    CHECK_EQ(shadow.sprite()[0x8010], 0x11);
+    CHECK_EQ(shadow.sprite()[0x8011], 0x44);
+    CHECK_EQ(shadow.sprite()[0xc000], 0);
+    CHECK_EQ(shadow.spriteBank(1)[0x10], 0x22);
+    CHECK_EQ(shadow.spriteBank(1)[0x4000], 0x33);
+    CHECK_EQ(memcmp(shadow.sprite(), source.sprite(), Video::SPRITE_SIZE), 0);
+    CHECK_EQ(memcmp(shadow.spriteBank(1), source.spriteBank(1), Video::SPRITE_RAM_SIZE), 0);
+
+    // 写しで描く: 拡張側のパターンを使うスプライトが、記録から同じ画素になる
+    static Screen direct, viaJournal, replica;
+    static Renderer& rr = replica.r;
+    static uint32_t ring2[1 << 13]; // Screen::init() の書き込み (パレット 2000 件あまり) が 1 度に入る大きさ
+    x68k::VideoJournal j2;
+    j2.init(ring2, 13);
+    x68k::VideoReplayer rep2(j2, replica.v, rr);
+    auto pump = [&]() {
+        j2.publish();
+        while (rep2.step()) {
+        }
+    };
+    replica.v.reset();
+    replica.r.setTarget(replica.px, Renderer::MAX_WIDTH, Renderer::MAX_WIDTH, Renderer::MAX_HEIGHT);
+    viaJournal.v.setJournal(&j2);
+    for (Screen* s : {&direct, &viaJournal}) {
+        s->v.setSpriteRam(true);
+        pump();
+        s->init();
+        pump();
+        s->vc(2, 0x0040);
+        s->pcg8(4, 0, 0x10000000);
+        s->sp16(0x808, 0x0200 | kCpuExt);
+        s->pcg8(4, 0, 0x20000000);
+        s->bgCell(0, 2, 0, 0x0401);
+        pump();
+        s->sp16(0x808, 0x0200 | 0x01 | 0x04); // BG0 のデータは拡張側。CPU からは標準側
+        s->sprite(0, 0, 0, 0x0301, 3 | 4);
+        s->sprite(1, 16, 0, 0x0301, 3);
+        pump();
+    }
+    direct.r.renderLine(0);
+    replica.r.renderLine(0);
+    CHECK_EQ(direct.px[0], direct.T(0x32));
+    CHECK_EQ(direct.px[16], direct.T(0x31));
+    CHECK_EQ(direct.px[32], direct.T(0x41)); // 拡張側の BG のデータ、標準側のパターン
+    CHECK_EQ(memcmp(direct.px, replica.px, sizeof(uint32_t) * Renderer::MAX_WIDTH), 0);
+    // 記録を通したリセット: 写しでも拡張側は 0 になり、増設は残る
+    viaJournal.v.reset();
+    pump();
+    CHECK_EQ(replica.v.spriteRam(), true);
+    CHECK_EQ(replica.v.spriteBank(1)[4 * 32], 0);
+    CHECK_EQ(replica.v.spriteRead(0x808), 0);
+    viaJournal.v.setJournal(nullptr);
+    source.setJournal(nullptr);
+}
+
 int main() {
     testIndexedCapture();
     testPaletteColor();
@@ -1797,5 +2057,8 @@ int main() {
     testContrast();
     testContrastModes();
     testContrastSinkPalette();
+    testSpriteRam();
+    testSpriteRamOff();
+    testSpriteRamJournal();
     return finish();
 }

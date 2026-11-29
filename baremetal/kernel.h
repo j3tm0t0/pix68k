@@ -12,7 +12,7 @@
 #include <circle/koptions.h>
 #include <circle/logger.h>
 #include <circle/memory.h>
-#include <circle/multicore.h>
+#include "single_core.h"
 #include <circle/screen.h>
 #include <circle/string.h>
 #include <circle/serial.h>
@@ -54,6 +54,8 @@
 #include "platform/reboot_keys.h"
 #include "platform/settings_file.h"
 #include "platform/ufi_gate.h"
+#include "platform/ota_apply.h"
+#include "platform/ota_release.h"
 #include "platform/update_rollback.h"
 #include "platform/sample_clock.h"
 #include "platform/sound_info.h"
@@ -152,9 +154,29 @@ public:
     unsigned failFrom = 0;
 };
 
+class CKernel;
+
+// 設定メニューの Wi-Fi のページ (#449。platform/menu_wifi.h) の環境の側 (wifi_menu.cpp)。Wi-Fi を入れたカーネルだけが使う
+class CWifiMenu : public platform::WifiHost {
+public:
+    explicit CWifiMenu(CKernel& kernel) : m_Kernel(kernel) {}
+    void wifiState(platform::WifiState& s) override;
+    int wifiScanResults(platform::WifiScanEntry* out, int max) override;
+    bool wifiScan() override;
+    bool wifiReconnect() override;
+    bool wifiReadConfig(char* buf, size_t size, size_t& len) override;
+    bool wifiWriteConfig(const char* text, size_t len, platform::MenuText& msg) override;
+    bool wifiJisKeyboard() const override;
+    void wifiPageOpen(bool open) override;
+
+private:
+    CKernel& m_Kernel;
+};
+
 // 設定メニュー (platform/menu.h) とネットワークの口 (host_net.h) から頼まれたことも、このクラスが行う
 // (machine_menu.cpp、machine_run.cpp)
 class CKernel : public platform::MenuHost, public platform::MixerControl, public CHostNetEnv {
+    friend class CWifiMenu;
 public:
     CKernel();
     ~CKernel();
@@ -168,6 +190,7 @@ public:
 private:
     void ReportBenchmark();
     void KeepAlive();
+    bool ArmTryboot(); // 次の再起動を tryboot にする (update_menu.cpp)
     void SetPixelOrderBgr();
     void MountBootDrive();
     void ProbeBootDrive(int drive);
@@ -299,6 +322,60 @@ private:
     u8* ReadWholeFile(const char* path, unsigned& size);
     void FindRollback();
     bool RollBack(platform::MenuText& msg, bool cancelChoice = false); // cancelChoice: 断った POST /reboot?profile= を先に取り消す
+    bool m_UpdateCheckShown = false;    // 「Check for update」を出す (メニューを開いたときにネットワークが使えた)
+    char m_UpdateInfo[40] = {};         // 「Check for update」の項目の横に出す、最後に調べた結果 (update_menu.cpp)
+    char m_UpdateVersion[40] = {};      // 調べて見つかった、動いている版より新しい版 (「Update」の項目を出す)
+    // 版の確認と更新は、別のタスクで動かす (ネットワークの待ちで設定メニューを止めないため)。どれもコア 0 で、タスクは
+    // 譲ったときにしか切り替わらないので、ロックは要らない
+    enum class OtaJob { NONE, CHECK, UPDATE };
+    struct OtaJobState {
+        OtaJob job = OtaJob::NONE;
+        bool running = false, done = false; // 動いている / 終わって、結果を主ループが受け取っていない
+        bool ok = false;
+        bool written = false;               // SD カードに書き終えた
+        platform::OtaOrder order = platform::OtaOrder::Unknown;
+        char latest[40] = {}, error[200] = {};
+        char stage[12] = {};                // 進み具合 (ota_net.h の OtaEnv::progress)
+        unsigned long long doneBytes = 0, total = 0;
+        bool changed = false;               // 進み具合が変わった (描き直す)
+        u64 drawnAt = 0;
+        unsigned stackUsed = 0;             // タスクのスタックを使った量 (ログ用)
+    } m_Ota;
+    u8* m_pOtaBuf = nullptr;            // OTA_UPDATE_BUF (初めて使うときに確保する)
+    bool StartOtaJob(OtaJob job);       // タスクを作って始める。始められなければ false
+    bool ServiceOtaJob();               // ServiceMenu() から。動いている間は true (キーを受け付けない)
+    void OtaProgressText(CString& text) const;
+    bool UpdateUsesTryboot() const;     // この機種では、試してから切り替える (tryboot)
+    const char* UpdateRefused() const;  // 更新できない理由 (できるなら nullptr)
+    bool m_TrybootWanted = false;       // 次の再起動を tryboot にする (書き終えた更新を試す)
+    void ArmTrybootIfWanted();          // 再起動の直前に呼ぶ
+    void PrepareRestart();              // 利用者が頼んだ再起動の直前に呼ぶ (試している更新の本採用と、tryboot を頼むこと)
+    void FinishTrialBeforeRestart();
+#ifdef PIX68K_OTA
+    bool RestartMustWait() const;       // 利用者が頼んだ再起動を待つ (試している途中で、ほかの更新のタスクが動いている)
+#else
+    bool RestartMustWait() const { return false; }
+#endif
+    void FinishTrialNow();
+    void DropTrybootWanted(const char* why); // 再起動を断ったときに呼ぶ
+    // tryboot で試している新しい版のときだけ、ウォッチドッグを動かす (Initialize() で SD カードをマウントした直後に見る。
+    // 本採用にするか試しをやめたら止める)。固まると約 15 秒で再起動し、config.txt の前の版で起動する
+    bool m_TrialWatchdog = false;
+    void StartTrialWatchdog();
+    void StopTrialWatchdog();
+    bool WatchdogOn() const { return m_DeploySeconds != 0 || m_TrialWatchdog; }
+    // 起動したあと、試している途中の記録 (/pix68k/update-pending.txt) があれば片付ける (machine_run.cpp の主ループから)
+    void ServiceUpdateTrial();
+    int m_TrialStep = 0;                // 0: まだ見ていない、1: 仕上げを待っている、2: 済んだ
+    u64 m_TrialAt = 0;
+    u64 m_TrialHangAt = 0;              // 試験用 (pix68k_update_trial_hang=)。0 なら固まらない
+    platform::OtaPending m_TrialPending;
+    platform::OtaTrial m_TrialState = platform::OtaTrial::NONE;
+public:
+    void OtaJobRun();                   // タスクの中身 (update_menu.cpp の COtaTask が呼ぶ)
+    void OtaJobProgress(const char* stage, unsigned long long done, unsigned long long total);
+    bool FillOtaWriteEnv(struct OtaWriteEnv& env); // 書くのに要るもの (ドライブ、機種、動いている版) を入れる。SD カードでなければ false
+private:
     bool m_HasRollback = false;         // 更新で残した前の版に戻せる (update_menu.cpp)
     platform::RollbackPlan m_Rollback;
     u8* m_pRollbackBuf = nullptr;
@@ -336,7 +413,10 @@ private:
     bool SaveSram(const u8* data);
     bool m_SramBootWarn = false; // 読んだ SRAM の起動装置が SRAM だった (WarnSramBoot())
     platform::BootWarnSeen m_BootWarnSeen;
-    void ShowFrame(const Emulator::Frame& frame, bool stopped = false);
+    // dest を渡すと、フレームバッファの代わりにそこへ描く (1 行の大きさはフレームバッファと同じ。メニューの下書き)。
+    // そのあとの m_RowCache、右上の数字などの状態、m_ShownScale、m_BezelShown は dest の中身を表すので、呼ぶ側は
+    // dest をフレームバッファにすべて写し、m_RowCache.valid を false にする (DrawMenu())
+    void ShowFrame(const Emulator::Frame& frame, bool stopped = false, u8* dest = nullptr);
     void DumpText();
     void ReportSpeed();
     void ReportMaxSpeed(); // 最高速モードの CPU の速さをログに出す (2 秒ごと)
@@ -393,9 +473,13 @@ private:
     void OpenMenu();
     void CloseMenu();
     void DrawMenu();
-    bool PushMenuKey(u8 usage);
-    int PopMenuKey();
-    void listFiles(platform::MenuFileKind kind, platform::MenuFileList& list) override;
+    bool PushMenuKey(u8 usage, u8 mods = 0);
+    int PopMenuKey(); // usage。Shift を押していたら | MENU_KEY_SHIFT
+    static constexpr int MENU_KEY_SHIFT = 0x100;
+    bool listFiles(platform::MenuFileKind kind, const char* dir, platform::MenuFileList& list) override;
+    const char* imageHomeDir() override { return platform::MenuDriveRoot::HOME; }
+    bool toListPath(const char* value, char* out, size_t size) override { return platform::MenuDriveRoot::toList(value, out, size); }
+    void fromListPath(const char* path, char* out, size_t size) override { platform::MenuDriveRoot::fromList(path, out, size); }
     bool insertDisk(int drive, const char* name, platform::MenuText& msg) override;
     const char* diskName(int drive) override { return m_Settings.fd[drive]; }
     int changeCd(const char* name, platform::MenuText& msg) override;
@@ -410,6 +494,16 @@ private:
 #endif
     const char* rollbackVersion() const override { return m_HasRollback ? m_Rollback.version : nullptr; }
     bool rollBack(platform::MenuText& msg) override;
+#ifdef PIX68K_OTA
+    // 設定メニューの「Check for update」と「Update」(#438。update_menu.cpp)。ネットワークが使えるときだけ項目を出す。
+    // 出すかどうかは、メニューを開くときに決める (OpenMenu()。開いている間に DHCP が終わったりリンクが切れたりして項目が
+    // 増減すると、描き直す前のカーソルが別の項目を指す)
+    bool hasUpdateCheck() const override { return m_UpdateCheckShown; }
+    const char* updateInfo() const override { return m_UpdateInfo[0] ? m_UpdateInfo : nullptr; }
+    const char* updateVersion() const override { return m_UpdateVersion[0] ? m_UpdateVersion : nullptr; }
+    const char* updateNote() const override;
+    bool startUpdate(platform::MenuText& msg) override;
+#endif
     bool saveState(int slot, platform::MenuText& msg) override;
     bool loadState(int slot, platform::MenuText& msg) override;
     bool saveSettings(const platform::Settings& s, platform::MenuText& msg) override;
@@ -420,6 +514,7 @@ private:
     void ServiceHostNet(unsigned waitUs);
     bool NetRebootDue();
     const char* netDrive() override { return m_BootDrive; }
+    platform::ImageCheck netSecretFile(const char* path) override;
     platform::ImageCheck netImageInUse(const char* const* paths, int count) override;
     bool netBusy() override { return m_MenuActive; }
     bool netCanWrite(const char* path, long long bytes, const char*& why) override;
@@ -429,7 +524,7 @@ private:
     void netEndHeavy() override;
     void netIdleUntil(u64 deadline) override { IdleUntil(deadline); }
     void netSpinUs(unsigned us) override { SpinUs(us); }
-    bool netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& height) override;
+    bool netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& height, bool withMenu = false) override;
     bool netSnapshotTs6bga(u8* rgb, unsigned capacity, int& width, int& height, bool output) override;
     unsigned netFloppyImage(int drive, u8* buf, unsigned capacity) override;
     bool netCanAllocate(unsigned bytes) override;
@@ -440,6 +535,8 @@ private:
     const u8* netFukImage(unsigned& bytes) override;
     void ShowTsFrame();
     void netRequestReboot() override;
+    const char* netUpdateEnv(struct OtaWriteEnv& env) override;
+    void netUpdateWritten(bool tryboot) override { m_TrybootWanted = tryboot; }
     platform::ProfileRequest netBootProfile(const char* name) override;
     bool netKeyReport(u8 modifiers, const u8 keys[6]) override;
     unsigned netLog(char* out) override { return m_LogRing.Snapshot(out); }
@@ -501,6 +598,9 @@ private:
     void ServiceWebMixer();
     bool hasOsdBars() const override { return true; }
     bool hasPadSetup() const override { return true; }
+#ifdef PIX68K_WIFI
+    platform::WifiHost* wifiHost() override { return &m_WifiMenu; }
+#endif
     void startPadSetup() override { m_PadSetupWanted = true; }
     void osdBarsChanged(int on) override { __atomic_store_n(&m_Settings.osdBars, on, __ATOMIC_RELAXED); }
     void UpdateOsd();
@@ -726,7 +826,9 @@ private:
     platform::MenuKeyFilter m_MenuKeys;   // USB の割り込みだけが触る (閉じるときは割り込みを止めて触る)
     platform::MenuKeyRepeat m_MenuRepeat;
     volatile bool m_MenuActive = false;   // メニューを開いている (開くところ、閉じるところを含む)
-    u8 m_MenuKeyRing[32] = {};
+    u16 m_MenuKeyRing[32] = {};           // usage | MENU_KEY_SHIFT (Wi-Fi のパスワードの入力が Shift を見る。#449)
+    u64 m_MenuTickAt = 0;                 // 最後に Menu::tick() を呼んだ時刻
+    CWifiMenu m_WifiMenu{*this};
     volatile unsigned m_MenuKeyHead = 0, m_MenuKeyTail = 0;
     // 音を鳴らしたまま変えるミキサー (#364)。X68000 は止めない。USB の割り込みが m_MixerActive を立て (m_MenuActive が
     // 下りているときだけ)、主ループ (ServiceMixer()) が開く。下ろすのは主ループだけ (割り込みを止めて)。
@@ -809,6 +911,14 @@ private:
     // 前に写した X68000 の画面の写し。変わっていない行はフレームバッファに書かない (platform/frame_scale.h)。
     // フレームバッファを ShowFrame() 以外で書いたとき (メニュー) は valid を false にする
     platform::FrameRowCache m_RowCache;
+    // メニューの下書き (ふつうのメモリ。フレームバッファと同じ 1 行の大きさ x 高さ)。設定メニューと起動の組み合わせの
+    // メニューは、ここに描き終えてからフレームバッファに写す (表示中のフレームバッファに順に描くと、描き終えるまでの間に
+    // メニューのない画面が映ってちらつく。#282)。Circle のヒープは 512KB より大きいブロックを解放しても使い回さないので、
+    // 一度取ったら解放しない。ディスクのイメージを読む前 (StartMachine()) か、起動の組み合わせのメニューを出すときに取る
+    u8* m_pMenuCanvas = nullptr;
+    size_t m_MenuCanvasBytes = 0;
+    bool m_MenuCanvasWarned = false;
+    u8* MenuCanvas(); // 下書き。取れなければ nullptr (フレームバッファに直接描く)
     void ForceRows(int y0, int y1);
     uint32_t m_RowsCopied = 0, m_RowsSkipped = 0; // m_RowCache の数の写し (ログ用。コア 0 が読む)
     uint32_t m_RowsLogged[2] = {};                // 前のログのときの数 (コア 0 だけが使う)
@@ -825,6 +935,8 @@ private:
     u64 m_LastPollTicks = 0, m_PollGapMax = 0; // 主ループが takeFrame() を見に行った時刻と、その間隔の最大
     // 画面を写す役を合成するコアに任せている (WithComposerPresenting() か WhileComposerPresents() の中)
     bool m_ComposerPresenting = false;
+    u64 m_SingleLoggedAt = 0, m_SingleOtherLogged = 0; // 前の single core: のログのときの時刻と数 (コアが 1 つの機種)
+    unsigned m_SingleSwitchesLogged = 0;
     uint64_t m_SpeedCyclesLogged = 0, m_SpeedUsLogged = 0; // 前の speed のログのときの数 (区間の速さを出す)
     // 画面の隅の数字 (osd=on / fps)。コア 0 が 1 秒ごとに数え (UpdateOsd())、platform::packOsd() で詰めて PublishOsd() で
     // m_OsdValue (64 ビット 3 つ) に置く。写す役のコアが ShowFrame() で LoadOsd() で読む。3 つの語の一部だけ新しい値で

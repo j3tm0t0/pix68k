@@ -50,7 +50,10 @@ pix68kcli を動かすターミナルのアプリを許可する。
 }
 ```
 
-- `host` はアドレスか `net_name=` の名前。口は `Host:` ヘッダがアドレスか `net_name=` の名前でないと断る (403) ので、ルータが付けるドメイン付きの名前 (`pix68k.lan` など) は使えない
+- `host` はアドレス、`net_name=` の名前、mDNS の名前 (`pix68k.local`。[network-api.md](../../docs/network-api.md) の「mDNS」を参照)。
+  口は `Host:` ヘッダがこのどれかでないと断る (403) ので、ルータが付けるドメイン付きの名前 (`pix68k.lan` など) は使えない。
+  `.local` の名前は、pix68kcli がまず自分で 224.0.0.251 に尋ね、答えがなければ OS に尋ねる。使うのは自分の網の中の IPv4 アドレスだけ。
+  Linux で ufw や firewalld を有効にしていると自分で尋ねた答えが捨てられ、OS に尋ねるまで約 2 秒待つかもしれない (試していない。待つのはコマンドごとに 1 回)
 - token は `net_token=` に書いた文字列。設定ファイルには値を書かず、`chmod 600` したファイルに 1 行で書いて `token_file` で指す (`token` に値を直接書くこともできるが勧めない)
 - 知らない項目 (`host` を打ち間違えた `hots` など) があれば誤りにする
 
@@ -103,7 +106,7 @@ pix68kcli api                           # 口の使い方の一覧 (GET /) を�
   カーネル (config.txt の `kernel=`) と比べる。`GET /version` と `GET /sha256` のあるカーネル (v0.2.3 より後) が要る。空き容量は調べない。
   動いているカーネルとドライブのカーネルの版 (コミット) が違えば (LAN から起動しているときなど)、更新できないと出す。ドライブに config.txt かカーネルがないときも同じ。
   配布元 (github.com) へは token を送らず、ふつうの HTTPS の要求で、環境変数のプロキシ (`HTTPS_PROXY`) も使う。転送先は https だけ
-  使える機種は Raspberry Pi 2 Model B、3 Model B / B+、4 Model B、400、5
+  使える機種は Raspberry Pi 2 Model B、3 Model B / B+ / A+、Zero 2 W、4 Model B、400、5
 - `update --check` の終了コードは、比べられたときは結果によらず 0 (同じ、違う、更新できない、のどれも)。結果は出力で見る。版の新旧は、版の名前がどちらも `vX.Y.Z` か `vX.Y.Z-beta.N` のときだけ出す。
   配布元 (GitHub) につながらなければ 3、指定した版がなければ 5、回数の制限など (403、429) とほかの失敗は 1。制限のときは `--tag` で版を指定すると API を使わない
 - 命令ごとのオプション (`--sec`、`--profile`、`-o` など) は、引数より前に書く
@@ -146,7 +149,7 @@ pix68kcli: 192.168.1.x: GET /: つながらない: dial tcp 192.168.1.x:80: conn
 
 ## 更新
 
-`update` は、`--check` と同じ確認をしてから、Pi のカーネルを入れ替えて再起動する。`update` そのものは、実機ではまだ試していない。`--rollback` と、`update` と同じ順に要求を送るスクリプトでの更新は、Pi 400 (英語キーボード、SD カードから起動) で、開発中の版の間で確かめた。ほかの機種では、まだ確かめていない。
+`update` は、`--check` と同じ確認をしてから、Pi のカーネルを入れ替えて再起動する。`update --check`、`update --no-tryboot --force`、`--rollback` は、Pi 3A+ (Wi-Fi、SD カードから起動) で、開発中の 2 つの版の間で確かめた (配布元は、その版のカーネルを zip にして配る試験用のサーバに替えた。GitHub の配布物には、v0.2.5 まで Wi-Fi が入っておらず、入れると Wi-Fi の Pi 3A+ にはつながらなくなるため。v0.2.6 からは配布のカーネルに Wi-Fi が入っている)。`--no-tryboot` を付けない `update` は、3A+ でも書かずに断る (pix68kcli は tryboot を使わない)。`--rollback` と、`update` と同じ順に要求を送るスクリプトでの更新は、Pi 400 (英語キーボード、SD カードから起動) でも、開発中の版の間で確かめた。Zero 2 W は v0.2.6 から対象に入れた (config.txt の `[pi02]` の `kernel=` を書き換える。#452) が、pix68kcli では確かめていない。ほかの機種では、まだ確かめていない。
 
 1. config.txt の控えを、今のディレクトリに `pix68k-config-<Pi>-<日時>.txt` で置く
 2. 新しいカーネルを、使っていないほうの名前で SD カードに書き、SHA-256 を確かめる。名前は `kernel8.img` と `pix68k8.img` のように、機種ごとに 2 つを交互に使う。今の版のファイルは消さない (2 つ前の版は上書きする)
@@ -174,4 +177,4 @@ cd tools/pix68kcli
 go vet ./... && go test ./...
 ```
 
-`httptest` で口の偽物を立て、各命令が送る要求 (メソッド、パスとクエリ、`X-Pix68k-Token`、本文、`Content-Length`) と、終了コード、誤りの文に token が出ないことを確かめる。CI (`.github/workflows/ci.yml` の `pix68kcli`) でも同じ試験とクロスビルドを行い、できたものを artifact に上げる。
+`httptest` で口の偽物を立て、各命令が送る要求 (メソッド、パスとクエリ、`X-Pix68k-Token`、本文、`Content-Length`) と、終了コード、誤りの文に token が出ないことを確かめる。CI (`.github/workflows/ci.yml` の `pix68kcli`) でも同じ試験とクロスビルドを行う。開発用リポジトリでは、できたものを main への push のときだけ artifact に上げ、3 日で消える (PR では上げない。公開リポジトリの CI は上げない)。

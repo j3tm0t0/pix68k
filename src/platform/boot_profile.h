@@ -201,10 +201,10 @@ inline bool profileTitle(const char* data, size_t n, char* out, size_t size, boo
 // 組み合わせを選んだときも pix68k.cfg から受け継ぐ「共通の項目」か (上の説明を参照)
 inline bool isCommonSettingKey(const char* key) {
     static const char* const kCommon[] = {"net",       "net_ip",    "net_gw",           "net_dns",    "net_name",
-                                          "net_allow", "net_token", "syslog",           "keyboard",   "hat",       "pad_log",
+                                          "net_allow", "net_token", "wifi", "syslog",           "keyboard",   "hat",       "pad_log",
                                           "video_filter", "video_scale", "osd",       "osd_bars",    "render_core", "sound_core",
                                           "midi_uart", "midi_uart_family", "write_back", "boot_warn", "experimental_usb_fdd_write",
-                                          "profile_wait",
+                                          "profile_wait", "mdns",
                                           // 前の書き方 (v0.1.0 の scale= と scanline= は読み替え、crt= は知らせて無視する)。
                                           // pix68k.cfg に残っていても受け継ぐ
                                           "scale",     "scanline",  "crt"};

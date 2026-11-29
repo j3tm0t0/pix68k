@@ -1,6 +1,6 @@
 #include "fuk_usb.h"
 
-#include <circle/multicore.h>
+#include "single_core.h"
 #include <circle/synchronize.h>
 #include <circle/timer.h>
 #include <circle/usb/usbdevice.h>
@@ -198,7 +198,8 @@ void CFukUsb::RemovedHandler(void* param) {
 // ---------------------------------------------------------------- コア 1
 
 void CFukUsb::Kick() {
-    if (CMultiCoreSupport::ThisCore() == 0) {
+    // コアが 1 つの機種 (#432) では、X68000 の文脈から呼ばれても、頼む先のコア 0 は同じコアなので、ここで送る
+    if (single_core::ON || CMultiCoreSupport::ThisCore() == 0) {
         EnterCritical();
         PumpAll();
         LeaveCritical();

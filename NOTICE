@@ -44,6 +44,33 @@ kbd パッケージ (Keyboard and Font Utilities) の lat1-16 で、作者は An
 GPLv2 以降で配布されている。
 
 ----------------------------------------------------------------------
+external/bearssl (TLS のライブラリ。Pi だけで更新する機能の src/platform/https_get.cpp が使う) は BearSSL の inc/ と src/ を
+そのまま写したもの (https://www.bearssl.org/git/BearSSL のコミット 7bea48e5e850ab4cafbe68d3765cdaba13a86d6f)。
+src/platform/ota_trust_anchors.h は BearSSL の道具 (brssl ta) の出力。ライセンスは external/bearssl/LICENSE.txt の MIT License。
+
+Copyright (c) 2016 Thomas Pornin <pornin@bolet.org>
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+----------------------------------------------------------------------
 external/tinysoundfont/tsf.h (MIDI の SoundFont の音源。src/platform/sf2_synth.cpp が使う) は TinySoundFont を
 そのまま写したもの (https://github.com/schellingb/TinySoundFont のコミット 853a0a171759f1ddba0de1442133a75912bbeffa)。
 ライセンスは external/tinysoundfont/LICENSE と tsf.h の先頭にある MIT License。
@@ -126,3 +153,15 @@ FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
 WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+----------------------------------------------------------------------
+ベアメタル版の Raspberry Pi 3 / Zero 2 W、4 / 400、5 のカーネル (PIX68K_WIFI=1 でビルドしたもの。配るものは v0.2.6 から) は、
+Wi-Fi のために次の 2 つをリンクする (#407、#444)。どちらも external/circle (Circle) の中にある。ビルドのときに
+tools/circle_wlan_patch.sh が書き換える (書き換えるファイルは配布の zip の SOURCE.txt に書く)。
+
+- addon/wlan (Broadcom の Wi-Fi のドライバ。Plan 9 のドライバ (R. Miller) をもとにしたもの): ライセンスは
+  external/circle/addon/wlan/Plan9License (配布の zip では licenses/circle-wlan-Plan9License.txt)。
+  bcm4343.cpp など Circle の作者のファイルは GPLv3 以降
+- addon/wlan/hostap (wpa_supplicant。https://github.com/rsta2/hostap): Copyright (c) 2002-2024, Jouni Malinen <j@w1.fi>
+  and contributors。BSD ライセンス (広告条項のないもの)。著作権表示、条件、免責の全文は external/circle/addon/wlan/hostap/README
+  (配布の zip では licenses/hostap-README.txt)

@@ -13,7 +13,7 @@
 // 1 単位を 1ms にする (ループの 1 周のサイクル数が違うため)。待ちの長さは表示し、--min / --max があれば範囲を確かめる
 // (ctest は 950 から 1050)。
 // IPL ROM がディスクを待っている間に、RAM に小さなプログラムを書いて CPU をそこに飛ばす。
-//   iocs_wait060 [--ipl IPLROM30.DAT] [--min ms] [--max ms] [--clock 50|75]
+//   iocs_wait060 [--ipl IPLROM30.DAT] [--min ms] [--max ms] [--clock 50|75|100]
 //                [--any-rom [--rom30 ROM30_060.DAT] [--loop-cacr hex]]
 // --any-rom: X68030 の IPL ROM 1.3 でなくても動かす (IPLROM060.DAT など。patchIplFor060 は何もしない)。CACR の読み替えと
 // $0CB8 の値は確かめず、$0CB8 と _MS_ONTM の待ちの長さと、待ちのループの間の CACR を出す (--min / --max は確かめる)。
@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--rom30") && i + 1 < argc) rom30Path = argv[++i];
         else {
             fprintf(stderr,
-                    "usage: %s [--ipl IPLROM30.DAT] [--min ms] [--max ms] [--clock 50|75] [--any-rom [--rom30 file] [--loop-cacr hex]]\n",
+                    "usage: %s [--ipl IPLROM30.DAT] [--min ms] [--max ms] [--clock 50|75|100] [--any-rom [--rom30 file] [--loop-cacr hex]]\n",
                     argv[0]);
             return 2;
         }
@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     if (!config.setClockMHz(clockMHz)) {
-        fprintf(stderr, "--clock: 50 or 75\n");
+        fprintf(stderr, "--clock: 50, 75 or 100\n");
         return 2;
     }
     config.localMemSize = 16u << 20;
@@ -214,7 +214,7 @@ int main(int argc, char** argv) {
     r.sr = 0x2000;
     r.ssp = kStack;
     m.cpu020()->setRegisters(r);
-    // 細かく進めて、始めと終わりのサイクル数を取る (1 回に 2000 サイクル = 50MHz で 40 マイクロ秒、75MHz で 27 マイクロ秒)。
+    // 細かく進めて、始めと終わりのサイクル数を取る (1 回に 2000 サイクル = 50MHz で 40 マイクロ秒、75MHz で 27 マイクロ秒、100MHz で 20 マイクロ秒)。
     // 待ちのループ ($FFAC86 から $FFACE8 の手前まで) を実行している間の CACR も見る
     uint64_t start = 0, end = 0;
     int inLoop = 0, wrong = 0;
@@ -279,7 +279,7 @@ int main(int argc, char** argv) {
     const double ms = (double)(end - start) / (double)m.cpuHz() * 1000.0;
     const double per1000 = ms * 1000.0 / kUnits;
     printf("$0CB8 = %u\n", peek32(0xcb8) >> 16);
-    // $0CB8 は選んだクロックに比例させる (50MHz で 8333、75MHz で 12500。x68k/machine.cpp の patchIplFor060)
+    // $0CB8 は選んだクロックに比例させる (50MHz で 8333、75MHz で 12500、100MHz で 16666。x68k/machine.cpp の patchIplFor060)
     if (!anyRom)
         check((peek32(0xcb8) >> 16) == m.cpuHz() / 6000, "IOCS work $0CB8 is cpuHz / 6000", peek32(0xcb8) >> 16);
     printf("_MS_ONTM (d2 = %d) took %.1f ms: %.1f ms per 1000 units\n", kUnits, ms, per1000);

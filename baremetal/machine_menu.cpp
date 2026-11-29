@@ -16,17 +16,18 @@
 #include <circle/util.h>
 
 #include "kernel.h"
+#include "platform/menu_fat_list.h"
 #include "platform/net_files.h"
 #include "x68k/state.h"
 
 static const char FromMenu[] = "menu";
 
 // メニューのキーを入れる (USB の割り込み)。いっぱいなら捨てる
-bool CKernel::PushMenuKey(u8 usage) {
+bool CKernel::PushMenuKey(u8 usage, u8 mods) {
     const unsigned head = m_MenuKeyHead;
-    const unsigned next = (head + 1) % sizeof m_MenuKeyRing;
+    const unsigned next = (head + 1) % (sizeof m_MenuKeyRing / sizeof m_MenuKeyRing[0]);
     if (next == m_MenuKeyTail) return false;
-    m_MenuKeyRing[head] = usage;
+    m_MenuKeyRing[head] = (u16)(usage | ((mods & 0x22) != 0 ? MENU_KEY_SHIFT : 0));
     DataMemBarrier();
     m_MenuKeyHead = next;
     return true;
@@ -37,8 +38,9 @@ int CKernel::PopMenuKey() {
     const unsigned tail = m_MenuKeyTail;
     if (tail == m_MenuKeyHead) return -1;
     DataMemBarrier();
-    const u8 u = m_MenuKeyRing[tail];
-    m_MenuKeyTail = (tail + 1) % sizeof m_MenuKeyRing;
+    const u16 u = m_MenuKeyRing[tail];
+    m_MenuKeyRing[tail] = 0; // 打ったパスワードのキーを残さない (#449)
+    m_MenuKeyTail = (tail + 1) % (sizeof m_MenuKeyRing / sizeof m_MenuKeyRing[0]);
     return u;
 }
 
@@ -48,12 +50,29 @@ void CKernel::ServiceMenu() {
     // Restart を選んで閉じた (m_MenuActive は true のまま)。FUK の読み出しが終わるのを待つ間に開き直さない
     if (m_RebootRequested) return;
     if (!m_Menu.isOpen()) OpenMenu();
+#ifdef PIX68K_OTA
+    // 版の確認か更新のタスクが動いている間は、キーを受け付けず、進み具合を描く。終わったら結果を出す (update_menu.cpp)
+    if (ServiceOtaJob()) return;
+#endif
     bool redraw = false;
     for (int u; (u = PopMenuKey()) >= 0;) {
         m_MenuLastKey = (u8)u;
-        m_Menu.key((u8)u);
+        m_Menu.key((u8)u, (u & MENU_KEY_SHIFT) != 0 ? 0x02 : 0);
         redraw = true;
         if (!m_Menu.isOpen()) break;
+#ifdef PIX68K_OTA
+        // 「Check for update」を選んだ: 別のタスクで調べ始める。進み具合と結果は ServiceOtaJob() が出す
+        if (m_Menu.takeUpdateCheck() && !StartOtaJob(OtaJob::CHECK)) m_Menu.updateChecked("busy; try again");
+        // 調べ始めたか、「Update」の Yes で更新を始めた: 同じ回に届いていた残りのキーは捨てる (続く Esc でメニューを閉じて、
+        // タスクが動いたまま X68000 を動かし直さないように)
+        if (m_Ota.running) {
+            EnterCritical();
+            m_MenuKeyHead = m_MenuKeyTail = 0;
+            LeaveCritical();
+            m_MenuLastKey = 0;
+            break;
+        }
+#endif
     }
     // ↑↓←→ を押し続けたら繰り返す
     if (m_Menu.isOpen()) {
@@ -71,7 +90,16 @@ void CKernel::ServiceMenu() {
         CloseMenu();
         return;
     }
+    // Wi-Fi のページは、つながった様子と走査の結果を 0.5 秒ごとに描き直す (#449)
+    const u64 now = CTimer::GetClockTicks64();
+    if (now - m_MenuTickAt >= CLOCKHZ / 2) {
+        m_MenuTickAt = now;
+        if (m_Menu.tick()) redraw = true;
+    }
     if (redraw) DrawMenu();
+#ifndef PIX68K_OTA
+    m_Menu.takeUpdateCheck();
+#endif
 }
 
 // メニューを閉じた (割り込みを止めて呼ぶ)。ゲームパッドとマウスで押したままのボタンと方向は、一度離すまで X68000 に送らない
@@ -111,12 +139,12 @@ void CKernel::OpenMenu() {
             LeaveCritical();
             return;
         }
-        asm volatile("sev");
+        CoreSev();
     }
     // コア 1 がフレームの切れ目で止まるのを待つ (コア 2 / 3 が記録を処理し終えるまでかかることがある)
     emu->requestPause(true);
     while (!emu->paused()) {
-        asm volatile("sev");
+        CoreSev();
         if (CTimer::GetClockTicks64() - t0 > 5 * CLOCKHZ) {
             // 止まらない (コア 1 が動いていない) なら、メニューを開かない
             m_Logger.Write(FromMenu, LogWarning, "core 1 did not pause; menu not opened");
@@ -136,6 +164,10 @@ void CKernel::OpenMenu() {
     SilenceMidiUart(0);
     m_Discard.clear();
     FindRollback();
+#ifdef PIX68K_OTA
+    // deploy で起動したときは出さない (試験用の起動で、終わると Linux に戻る)
+    m_UpdateCheckShown = m_pHostNet != nullptr && m_pHostNet->IPv4() != 0 && m_DeploySeconds == 0;
+#endif
     m_Menu.open(m_Settings, m_FileSettings);
     m_MenuLastKey = 0;
     m_MenuRepeat.update(0, 0);
@@ -156,6 +188,8 @@ void CKernel::CloseMenu() {
         m_RebootRequested = true;
         return;
     }
+    // 更新を書き終えたのに再起動しない: 試すはずだった更新はやめる
+    if (m_Menu.restartRequested()) DropTrybootWanted("menu restart cancelled");
     // メニューを消す (X68000 の画面の外にも描いたので、全体を描き直す)
     m_ShownWidth = -1;
     // X68000 が止まっていれば次のフレームは来ないので、効果の表は最後まで作る (ShowFrame())
@@ -180,31 +214,41 @@ void CKernel::CloseMenu() {
     // コア 1 が動き出すまで待つ (すぐに開き直したときに、前の「止まった」を見て Machine を触らないように)
     m_pEmulator->requestPause(false);
     const u64 t0 = CTimer::GetClockTicks64();
-    while (m_pEmulator->paused() && CTimer::GetClockTicks64() - t0 < CLOCKHZ) asm volatile("sev");
+    while (m_pEmulator->paused() && CTimer::GetClockTicks64() - t0 < CLOCKHZ) CoreSev();
 }
 
-// 最後の X68000 の画面を写し直し、その上にメニューを描く
+// 最後の X68000 の画面を写し直し、その上にメニューを描く。
+// 3 つ (X68000 の画面、枠の外、メニュー) を表示中のフレームバッファに順に描くと、写し直してからメニューを描き終えるまで
+// メニューのない画面が映り、カーソルを動かすたびにちらつく (#282)。そこで、フレームバッファと同じ 1 行の大きさの下書き
+// (MenuCanvas()、ふつうのメモリ) に描き終えてから、まとめて写す。フレームバッファの画素には最後の値だけを書く。
+// メニューは下の画面を暗くするので、下書きにも下の画面をすべて写す。下書きがなければ、前と同じく直接描く
 void CKernel::DrawMenu() {
     CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
     if (fb == nullptr || fb->GetDepth() != 32) return;
+    const unsigned pitch = fb->GetPitch();
+    const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
+    u8* const shown = (u8*)(uintptr)fb->GetBuffer();
+    // 下書きは、最後の X68000 の画面があるときだけ使う (ないときは描き直す下の画面がないので、フレームバッファに重ねる)
+    u8* const canvas = m_pLastFrame != nullptr ? MenuCanvas() : nullptr;
+    u8* const base = canvas != nullptr ? canvas : shown;
+    // 下書きには前のメニューが残っているので、X68000 の画面はすべての行を写す
+    if (canvas != nullptr) m_RowCache.valid = false;
     // X68000 が止まっていれば次のフレームは来ないので、効果の表は最後まで作る (ShowFrame())
-    if (m_pLastFrame != nullptr) ShowFrame(*m_pLastFrame, m_pEmulator->paused());
-    uint32_t* base = (uint32_t*)(uintptr)fb->GetBuffer();
+    if (m_pLastFrame != nullptr) ShowFrame(*m_pLastFrame, m_pEmulator->paused(), canvas);
     // メニューの枠は X68000 の画面の外にもはみ出すので、前に描いた枠が残らないよう外側も塗り直す
     // 枠を写しているときは、枠の外を枠の絵にする (platform/bezel.h)
     if (m_pLastFrame != nullptr && m_BezelShown != 0)
-        platform::drawBezelOutside((u8*)base, fb->GetPitch(), m_Bezel[m_BezelShown - 1]);
+        platform::drawBezelOutside(base, pitch, m_Bezel[m_BezelShown - 1]);
     else if (m_pLastFrame != nullptr)
-        platform::fillOutside((u8*)base, fb->GetPitch(), (int)m_Screen.GetWidth(), (int)m_Screen.GetHeight(),
-                              m_ShownScale, 0xff000000u);
+        platform::fillOutside(base, pitch, sw, sh, m_ShownScale, 0xff000000u);
     m_OsdState.invalidate(); // 画面の隅の数字も消えた (閉じたあとに描き直す)
     m_BarsState.invalidate(); // 右下の使用率のバーも同じ
     m_MsgState.invalidate(); // 左上のメッセージも同じ
     m_MixerState.invalidate(); // 左下のミキサーも同じ (メニューを開いている間は出さない)
     // 日本語のファイル名は CGROM の字で描く
     const uint8_t* cg = m_pEmulator != nullptr ? m_pEmulator->cgRom() : nullptr;
-    m_Menu.draw(base, (int)(fb->GetPitch() / 4), (int)m_Screen.GetWidth(), (int)m_Screen.GetHeight(), 0xff000000u, cg,
-                cg != nullptr ? x68k::Machine::CG_SIZE : 0);
+    m_Menu.draw((uint32_t*)base, (int)(pitch / 4), sw, sh, 0xff000000u, cg, cg != nullptr ? x68k::Machine::CG_SIZE : 0);
+    if (canvas != nullptr) platform::copyFrame(shown, pitch, canvas, pitch, sw, sh);
     // X68000 の画面の上にメニューを描いたので、次に写すときはすべての行を写す
     m_RowCache.valid = false;
 }
@@ -450,20 +494,12 @@ bool CKernel::saveMixerVolumes() {
 
 // ---------------------------------------------------------------- MenuHost (X68000 は止まっている)
 
-// /pix68k/ にあるイメージの一覧
-void CKernel::listFiles(platform::MenuFileKind kind, platform::MenuFileList& list) {
-    CString dir;
-    dir.Format("%s/pix68k", m_BootDrive);
-    DIR d;
-    if (f_opendir(&d, dir) != FR_OK) return;
-    FILINFO fi;
-    while (f_readdir(&d, &fi) == FR_OK && fi.fname[0] != 0) {
-        if (fi.fattrib & (AM_DIR | AM_HID | AM_SYS)) continue;
-        // 置き換えの一時ファイル (ネットワークの口が書いている <名前>.part など) は出さない
-        if (platform::isReplaceTempName(fi.fname)) continue;
-        if (platform::MenuFileList::matches(fi.fname, kind) && !list.add(fi.fname)) break;
-    }
-    f_closedir(&d);
+// 起動したドライブの / の下のフォルダ dir (pix68k/games/ など) にあるイメージとフォルダの一覧
+// (メニューの一覧を開いたときと、フォルダを出入りしたときだけ)
+bool CKernel::listFiles(platform::MenuFileKind kind, const char* dir, platform::MenuFileList& list) {
+    CString root;
+    root.Format("%s", m_BootDrive);
+    return platform::menuListFatDir(root, dir, kind, list, dir[0] == 0);
 }
 
 bool CKernel::insertDisk(int drive, const char* name, platform::MenuText& msg) {

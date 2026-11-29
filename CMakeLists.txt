@@ -366,6 +366,12 @@ add_executable(frame_scale_test tests/unit/frame_scale_test.cpp)
 target_include_directories(frame_scale_test PRIVATE src)
 target_compile_options(frame_scale_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME frame_scale_test COMMAND frame_scale_test)
+# 同じ試験を、16 バイトのベクトルを使わない書き方で (NEON のない Raspberry Pi Zero / Pi 1 の ARM1176 と同じコードを確かめる。#432)
+add_executable(frame_scale_scalar_test tests/unit/frame_scale_test.cpp)
+target_include_directories(frame_scale_scalar_test PRIVATE src)
+target_compile_definitions(frame_scale_scalar_test PRIVATE PIX68K_FRAME_NO_VECTOR)
+target_compile_options(frame_scale_scalar_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME frame_scale_scalar_test COMMAND frame_scale_scalar_test)
 add_executable(crt_effect_test tests/unit/crt_effect_test.cpp)
 target_include_directories(crt_effect_test PRIVATE src)
 target_compile_options(crt_effect_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
@@ -463,6 +469,8 @@ set_tests_properties(circle_dma_patch_test PROPERTIES SKIP_RETURN_CODE 77)
 # あとからつないだ USB の装置 (#308): Circle の書き換え (tools/circle_hotplug_patch.sh) が、つないでから待って探し直すこと
 add_test(NAME circle_hotplug_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_hotplug_patch_test.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME circle_genet_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_genet_patch_test.sh ${CMAKE_SOURCE_DIR})
+add_test(NAME circle_wlan_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_wlan_patch_test.sh ${CMAKE_SOURCE_DIR})
+set_tests_properties(circle_wlan_patch_test PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME circle_xhci_cmd_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_xhci_cmd_patch_test.sh ${CMAKE_SOURCE_DIR})
 add_executable(host_real_floppy_test tests/unit/host_real_floppy_test.cpp host/real_floppy_dev.cpp)
 target_include_directories(host_real_floppy_test PRIVATE ${CMAKE_SOURCE_DIR}/host ${CMAKE_SOURCE_DIR}/tests/unit ${CMAKE_SOURCE_DIR}/src)
@@ -472,13 +480,35 @@ add_test(NAME host_real_floppy_test COMMAND host_real_floppy_test)
 # pix68k.cfg の読み書きと項目の表 (platform/config_text.h、settings.h)、設定メニュー (platform/menu.h)、
 # ベアメタル版のネットワークの口の部品 (platform/net_*.h、key_type.h)、読み書きするドライブの選び方 (platform/boot_drive.h)、
 # 起動の組み合わせ (platform/boot_profile.h)、実物のフロッピーディスクドライブからの読み出し (platform/real_floppy.h)
-foreach(t config_test menu_test file_replace_test net_test boot_drive_test boot_profile_test real_floppy_test display_select_test sha256_test ufi_disk_test ufd_driver_test floppy_restore_test floppy_write_text_test
-          config_kernel_test update_rollback_test floppy_image_save_test mixer_test)
+foreach(t config_test menu_test file_replace_test net_test boot_drive_test boot_profile_test real_floppy_test display_select_test sha256_test ufi_disk_test ufd_driver_test floppy_restore_test floppy_write_text_test wifi_config_test wifi_menu_test
+          config_kernel_test update_rollback_test floppy_image_save_test mixer_test zip_entry_test ota_release_test ota_apply_test)
   add_executable(${t} tests/unit/${t}.cpp)
   target_link_libraries(${t} x68k)
   target_compile_options(${t} PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
   add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+# Pi だけで更新する機能 (#438) のコードを PC で動かす ota_probe (tools/ota_probe/main.cpp)。ベアメタル版と同じ
+# src/platform/ota_fetch.cpp、https_get.cpp と BearSSL (external/bearssl、MIT) を使い、TCP だけ POSIX のソケットにする。
+# GitHub につなぐので、テストには足さない (ビルドだけして、コンパイルが通ることを確かめる)
+if(NOT WIN32)
+  enable_language(C)
+  set(BEARSSL_DIR ${CMAKE_SOURCE_DIR}/external/bearssl)
+  file(GLOB BEARSSL_SOURCES ${BEARSSL_DIR}/src/*.c ${BEARSSL_DIR}/src/*/*.c)
+  add_library(bearssl STATIC ${BEARSSL_SOURCES})
+  target_include_directories(bearssl PUBLIC ${BEARSSL_DIR}/inc PRIVATE ${BEARSSL_DIR}/src)
+  target_compile_options(bearssl PRIVATE -w)
+  add_executable(ota_probe tools/ota_probe/main.cpp src/platform/ota_fetch.cpp src/platform/https_get.cpp)
+  target_include_directories(ota_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_link_libraries(ota_probe bearssl)
+  target_compile_options(ota_probe PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+endif()
+
+# mDNS の答え方 (platform/mdns.h、#421) と Host: の .local
+add_executable(mdns_test tests/unit/mdns_test.cpp)
+target_link_libraries(mdns_test x68k)
+target_compile_options(mdns_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME mdns_test COMMAND mdns_test)
 
 # ベアメタル版の FatFs の設定 (tools/ffconf_patch.sh) で、日本語のファイル名を UTF-8 で読み書きできるか。
 # Circle の FatFs をホストで動かす (submodule の external/circle がなければ作らない)
@@ -515,6 +545,13 @@ if(EXISTS ${FATFS_DIR}/ff.c)
   target_link_libraries(update_cut_test x68k)
   add_test(NAME update_cut_test COMMAND update_cut_test)
   add_dependencies(update_cut_test fatfs_names_test) # 写した FatFs を 2 つのターゲットが同時に作らないように
+  # Pi だけで更新する機能 (#438) の、試してから切り替える手順の途中で電源が切れたとき (同じ FatFs を使う)
+  add_executable(ota_apply_cut_test tests/unit/ota_apply_cut_test.cpp ${FATFS_COPY}/ff.c ${FATFS_COPY}/ffunicode.c
+    ${FATFS_COPY}/ffconf.h ${FATFS_COPY}/ffconf_base.h)
+  target_include_directories(ota_apply_cut_test PRIVATE ${FATFS_COPY} ${CMAKE_SOURCE_DIR}/tests/unit)
+  target_link_libraries(ota_apply_cut_test x68k)
+  add_test(NAME ota_apply_cut_test COMMAND ota_apply_cut_test)
+  add_dependencies(ota_apply_cut_test fatfs_names_test)
 else()
   message(WARNING "external/circle がないので fatfs_names_test を作らない (git submodule update --init で取る)")
 endif()
@@ -698,6 +735,8 @@ set_tests_properties(x68k_iocs_wait060 PROPERTIES SKIP_RETURN_CODE 77)
 # 75MHz でも同じ長さになる ($0CB8 をクロックに比例させ、待ちのループの回数はそこから決まる)
 add_test(NAME x68k_iocs_wait060_75mhz COMMAND iocs_wait060 --ipl ${X68030_IPLROM} --min 950 --max 1050 --clock 75)
 set_tests_properties(x68k_iocs_wait060_75mhz PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME x68k_iocs_wait060_100mhz COMMAND iocs_wait060 --ipl ${X68030_IPLROM} --min 950 --max 1050 --clock 100)
+set_tests_properties(x68k_iocs_wait060_100mhz PROPERTIES SKIP_RETURN_CODE 77)
 # 68060 で動く IPL ROM 1.6 は書き換えないので、1 単位は 1ms にならない (待ちのループの間はデータキャッシュが無効で、
 # 1 周に本体の RAM を 9 回読む。50MHz で 1000 単位 約 2171ms。docs/060turbo.md の「68060 のサイクル数」と #123)。
 # 本体のメモリの読み出しの時間 (Cpu020 の MISS060_MAIN) や、ループの間の CACR ($20808000。EDC が 0 でデータキャッシュは無効) が変わったら

@@ -8,6 +8,7 @@
 #include "ff.h" // diskio.h より先に (diskio.h は ff.h の型を使う)
 #include "diskio.h"
 #include "platform/menu.h"
+#include "platform/menu_fat_list.h"
 #include "test_check.h"
 
 namespace {
@@ -142,5 +143,74 @@ int main() {
     }
     // 長い名前も変わらない
     CHECK_EQ(listed(longName), 1);
+    // 設定メニューの一覧 (platform/menu_fat_list.h。#419): フォルダを先に、隠しとシステムの属性、. で始まるもの、
+    // Windows のフォルダは出さない。8.3 の名前は大文字と小文字をそのまま返し、大文字と小文字を区別せずに並べ、開ける
+    CHECK_EQ(f_mkdir("0:/pix68k"), FR_OK);
+    const char* const dirs[] = {"0:/pix68k/Games", "0:/pix68k/Games/rpg", "0:/pix68k/empty", "0:/pix68k/.Spotlight-V100",
+                                "0:/pix68k/hid", "0:/pix68k/System Volume Information", "0:/pix68k/a", "0:/pix68k/a/b",
+                                "0:/pix68k/a/b/c", "0:/pix68k/a/b/c/d", "0:/pix68k/a/b/c/d/e"};
+    for (const char* d : dirs) CHECK_EQ(f_mkdir(d), FR_OK);
+    const char* const files[] = {"0:/pix68k/b.xdf", "0:/pix68k/._b.xdf", "0:/pix68k/sys.xdf", "0:/pix68k/b.xdf.part",
+                                 "0:/pix68k/hid.xdf", "0:/pix68k/Games/Z.XDF", "0:/pix68k/Games/lower.xdf",
+                                 "0:/pix68k/Games/rpg/deep.dim", "0:/pix68k/a/b/c/d/e/deep.xdf", "0:/pix68k/Games/x.hdf"};
+    for (const char* f : files) CHECK_EQ(create(f), 1);
+    CHECK_EQ(f_chmod("0:/pix68k/hid", AM_HID, AM_HID), FR_OK);
+    CHECK_EQ(f_chmod("0:/pix68k/hid.xdf", AM_HID, AM_HID), FR_OK);
+    CHECK_EQ(f_chmod("0:/pix68k/sys.xdf", AM_SYS, AM_SYS), FR_OK);
+    {
+        platform::MenuFileList list;
+        list.clear();
+        CHECK_EQ(platform::menuListFatDir("0:/pix68k", "", platform::MenuFileKind::FLOPPY, list), 1);
+        CHECK_EQ(list.count(), 4);
+        if (list.count() == 4) {
+            CHECK_EQ(strcmp(list.name(0), "a/"), 0);
+            CHECK_EQ(strcmp(list.name(1), "empty/"), 0);
+            CHECK_EQ(strcmp(list.name(2), "Games/"), 0);
+            CHECK_EQ(strcmp(list.name(3), "b.xdf"), 0);
+        }
+        list.clear(6);
+        CHECK_EQ(platform::menuListFatDir("0:/pix68k", "Games/", platform::MenuFileKind::FLOPPY, list), 1);
+        CHECK_EQ(list.count(), 3);
+        if (list.count() == 3) {
+            CHECK_EQ(strcmp(list.name(0), "rpg/"), 0);
+            CHECK_EQ(strcmp(list.name(1), "lower.xdf"), 0);
+            CHECK_EQ(strcmp(list.name(2), "Z.XDF"), 0);
+        }
+        list.clear(6);
+        CHECK_EQ(platform::menuListFatDir("0:/pix68k", "empty/", platform::MenuFileKind::FLOPPY, list), 1);
+        CHECK_EQ(list.count(), 0);
+        list.clear(10);
+        CHECK_EQ(platform::menuListFatDir("0:/pix68k", "a/b/c/d/e/", platform::MenuFileKind::FLOPPY, list), 1);
+        CHECK_EQ(list.count(), 1);
+        CHECK_EQ(platform::menuListFatDir("0:/pix68k", "gone/", platform::MenuFileKind::FLOPPY, list), 0);
+        // ドライブの / (ベアメタル版の一覧の根): overlays/ と System Volume Information は出さない。kernel8.img などは拡張子で出ない
+        CHECK_EQ(f_mkdir("0:/overlays"), FR_OK);
+        CHECK_EQ(f_mkdir("0:/System Volume Information"), FR_OK);
+        CHECK_EQ(create("0:/kernel8.img"), 1);
+        CHECK_EQ(create("0:/top.dim"), 1);
+        list.clear(1);
+        CHECK_EQ(platform::menuListFatDir("0:", "", platform::MenuFileKind::FLOPPY, list, true), 1);
+        auto has = [&](const char* n) {
+            for (int i = 0; i < list.count(); i++)
+                if (strcmp(list.name(i), n) == 0) return true;
+            return false;
+        };
+        CHECK_EQ(has("pix68k/"), 1);
+        CHECK_EQ(has("top.dim"), 1);
+        CHECK_EQ(has("overlays/"), 0);
+        CHECK_EQ(has("System Volume Information/"), 0);
+        CHECK_EQ(has("kernel8.img"), 0);
+        CHECK_EQ(list.isDir(0), 1); // フォルダが先
+        // driveRoot でなければ overlays/ も出す (/pix68k/ の下の overlays など)
+        list.clear(1);
+        CHECK_EQ(platform::menuListFatDir("0:", "", platform::MenuFileKind::FLOPPY, list, false), 1);
+        CHECK_EQ(has("overlays/"), 1);
+        // 選んだ相対パスで開ける (大文字と小文字が違っても)
+        FIL f;
+        CHECK_EQ(f_open(&f, "0:/pix68k/Games/z.xdf", FA_READ), FR_OK);
+        f_close(&f);
+        CHECK_EQ(f_open(&f, "0:/pix68k/GAMES/RPG/DEEP.DIM", FA_READ), FR_OK);
+        f_close(&f);
+    }
     return finish();
 }

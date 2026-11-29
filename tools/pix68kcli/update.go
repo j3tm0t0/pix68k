@@ -57,10 +57,13 @@ func modelSections(raspi, model string) map[string]bool {
 	switch {
 	case raspi == "2" && strings.HasPrefix(model, "Raspberry Pi 2 "):
 		return map[string]bool{"pi2": true}
-	case raspi == "3" && strings.Contains(model, "Pi 3 Model B+"):
+	case raspi == "3" && (strings.Contains(model, "Pi 3 Model B+") || strings.Contains(model, "Pi 3 Model A+")):
 		return map[string]bool{"pi3": true, "pi3+": true}
 	case raspi == "3" && strings.Contains(model, "Pi 3 Model B"):
 		return map[string]bool{"pi3": true}
+	case raspi == "3" && strings.Contains(model, "Pi Zero 2 W"):
+		// Raspberry Pi の config.txt の文書: [pi02] は [pi0w] と [pi0] も読む。[pi3] は読まない
+		return map[string]bool{"pi0": true, "pi0w": true, "pi02": true}
 	case raspi == "4" && strings.Contains(model, "Pi 400"):
 		return map[string]bool{"pi4": true, "pi400": true}
 	case raspi == "4" && strings.Contains(model, "Pi 4 Model B"):

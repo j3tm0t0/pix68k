@@ -21,6 +21,8 @@ void Video::reset() {
     memset(gvram_, 0, sizeof gvram_);
     memset(palette_, 0, sizeof palette_);
     memset(sprite_, 0, sizeof sprite_);
+    clearSpriteExt(); // 増設の有無 (spriteRam_) は変えない
+    updateSpriteCpuBank();
     rebuildPaletteTables(); // パレットが全部 0 のときの表にする
     crtcWrites_++;
     spriteRowsWrites_++;

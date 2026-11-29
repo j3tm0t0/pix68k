@@ -25,10 +25,12 @@ run() {
   cat out.txt
 }
 want() { grep -qF -- "$1" out.txt || { echo "NG: $1"; exit 1; }; }
+# 設定ファイルと --image-dir は絶対パスにするので、メニューが出すパスも絶対パスになる (#419)
+wantre() { grep -qE -- "$1" out.txt || { echo "NG: $1"; exit 1; }; }
 
 # 68000 の項目: FD0 FD1 HD0 CD-ROM CPU Clock RAM Max-speed State-slot Save-state Load-state Reset Save-settings Restart Close
 run 200 menu,down,down,down,down,down,right,end,up,up,enter,esc
-want 'menu: settings saved to images/pix68k.cfg'
+wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^# メニューの試験$' images/pix68k.cfg || { echo "NG: comment lost"; exit 1; }
 grep -q '^mystery = 1   # 知らないキー$' images/pix68k.cfg || { echo "NG: unknown key lost"; exit 1; }
 grep -q '^clock=10$' images/pix68k.cfg || { echo "NG: clock=10 not written"; cat images/pix68k.cfg; exit 1; }
@@ -51,7 +53,7 @@ run 200 menu,esc,menu,esc,menu,down,esc,menu,menu,esc,menu,esc
 # images/ の中のイメージを FD1 に入れて保存すると、設定ファイルからの相対パス (GAME.XDF) で書く
 head -c 1261568 /dev/zero > images/GAME.XDF
 run 200 menu,down,enter,down,enter,end,up,up,enter,esc
-want 'menu: fd1: images/GAME.XDF'
+wantre 'menu: fd1: /.*/images/GAME\.XDF$'
 grep -q '^fd1=GAME.XDF$' images/pix68k.cfg || { echo "NG: fd1 path"; cat images/pix68k.cfg; exit 1; }
 # 次の起動で読める (images/ が二重に付かない)
 "$PIX68K" -r "$ROM_DIR" --config images/pix68k.cfg --no-sram --no-wait --frames 3 > out.txt 2>&1 || { cat out.txt; echo "NG: second run"; exit 1; }
@@ -62,7 +64,7 @@ grep -qi 'cannot' out.txt && { cat out.txt; echo "NG: cannot load"; exit 1; }
 # Enter。そのページは FPU-board Mercury-Unit Neptune-X MIDI-board (MIDI-out) Back。FPU board と Mercury Unit を on、
 # MIDI board を on、MIDI out を mt32 (ホスト版は uart を飛ばすので、sf2 から右に 2 回) にし、Esc で戻って保存し、Restart で作り直す
 run 200 menu,end,up,up,up,up,up,up,up,up,up,up,enter,right,down,right,down,down,right,down,right,right,esc,end,up,up,enter,end,up,enter
-want 'menu: settings saved to images/pix68k.cfg'
+wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 for line in fpu_board=on mercury=on midi=on midi_out=mt32; do
   grep -q "^$line\$" images/pix68k.cfg || { echo "NG: $line not written"; cat images/pix68k.cfg; exit 1; }
 done
@@ -81,7 +83,7 @@ want 'Mercury Unit at $ECC080'
 # 音のミキサー: 主のページの Sound mixer (下から 9 つ目) で Enter。OPM を 3dB 下げ (左 3 回)、Master (下に 6 つ) を 2dB 上げ、
 # Esc で戻って保存する。再起動は要らない
 run 200 menu,end,up,up,up,up,up,up,up,up,enter,left,left,left,down,down,down,down,down,down,right,right,esc,end,up,up,enter,esc
-want 'menu: settings saved to images/pix68k.cfg'
+wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^vol_opm=-3$' images/pix68k.cfg || { echo "NG: vol_opm=-3 not written"; cat images/pix68k.cfg; exit 1; }
 grep -q '^vol_master=2$' images/pix68k.cfg || { echo "NG: vol_master=2 not written"; cat images/pix68k.cfg; exit 1; }
 grep -q '^vol_adpcm=' images/pix68k.cfg && { echo "NG: vol_adpcm written though not changed"; exit 1; }
@@ -92,7 +94,7 @@ grep -qi 'bad value\|unknown key: vol' out.txt && { cat out.txt; echo "NG: vol_ 
 # Scale を full に (ホスト版の既定の aspect の次)、Scanlines と Mask を on にし、Esc で戻って保存する。
 # 次の起動でも設定ファイルから読む (読めない値なら bad value と出る)
 run 200 menu,end,up,up,up,up,up,up,up,up,up,enter,right,down,right,down,down,right,esc,end,up,up,enter,esc
-want 'menu: settings saved to images/pix68k.cfg'
+wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^video_scale=full$' images/pix68k.cfg || { echo "NG: video_scale=full not written"; cat images/pix68k.cfg; exit 1; }
 grep -q '^video_filter=scanline,mask$' images/pix68k.cfg || { echo "NG: video_filter not written"; cat images/pix68k.cfg; exit 1; }
 "$PIX68K" -r "$ROM_DIR" --config images/pix68k.cfg --no-sram --no-wait --frames 3 > out.txt 2>&1 || { cat out.txt; echo "NG: fourth run"; exit 1; }
@@ -104,7 +106,7 @@ printf 'clock=10\ncrt = geom  # 前の書き方\nscanline=on\n' > images/pix68k.
 run 200 menu,end,up,up,enter,esc
 want 'crt=geom is no longer supported; use video_filter= and video_scale= (ignored)'
 grep -qF 'scanline=on' out.txt && { cat out.txt; echo "NG: scanline= warned on the host"; exit 1; }
-want 'menu: settings saved to images/pix68k.cfg'
+wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 printf 'clock=10\ncrt = geom  # 前の書き方\nscanline=on\n' > want.cfg
 cmp -s want.cfg images/pix68k.cfg || { echo "NG: legacy lines rewritten on the host"; cat images/pix68k.cfg; exit 1; }
 # 音を鳴らしたまま変えるミキサー (#364): Shift + F12 で開き、ADPCM (2 行目) を 2dB 上げ、Save の行 (上に 2 つ) で Enter。

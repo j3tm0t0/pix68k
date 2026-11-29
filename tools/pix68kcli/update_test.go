@@ -28,6 +28,10 @@ kernel=kernel8.img
 [pi3+]
 kernel=kernel8.img
 
+[pi02]
+kernel=kernel8.img
+hdmi_drive=2
+
 [pi4]
 kernel=kernel8-rpi4.img
 max_framebuffers=2
@@ -41,7 +45,9 @@ kernel=kernel_2712.img
 func TestFindKernelRelease(t *testing.T) {
 	for _, c := range []struct{ raspi, model, want string }{
 		{"2", "Raspberry Pi 2 Model B", "kernel7.img"}, {"3", "Raspberry Pi 3 Model B", "kernel8.img"},
-		{"3", "Raspberry Pi 3 Model B+", "kernel8.img"}, {"4", "Raspberry Pi 4 Model B", "kernel8-rpi4.img"},
+		{"3", "Raspberry Pi 3 Model B+", "kernel8.img"}, {"3", "Raspberry Pi 3 Model A+", "kernel8.img"},
+		{"3", "Raspberry Pi Zero 2 W Rev 1.0", "kernel8.img"},
+		{"4", "Raspberry Pi 4 Model B", "kernel8-rpi4.img"},
 		{"4", "Raspberry Pi 400", "kernel8-rpi4.img"}, {"5", "Raspberry Pi 5", "kernel_2712.img"},
 	} {
 		s := modelSections(c.raspi, c.model)
@@ -65,8 +71,21 @@ func TestFindKernelRelease(t *testing.T) {
 			}
 		}
 	}
-	if modelSections("3", "Raspberry Pi Zero 2 W") != nil {
+	if modelSections("1", "Raspberry Pi Zero W") != nil || modelSections("5", "Raspberry Pi 500") != nil {
 		t.Error("知らない機種")
+	}
+	// Zero 2 W は [pi3] を読まない。[pi02] に kernel= がない config.txt (11/26 より前の配布のもの) は、使うカーネルを決められない
+	old := strings.Replace(releaseConfig, "[pi02]\nkernel=kernel8.img\n", "[pi02]\n", 1)
+	if _, _, _, err := findKernel(old, modelSections("3", "Raspberry Pi Zero 2 W")); err == nil {
+		t.Error("Zero 2 W: [pi02] に kernel= がないのに決めた")
+	}
+	// [pi0] と [pi0w] も Zero 2 W に当てはまる。どれもあれば、最後のものが使われる
+	z := modelSections("3", "Raspberry Pi Zero 2 W")
+	for _, cfg := range []string{"[pi0]\nkernel=a.img\n", "[pi0w]\nkernel=a.img\n", "[pi02]\nkernel=a.img\n",
+		"[pi02]\nkernel=x.img\n[pi0]\nkernel=y.img\n[pi0w]\nkernel=a.img\n[pi3]\nkernel=z.img\n"} {
+		if got, _, _, err := findKernel(cfg, z); err != nil || got != "a.img" {
+			t.Errorf("Zero 2 W: %q: %q %v", cfg, got, err)
+		}
 	}
 }
 

@@ -29,7 +29,11 @@ tools/build_baremetal.sh 4          # 実機の Pi 4 / Pi 400 版 → build/bare
 tools/build_baremetal.sh 5          # 実機の Pi 5 版 → build/baremetal-raspi5/app/kernel_2712.img
 ```
 
+どのカーネルにも、新しい版があるかを GitHub に聞き、あれば取って SD カードに書く機能 (設定メニューの「Check for update」と「Update」。TLS のライブラリ BearSSL を含み、約 170KB) が入る。`PIX68K_OTA=0 tools/build_baremetal.sh 4` のようにすると入れない。
+
 Raspberry Pi 2 Model B 用の 32 ビットのカーネルは `tools/build_baremetal.sh 2` でビルドする (`brew install arm-none-eabi-gcc`。下の「Raspberry Pi 2」を参照)。
+
+Raspberry Pi Zero / Zero W 用のカーネルは `tools/build_baremetal.sh 1` でビルドする (試験中。下の「Raspberry Pi Zero / Zero W」を参照)。
 
 Linux では、Ubuntu のパッケージの aarch64-linux-gnu-gcc でビルドできる (CI の `baremetal` の job で使っている。実機では確かめていない。
 QEMU の `tools/qemu_smoke.sh` は通る)。接頭辞を `PREFIX64` で渡す。
@@ -420,6 +424,40 @@ scaling_kernel=8
 
 SD カードには、ファームウェア (`bootcode.bin`、`start.elf`、`fixup.dat`)、`config.txt`、`cmdline.txt`、`kernel7.img` を置く。device tree (`bcm2709-rpi-2-b.dtb`) はなくてよい。起動のときに挿さっている USB の装置が応答しないと、USB の走査が進まず、OSD とネットワークが出ない (LAN のランプも点かない) ことがある (#313。HORI HORIPAD S を挿したまま起動すると起きた。抜いて起動し、OSD が出てから挿せば使える)。 USB キーボードから続けて速く打つと、文字が抜けることがある (#318。試験用の Pico で 68 文字を打たせて 5〜8 文字。`osd=off` だと 0〜3 文字。人が打つ速さでは確かめていない)。ステートは、設定メニューからの保存と読み込みを実機で確かめた。形式はほかの機種と同じにしてある (列挙の値を 32 ビットで書く) が、Pi 2 で書いたステートを 64 ビット版で読むこと、その逆は試していない。マウスは Pi 2 では試していない。`tools/deploy_pi.sh` は Pi 2 に対応していない。
 
+## Raspberry Pi Zero / Zero W
+
+**試験中。** Raspberry Pi Zero / Zero W (BCM2835、ARM1176 1GHz、コアは 1 つ) 用のカーネルをビルドできる (#432)。同じカーネルが Raspberry Pi 1 (同じ BCM2835、700MHz) でも動く (Model A+ の実機で確かめた。ほかの Pi 1 では確かめていない)。X68000 は実時間より遅い: 68000 10MHz で si.r を動かしている間、Zero WH (1GHz) の実機で実時間の 54% ほどだった (画面の右上の数字を目で読んだ値)。Pi 1 Model A+ (700MHz、256MB の版) は 38% ほどだった。遅いときもフレームは飛ばさず、X68000 の時間が遅れて進む。リリースの zip には入れていない。
+
+```sh
+brew install arm-none-eabi-gcc
+tools/build_baremetal.sh 1          # → build/baremetal-raspi1/app/kernel.img
+```
+
+Raspberry Pi 2 版 (上の節) と同じところ:
+
+- 32 ビットのカーネルで、コンパイラは arm-none-eabi-gcc。機種は X68000 (68000、10MHz / 16MHz) だけ
+- `cmdline.txt` に `pix68k_gpu_scale=` がなければ `pix68k_gpu_scale=2` として動き、`video_scale=` の既定は `integer`
+
+違うところ:
+
+- コアが 1 つなので、ほかの機種でコア 0 が受け持つ仕事 (USB、SD カード、フレームバッファに写す、ログ。以下、主ループ) と、コア 1 が受け持つ X68000 を、1 つのコアで交代に動かす (`baremetal/single_core.h`)。主ループは、待つところで X68000 に切り替える。X68000 は、表示期間のラスタごとと、フレームの終わりに時刻を見て、主ループに頼まれた時刻を過ぎていたら戻る。割り込みからは切り替えない
+- 画面の合成と音の合成は、X68000 と同じところで行う (`render_core=off`、`sound_core=off` と同じ。`pix68k.cfg` に `on` と書いても変わらない)
+- ARM1176 には汎用タイマがないので、待つ間にコアを眠らせない (時刻を見ながら回る)
+- 画面の右上の機種名は「Zero」「ZeroW」「RPi1」と出る。右下の負荷のバーは、コアの棒を 1 本だけ出す (左端。ほかの機種でコア 1〜3 の棒が出る場所は空く)。値は、X68000 と、その合間に動いた主ループを合わせた使用率
+- Zero と Zero W ではネットワークは使えない (Zero には Ethernet がなく、Zero W の Wi-Fi にはまだ対応していない)。Ethernet のある Pi 1 Model B / B+ では確かめていない
+- 設定メニューの「Check for update」(Pi だけで更新する機能、#438) は入らない (リリースの zip に Pi Zero / Pi 1 のカーネルがないため)
+- 主ループが USB の転送、SD カードの読み書き、UART へのログで待っている間は、X68000 も止まる (ほかの機種では、その間もコア 1 が動く)。音が途切れることがある
+- QEMU の raspi0 で動かすときは、`-kernel` に `kernel.img` ではなく `build/baremetal-raspi1/app/kernel.elf` を渡す (QEMU は 32 ビットの生のイメージを 0x10000 に置くが、カーネルは 0x8000 から動く前提でできている)。`-append` に `width=768 height=512 pix68k_sound=off` を書く (QEMU の raspi0 には HDMI の音のレジスタがなく、音を出そうとすると止まる)。`pix68k_deploy=` は使えない (ウォッチドッグを始めたところで QEMU がリセットする)
+
+SD カードには、ファームウェア (`bootcode.bin`、`start.elf`、`fixup.dat`)、`config.txt`、`cmdline.txt`、`kernel.img` を置く。`config.txt` は次のとおり (Zero / Zero W / Pi 1 のどれも、`kernel=` の行がなくても `kernel.img` を読むので、この行は省いてよい)。ほかの機種と同じ SD カードにするなら、`[pi0]` と `[pi1]` の節に書く。ファームウェアの `[pi0]` は Zero 2 W にも当てはまるので、64 ビットのカーネルを使う Zero 2 W と同じ SD カードにするときは、`[pi02]` の節で Zero 2 W のカーネルを書き直す。
+
+```
+disable_overscan=1
+scaling_kernel=8
+hdmi_force_hotplug=1
+kernel=kernel.img
+```
+
 ## SD カードの用意
 
 1. SD カードを FAT32 でフォーマットする (MBR の第 1 パーティション)
@@ -547,7 +585,7 @@ QEMU (raspi3b) で、Human68k 3.02 のフロッピーディスクとハードデ
 測ったマシンはほかの作業で負荷が高く (ロードアベレージ 20 前後)、QEMU の速さがばらついた。HD の行は、変える前と後を交互に起動して測った。
 「A>」はテキスト画面を 1 秒ごとに読んで見ているので、さらに 1 秒ほどの幅がある。QEMU の値は目安で、実機の値はまだ測っていない。
 
-ファームウェアの設定 (`disable_overscan=1` は配る zip の `config.txt` に、どの機種にも書いてある。ほかの 2 つは実機で確かめていないので、推奨にとどめる):
+ファームウェアの設定 (`disable_overscan=1` は配る zip の `config.txt` に、どの機種にも書いてある。`disable_splash=1` と `boot_delay=0` は実機で確かめていないので、推奨にとどめる):
 
 - `config.txt` の `disable_overscan=1`: ファームウェアのオーバースキャン (画面の上下左右を空けて、フレームバッファをその分小さくする) をやめる。
   書かないと、1920x1080 の HDMI のモードではフレームバッファが 1824x984 などになり、768x512 の 2 倍 (1536x1024) が入らないので、`video_scale=integer` では X68000 の画面を拡大しない (`aspect` では 1312x984)
@@ -557,6 +595,17 @@ QEMU (raspi3b) で、Human68k 3.02 のフロッピーディスクとハードデ
     `pix68k.cfg` に `video_scale=integer` と書く。1920x1080 なら 1536x1024 で、上下に 28 ラインの余白ができる (Pi 2 は元からこの大きさ)。
     Pi 3 / 4 / 400 は `disable_overscan=1` の行を消すと縁が空くことがある (Pi 3B+ とキャプチャ装置では縁が空いた。Pi 4 / 400 では確かめていない)。Pi 2 ではこの行を消さない (GPU の 2 倍の拡大をやめて、1 倍の小さい画面になる)。
     Pi 5 では、消しても縁は空かなかった (2026-11-23 に 1 台で確かめた)
+- `config.txt` の `[pi02]` の `hdmi_drive=2` (Zero 2 W。配る zip の `config.txt` に書いてある。#428): ファームウェアにモニタを HDMI として扱わせる。
+  書かないと DVI と見なされることがあり、HDMI から音が出ず、設定メニューの暗い紺の背景が赤い縞になった (Zero 2 W と mini HDMI でつないだモニタ 1 台で、2026-11-26)。
+  前の版から使っている `config.txt` には入っていないので、自分で次の 2 行を末尾に足す (あとに全機種に共通の設定を書くときは、その前に `[all]` を書く)。
+  `hdmi_drive=2` は HDMI のモードを強制する。DVI だけのモニタでは試していない。映り方がおかしくなったら、この行を消すか `hdmi_drive=1` (DVI のモード) にする
+  ```
+  [pi02]
+  hdmi_drive=2
+  ```
+  Pi だけで更新する (設定メニューの Update、`pix68kcli update`) なら、`[pi02]` に `kernel=kernel8.img` も書く (v0.2.6 の zip の `config.txt` と同じ。#452)。
+  Zero 2 W のファームウェアは `[pi0]` `[pi0w]` `[pi02]` を読み、`[pi3]` は読まない。`[pi02]` に `kernel=` がなくても `arm_64bit=1` なので `kernel8.img` で起動するが、
+  更新は書き換える `kernel=` の行が見つからないので断る
 - `config.txt` の `disable_splash=1`: 虹色の画面を出さない
 - `config.txt` の `boot_delay=0`: カーネルを読む前に待たない。Raspberry Pi 3 Model B+ の Raspberry Pi OS で `vcgencmd get_config boot_delay` は、
   書いていなくても 0 だったので、いまのファームウェアでは書かなくても同じかもしれない

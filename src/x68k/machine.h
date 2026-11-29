@@ -128,8 +128,8 @@ struct Config {
     //   終わる時刻 = (始まる時刻 + pre) を period の倍数に切り上げ + post
     // (period が 0 なら切り上げない。060turbo の「始まる時刻」は、Cpu020 が busWait060 を足したあと)。
     // pre だけなら長さの決まった待ち、period だけなら本体の側の決まった時刻で終わる待ちになる。3 つとも 0 なら待たない。
-    // 本体の側の時間なので、68060 のクロック (50 / 75MHz)、speed060、最高速モードでは変わらない。DMA の転送は待たせない。
-    // period は、CPU のクロックで 240 サイクルを割り切る値にする (1600、800、400、200、100 など)。割り切れないと、
+    // 本体の側の時間なので、68060 のクロック (50 / 75 / 100MHz)、speed060、最高速モードでは変わらない。DMA の転送は待たせない。
+    // period は、CPU のクロックで 480 サイクルを割り切る値にする (1600、800、400、200、100 など)。割り切れないと、
     // ステートを読んだときなどに時刻を直すと区切りの位置が動く (state.h の STATE_TIME_SHIFT_UNIT。
     // Machine::busSyncKeepsPhase())。
     // 表は setCpu() が既定の値にする (setBusSync())。変えるときは、そのあとに書く
@@ -302,13 +302,16 @@ struct Config {
     }
 
     // 060turbo の 68060 のクロック (MHz)。50 が実機の 060turbo、75 は実機の 060turbo をオーバークロックして使う構成。
-    // ほかのクロックを足すときは、ここに足す (時間で決まる値は cpuHz と busWait060For() から決まる)
-    static bool valid060MHz(int mhz) { return mhz == 50 || mhz == 75; }
-    // 本体のバスの読み書き 1 回 (25MHz の 3 クロック) を、cpuHz の 68060 のサイクルに直した数 (50MHz で 6、75MHz で 9)
+    // 100 は、実機にはない速さ (pix68k でだけ選べる。#430)。
+    // ほかのクロックを足すときは、ここに足す (時間で決まる値は cpuHz と busWait060For() から決まる)。I/O の区切りの
+    // 周期 (1.6 マイクロ秒) のサイクル数が state.h の STATE_TIME_SHIFT_UNIT の約数になるようにすること
+    static bool valid060MHz(int mhz) { return mhz == 50 || mhz == 75 || mhz == 100; }
+    // 本体のバスの読み書き 1 回 (25MHz の 3 クロック) を、cpuHz の 68060 のサイクルに直した数 (50MHz で 6、75MHz で 9、
+    // 100MHz で 12)
     static int busWait060For(uint32_t hz) { return (int)((uint64_t)hz * 3 / 25000000); }
 
     // CPU を選ぶ: 68000 か 68030 (X68030: 25MHz、システムポートの値は $DC) か 68060 (060turbo: 50MHz、
-    // システムポートは X68030 と同じ $DC。75MHz は、そのあとに setClockMHz(75))。ほかの値や、
+    // システムポートは X68030 と同じ $DC。75MHz と 100MHz は、そのあとに setClockMHz())。ほかの値や、
     // 68030 のコアが入っていないビルドでは false で、何も変えない。
     // 68030 から 68000 に戻すときは XVI (16MHz、$FE) に戻す (68000 のままなら setClockMHz() で選んだクロックを残す)
     bool setCpu(int model) {
@@ -336,7 +339,7 @@ struct Config {
     }
 
     // CPU のクロックを MHz で選ぶ。68000 では 10 (初代〜SUPER、68000 10MHz) か 16 (XVI)、68060 (060turbo) では
-    // 50 か 75 (valid060MHz())。ほかの値なら false で、何も変えない (X68030 は setCpu(68030) で 25MHz のまま。
+    // 50、75、100 のどれか (valid060MHz())。ほかの値なら false で、何も変えない (X68030 は setCpu(68030) で 25MHz のまま。
     // 68030 のときは false で、何も変えない)。CPU は先に setCpu() で選んでおく
     bool setClockMHz(int mhz) {
         if (cpuModel == m68k::CpuModel::M68060) {
@@ -461,6 +464,8 @@ public:
     bool setNeptune(bool on);
     Neptune* neptune() { return neptune_; }
     bool setTs6bga(bool on, uint32_t base = 0xee0000);
+    // スプライトのメモリの増設 (PCG を 512 個にする改造。video.h の Video::setSpriteRam())。動かす前に呼ぶ
+    void setSpriteRam(bool on) { video_->setSpriteRam(on); }
     Ts6bga* ts6bga() { return ts6bga_; }
     // MIDI ボード CZ-6BM1 (x68k/ym3802.h)。つなぐと $EAFA01-$EAFA0F の奇数番地に YM3802 が見え、IRQ4 で割り込む。
     // 送り終えたバイトは Sound を通して setMidiOut() の音源に届く (音の合成を別のコアで行うときは、そのコアの音源)。
@@ -519,7 +524,7 @@ public:
     // 68000 はコアを変えずに、X68000 の時間の percent/100 倍のサイクル数を CPU に走らせ、走ったサイクル数を
     // 100/percent 倍して X68000 の時間に直す (runCpu000Scaled())。
     // run() / runFrame() の外 (フレームの切れ目など) で呼ぶ
-    static constexpr int SPEED_MAX = 3200;
+    static constexpr int SPEED_MAX = 6400;
     void setCpuSpeed(int percent);
     int cpuSpeed() const;
     Video& video() { return *video_; }
@@ -729,6 +734,8 @@ private:
     // speed000_/100 倍のサイクル数を走らせ、走ったサイクル数に speedMul_ / 2^SPEED_FRAC_BITS (= 100/speed000_) を
     // 掛けて X68000 の時間に直す。区切りの途中 (inScaledSlice_) は cycles() が直した値を返す (周辺機器の時間が
     // 戻らないよう、途中で読んでも区切りの終わりの値を超えない)。区切りの外では cpu_.cycles() が X68000 の時間
+    // speedMul_ は切り捨てた値なので、X68000 の時間は少し短く数える (CPU が指定より少し速くなる)。その幅は
+    // 速さ / 6553600 までで、上限の 6400 の近くで約 0.1% (6400 ちょうどでは割り切れて 0)
     static constexpr int SPEED_FRAC_BITS = 16;
     int speed000_ = 100;
     uint32_t speedMul_ = 1u << SPEED_FRAC_BITS;

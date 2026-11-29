@@ -3,7 +3,7 @@ name: Release build
 # 配るもの (zip、pix68kcli の 7 つ、SHA256SUMS) を作り、artifact (release-files) に置く。ほかの workflow から呼ぶ
 # (workflow_call) だけで、単独では動かない。呼ぶのは release.yml (タグの Release と workflow_dispatch の予行) と、
 # 開発用リポジトリの nightly.yml (main の最新を pre-release に置く)。
-#   - release-zip: pix68k-<version>.zip (tools/make_release.sh)
+#   - release-zip: pix68k-<version>.zip (tools/make_release.sh。Pi 3 / 4 / 5 のカーネルは Wi-Fi 入り)
 #   - release-cli: pix68kcli-* (tools/pix68kcli/build.sh)
 #   - release-files: 上の 8 つと SHA256SUMS と、リリースの説明 (notes.md)
 # 既定は GitHub のホストの runner (入力 runner で変えられる。release.yml は既定のまま)。権限は読むだけ。Release を作る、置き直すのは呼んだ側の job。
@@ -31,10 +31,10 @@ on:
         type: string
         default: ''
       retention_days:
-        description: 'artifact を残す日数 (nightly は Release に置いたあとは要らないので 1)'
+        description: 'artifact を残す日数 (nightly は Release に置いたあとは要らないので 1)。既定の 3 は、release.yml の release の job が失敗したときに、日をまたいで再実行できるだけの長さ'
         required: false
         type: number
-        default: 7
+        default: 3
       require_notes:
         description: 'true なら notes が空のときに止める (タグの Release)'
         required: false
@@ -64,8 +64,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # hostap は Circle の submodule で、Wi-Fi を入れる Pi 3 / 4 / 5 のカーネル (#444) が使う
       - name: submodule を取得
-        run: git submodule update --init --depth 1
+        run: |
+          git submodule update --init --depth 1
+          git -C external/circle submodule update --init --depth 1 addon/wlan/hostap
       - name: ツールを入れる (GitHub のホストの runner)
         if: runner.environment == 'github-hosted'
         run: |

@@ -102,13 +102,14 @@ enum OsdPi {
     OSD_PI_4B, OSD_PI_400, OSD_PI_CM4, OSD_PI_CM4S,
     OSD_PI_5, OSD_PI_500, OSD_PI_CM5, OSD_PI_CM5LITE,
     OSD_PI_2B, // Raspberry Pi 2 Model B (32 ビットのカーネル、#302)
+    OSD_PI_ZERO, OSD_PI_ZEROW, OSD_PI_1, // Raspberry Pi Zero、Zero W、Pi 1 (A、B、A+、B+)。コアが 1 つの機種 (#432)
     OSD_PI_OTHER, // 上のどれでもない (「Pi」と出す)
     OSD_PI_COUNT
 };
 // OSD に出すモデルの名前 (6 文字まで。クロックと合わせて 11 文字に入るように)
 inline const char* osdPiName(int pi) {
     static const char* const names[OSD_PI_COUNT] = {"",     "RPi3", "RPi3+", "RPi3A+", "CM3",  "CM3+",  "Zero2", "RPi4",
-                                                    "Pi400", "CM4", "CM4S",  "RPi5",   "Pi500", "CM5", "CM5L",  "RPi2", "Pi"};
+                                                    "Pi400", "CM4", "CM4S",  "RPi5",   "Pi500", "CM5", "CM5L",  "RPi2", "Zero", "ZeroW", "RPi1", "Pi"};
     return pi > 0 && pi < OSD_PI_COUNT ? names[pi] : "";
 }
 // 出す ARM のクロック (MHz) に丸める。1000MHz 以上は 100MHz 単位 (「2.4GHz」と出す)、それより下は 10MHz 単位

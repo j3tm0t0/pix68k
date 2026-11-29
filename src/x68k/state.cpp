@@ -1209,6 +1209,10 @@ void Video::state(StateIO& s) {
     s.io(palette_);
     s.memory(sprite_, sizeof sprite_);
     colorTablesState(s);
+    // スプライトのメモリの増設の拡張側 (版 23 から、増設しているときだけ。ヘッダの +60 の bit7 が増設の有無)。
+    // 選ぶビットは sprite_ の中にある
+    if (spriteRam_ && s.version() >= STATE_SPRITE_RAM) s.memory(spriteExt_, sizeof spriteExt_);
+    if (s.applying()) updateSpriteCpuBank(); // 増設していないときの拡張側は、いつも全部 $FF のまま
     // CRTC の世代は保存しない。読んだときは、世代で覚えている計算 (Machine と Renderer) をやり直させるために進める
     if (s.applying()) { crtcWrites_ += 1; spriteRowsWrites_ += 1; }
 }
@@ -1406,7 +1410,7 @@ size_t stateSizeBound(Machine& m) {
 static uint32_t boardBits(Machine& m) {
     return (m.fpuBoard() ? 1u : 0u) | (m.mercury() ? 2u : 0u) | (m.neptune() ? 4u : 0u) | (m.midiBoard() ? 8u : 0u) |
            (m.fpuBoard(1) ? 16u : 0u) | (m.ts6bga() ? 32u : 0u) |
-           (m.ts6bga() && m.ts6bga()->window(0xef0000) ? 64u : 0u);
+           (m.ts6bga() && m.ts6bga()->window(0xef0000) ? 64u : 0u) | (m.video().spriteRam() ? 128u : 0u);
 }
 
 bool saveState(Machine& m, uint8_t* out, size_t cap, size_t& written, uint32_t version) {
@@ -1414,6 +1418,7 @@ bool saveState(Machine& m, uint8_t* out, size_t cap, size_t& written, uint32_t v
     if (!m.ok() || cap < STATE_HEADER_SIZE || version < 2 || version > STATE_VERSION) return false;
     if (m.fuk()) return false; // FUK (USB の先の FDC) の状態は保存できない
     if (version < 17 && m.ts6bga()) return false;
+    if (version < STATE_SPRITE_RAM && m.video().spriteRam()) return false; // 版 22 までの並びに拡張側の SRAM はない
     if (version < 18 && m.ts6bga() && m.ts6bga()->bltBusy()) return false;
     if (version < STATE_FPU_BOARD2 && m.fpuBoard(1)) return false; // 版 15 までの並びには 2 枚目のボードがない
     StateIO s(StateIO::SAVE, out + STATE_HEADER_SIZE, cap - STATE_HEADER_SIZE, version);
@@ -1473,7 +1478,7 @@ bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error)
     // 版 15 までのファイルに 2 枚目のボード (bit4) はない (あれば作ったファイル。2 枚目をつないだ Machine とは
     // ボードの組み合わせが合わないので、どちらにしても読まない)
     const uint32_t boards = get32(data + 60);
-    if ((version < 17 && (boards & 96u)) || boards != boardBits(m) || (version < STATE_FPU_BOARD2 && (boards & 16u))) {
+    if ((version < 17 && (boards & 96u)) || (version < STATE_SPRITE_RAM && (boards & 128u)) || boards != boardBits(m) || (version < STATE_FPU_BOARD2 && (boards & 16u))) {
         error = "expansion boards differ";
         return false;
     }

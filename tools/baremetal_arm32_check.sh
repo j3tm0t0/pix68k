@@ -1,7 +1,7 @@
 #!/bin/sh
-# 32 ビット (AArch32) のベアメタル版のカーネルの逆アセンブル (Circle の Rules.mk が作る kernel7.lst) を調べる。
-# 見つけたことを出して 1 で終わる。tools/build_baremetal.sh 2 がビルドの最後に呼ぶ。
-#   使い方: tools/baremetal_arm32_check.sh <kernel7.lst>
+# 32 ビット (AArch32) のベアメタル版のカーネルの逆アセンブル (Circle の Rules.mk が作る kernel7.lst (Pi 2) か kernel.lst
+# (Pi Zero / Pi 1)) を調べる。見つけたことを出して 1 で終わる。tools/build_baremetal.sh 1 と 2 がビルドの最後に呼ぶ。
+#   使い方: tools/baremetal_arm32_check.sh <kernel7.lst か kernel.lst>
 #
 # ARM の命令の ldrd で、インデックスのレジスタが、読み込む 2 つのレジスタ (Rt と Rt+1) のどちらかと同じもの
 # (「ldrd r2, [r2, r3]」など) がないこと。この形は ARM の仕様で UNPREDICTABLE で、Cortex-A7 (Pi 2) では未定義命令の

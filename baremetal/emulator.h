@@ -27,6 +27,7 @@
 
 #include <stdint.h>
 
+#include "single_core.h"
 #include "platform/frame_handoff.h"
 #include "platform/core_work.h"
 #include "platform/interval_handoff.h"
@@ -307,6 +308,14 @@ private:
             Renderer::onFrameEnd();
             owner_.publishFrame();
         }
+#ifndef ARM_ALLOW_MULTI_CORE
+        // コアが 1 つの機種 (#432): 1 ラインを合成したあと、主ループに頼まれた時刻を過ぎていたら主ループに戻る
+        // (single_core.h)。X68000 が実時間より遅いと 1 フレームが数十 ms かかるので、フレームの終わりまで待たせない
+        void onRaster(int raster) override {
+            Renderer::onRaster(raster);
+            single_core::pollYield();
+        }
+#endif
 
     private:
         Emulator& owner_;

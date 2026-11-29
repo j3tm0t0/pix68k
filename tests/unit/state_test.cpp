@@ -977,7 +977,7 @@ void rejects() {
     CHECK_EQ(x68k::loadState(*f.m, good.data, good.size, err), false);
     CHECK_EQ(err && !strcmp(err, "CPU model differs"), true);
     {
-        // 060turbo の 50MHz と 75MHz のステートは互いに読まない (ヘッダの CPU のクロック)
+        // 060turbo の 50MHz、75MHz、100MHz のステートは互いに読まない (ヘッダの CPU のクロック)
         x68k::Config c50;
         c50.setCpu(68060);
         Box g50(c50);
@@ -995,6 +995,21 @@ void rejects() {
         Box g50b(c50);
         g50b.m->setIplRom(rom.b, sizeof rom.b);
         CHECK_EQ(x68k::loadState(*g50b.m, s060.data, s060.size, err), true);
+        x68k::Config c100 = c50;
+        CHECK_EQ(c100.setClockMHz(100), true);
+        Box g100(c100);
+        g100.m->setIplRom(rom.b, sizeof rom.b);
+        CHECK_EQ(x68k::loadState(*g100.m, s060.data, s060.size, err), false);
+        CHECK_EQ(err && !strcmp(err, "CPU clock differs"), true);
+        g100.m->powerOn();
+        g100.m->runFrame();
+        Blob s100;
+        save(*g100.m, s100);
+        CHECK_EQ(x68k::loadState(*g75.m, s100.data, s100.size, err), false);
+        CHECK_EQ(err && !strcmp(err, "CPU clock differs"), true);
+        Box g100b(c100);
+        g100b.m->setIplRom(rom.b, sizeof rom.b);
+        CHECK_EQ(x68k::loadState(*g100b.m, s100.data, s100.size, err), true);
     }
 #endif
 }
@@ -3287,9 +3302,9 @@ void craftedStates() {
             bool crossed = false;
             int bytes = 0;
 #ifndef PIX68K_NO_CPU020
-            // 68030 / 68060 では、戻す量は 240 サイクルの倍数で、戻す前後で時刻を 240 サイクルで割った余り (端数も含む) が
+            // 68030 / 68060 では、戻す量は 480 サイクルの倍数で、戻す前後で時刻を 480 サイクルで割った余り (端数も含む) が
             // 変わらない。X68030 と 060turbo の本体の I/O の読み書きをそろえる 1.6 マイクロ秒の区切り (X68030 の 25MHz の
-            // 40 サイクル、060turbo の 50MHz の 80 サイクル、75MHz の 120 サイクル。Config::busArea の period) の位置が、時刻を戻しても動かない (#163)
+            // 40 サイクル、060turbo の 50MHz の 80 サイクル、75MHz の 120 サイクル、100MHz の 160 サイクル。Config::busArea の period) の位置が、時刻を戻しても動かない (#163)
             const uint64_t phaseUnit = x68k::STATE_TIME_SHIFT_UNIT * (uint64_t)m68k::Cpu020::SUB;
             bool phaseChecked = false;
             if (cpu != 68000) CHECK_EQ(shift % x68k::STATE_TIME_SHIFT_UNIT, 0u);
@@ -3304,8 +3319,8 @@ void craftedStates() {
                         const uint64_t after = e.box.m->cpu020()->subCycles();
                         CHECK_EQ(after < before, true);
                         CHECK_EQ(after % phaseUnit, before % phaseUnit);
-                        // 周期は 68030 の 25MHz で 40 サイクル、68060 の 50MHz で 80 サイクル、75MHz で 120 サイクル (どれも 240 の約数)
-                        for (uint64_t period : {(uint64_t)40, (uint64_t)80, (uint64_t)120})
+                        // 周期は 68030 の 25MHz で 40 サイクル、68060 の 50MHz で 80 サイクル、75MHz で 120 サイクル (100MHz の 160 サイクルも含めて、どれも 480 の約数)
+                        for (uint64_t period : {(uint64_t)40, (uint64_t)80, (uint64_t)120, (uint64_t)160})
                             CHECK_EQ(after % (period * m68k::Cpu020::SUB), before % (period * m68k::Cpu020::SUB));
                         phaseChecked = true;
                     }

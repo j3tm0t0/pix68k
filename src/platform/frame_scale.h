@@ -96,6 +96,15 @@ namespace frame_scale_detail {
 typedef uint32_t V4 __attribute__((vector_size(16)));
 } // namespace frame_scale_detail
 
+// 16 バイトのベクトル (V4) を 1 つのレジスタで扱えない CPU (NEON のない 32 ビットの ARM。Raspberry Pi Zero / Pi 1 の ARM1176) では、
+// ふつうのメモリどうしで写す、比べる、拡大する (copyPixels()、syncRow()、scaleLine() の 1 倍と 2 倍、darkenLine()) を
+// 4 バイトずつ行う (#432)。GCC は V4 の計算を、スタックに置いてから 4 バイトずつ読み直す命令にするので、768x512 の画面を
+// 前の画面と比べるだけで 1 フレームに 22ms かかっていた (Pi 1 A+ の 700MHz)。結果はどちらの書き方でも同じ。
+// PIX68K_FRAME_NO_VECTOR を定義してビルドすると、ほかの CPU でもこの書き方になる (tests/unit の frame_scale_scalar_test)
+#if !defined(PIX68K_FRAME_NO_VECTOR) && defined(__arm__) && !defined(__ARM_NEON)
+#define PIX68K_FRAME_NO_VECTOR 1
+#endif
+
 // フレームバッファへの書き込み。テストは同じ形の型を渡して、書き込む番地と大きさを調べる (frame_scale_test.cpp)
 struct DeviceStore {
     typedef frame_scale_detail::V4 V4;
@@ -163,6 +172,7 @@ inline void scaleLine(uint32_t* __restrict line, const uint32_t* __restrict in, 
     const V4 alpha = {0xff000000u, 0xff000000u, 0xff000000u, 0xff000000u};
     int x = 0;
     if (kx == 1) {
+#ifndef PIX68K_FRAME_NO_VECTOR
         for (; x + 8 <= n; x += 8) {
             V4 a, b;
             __builtin_memcpy(&a, in + x, 16);
@@ -172,9 +182,11 @@ inline void scaleLine(uint32_t* __restrict line, const uint32_t* __restrict in, 
             __builtin_memcpy(line + x, &a, 16);
             __builtin_memcpy(line + x + 4, &b, 16);
         }
+#endif
         for (; x < n; x++) line[x] = in[x] | 0xff000000u;
     } else if (kx == 2) {
         uint32_t* out = line;
+#ifndef PIX68K_FRAME_NO_VECTOR
         for (; x + 8 <= n; x += 8, out += 16) {
             V4 a, b;
             __builtin_memcpy(&a, in + x, 16);
@@ -188,6 +200,7 @@ inline void scaleLine(uint32_t* __restrict line, const uint32_t* __restrict in, 
             __builtin_memcpy(out + 8, &b0, 16);
             __builtin_memcpy(out + 12, &b1, 16);
         }
+#endif
         for (; x < n; x++, out += 2) out[0] = out[1] = in[x] | 0xff000000u;
     } else {
         uint32_t* out = line;
@@ -246,6 +259,7 @@ inline void darkenLine(uint32_t* line, int n) {
     const V4 alpha = {0xff000000u, 0xff000000u, 0xff000000u, 0xff000000u};
     const V4 mask = {0x007f7f7fu, 0x007f7f7fu, 0x007f7f7fu, 0x007f7f7fu};
     int x = 0;
+#ifndef PIX68K_FRAME_NO_VECTOR
     for (; x + 8 <= n; x += 8) {
         V4 a, b;
         __builtin_memcpy(&a, line + x, 16);
@@ -255,6 +269,10 @@ inline void darkenLine(uint32_t* line, int n) {
         __builtin_memcpy(line + x, &a, 16);
         __builtin_memcpy(line + x + 4, &b, 16);
     }
+#else
+    (void)alpha;
+    (void)mask;
+#endif
     for (; x < n; x++) line[x] = ((line[x] >> 1) & 0x007f7f7fu) | 0xff000000u;
 }
 } // namespace frame_scale_detail
@@ -350,6 +368,7 @@ namespace frame_scale_detail {
 // 8 バイトにそろっていないところや短いところを 1 バイトずつ写すので、16 バイトずつ写す
 inline void copyPixels(uint32_t* __restrict dst, const uint32_t* __restrict src, int n) {
     int x = 0;
+#ifndef PIX68K_FRAME_NO_VECTOR
     for (; x + 8 <= n; x += 8) {
         V4 a, b;
         __builtin_memcpy(&a, src + x, 16);
@@ -357,6 +376,15 @@ inline void copyPixels(uint32_t* __restrict dst, const uint32_t* __restrict src,
         __builtin_memcpy(dst + x, &a, 16);
         __builtin_memcpy(dst + x + 4, &b, 16);
     }
+#else
+    for (; x + 4 <= n; x += 4) {
+        const uint32_t a = src[x], b = src[x + 1], c = src[x + 2], d = src[x + 3];
+        dst[x] = a;
+        dst[x + 1] = b;
+        dst[x + 2] = c;
+        dst[x + 3] = d;
+    }
+#endif
     for (; x < n; x++) dst[x] = src[x];
 }
 
@@ -365,6 +393,7 @@ inline void copyPixels(uint32_t* __restrict dst, const uint32_t* __restrict src,
 inline bool syncRow(uint32_t* __restrict prev, const uint32_t* __restrict in, int n) {
     int x = 0;
     bool diff = false;
+#ifndef PIX68K_FRAME_NO_VECTOR
     for (; x + 8 <= n; x += 8) {
         V4 a, b, c, d;
         __builtin_memcpy(&a, in + x, 16);
@@ -379,6 +408,14 @@ inline bool syncRow(uint32_t* __restrict prev, const uint32_t* __restrict in, in
             break;
         }
     }
+#else
+    for (; x + 4 <= n; x += 4) {
+        if (((in[x] ^ prev[x]) | (in[x + 1] ^ prev[x + 1]) | (in[x + 2] ^ prev[x + 2]) | (in[x + 3] ^ prev[x + 3])) != 0) {
+            diff = true;
+            break;
+        }
+    }
+#endif
     if (!diff) {
         for (; x < n; x++)
             if (in[x] != prev[x]) {
@@ -471,6 +508,16 @@ inline void fillOutside(uint8_t* fb, size_t fbPitch, int sw, int sh, const Frame
             if (right < sw) frame_scale_detail::fillRow<Store>(row + right, color, sw - right);
         }
     }
+}
+
+// src (ふつうのメモリ。1 行 srcPitch バイト) の左上の w x h 画素を、フレームバッファ fb に写す。
+// メニューを下書きに描き終えてから出すのに使う (表示中のフレームバッファには最後の画素だけを書く。#282)。
+// 1 行の残り (w 画素より右) は書かない
+template <class Store = DeviceStore>
+inline void copyFrame(uint8_t* fb, size_t fbPitch, const uint8_t* src, size_t srcPitch, int w, int h) {
+    for (int y = 0; y < h; y++)
+        frame_scale_detail::storeRow<Store>((uint32_t*)(fb + (size_t)y * fbPitch),
+                                            (const uint32_t*)(src + (size_t)y * srcPitch), w);
 }
 
 } // namespace platform

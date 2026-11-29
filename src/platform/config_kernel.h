@@ -31,21 +31,37 @@ inline bool isModelFilter(const char* s, size_t n) {
 }
 } // namespace config_kernel_detail
 
+namespace config_kernel_detail {
+// 機種ごとの、カーネルの名前の組。a は配布している zip の中の名前 (tools/make_release.sh)、b は更新で使うもう一方の名前。
+// 2 つの名前は長さが同じ (config.txt の値を、同じ長さのまま書き換える)
+struct KernelPair {
+    unsigned raspi;
+    const char *a, *b;
+};
+inline const KernelPair* kernelPair(unsigned raspi) {
+    static const KernelPair kPairs[] = {{2, "kernel7.img", "pix68k7.img"},
+                                        {3, "kernel8.img", "pix68k8.img"},
+                                        {4, "kernel8-rpi4.img", "pix68k8-rpi4.img"},
+                                        {5, "kernel_2712.img", "pix68k_2712.img"}};
+    for (const auto& p : kPairs)
+        if (p.raspi == raspi) return &p;
+    return nullptr;
+}
+} // namespace config_kernel_detail
+
 // この機種が使う名前の組の、もう一方。組にない名前なら nullptr (raspi は 2〜5)
 inline const char* otherKernelName(unsigned raspi, const char* name) {
-    static const struct {
-        unsigned raspi;
-        const char *a, *b;
-    } kPairs[] = {{2, "kernel7.img", "pix68k7.img"},
-                  {3, "kernel8.img", "pix68k8.img"},
-                  {4, "kernel8-rpi4.img", "pix68k8-rpi4.img"},
-                  {5, "kernel_2712.img", "pix68k_2712.img"}};
-    for (const auto& p : kPairs) {
-        if (p.raspi != raspi) continue;
-        if (strcmp(name, p.a) == 0) return p.b;
-        if (strcmp(name, p.b) == 0) return p.a;
-    }
+    const config_kernel_detail::KernelPair* p = config_kernel_detail::kernelPair(raspi);
+    if (p == nullptr) return nullptr;
+    if (strcmp(name, p->a) == 0) return p->b;
+    if (strcmp(name, p->b) == 0) return p->a;
     return nullptr;
+}
+
+// 配布している zip の中の、この機種のカーネルの名前 (組の 1 つめ)。知らない機種なら nullptr
+inline const char* releaseKernelName(unsigned raspi) {
+    const config_kernel_detail::KernelPair* p = config_kernel_detail::kernelPair(raspi);
+    return p != nullptr ? p->a : nullptr;
 }
 
 struct ConfigKernel {

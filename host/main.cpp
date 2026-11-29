@@ -25,8 +25,9 @@
 //   --message-dump F 試験用。--message の字の絵 (1 倍) を PPM で書き出す (CGROM の全角の字を確かめる)
 //   --test-pattern   X68000 を動かさず、M0 のテストパターンを出す (キーを押すと色が変わる)
 //   --clock 10|16    X68000 の CPU のクロック (MHz)。10 は初代〜SUPER、16 は XVI (既定)
-//   --clock 50|75    --cpu 68060 のときの 68060 のクロック (MHz)。50 は実機の 060turbo (既定)、75 は実機の 060turbo を
-//                    オーバークロックして使う構成。CPU に合わないクロックは使わない (警告を出して、その CPU の既定にする)
+//   --clock 50|75|100  --cpu 68060 のときの 68060 のクロック (MHz)。50 は実機の 060turbo (既定)、75 は実機の 060turbo を
+//                    オーバークロックして使う構成、100 は実機にはない速さ。CPU に合わないクロックは使わない
+//                    (警告を出して、その CPU の既定にする)
 //   --cpu 68000|68030  68030 なら X68030 (68030 25MHz と 68882)。IPL ROM は IPLROM30.DAT を読み、
 //                    SRAM の既定は ~/.cache/pix68k/sram30.dat になる
 //   --ipl FILE       IPL ROM のファイル (既定は -r の場所の IPLROM.DAT / IPLROM30.DAT)
@@ -46,6 +47,8 @@
 //   --mercury        まーきゅりーゆにっと (16 ビットの PCM と YMF288 2 個、$ECC080) をつなぐ (--no-mercury で外す)
 //   --mercury-rhythm DIR  YMF288 のリズム音源の音 (2608_BD.WAV など 6 つの WAV。platform/opn_rhythm.h) を置いたディレクトリ。
 //                    指定しなければ ROM のディレクトリから探す。なければリズムは鳴らない
+//   --sprite-ram S   スプライトのメモリの量 (設定ファイルの sprite_ram=)。32k (既定) は改造なし、64k はスプライトのメモリを
+//                    増設した状態にする (PCG を 512 個にする改造。x68k/video.h)
 //   --neptune        ネットワークボード Neptune-X (NE2000 互換、$ECE000) をつなぐ (--no-neptune で外す)
 //   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME。host_ether.h)。--neptune も付けたことになる
 //   --neptune-mac M  ボードの MAC アドレス (既定 02:68:6b:00:00:01)
@@ -82,7 +85,7 @@
 //   --max-speed      CPU (68000 / 68030 / 68060) の命令を、実時間に間に合う範囲で一番速く動かす (x68k/max_speed.h。周辺機器と
 //                    画面は実時間のまま)。終わるときに、そのときの速さ (既定のクロックの何 % か。060turbo では
 //                    選んだクロック (--clock) の実機の 68060 の何 % か) を出す
-//   --speed060 N     060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %。5 から 3200、既定 100)。100 で命令の
+//   --speed060 N     060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %。5 から 6400、既定 100)。100 で命令の
 //                    サイクル数が MC68060UM の表どおりになる。小さくすると実機より遅くなり、ホストの負荷が下がる
 //   --max-speed-limit N  060turbo で、--max-speed が上げる速さの上限 (同じ単位。既定の 0 は上限なし。100 で実機の速さまで)
 //   --bus-sync-sprite  X68030 と 060turbo で、スプライト ($EB0000-$EBFFFF) の読み書きも、I/O と同じ 1.6 マイクロ秒ごとの
@@ -988,6 +991,7 @@ struct Options {
     bool mercury = false;         // まーきゅりーゆにっと
     char mercuryRhythm[1024] = {0}; // その YMF288 のリズムの WAV のディレクトリ (空なら romDir)
     bool neptune = false;         // Neptune-X
+    bool spriteRam = false;       // スプライトのメモリの増設
     char neptuneMac[platform::Settings::PATH_SIZE] = {0};  // その MAC アドレス (空なら既定)
     char neptuneLink[platform::Settings::PATH_SIZE] = {0}; // フレームの送受信の先 (空なら echo)
     char rs232c[platform::Settings::PATH_SIZE] = {0};      // RS-232C の相手 (空ならつながない)
@@ -1144,6 +1148,51 @@ void dirName(const char* path, char* dir, size_t size) {
     else snprintf(dir, size, ".");
 }
 
+// 相対パスを、今のディレクトリを前に付けて絶対パスにする。. と .. と重なった / は、文字の上で畳む
+// (シンボリックリンクはたどらない。リンクの置き場所を基準に書いた設定の値の意味を変えないため)。入りきらなければそのまま
+void absolutePath(char* path, size_t size) {
+    if (path[0] == 0) return;
+    char in[PATH_MAX + 1100];
+    if (path[0] == '/') {
+        snprintf(in, sizeof in, "%s", path);
+    } else {
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof cwd)) return;
+        snprintf(in, sizeof in, "%s/%s", cwd, path);
+    }
+    char out[sizeof in];
+    size_t n = 0;
+    for (const char* p = in; *p;) {
+        while (*p == '/') p++;
+        const char* e = p;
+        while (*e && *e != '/') e++;
+        const size_t len = (size_t)(e - p);
+        if (len == 0 || (len == 1 && p[0] == '.')) {
+            // 空と . は飛ばす
+        } else if (len == 2 && p[0] == '.' && p[1] == '.') {
+            while (n > 0 && out[n - 1] != '/') n--; // 一つ上へ (/ より上には行かない)
+            if (n > 0) n--;
+        } else {
+            out[n++] = '/';
+            memcpy(out + n, p, len);
+            n += len;
+        }
+        p = e;
+    }
+    if (n == 0) out[n++] = '/';
+    out[n] = 0;
+    if (n < size) memcpy(path, out, n + 1);
+}
+
+// path が dir (絶対パス) の下なら、dir からの相対パスを返す (dir が / なら先頭の / を除いたもの)。下でなければ nullptr
+const char* underDir(const char* path, const char* dir) {
+    const size_t n = strlen(dir);
+    if (n == 0) return nullptr;
+    if (n == 1 && dir[0] == '/') return path[0] == '/' && path[1] != 0 ? path + 1 : nullptr;
+    if (strncmp(path, dir, n) == 0 && path[n] == '/' && path[n + 1] != 0) return path + n + 1;
+    return nullptr;
+}
+
 // 設定ファイルの値のファイル名: / で始まらなければ、設定ファイルのあるディレクトリから
 void configPath(const char* cfg, const char* value, char* out, size_t size) {
     if (value[0] == 0 || value[0] == '/' || !cfg[0]) {
@@ -1160,7 +1209,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     for (int d = 0; d < 2; d++) configPath(opt.config, s.fd[d], opt.diskPath[d], sizeof opt.diskPath[d]);
     configPath(opt.config, s.hd0, opt.hdfPath, sizeof opt.hdfPath);
     opt.cpu = s.cpu;
-    opt.clockMHz = s.cpu == 68030 ? 16 : s.effectiveClockMHz(); // 68060 では 50 か 75
+    opt.clockMHz = s.cpu == 68030 ? 16 : s.effectiveClockMHz(); // 68060 では 50、75、100
     opt.ramMB = s.ramMB;
     opt.highMemMB = s.highMemMB;
     opt.localMemMB = s.localMemMB >= 0 ? s.localMemMB : 128;
@@ -1182,6 +1231,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     opt.mercury = s.mercury != 0;
     configPath(opt.config, s.mercuryRhythm, opt.mercuryRhythm, sizeof opt.mercuryRhythm);
     opt.neptune = s.neptune != 0;
+    opt.spriteRam = s.spriteRam != 0;
     platform::copyString(opt.neptuneMac, sizeof opt.neptuneMac, s.neptuneMac);
     platform::copyString(opt.neptuneLink, sizeof opt.neptuneLink, s.neptuneLink);
     platform::copyString(opt.rs232c, sizeof opt.rs232c, s.rs232c);
@@ -1198,6 +1248,21 @@ void applySettings(const platform::Settings& s, Options& opt) {
     opt.midiUartFamily = s.midiUartFamily;
 }
 
+// 設定ファイルの値のファイル名を、Options と同じ形 (設定ファイルのディレクトリから。設定ファイルは絶対パスなので
+// 絶対パス) にする。opt.fileSettings はこの形で持つ (メニューの値と比べ、メニューの一覧を始めるフォルダを決めるため)
+void fileSettingsPaths(const Options& opt, platform::Settings& s) {
+    char tmp[1100];
+    auto fix = [&](char* v, size_t size) {
+        configPath(opt.config, v, tmp, sizeof tmp);
+        platform::copyString(v, size, tmp);
+    };
+    for (int d = 0; d < 2; d++) fix(s.fd[d], sizeof s.fd[d]);
+    fix(s.hd0, sizeof s.hd0);
+    fix(s.scsiExRom, sizeof s.scsiExRom);
+    for (int id = 0; id < 7; id++) fix(s.sc[id], sizeof s.sc[id]);
+    fix(s.cd, sizeof s.cd);
+}
+
 // メニューの「Restart」の設定を Options に写す。ファイル名は、動いている値と同じ (Settings に入りきらずに
 // 切れたものを含む) なら今のまま、メニューで選んだものなら、設定ファイルのディレクトリか --image-dir の
 // どちらかにあるほうを使う (メニューは --image-dir の一覧から選ぶ)
@@ -1205,6 +1270,14 @@ void restartPath(const Options& opt, const char* value, char* cur, size_t size) 
     char trunc[platform::Settings::PATH_SIZE];
     platform::copyString(trunc, sizeof trunc, cur);
     if (strcmp(trunc, value) == 0) return;
+    // メニューのフロッピーディスクの値は --image-dir からの相対パス (HostMenu::diskName())。同じものなら今のまま
+    {
+        char abs[1100];
+        snprintf(abs, sizeof abs, "%s", cur);
+        absolutePath(abs, sizeof abs);
+        const char* r = underDir(abs, opt.imageDir);
+        if (r && strcmp(r, value) == 0) return;
+    }
     if (value[0] != 0 && value[0] != '/') {
         char path[1100];
         snprintf(path, sizeof path, "%s/%s", opt.imageDir, value);
@@ -1228,7 +1301,17 @@ void cfgValue(const Options& opt, const char* value, const char* base, char* out
     configPath(opt.config, base, resolved, sizeof resolved);
     char trunc[platform::Settings::PATH_SIZE];
     platform::copyString(trunc, sizeof trunc, resolved);
-    if (value[0] == 0 || strcmp(value, base) == 0 || strcmp(value, trunc) == 0) {
+    // 絶対パスどうしは . と .. を畳んでから比べる (動いている値は畳んである。runningSettings())
+    bool same = false;
+    if (value[0] == '/' && resolved[0] == '/') {
+        char a[1100], b[1100];
+        snprintf(a, sizeof a, "%s", value);
+        snprintf(b, sizeof b, "%s", resolved);
+        absolutePath(a, sizeof a);
+        absolutePath(b, sizeof b);
+        same = strcmp(a, b) == 0;
+    }
+    if (value[0] == 0 || same || strcmp(value, base) == 0 || strcmp(value, trunc) == 0) {
         snprintf(out, size, "%s", value[0] == 0 ? "" : base);
         return;
     }
@@ -1239,6 +1322,12 @@ void cfgValue(const Options& opt, const char* value, const char* base, char* out
     if (!strchr(value, '/')) {
         snprintf(path, sizeof path, "%s/%s", opt.imageDir, value);
         if (access(path, R_OK) != 0) configPath(opt.config, value, path, sizeof path);
+    } else if (value[0] != '/') {
+        // メニューで --image-dir の下のフォルダから選んだもの (games/x.hdf など) は --image-dir から
+        // (メニューの値は --image-dir からの相対パス。HostMenu::diskName())。--image-dir になければ、今のディレクトリからのパス
+        char inImages[1100];
+        snprintf(inImages, sizeof inImages, "%s/%s", opt.imageDir, value);
+        if (access(inImages, R_OK) == 0) platform::copyString(path, sizeof path, inImages);
     }
     char abs[PATH_MAX];
     if (path[0] != '/' && realpath(path, abs)) platform::copyString(path, sizeof path, abs);
@@ -1307,6 +1396,7 @@ platform::Settings runningSettings(const Options& opt) {
     s.mercury = opt.mercury;
     platform::copyString(s.mercuryRhythm, sizeof s.mercuryRhythm, opt.mercuryRhythm);
     s.neptune = opt.neptune;
+    s.spriteRam = opt.spriteRam;
     platform::copyString(s.neptuneMac, sizeof s.neptuneMac, opt.neptuneMac);
     platform::copyString(s.neptuneLink, sizeof s.neptuneLink, opt.neptuneLink);
     platform::copyString(s.rs232c, sizeof s.rs232c, opt.rs232c);
@@ -1321,6 +1411,13 @@ platform::Settings runningSettings(const Options& opt) {
     platform::copyString(s.midiMt32Pcm, sizeof s.midiMt32Pcm, opt.midiMt32Pcm);
     platform::copyString(s.midiSc55, sizeof s.midiSc55, opt.midiSc55);
     s.midiUartFamily = opt.midiUartFamily;
+    // コマンドラインで今のディレクトリから渡したもの (-0、-h、--sc、--cd など) は絶対パスにする。相対パスの値は
+    // メニューで選んだ --image-dir からのパスとみなすため (cfgValue())
+    for (int d = 0; d < 2; d++) absolutePath(s.fd[d], sizeof s.fd[d]);
+    absolutePath(s.hd0, sizeof s.hd0);
+    absolutePath(s.scsiExRom, sizeof s.scsiExRom);
+    for (int id = 0; id < 7; id++) absolutePath(s.sc[id], sizeof s.sc[id]);
+    absolutePath(s.cd, sizeof s.cd);
     // ファイル名は設定ファイルに書く形にそろえる (メニューが設定ファイルの値と比べて「*」を付けるため)
     return settingsForFile(opt, s);
 }
@@ -1559,14 +1656,45 @@ class HostMenu : public platform::MenuHost, public platform::MixerControl {
 public:
     HostMenu(Options& opt, x68k::Machine& m, Disk* disks, ScsiUnit* units) : opt_(opt), m_(m), disks_(disks), units_(units) {}
 
-    void listFiles(platform::MenuFileKind kind, platform::MenuFileList& list) override {
-        DIR* dir = opendir(opt_.imageDir);
-        if (!dir) return;
-        while (struct dirent* e = readdir(dir)) {
+    // --image-dir の下のフォルダ dir にあるイメージとフォルダ (メニューの一覧を開いたときと、フォルダを出入りしたときだけ)
+    bool listFiles(platform::MenuFileKind kind, const char* dir, platform::MenuFileList& list) override {
+        char path[1100];
+        snprintf(path, sizeof path, "%s/%s", opt_.imageDir, dir);
+        DIR* d = opendir(path);
+        if (!d) return false;
+        while (struct dirent* e = readdir(d)) {
             if (e->d_name[0] == '.') continue;
-            if (platform::MenuFileList::matches(e->d_name, kind) && !list.add(e->d_name)) break;
+            char full[1400];
+            snprintf(full, sizeof full, "%s/%s", path, e->d_name);
+            struct stat st;
+            if (stat(full, &st) != 0) continue; // 先のないシンボリックリンクなど
+            if (!platform::menuAddEntry(list, kind, e->d_name, S_ISDIR(st.st_mode), false)) break;
         }
-        closedir(dir);
+        closedir(d);
+        return true;
+    }
+    const char* imageRootName() override {
+        snprintf(rootName_, sizeof rootName_, "%s%s", opt_.imageDir, strcmp(opt_.imageDir, "/") == 0 ? "" : "/");
+        return rootName_;
+    }
+    // 絶対パスの --image-dir/ で始まるパスは、その後ろ。ほかの相対パスは --image-dir からとみなす
+    // (メニューの値と diskName() は --image-dir からの相対パス。--image-dir の既定は設定ファイルのディレクトリ)。
+    // 相対パスの --image-dir は、同じ名前の下のフォルダと見分けられないので、取り除かない
+    // --image-dir と設定ファイルは絶対パスにしてあるので、相対パスの値はメニューで選んだもの (--image-dir から)、
+    // 絶対パスの値は設定ファイルかコマンドラインのもの
+    bool toListPath(const char* value, char* out, size_t size) override {
+        if (value[0] != '/') {
+            platform::copyString(out, size, value);
+            return true;
+        }
+        // 設定ファイルの値に . や .. があっても、畳んでから根と比べる
+        char abs[1100];
+        snprintf(abs, sizeof abs, "%s", value);
+        absolutePath(abs, sizeof abs);
+        const char* p = underDir(abs, opt_.imageDir);
+        if (p == nullptr) return false;
+        platform::copyString(out, size, p);
+        return true;
     }
     bool insertDisk(int drive, const char* name, platform::MenuText& msg) override {
         char path[1100] = {0};
@@ -1594,7 +1722,15 @@ public:
         printf("menu: fd%d: %s\n", drive, name[0] ? path : "ejected");
         return true;
     }
-    const char* diskName(int drive) override { return opt_.diskPath[drive]; }
+    // --image-dir の中のイメージは、--image-dir からの相対パス (メニューの一覧と同じ。Settings の 128 バイトに
+    // --image-dir の分まで入れて切れないように)。ほかは opt_.diskPath のまま
+    // --image-dir の外の相対パス (-0 で今のディレクトリから渡したものなど) は絶対パスにして、メニューの値と見分ける
+    const char* diskName(int drive) override {
+        snprintf(diskAbs_[drive], sizeof diskAbs_[drive], "%s", opt_.diskPath[drive]);
+        absolutePath(diskAbs_[drive], sizeof diskAbs_[drive]);
+        if (const char* r = underDir(diskAbs_[drive], opt_.imageDir)) return r;
+        return diskAbs_[drive];
+    }
     // CD-ROM 装置の媒体を、動かしたまま入れ替える (name が空なら取り出す)。装置がなければ 0 (次の起動から)
     int changeCd(const char* name, platform::MenuText& msg) override {
         x68k::CdDrive* drive = m_.cdDrive();
@@ -1726,6 +1862,7 @@ public:
                 return false;
             }
             opt_.fileSettings = fileValues;
+            fileSettingsPaths(opt_, opt_.fileSettings);
             printf("menu: settings saved to %s%s%s\n", changedProfile ? opt_.profilePath : "",
                    changedProfile && changedBase ? " and " : "", changedBase ? opt_.config : "");
             msg.add("settings saved");
@@ -1737,6 +1874,7 @@ public:
             return false;
         }
         opt_.fileSettings = fileValues;
+        fileSettingsPaths(opt_, opt_.fileSettings);
         printf("menu: settings saved to %s\n", opt_.config);
         msg.add("settings saved");
         return true;
@@ -1820,6 +1958,8 @@ private:
     Disk* disks_;
     ScsiUnit* units_;
     platform::Settings restart_;
+    char rootName_[1100] = {};
+    char diskAbs_[2][1100] = {};
 };
 
 // --midi-out uart --midi-dump FILE: ベアメタル版が UART に送るバイト列 (platform/uart_midi.h) をファイルに書く。
@@ -2061,6 +2201,10 @@ int runMachine(Options& opt) {
         fprintf(stderr, "out of memory\n");
         delete m;
         return 1;
+    }
+    if (opt.spriteRam) {
+        m->setSpriteRam(true);
+        printf("Sprite RAM expansion (512 patterns)\n");
     }
     if (opt.midi) {
         if (!m->setMidiBoard(true)) {
@@ -2597,11 +2741,11 @@ void usage(const char* argv0) {
     fprintf(stderr,
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
             "          [--sram file | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
-            "          [--no-audio] [--wav out.wav] [--time seconds] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|50|75]\n"
+            "          [--no-audio] [--wav out.wav] [--time seconds] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|50|75|100]\n"
             "          [--sram-memsize fix|keep] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|none] [--vol name=dB]...\n"
@@ -2640,7 +2784,7 @@ int main(int argc, char** argv) {
         "--sram-memsize", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--speed060",
-        "--max-speed-limit", "--message", "--message-sec", "--message-dump", "--profile"};
+        "--max-speed-limit", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
             i += 2;
@@ -2661,6 +2805,9 @@ int main(int argc, char** argv) {
         snprintf(opt.config, sizeof opt.config, "%s", argv[i + 1]);
         i++;
     }
+    // 設定ファイルは絶対パスにしておく。設定の値のパス (設定ファイルのディレクトリから) が絶対パスになり、メニューの値
+    // (--image-dir からの相対パス) と見分けられる
+    absolutePath(opt.config, sizeof opt.config);
     if (opt.profile[0] && !opt.config[0]) {
         fprintf(stderr, "--profile needs --config (the profile is pix68k-NAME.cfg next to it)\n");
         return 2;
@@ -2695,6 +2842,13 @@ int main(int argc, char** argv) {
             opt.fpuBoard = 0;
         } else if (!strcmp(a, "--mercury") || !strcmp(a, "--no-mercury")) {
             opt.mercury = a[2] == 'm';
+        } else if (!strcmp(a, "--sprite-ram") && hasArg) { // 設定ファイルの sprite_ram= と同じ値
+            platform::Settings tmp;
+            if (platform::applySetting(tmp, "sprite_ram", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "--sprite-ram: must be 32k or 64k: %s\n", argv[i]);
+                return 2;
+            }
+            opt.spriteRam = tmp.spriteRam != 0;
         } else if (!strcmp(a, "--mercury-rhythm") && hasArg) {
             snprintf(opt.mercuryRhythm, sizeof opt.mercuryRhythm, "%s", argv[++i]);
             opt.mercury = true;
@@ -2879,14 +3033,14 @@ int main(int argc, char** argv) {
             opt.busSyncSprite = true;
         } else if (!strcmp(a, "--speed060") && hasArg) {
             opt.speed060 = atoi(argv[++i]);
-            if (opt.speed060 < 5 || opt.speed060 > 3200) {
-                fprintf(stderr, "--speed060: must be 5..3200: %s\n", argv[i]);
+            if (opt.speed060 < 5 || opt.speed060 > x68k::Machine::SPEED_MAX) {
+                fprintf(stderr, "--speed060: must be 5..%d: %s\n", x68k::Machine::SPEED_MAX, argv[i]);
                 return 2;
             }
         } else if (!strcmp(a, "--max-speed-limit") && hasArg) {
             opt.maxSpeedLimit = atoi(argv[++i]);
-            if (opt.maxSpeedLimit < 0 || opt.maxSpeedLimit > 3200) {
-                fprintf(stderr, "--max-speed-limit: must be 0..3200: %s\n", argv[i]);
+            if (opt.maxSpeedLimit < 0 || opt.maxSpeedLimit > x68k::Machine::SPEED_MAX) {
+                fprintf(stderr, "--max-speed-limit: must be 0..%d: %s\n", x68k::Machine::SPEED_MAX, argv[i]);
                 return 2;
             }
         } else if (!strcmp(a, "--local-mem") && hasArg) {
@@ -2904,7 +3058,7 @@ int main(int argc, char** argv) {
         } else if (!strcmp(a, "--clock") && hasArg) {
             opt.clockMHz = atoi(argv[++i]);
             if (opt.clockMHz != 10 && opt.clockMHz != 16 && !x68k::Config::valid060MHz(opt.clockMHz)) {
-                fprintf(stderr, "--clock: must be 10, 16 (68000) or 50, 75 (68060): %s\n", argv[i]);
+                fprintf(stderr, "--clock: must be 10, 16 (68000) or 50, 75, 100 (68060): %s\n", argv[i]);
                 return 2;
             }
             clockGiven = true;
@@ -2918,10 +3072,17 @@ int main(int argc, char** argv) {
         if (opt.config[0]) dirName(opt.config, opt.imageDir, sizeof opt.imageDir);
         else snprintf(opt.imageDir, sizeof opt.imageDir, "%s/.cache/pix68k/disk", home ? home : ".");
     }
+    // --image-dir も絶対パスにする (メニューの値は --image-dir からの相対パス。HostMenu::diskName())
+    absolutePath(opt.imageDir, sizeof opt.imageDir);
+    {
+        // 最後の / は除く (一覧の根の名前と、パスの比べ方をそろえる。/ だけは残す)
+        size_t n = strlen(opt.imageDir);
+        while (n > 1 && opt.imageDir[n - 1] == '/') opt.imageDir[--n] = 0;
+    }
     // ハイメモリは X68030 だけ (68000 のアドレスバスは 24 ビットで $01000000 から上を区別できない。060turbo は
     // ローカルメモリを使う)
     if (opt.highMemMB && opt.cpu != 68030) fprintf(stderr, "warning: --high-mem is for --cpu 68030 only; ignored\n");
-    // クロックは CPU ごとに選べる値が違う (68000 は 10 と 16、68060 は 50 と 75、68030 は 25 だけ)
+    // クロックは CPU ごとに選べる値が違う (68000 は 10 と 16、68060 は 50、75、100、68030 は 25 だけ)
     if (clockGiven && platform::Settings::clockFor(opt.cpu, opt.clockMHz) != opt.clockMHz)
         fprintf(stderr, "warning: --clock %d is not for --cpu %d; using %d MHz\n", opt.clockMHz, opt.cpu,
                 platform::Settings::clockFor(opt.cpu, opt.clockMHz));

@@ -197,6 +197,7 @@ int CKernel::RunBootMenu(const platform::ProfileList& list, int initial) {
         if (m_RebootRequest.take()) {
             m_Logger.Write(FromProfile, LogNotice, "restarting (Ctrl+Alt+Delete)");
             if (m_DeploySeconds != 0) FinishDeploy(false);
+            PrepareRestart(); // 試している更新なら本採用にする (HTTP のサーバはまだ動いていないので、ほかの更新のタスクはない)
             reboot();
         }
         for (int u; row < 0 && (u = PopMenuKey()) >= 0;) row = menu.key((u8)u);
@@ -258,11 +259,18 @@ int CKernel::RunBootMenu(const platform::ProfileList& list, int initial) {
     return row;
 }
 
+// メニューは画面全体を塗ってから描くので、下書き (MenuCanvas()) に描き終えてから写す (表示中のフレームバッファに描くと、
+// 残りの秒を描き直すたびに、塗ってから描き終えるまでメニューが消えてちらつく。#282)。下書きがなければ直接描く
 void CKernel::DrawBootMenu(const platform::BootMenu& menu) {
     CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
     if (fb == nullptr || fb->GetDepth() != 32) return;
-    menu.draw((uint32_t*)(uintptr)fb->GetBuffer(), (int)(fb->GetPitch() / 4), (int)m_Screen.GetWidth(),
-              (int)m_Screen.GetHeight(), NowMs(), m_pBootCgrom, m_pBootCgrom ? x68k::Machine::CG_SIZE : 0, 0xff000000u);
+    const unsigned pitch = fb->GetPitch();
+    const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
+    u8* const shown = (u8*)(uintptr)fb->GetBuffer();
+    u8* const canvas = MenuCanvas();
+    menu.draw((uint32_t*)(canvas != nullptr ? canvas : shown), (int)(pitch / 4), sw, sh, NowMs(), m_pBootCgrom,
+              m_pBootCgrom ? x68k::Machine::CG_SIZE : 0, 0xff000000u);
+    if (canvas != nullptr) platform::copyFrame(shown, pitch, canvas, pitch, sw, sh);
 }
 
 // メニューの間のキーボード (USB の割り込みか、割り込みを止めたコア 0)。新しく押したキーをメニューに渡す

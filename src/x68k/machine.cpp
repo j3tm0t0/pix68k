@@ -118,7 +118,7 @@ void Machine::setupBusWaits() {
 #ifndef PIX68K_NO_CPU020
     if (cpu020_ && config_.cpuModel != m68k::CpuModel::M68000) {
         // ns を CPU のサイクル数に直す (1/SUB サイクル単位。1600ns は 68030 の 25MHz で 40 サイクル、68060 の 50MHz で
-        // 80 サイクル、75MHz で 120 サイクル)。負の値は 0、Config::BUS_NS_MAX を超える値は BUS_NS_MAX として扱う
+        // 80 サイクル、75MHz で 120 サイクル、100MHz で 160 サイクル)。負の値は 0、Config::BUS_NS_MAX を超える値は BUS_NS_MAX として扱う
         auto toSub = [&](int ns) { return Config::busNsToSub(config_.cpuHz, ns); };
         bool used[Config::BUS_AREAS] = {};
         for (int i = 1; i < Config::BUS_AREAS; i++) {
@@ -244,7 +244,7 @@ bool Machine::setIplRom(const uint8_t* data, size_t size) {
 // - 起動時に IOCS のワークの MMU の有無 ($CBE) を「あり」にする。IPL ROM 1.3 は 68030 の命令で MMU を調べるので、
 //   68060 では「なし」になり、IOCS _SYS_STAT ($AC) の MPU の状態が MMU なし (68EC060) になる
 // - 起動時に IOCS のワークの $0CB8 (ROM の上の dbra のループの 1ms あたりの回数) を、実機の 060turbo の値 8333 にする
-//   (75MHz では、クロックに比例させた 12500)
+//   (75MHz では、クロックに比例させた 12500。100MHz では 16666)
 // - IPL ROM が CACR に書く 68030 の値 (命令キャッシュ、データキャッシュの有効) を、68060 の CACR の値に読み替える
 // - SCSI IOCS のデータの転送 (_S_DATAIN / _S_DATAOUT と、それを使う _S_READ / _S_WRITE / _S_READEXT / _S_WRITEEXT など) を、
 //   バッファが本体の 16MB の外 (ローカルメモリ) にかかるときはソフト転送 (_S_DATAINI / _S_DATAOUTI と同じ処理) にする。
@@ -309,7 +309,8 @@ void Machine::patchIplFor060() {
     // 060turbo の ROM が入れた値と考えられる。IPL ROM 1.3 が測った値を $0CB8 / $0CBA に書くところ
     // ($FF0198: swap d2 / move.l d2,(a0)。a0 = $CB8) を、ROM の空き ($FF0830) に置いた次の処理の呼び出しにする:
     //   swap d2 / move.l d2,(a0) / move.w #8333,(a0) / rts   ($0CBA は測った値のまま)
-    // 8333 は 50MHz の値。ほかのクロック (75MHz) では cpuHz / 6000 (si.r の表示が選んだクロックになる値。75MHz で 12500)
+    // 8333 は 50MHz の値。ほかのクロック (75 / 100MHz) では cpuHz / 6000 (si.r の表示が選んだクロックになる値。75MHz で 12500、
+    // 100MHz で 16666。move.w の即値なので、65535 まで = 393MHz まで入る)
     // にする。dbra の 1 周は 68060 の 6 サイクルとした値 (8333 と同じ) なので、クロックに比例させれば、IOCS の待ちの
     // ループの 1ms あたりの回数も同じ比で合う (下の divu.w #583 はクロックによらない)。75MHz の実機の 060turbo で
     // $0CB8 がいくつになるかは確かめていない (060turbo の ROM が決まった値を入れるなら、8333 のままの可能性もある)

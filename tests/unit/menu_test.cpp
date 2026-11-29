@@ -1,11 +1,13 @@
 // src/platform/menu.h のテスト: メニューの操作 (項目の移動、値の変更、ディスクの入れ替え、保存、再起動)、
 // 開いている間と閉じたあとのキーの扱い (MenuKeyFilter)、小さな画面に描いても枠の外に書かないこと
 #include "platform/menu.h"
+#include "platform/settings_file.h"
 #include "platform/sound_info.h"
 #include "test_check.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include "x68k/keyboard.h"
 
 namespace {
@@ -25,11 +27,12 @@ public:
     MenuDiscardConfirm discard;
     int discarded = 0;
     void beginAction(int action) override { discard.begin(action); }
-    void listFiles(MenuFileKind kind, MenuFileList& list) override {
+    bool listFiles(MenuFileKind kind, const char*, MenuFileList& list) override {
         static const char* const names[] = {"b.xdf", "A.XDF", "game.d88", "hd.hdf", "readme.txt", "C.DIM", "game.iso", "big.hds",
                                             "music.cue", "music.bin"};
         for (const char* n : names)
             if (MenuFileList::matches(n, kind)) list.add(n);
+        return true;
     }
     bool insertDisk(int drive, const char* name, MenuText& msg) override {
         if (!name[0] && cannotWrite) {
@@ -100,6 +103,20 @@ public:
         return true;
     }
     bool has020() const override { return cpu020; }
+    bool updateCheck = false;
+    const char* updateText = nullptr;
+    bool hasUpdateCheck() const override { return updateCheck; }
+    const char* updateInfo() const override { return updateText; }
+    const char* newVersion = nullptr;
+    int updatesStarted = 0;
+    bool updateStarts = true;
+    const char* updateVersion() const override { return newVersion; }
+    const char* updateNote() const override { return "the new version is tried once"; }
+    bool startUpdate(MenuText& msg) override {
+        updatesStarted++;
+        msg.add(updateStarts ? "updating..." : "cannot write back; Update again to discard");
+        return updateStarts;
+    }
     const char* prevVersion = nullptr;
     int rollBacks = 0;
     bool rollBackOk = true, rollBackGone = true;
@@ -249,6 +266,112 @@ void testFloppyWrite() {
     CHECK_EQ(host.accepted, false);
 }
 
+// 新しい版があるかを調べる (#438)。選ぶと「調べている」と出し、環境が takeUpdateCheck() を見て調べる
+void testUpdateCheck() {
+    printf("update check\n");
+    FakeHost host;
+    Menu m(host);
+    m.open(Settings(), Settings());
+    for (int i = 0; i < 40; i++) {
+        CHECK_EQ(strcmp(m.currentLabel(), "Check for update") != 0, true); // ネットワークが使えなければ出ない
+        m.key(mk::DOWN);
+    }
+    host.updateCheck = true;
+    m.open(Settings(), Settings());
+    CHECK_EQ(m.takeUpdateCheck(), false);
+    CHECK_EQ(moveTo(m, "Check for update"), true);
+    m.key(mk::RIGHT); // ←→ では何もしない
+    CHECK_EQ(m.takeUpdateCheck(), false);
+    m.key(mk::ENTER);
+    CHECK_EQ(strstr(m.status(), "checking") != nullptr, true);
+    CHECK_EQ(m.isOpen(), true);
+    CHECK_EQ(m.restartRequested(), false);
+    CHECK_EQ(m.takeUpdateCheck(), true);
+    CHECK_EQ(m.takeUpdateCheck(), false); // 1 回だけ
+    host.updateText = "v0.2.6 available";
+    m.updateChecked("v0.2.6 is available (running v0.2.5)");
+    CHECK_EQ(strcmp(m.status(), "v0.2.6 is available (running v0.2.5)"), 0);
+    CHECK_EQ(strcmp(m.currentLabel(), "Check for update"), 0);
+    // 項目の横に結果が出る
+    char lines[40][Menu::LINE_BYTES];
+    int hl = 0;
+    const int n = m.linesForTest(lines, hl);
+    CHECK_EQ(hl >= 0 && hl < n && strstr(lines[hl], "v0.2.6 available") != nullptr, true);
+    // 選んだまま閉じて開き直したら、調べない
+    m.key(mk::ENTER);
+    m.key(mk::ESC);
+    m.open(Settings(), Settings());
+    CHECK_EQ(m.takeUpdateCheck(), false);
+}
+
+// 新しい版に更新する (#438)。調べて新しい版があったときだけ項目が出て、はじめは No
+void testUpdateApply() {
+    printf("update apply\n");
+    FakeHost host;
+    Menu m(host);
+    host.updateCheck = true;
+    m.open(Settings(), Settings());
+    for (int i = 0; i < 40; i++) {
+        CHECK_EQ(strcmp(m.currentLabel(), "Update") != 0, true); // 新しい版が見つかるまで出ない
+        m.key(mk::DOWN);
+    }
+    // 調べて見つかったら、Check for update のすぐ下に出る (カーソルは Check for update のまま)
+    CHECK_EQ(moveTo(m, "Check for update"), true);
+    m.key(mk::ENTER);
+    CHECK_EQ(m.takeUpdateCheck(), true);
+    host.newVersion = "v0.2.6";
+    m.updateChecked("v0.2.6 is available (running v0.2.5)");
+    CHECK_EQ(strcmp(m.currentLabel(), "Check for update"), 0);
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(m.currentLabel(), "Update"), 0);
+    char lines[40][Menu::LINE_BYTES];
+    int hl = 0;
+    int n = m.linesForTest(lines, hl);
+    CHECK_EQ(hl >= 0 && hl < n && strstr(lines[hl], "to v0.2.6") != nullptr, true);
+    m.key(mk::RIGHT); // ←→ では何もしない
+    CHECK_EQ(host.updatesStarted, 0);
+    // Enter で確かめるページ。注意書きが出て、はじめは No
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(m.currentLabel(), "No"), 0);
+    CHECK_EQ(strcmp(m.status(), "the new version is tried once"), 0);
+    n = m.linesForTest(lines, hl);
+    CHECK_EQ(strstr(lines[0], "Update to the new version?") != nullptr, true);
+    m.key(mk::ENTER); // No
+    CHECK_EQ(strcmp(m.currentLabel(), "Update"), 0);
+    CHECK_EQ(host.updatesStarted, 0);
+    m.key(mk::ENTER);
+    m.key(mk::ESC); // Esc でも戻る
+    CHECK_EQ(strcmp(m.currentLabel(), "Update"), 0);
+    CHECK_EQ(m.isOpen(), true);
+    // 始められなければ (書き戻せない)、理由を出して主のページに戻る
+    host.updateStarts = false;
+    m.key(mk::ENTER);
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(m.currentLabel(), "Yes, update and restart"), 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(host.updatesStarted, 1);
+    CHECK_EQ(strcmp(m.currentLabel(), "Update"), 0);
+    CHECK_EQ(strstr(m.status(), "cannot write back") != nullptr, true);
+    CHECK_EQ(m.restartRequested(), false);
+    // 始められたら、ページはそのままで進み具合が出る。書き終えたら閉じて再起動する
+    host.updateStarts = true;
+    m.key(mk::ENTER);
+    m.key(mk::DOWN);
+    m.key(mk::ENTER);
+    CHECK_EQ(host.updatesStarted, 2);
+    CHECK_EQ(strcmp(m.status(), "updating..."), 0);
+    CHECK_EQ(m.isOpen(), true);
+    m.updateChecked("downloading  4.2 / 11.2 MB");
+    CHECK_EQ(strcmp(m.status(), "downloading  4.2 / 11.2 MB"), 0);
+    CHECK_EQ(m.restartRequested(), false);
+    m.restartAfterUpdate();
+    CHECK_EQ(m.isOpen(), false);
+    CHECK_EQ(m.restartRequested(), true);
+    // 開き直したら、再起動の予定は消えている
+    m.open(Settings(), Settings());
+    CHECK_EQ(m.restartRequested(), false);
+}
+
 // 前の版に戻す。はじめは No
 void testRollback() {
     printf("rollback\n");
@@ -346,12 +469,21 @@ void testNavigate() {
     moveTo(m, "Local memory");
     m.key(mk::LEFT); // 既定の 128MB から 16MB ずつ
     CHECK_EQ(m.pending().localMemMB, 112);
-    // 060turbo のクロックは 50MHz と 75MHz (68000 で選んだ 10 は 68060 では 50 と読む)
+    // 060turbo のクロックは 50、75、100MHz を順に回る (68000 で選んだ 10 は 68060 では 50 と読む)
     CHECK_EQ(m.pending().effectiveClockMHz(), 50);
     moveTo(m, "Clock");
     m.key(mk::RIGHT);
     CHECK_EQ(m.pending().clockMHz, 75);
     CHECK_EQ(m.pending().effectiveClockMHz(), 75);
+    m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().clockMHz, 100);
+    CHECK_EQ(m.pending().effectiveClockMHz(), 100);
+    m.key(mk::RIGHT); // 100 の次は 50 に戻る
+    CHECK_EQ(m.pending().clockMHz, 50);
+    m.key(mk::LEFT); // 50 の前は 100
+    CHECK_EQ(m.pending().clockMHz, 100);
+    m.key(mk::LEFT);
+    CHECK_EQ(m.pending().clockMHz, 75);
     m.key(mk::LEFT);
     CHECK_EQ(m.pending().clockMHz, 50);
     m.key(mk::RIGHT);
@@ -737,14 +869,15 @@ void testDraw() {
 
     // 行の上限 (40) より多いイメージがあっても、選んでいる行 (青) を描く
     struct ManyHost : FakeHost {
-        void listFiles(MenuFileKind kind, MenuFileList& list) override {
-            if (kind != MenuFileKind::FLOPPY) return;
+        bool listFiles(MenuFileKind kind, const char*, MenuFileList& list) override {
+            if (kind != MenuFileKind::FLOPPY) return true;
             for (int i = 0; i < 60; i++) {
                 char name[16] = "DISK00.XDF";
                 name[4] = (char)('0' + i / 10);
                 name[5] = (char)('0' + i % 10);
                 list.add(name);
             }
+            return true;
         }
     } many;
     Menu mm(many);
@@ -1574,6 +1707,34 @@ void testBoards() {
     m.key(mk::UP);
     CHECK_EQ(strcmp(m.currentLabel(), "Back"), 0);
     m.key(mk::UP);
+    CHECK_EQ(strcmp(m.currentLabel(), "Sprite RAM"), 0); // スプライトのメモリの増設 (sprite_ram=。#434)。Back の前
+    {
+        // 主のページの Boards の行は、全部つないでも枠の幅に入る (項目の名前の欄 16 字 + 値)
+        FakeHost host2;
+        Menu all(host2);
+        Settings full;
+        full.fpuBoard = 2;
+        full.mercury = full.neptune = full.midi = full.spriteRam = 1;
+        all.open(full, full);
+        CHECK_EQ(moveTo(all, "Boards"), 1);
+        char value[Menu::LINE_BYTES];
+        CHECK_EQ(strcmp(all.currentValue(value, sizeof value), "FPUx2 Mercury Neptune MIDI SPR "), 0);
+        CHECK_EQ(16 + (int)strlen(value) <= Menu::COLS, 1);
+    }
+    CHECK_EQ(m.pending().spriteRam, 0);
+    {
+        char value[32];
+        CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "32KB"), 0); // 既定は改造なしの 32KB (#456)
+    }
+    m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().spriteRam, 1);
+    {
+        char value[32];
+        CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "64KB"), 0);
+    }
+    m.key(mk::ENTER);
+    CHECK_EQ(m.pending().spriteRam, 0);
+    m.key(mk::UP);
     CHECK_EQ(strcmp(m.currentLabel(), "MIDI board"), 0);
     m.key(mk::HOME);
     // on / off を切り替える
@@ -1755,7 +1916,7 @@ void testBoards() {
     CHECK_EQ(mn.pending().midiOut, 0);
 
     // どのキーも Restart で反映する項目 (動いている値と違えば「*」を付ける) で、ホスト版でも使う
-    static const char* const kKeys[] = {"fpu_board", "mercury", "neptune", "midi", "midi_out"};
+    static const char* const kKeys[] = {"fpu_board", "mercury", "neptune", "midi", "midi_out", "sprite_ram"};
     for (const char* key : kKeys) {
         const SettingKey* k = findSettingKey(key);
         CHECK_EQ(k != nullptr && k->restart && k->host, 1);
@@ -1834,15 +1995,16 @@ void testJapaneseNames() {
     strcat(kOver, ".XDF");
     static const char kKana[] = "\xef\xbd\xb8\xef\xbe\x9e\xef\xbe\x97.XDF"; // ｸﾞﾗ.XDF
     struct JaHost : FakeHost {
-        void listFiles(MenuFileKind, MenuFileList& list) override {
+        bool listFiles(MenuFileKind, const char*, MenuFileList& list) override {
             list.add(kWide);
             list.add(kOver);
             list.add(kKana);
             list.add(kLong);
+            return true;
         }
     } host;
     MenuFileList l;
-    host.listFiles(MenuFileKind::FLOPPY, l);
+    host.listFiles(MenuFileKind::FLOPPY, "", l);
     CHECK_EQ(l.count(), 3); // 長すぎる名前は出さない
     // 95 バイトの名前は出し、96 バイトの名前は出さない
     char n95[100], n96[100];
@@ -1995,7 +2157,7 @@ void testFitPages() {
                 items++;
             }
             CHECK_EQ(items, (cpu == 68030 ? 24 : 25) + withScale); // クロックの項目は 68000 と 68060
-            // 拡張ボードのページ: 6 項目。どれを選んでも、見出し、「*」の説明、状態が描かれる
+            // 拡張ボードのページ: 7 項目。どれを選んでも、見出し、「*」の説明、状態が描かれる
             if (!openBoards(m)) continue;
             int boards = 0;
             for (int i = 0; i < 10; i++) {
@@ -2010,7 +2172,7 @@ void testFitPages() {
                 if (strcmp(m.currentLabel(), "Back") == 0) break;
                 m.key(mk::DOWN);
             }
-            CHECK_EQ(boards, 6);
+            CHECK_EQ(boards, 7);
         }
 }
 
@@ -2159,6 +2321,478 @@ void testScalePages() {
     CHECK_EQ(findText(buf, 1920, 1080, "FD0: choose an image", 3, 0xffe080u), 0);
 }
 
+// フォルダのあるイメージの置き場 (#419)。名前は一覧の根からの相対パスで、フォルダは / で終わる
+struct TreeHost : FakeHost {
+    struct Node {
+        const char* path;
+        bool hidden;
+    };
+    // 長い名前のフォルダ (55 バイト)。2 段で一覧の 2 行目 (48 桁) に入らない
+    static constexpr const char* kLongDir = "a-folder-with-a-rather-long-name-for-the-folder-line-x/";
+    const Node* nodes = kNodes;
+    int lists = 0;
+    char listedDir[Settings::PATH_SIZE] = {};
+    static constexpr Node kNodes[] = {
+        {"b.xdf", false},
+        {"hidden.xdf", true},                // 隠しの属性
+        {"._b.xdf", false},                  // macOS の写し
+        {".Spotlight-V100/", false},         // macOS のフォルダ
+        {"System Volume Information/", true}, // Windows のフォルダ
+        {"$RECYCLE.BIN/", false},
+        {"GAMES/", false},
+        {"GAMES/z.xdf", false},
+        {"GAMES/A.dim", false},
+        {"GAMES/RPG/", false},
+        {"GAMES/RPG/deep.xdf", false},
+        {"GAMES/hd.hdf", false},
+        {"empty/", false},
+        {"a-folder-with-a-rather-long-name-for-the-folder-line-x/", false},
+        {"a-folder-with-a-rather-long-name-for-the-folder-line-x/a-folder-with-a-rather-long-name-for-the-folder-line-x/", false},
+        {nullptr, false},
+    };
+    const char* failDir = nullptr; // 開けないことにするフォルダ
+    bool listFiles(MenuFileKind kind, const char* dir, MenuFileList& list) override {
+        lists++;
+        if (failDir && strcmp(dir, failDir) == 0) return false;
+        copyString(listedDir, sizeof listedDir, dir);
+        const size_t n = strlen(dir);
+        bool found = n == 0;
+        // FAT と同じく、フォルダの名前は大文字と小文字を区別しない
+        for (const Node* e = nodes; e->path; e++) {
+            if (strcasecmp(e->path, dir) == 0) found = true;
+            if (strncasecmp(e->path, dir, n) != 0 || e->path[n] == 0) continue;
+            // dir のすぐ下のものだけ
+            const char* rest = e->path + n;
+            const char* slash = strchr(rest, '/');
+            if (slash && slash[1] != 0) continue;
+            char name[128];
+            copyString(name, sizeof name, rest);
+            const bool isDir = slash != nullptr;
+            if (isDir) name[strlen(name) - 1] = 0;
+            menuAddEntry(list, kind, name, isDir, e->hidden);
+        }
+        return found;
+    }
+};
+constexpr TreeHost::Node TreeHost::kNodes[];
+
+// いまのページの行を lines に入れ、行の数を返す。hl は選んでいる行
+int fileLines(const Menu& m, char (*lines)[Menu::LINE_BYTES], int& hl) { return m.linesForTest(lines, hl); }
+bool hasLine(const Menu& m, const char* text) {
+    static char lines[40][Menu::LINE_BYTES];
+    int hl = -1;
+    const int n = fileLines(m, lines, hl);
+    for (int i = 0; i < n; i++)
+        if (strcmp(lines[i], text) == 0) return true;
+    return false;
+}
+const char* selectedLine(const Menu& m) {
+    static char lines[40][Menu::LINE_BYTES];
+    int hl = -1;
+    fileLines(m, lines, hl);
+    return hl >= 0 ? lines[hl] : "";
+}
+
+void testFolders() {
+    printf("folders\n");
+    TreeHost host;
+    copyString(host.disk[0], sizeof host.disk[0], "");
+    Menu m(host);
+    Settings s;
+    m.open(s, s);
+    moveTo(m, "FD0");
+    const int before = host.lists;
+    m.key(mk::ENTER);
+    CHECK_EQ(host.lists, before + 1); // 開いたときだけ読む
+    // 根: [Eject]、フォルダ (名前の順、大文字と小文字は区別しない)、ファイル。隠しのもの、. で始まるもの、Windows のフォルダは出さない
+    static char lines[40][Menu::LINE_BYTES];
+    int hl = -1;
+    int n = fileLines(m, lines, hl);
+    CHECK_EQ(n, 9);
+    CHECK_EQ(strcmp(lines[1], " /"), 0); // 一覧の根 (MenuHost::imageRootName() の既定)
+    CHECK_EQ(strcmp(lines[2], " [Eject]"), 0);
+    CHECK_EQ(strcmp(lines[3], " a-folder-with-a-rather-long-name-for-the-folder-line-x/"), 0);
+    CHECK_EQ(strcmp(lines[4], " empty/"), 0);
+    CHECK_EQ(strcmp(lines[5], " GAMES/"), 0);
+    CHECK_EQ(strcmp(lines[6], " b.xdf"), 0);
+    CHECK_EQ(hl, 2);
+    // 描いても読み直さない
+    static uint32_t buf[768 * 512];
+    m.draw(buf, 768, 768, 512);
+    CHECK_EQ(host.lists, before + 1);
+    // GAMES に入る: [..]、フォルダ、ファイル。カーソルは中の最初の名前
+    m.key(mk::DOWN);
+    m.key(mk::DOWN);
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(selectedLine(m), " GAMES/"), 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(host.listedDir, "GAMES/"), 0);
+    n = fileLines(m, lines, hl);
+    CHECK_EQ(strcmp(lines[1], " /GAMES/"), 0);
+    CHECK_EQ(strcmp(lines[3], " [..]"), 0);
+    CHECK_EQ(strcmp(lines[4], " RPG/"), 0);
+    CHECK_EQ(strcmp(lines[5], " A.dim"), 0);
+    CHECK_EQ(strcmp(lines[6], " z.xdf"), 0);
+    CHECK_EQ(n, 9); // hd.hdf は出さない
+    CHECK_EQ(strcmp(selectedLine(m), " RPG/"), 0);
+    // → でもフォルダに入る。← で一つ上へ戻り、出てきたフォルダを選んでいる
+    m.key(mk::RIGHT);
+    CHECK_EQ(strcmp(host.listedDir, "GAMES/RPG/"), 0);
+    CHECK_EQ(strcmp(selectedLine(m), " deep.xdf"), 0);
+    m.key(mk::LEFT);
+    CHECK_EQ(strcmp(host.listedDir, "GAMES/"), 0);
+    CHECK_EQ(strcmp(selectedLine(m), " RPG/"), 0);
+    // [..] の Enter も上へ
+    m.key(mk::UP);
+    CHECK_EQ(strcmp(selectedLine(m), " [..]"), 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(selectedLine(m), " GAMES/"), 0);
+    // BS も上へ。根では主のページに戻る
+    m.key(mk::ENTER);
+    m.key(mk::BACKSPACE);
+    CHECK_EQ(m.inFileList(), 1);
+    CHECK_EQ(strcmp(selectedLine(m), " GAMES/"), 0);
+    m.key(mk::BACKSPACE);
+    CHECK_EQ(m.inFileList(), 0);
+    // ファイルを選ぶと、根からの相対パスで入れる
+    m.key(mk::ENTER);
+    m.key(mk::DOWN);
+    m.key(mk::DOWN);
+    m.key(mk::DOWN);
+    m.key(mk::ENTER); // GAMES/
+    m.key(mk::DOWN);
+    m.key(mk::DOWN); // z.xdf
+    CHECK_EQ(strcmp(selectedLine(m), " z.xdf"), 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(m.inFileList(), 0);
+    CHECK_EQ(strcmp(host.disk[0], "GAMES/z.xdf"), 0);
+    CHECK_EQ(strcmp(m.pending().fd[0], "GAMES/z.xdf"), 0);
+    char v[64];
+    CHECK_EQ(strcmp(m.currentValue(v, sizeof v), "z.xdf"), 0); // 主のページには名前だけ
+    // 開き直すと、入っているディスクのフォルダから始め、そのディスクを選んでいる
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(host.listedDir, "GAMES/"), 0);
+    CHECK_EQ(strcmp(selectedLine(m), " z.xdf"), 0);
+    m.key(mk::ESC); // Esc はフォルダの中でも主のページに戻る
+    CHECK_EQ(m.inFileList(), 0);
+    CHECK_EQ(m.isOpen(), 1);
+
+    // 保存した設定 (pix68k.cfg) に相対パスで書き、読み戻して次の起動でも同じものを使う
+    moveTo(m, "Save settings");
+    m.key(mk::ENTER);
+    CHECK_EQ(host.settingsSaves, 1);
+    ConfigText text;
+    CHECK_EQ(text.load("fd0=HUMAN302.XDF\n", 17), 1);
+    Settings base;
+    copyString(base.fd[0], sizeof base.fd[0], "HUMAN302.XDF");
+    CHECK_EQ(writeSettings(text, host.saved, base), 1);
+    CHECK_EQ(strstr(text.data(), "fd0=GAMES/z.xdf\n") != nullptr, 1);
+    Settings back;
+    readSettings(text, back, [](const char*, const char*, SettingResult) { failures++; }, [](const char*) { failures++; });
+    CHECK_EQ(strcmp(back.fd[0], "GAMES/z.xdf"), 0);
+    TreeHost host2;
+    copyString(host2.disk[0], sizeof host2.disk[0], back.fd[0]);
+    Menu m2(host2);
+    m2.open(back, back);
+    moveTo(m2, "FD0");
+    m2.key(mk::ENTER);
+    CHECK_EQ(strcmp(host2.listedDir, "GAMES/"), 0);
+    CHECK_EQ(strcmp(selectedLine(m2), " z.xdf"), 0);
+
+    // 空のフォルダ: [..] と「no image files」だけ
+    m.close();
+    m.open(s, s);
+    moveTo(m, "FD1");
+    m.key(mk::ENTER);
+    // FD1 は空なので、フロッピーディスクの一覧で前に開いていたフォルダから (FD0 と FD1 で同じ)
+    CHECK_EQ(strcmp(host.listedDir, "GAMES/"), 0);
+    m.key(mk::LEFT);
+    CHECK_EQ(strcmp(selectedLine(m), " GAMES/"), 0);
+    m.key(mk::UP);
+    m.key(mk::ENTER); // empty/
+    CHECK_EQ(strcmp(host.listedDir, "empty/"), 0);
+    CHECK_EQ(hasLine(m, " [..]"), 1);
+    CHECK_EQ(hasLine(m, "- no image files found"), 1);
+    CHECK_EQ(strcmp(selectedLine(m), " [..]"), 0);
+    m.key(mk::DOWN);
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(selectedLine(m), " [..]"), 0); // 2 行を回る
+    // 深いフォルダ: フォルダの行が入らなければ頭を「…」にして後ろを出す
+    m.key(mk::LEFT);
+    CHECK_EQ(strcmp(selectedLine(m), " empty/"), 0);
+    m.key(mk::UP);
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(host.listedDir, TreeHost::kLongDir), 0);
+    CHECK_EQ(strcmp(selectedLine(m), " a-folder-with-a-rather-long-name-for-the-folder-line-x/"), 0);
+    m.key(mk::ENTER);
+    n = fileLines(m, lines, hl);
+    CHECK_EQ(strncmp(lines[1], " \xe2\x80\xa6", 4), 0);
+    CHECK_EQ(strstr(lines[1], "-line-x/") != nullptr && strcmp(strstr(lines[1], "-line-x/"), "-line-x/") == 0, 1);
+    uint16_t cells[Menu::COLS + 2];
+    CHECK_EQ(layoutLine(lines[1], cells, 200) <= Menu::COLS, 1);
+    // 種類ごとに、前に開いていたフォルダを覚える (FD1 は空なので、覚えているフォルダから)
+    m.key(mk::ESC);
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(host.listedDir, "a-folder-with-a-rather-long-name-for-the-folder-line-x/a-folder-with-a-rather-long-name-for-the-folder-line-x/"), 0);
+    m.key(mk::ESC);
+    // HD0 は別に覚える (まだ開いていないので根から)
+    moveTo(m, "HD0 (SASI)");
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(host.listedDir, ""), 0);
+    m.key(mk::DOWN);
+    m.key(mk::DOWN);
+    m.key(mk::DOWN);
+    m.key(mk::ENTER); // GAMES/
+    m.key(mk::DOWN);
+    m.key(mk::ENTER); // hd.hdf
+    CHECK_EQ(strcmp(m.pending().hd0, "GAMES/hd.hdf"), 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(selectedLine(m), " hd.hdf"), 0);
+    m.key(mk::ESC);
+
+    // 根の外を指す設定の値 (/ で始まる、.. を含む) と、なくなったフォルダは根から始める
+    const char* const outside[] = {"/abs/x.xdf", "../x.xdf", "GAMES/../../x.xdf", "gone/x.xdf", "GAMES//z.xdf"};
+    for (const char* o : outside) {
+        TreeHost h;
+        copyString(h.disk[0], sizeof h.disk[0], o);
+        Menu mo(h);
+        mo.open(s, s);
+        mo.key(mk::ENTER);
+        CHECK_EQ(mo.inFileList(), 1);
+        CHECK_EQ(strcmp(h.listedDir, ""), 0);
+        CHECK_EQ(strcmp(selectedLine(mo), " [Eject]"), 0);
+    }
+    // 開けないフォルダ: 理由を出し、そのフォルダを選んだまま (Enter で取り出しにならない)
+    {
+        TreeHost h;
+        copyString(h.disk[0], sizeof h.disk[0], "");
+        h.failDir = "empty/";
+        Menu mo(h);
+        mo.open(s, s);
+        mo.key(mk::ENTER);
+        mo.key(mk::DOWN);
+        mo.key(mk::DOWN);
+        mo.key(mk::ENTER);
+        CHECK_EQ(strcmp(mo.status(), "cannot open empty/"), 0);
+        CHECK_EQ(strcmp(selectedLine(mo), " empty/"), 0);
+        mo.key(mk::ENTER);
+        CHECK_EQ(mo.inFileList(), 1);
+        CHECK_EQ(h.inserts, 0);
+    }
+    // 大文字と小文字が違っても、入っているディスクを選ぶ (FAT)。上に戻ったときも、出てきたフォルダを選ぶ
+    {
+        TreeHost h;
+        copyString(h.disk[0], sizeof h.disk[0], "games/Z.XDF");
+        Menu mo(h);
+        mo.open(s, s);
+        mo.key(mk::ENTER);
+        CHECK_EQ(strcmp(h.listedDir, "games/"), 0);
+        CHECK_EQ(strcmp(selectedLine(mo), " z.xdf"), 0);
+        mo.key(mk::LEFT);
+        CHECK_EQ(strcmp(selectedLine(mo), " GAMES/"), 0);
+    }
+    // 大文字と小文字だけが違うファイル (ホスト版) は、同じ名前のほうを選ぶ
+    static const char* const kCases[] = {"A.XDF", "a.xdf"};
+    for (const char* cur : kCases) {
+        struct CaseHost : FakeHost {
+            bool listFiles(MenuFileKind kind, const char*, MenuFileList& list) override {
+                menuAddEntry(list, kind, "a.xdf", false, false);
+                menuAddEntry(list, kind, "A.XDF", false, false);
+                return true;
+            }
+        } h;
+        copyString(h.disk[0], sizeof h.disk[0], cur);
+        Menu mo(h);
+        mo.open(s, s);
+        mo.key(mk::ENTER);
+        char want[16] = " ";
+        strcat(want, cur);
+        CHECK_EQ(strcmp(selectedLine(mo), want), 0);
+    }
+}
+
+// ベアメタル版の一覧: 根は起動したドライブの /、初めは /pix68k/ から。/pix68k/ の下は /pix68k/ からの相対パス、
+// ほかは / から始まるパスで設定に入れる (MenuDriveRoot)
+void testDriveRoot() {
+    printf("drive root\n");
+    // MenuDriveRoot の直し方
+    char out[160];
+    MenuDriveRoot::toList("games/x.dim", out, sizeof out);
+    CHECK_EQ(strcmp(out, "pix68k/games/x.dim"), 0);
+    MenuDriveRoot::toList("/games/x.dim", out, sizeof out);
+    CHECK_EQ(strcmp(out, "games/x.dim"), 0);
+    MenuDriveRoot::toList("/pix68k/a.xdf", out, sizeof out);
+    CHECK_EQ(strcmp(out, "pix68k/a.xdf"), 0);
+    MenuDriveRoot::fromList("pix68k/games/x.dim", out, sizeof out);
+    CHECK_EQ(strcmp(out, "games/x.dim"), 0);
+    MenuDriveRoot::fromList("PIX68K/a.xdf", out, sizeof out);
+    CHECK_EQ(strcmp(out, "a.xdf"), 0);
+    MenuDriveRoot::fromList("games/x.dim", out, sizeof out);
+    CHECK_EQ(strcmp(out, "/games/x.dim"), 0);
+    MenuDriveRoot::fromList("pix68kx/a.xdf", out, sizeof out);
+    CHECK_EQ(strcmp(out, "/pix68kx/a.xdf"), 0);
+    MenuDriveRoot::fromList("top.xdf", out, sizeof out);
+    CHECK_EQ(strcmp(out, "/top.xdf"), 0);
+
+    static const TreeHost::Node kDrive[] = {
+        {"kernel8.img", false},      {"config.txt", false},   {"start4.elf", false},  {"top.xdf", false},
+        {"games/", false},           {"games/out.xdf", false}, {"pix68k/", false},     {"pix68k/a.xdf", false},
+        {"pix68k/sub/", false},      {"pix68k/sub/b.xdf", false}, {nullptr, false},
+    };
+    struct DriveHost : TreeHost {
+        DriveHost() { nodes = kDrive; }
+        const char* imageHomeDir() override { return MenuDriveRoot::HOME; }
+        bool toListPath(const char* value, char* o, size_t size) override { return MenuDriveRoot::toList(value, o, size); }
+        void fromListPath(const char* path, char* o, size_t size) override { MenuDriveRoot::fromList(path, o, size); }
+    } host;
+    copyString(host.disk[0], sizeof host.disk[0], "");
+    Menu m(host);
+    Settings s;
+    m.open(s, s);
+    // 初めは /pix68k/ から。[..] で / に上がれる
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(host.listedDir, "pix68k/"), 0);
+    CHECK_EQ(hasLine(m, " /pix68k/"), 1);
+    CHECK_EQ(hasLine(m, " [..]"), 1);
+    m.key(mk::LEFT);
+    CHECK_EQ(strcmp(host.listedDir, ""), 0);
+    CHECK_EQ(hasLine(m, " /"), 1);
+    CHECK_EQ(hasLine(m, " [..]"), 0); // / より上には出ない
+    CHECK_EQ(hasLine(m, " kernel8.img"), 0);
+    CHECK_EQ(hasLine(m, " start4.elf"), 0);
+    CHECK_EQ(strcmp(selectedLine(m), " pix68k/"), 0);
+    // / の下のフォルダのファイルは / から始まるパスで入れる
+    m.key(mk::UP);
+    CHECK_EQ(strcmp(selectedLine(m), " games/"), 0);
+    m.key(mk::ENTER);
+    m.key(mk::ENTER); // out.xdf
+    CHECK_EQ(strcmp(host.disk[0], "/games/out.xdf"), 0);
+    CHECK_EQ(strcmp(m.pending().fd[0], "/games/out.xdf"), 0);
+    // 開き直すと、そのフォルダから
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(host.listedDir, "games/"), 0);
+    CHECK_EQ(strcmp(selectedLine(m), " out.xdf"), 0);
+    // / のファイル
+    m.key(mk::LEFT);
+    m.key(mk::END);
+    CHECK_EQ(strcmp(selectedLine(m), " top.xdf"), 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(host.disk[0], "/top.xdf"), 0);
+    // /pix68k/ の下は今までどおり相対パス
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(host.listedDir, ""), 0);
+    m.key(mk::HOME);
+    m.key(mk::DOWN);
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(selectedLine(m), " pix68k/"), 0);
+    m.key(mk::ENTER);
+    // 入ると中の最初の名前 (sub/) を選んでいる
+    CHECK_EQ(strcmp(selectedLine(m), " sub/"), 0);
+    m.key(mk::ENTER);
+    m.key(mk::ENTER); // b.xdf
+    CHECK_EQ(strcmp(host.disk[0], "sub/b.xdf"), 0);
+    // /pix68k/ で始まる絶対パスの値も /pix68k/ の下とみなす
+    {
+        DriveHost h;
+        copyString(h.disk[0], sizeof h.disk[0], "/pix68k/sub/b.xdf");
+        Menu mo(h);
+        mo.open(s, s);
+        mo.key(mk::ENTER);
+        CHECK_EQ(strcmp(h.listedDir, "pix68k/sub/"), 0);
+        CHECK_EQ(strcmp(selectedLine(mo), " b.xdf"), 0);
+    }
+    // 設定の値の長さ: / の下は / の分、/pix68k/ の下は pix68k/ を除いた分で決める
+    {
+        DriveHost h;
+        char value[160];
+        h.fromListPath("", value, sizeof value);
+        CHECK_EQ(strcmp(value, "/"), 0);
+        h.fromListPath("pix68k/", value, sizeof value);
+        CHECK_EQ(strcmp(value, ""), 0);
+    }
+}
+
+// 一覧の上限と長い名前 (#419)
+void testFileListLimits() {
+    printf("file list limits\n");
+    // 上限を超えたら、並べて先頭から MAX 個を残す (読んだ順によらず、フォルダは残る)
+    MenuFileList l;
+    l.clear();
+    char name[32];
+    for (int i = MenuFileList::MAX + 99; i >= 0; i--) {
+        snprintf(name, sizeof name, "F%04d.XDF", i);
+        CHECK_EQ(l.add(name), 1);
+    }
+    CHECK_EQ(l.add("ZZZ", true), 1);
+    CHECK_EQ(l.count(), MenuFileList::MAX);
+    CHECK_EQ(l.full(), 1);
+    CHECK_EQ(strcmp(l.name(0), "ZZZ/"), 0);
+    CHECK_EQ(l.isDir(0), 1);
+    CHECK_EQ(strcmp(l.name(1), "F0000.XDF"), 0);
+    CHECK_EQ(strcmp(l.name(MenuFileList::MAX - 1), "F0510.XDF"), 0);
+    for (int i = 2; i < l.count(); i++) CHECK_EQ(strcmp(l.name(i - 1), l.name(i)) < 0, 1);
+    // 大文字と小文字だけが違う名前 (ホスト版) は両方出し、並びは決まっている
+    MenuFileList c;
+    c.clear();
+    c.add("a.xdf");
+    c.add("A.XDF");
+    c.add("B.xdf");
+    CHECK_EQ(c.count(), 3);
+    CHECK_EQ(strcmp(c.name(0), "A.XDF"), 0);
+    CHECK_EQ(strcmp(c.name(1), "a.xdf"), 0);
+    CHECK_EQ(strcmp(c.name(2), "B.xdf"), 0);
+    // 根からのパス (prefix + 名前) が Settings::PATH_SIZE (128) に入らないものは出さない
+    MenuFileList p;
+    p.clear(100);
+    char n27[40], n28[40];
+    memset(n27, 'a', 23);
+    memcpy(n27 + 23, ".XDF", 5);
+    memset(n28, 'a', 24);
+    memcpy(n28 + 24, ".XDF", 5);
+    p.add(n27);
+    p.add(n28);
+    p.add("aaaaaaaaaaaaaaaaaaaaaaaaaa", true); // 26 + / で 127
+    p.add("aaaaaaaaaaaaaaaaaaaaaaaaaaa", true); // 27 + / で 128
+    CHECK_EQ(p.count(), 2);
+    CHECK_EQ(p.skipped(), 2);
+    CHECK_EQ(p.full(), 0);
+    // 足すときの決まり (menuAddEntry): 隠し、. で始まるもの、Windows のフォルダ、違う種類のファイルは出さない
+    MenuFileList e;
+    e.clear();
+    menuAddEntry(e, MenuFileKind::FLOPPY, "a.xdf", false, true);
+    menuAddEntry(e, MenuFileKind::FLOPPY, "._a.xdf", false, false);
+    menuAddEntry(e, MenuFileKind::FLOPPY, ".Trashes", true, false);
+    menuAddEntry(e, MenuFileKind::FLOPPY, "system volume information", true, false);
+    menuAddEntry(e, MenuFileKind::FLOPPY, "a.hdf", false, false);
+    menuAddEntry(e, MenuFileKind::FLOPPY, "games", true, false);
+    menuAddEntry(e, MenuFileKind::FLOPPY, "x.dim", false, false);
+    CHECK_EQ(e.count(), 2);
+    CHECK_EQ(strcmp(e.name(0), "games/"), 0);
+    CHECK_EQ(strcmp(e.name(1), "x.dim"), 0);
+
+    // 一覧が多いとき: 状態の行で知らせ、PageDown / End で最後まで動ける
+    struct BigHost : FakeHost {
+        bool listFiles(MenuFileKind kind, const char*, MenuFileList& list) override {
+            char n[32];
+            for (int i = 0; i < MenuFileList::MAX + 10; i++) {
+                snprintf(n, sizeof n, "D%04d.XDF", i);
+                menuAddEntry(list, kind, n, false, false);
+            }
+            return true;
+        }
+    } big;
+    Menu m(big);
+    Settings s;
+    m.open(s, s);
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(m.status(), "too many files; the first 512 are listed"), 0);
+    m.key(mk::END);
+    CHECK_EQ(strcmp(selectedLine(m), " D0511.XDF"), 0);
+    m.key(mk::PAGE_UP);
+    CHECK_EQ(strcmp(selectedLine(m), " D0501.XDF"), 0);
+    CHECK_EQ(hasLine(m, "too many files; the first 512 are listed"), 1);
+}
+
 int main() {
     testBoards();
     testBoardsMainRow();
@@ -2177,9 +2811,14 @@ int main() {
     testDiscardConfirm();
     testNavigate();
     testFloppyWrite();
+    testUpdateCheck();
+    testUpdateApply();
     testRollback();
     testDisks();
     testJapaneseNames();
+    testFolders();
+    testFileListLimits();
+    testDriveRoot();
     testActions();
     testFloppyImage();
     testKeyFilter();

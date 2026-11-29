@@ -50,6 +50,7 @@
 #include "platform/net_files.h"
 #include "platform/serial_ring.h"
 #include "platform/settings.h"
+#include "platform/wifi_state.h"
 
 // RS-232C (rs232c=tcp:PORT) で X68000 と CSerialTask をつなぐリング。Circle は TCP の受信の窓を狭めない (読まなくても相手は
 // 送り続ける) ので、X68000 が受信を止めている間のバイトを受信のリングにためる (64KB。あふれた分は捨てる)
@@ -90,12 +91,16 @@ public:
     virtual bool netCanWrite(const char* path, long long bytes, const char*& why) = 0;
     virtual void netWriteDone(unsigned long long bytes) = 0;
     virtual unsigned long long netClusterBytes() = 0;       // 上の計算に使うクラスタの大きさ (制限がなければ 1)
+    // Wi-Fi の設定のファイル (パスワードがある) か。読む、書くのを断る (platform/wifi_config.h)
+    virtual platform::ImageCheck netSecretFile(const char* path) = 0;
     virtual bool netBusy() = 0;                             // 書き換えを断る (設定メニューを開いている)
     virtual void netBeginHeavy() = 0;                       // SD カードの読み書きの前 (画面を合成するコアに任せる)
     virtual void netEndHeavy() = 0;                         // その後
     virtual void netIdleUntil(u64 deadline) = 0;            // 時刻 deadline (CTimer::GetClockTicks64()) まで眠る
     virtual void netSpinUs(unsigned us) = 0;                // us マイクロ秒、空回りで待つ (待った時間として数える。#239)
-    virtual bool netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& height) = 0;
+    // withMenu: 設定メニューを開いていれば、メニューを重ねた画面を写す (メニューには SSID が出るので、トークンを
+    // 確かめた要求だけ。#449)
+    virtual bool netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& height, bool withMenu = false) = 0;
     virtual bool netSnapshotTs6bga(u8* rgb, unsigned capacity, int& width, int& height, bool output) = 0;
     // ドライブ drive に、実物のフロッピーディスクドライブ (USB-FDD) から読んだディスクが入っていれば、そのイメージを
     // buf に写して大きさを返す (GET /fd0.xdf、/fd1.xdf。#287)。入っていない、capacity が足りないなら 0。
@@ -113,6 +118,11 @@ public:
     // bytes バイトのバッファを確保してよいか (ヒープの空きを見る)
     virtual bool netCanAllocate(unsigned bytes) = 0;
     virtual void netRequestReboot() = 0;                    // 少し後に再起動する (応答を送り終えるため)
+    // Pi だけで更新する機能 (#438): SD カードに書くのに要るもの (ドライブ、機種、動いている版) を env に入れる。更新できなければ
+    // 理由を返す (できるなら nullptr)。書き終えたら netUpdateWritten() を呼ぶ。tryboot が true なら、次の再起動を tryboot にする
+    // (ファームウェアが、次の 1 回だけ config.txt の代わりに tryboot.txt で起動する。頼むのは再起動の直前)
+    virtual const char* netUpdateEnv(struct OtaWriteEnv& env) = 0;
+    virtual void netUpdateWritten(bool tryboot) = 0;
     // 次の再起動で使う起動の組み合わせ (POST /reboot?profile=。空なら pix68k.cfg だけ)。名前とファイルを確かめ、
     // profile.sel に書く。nullptr なら前に頼まれたものを取り消す
     virtual platform::ProfileRequest netBootProfile(const char* name) = 0;
@@ -134,9 +144,14 @@ public:
     virtual platform::WebSave* netMixerSave() = 0; // 主ループへの保存の頼み
 };
 
+#ifdef PIX68K_WIFI
+class CBcm4343Device;
+class CWPASupplicant;
+#endif
 class CHttpTask;
 class CSysLogTask;
 class CSerialTask;
+class CMdnsTask;
 
 class CHostNet {
 public:
@@ -153,9 +168,22 @@ public:
     // いまの IP アドレス (192.168.1.27 なら 0xc0a8011b)。リンクが切れているか、DHCP の答えを待っているときは 0
     // (画面の隅の数字に出す。コア 0 から呼ぶ。ネットワークのタスクと同じコアなので、読む間に書き換わらない)
     u32 IPv4() const;
+    // TCP/IP を使えるとき (IPv4() が 0 でないとき) だけ、Circle の TCP/IP。Pi から外へつなぐ処理 (ota_net.h) に渡す
+    CNetSubSystem* Net() const { return IPv4() != 0 ? m_pNet : nullptr; }
+
+    // 設定メニューの Wi-Fi のページ (#449。platform/menu_wifi.h)。どれもコア 0 の主ループから呼ぶ。
+    // Wi-Fi を入れていないカーネルでは、Wi-Fi は動いていないと答える
+    void GetWifiState(platform::WifiState& s) const;
+    int WifiScanResults(platform::WifiScanEntry* out, int max) const;
+    bool WifiScan();
+    // wifi.cfg を読み直してつなぎ直すよう頼む。つながったら DHCP を取り直す (固定の IP なら取り直さない)
+    bool WifiReconnect();
+    // Wi-Fi のページを開いている間は、有線に切り替えない (閉じたら、そこから 60 秒待つ)
+    void WifiHold(bool hold);
 
 private:
     void CheckRunning();
+    bool StartWifi();
 
     CLogger& m_Logger;
     CHostNetEnv& m_Env;
@@ -169,6 +197,21 @@ private:
     bool m_bRunning = false;
     u64 m_StartTicks = 0;
     bool m_bWaitLogged = false;
+#ifdef PIX68K_WIFI
+    CBcm4343Device* m_pWlan = nullptr;
+    CWPASupplicant* m_pWpa = nullptr;
+    u64 m_NextEthernetCheck = 0;
+#endif
+    void ServiceWifiReconnect();
+    bool m_bWifi = false;       // wifi=on
+    bool m_bWifiActive = false; // Wi-Fi を使っている (有線に切り替えたら false)
+    // Wi-Fi を使っていない理由 (設定メニューに出す)
+    enum class WifiWhy : u8 { OFF, CMDLINE_OFF, NO_TOKEN, NO_DRIVE, CHIP, FALLBACK, NOT_BUILT };
+    WifiWhy m_WifiWhy = WifiWhy::OFF;
+    bool m_bWifiHold = false;          // 設定メニューの Wi-Fi のページを開いている
+    bool m_bWifiReconnecting = false;  // つなぎ直しを頼んだ (つながったら DHCP を取り直す)
+    unsigned m_WifiConnectedSeq = 0;   // 頼んだときの pix68k_wpa_snapshot::connected_seq
+    unsigned m_WifiReloadSeq = 0;      // 頼んだときの pix68k_wpa_snapshot::reload_seq
     // 決めた設定
     bool m_bDhcp = true;
     u8 m_Ip[4] = {}, m_Mask[4] = {}, m_Gw[4] = {}, m_Dns[4] = {};
@@ -179,4 +222,6 @@ private:
     bool m_bSysLog = false;
     u8 m_SysLogIp[4] = {};
     u16 m_SysLogPort = 514;
+    bool m_bMdns = false;          // mdns=on (#421)
+    CMdnsTask* m_pMdns = nullptr;
 };

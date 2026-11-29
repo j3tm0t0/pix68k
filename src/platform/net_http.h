@@ -216,8 +216,10 @@ enum class HostCheck { OK, MISSING, OTHER };
 // ブラウザが読み書きを送ってくるのを、GET も含めて断るため。通すのは、自分のアドレス (self) か net_name (name。
 // 大文字小文字を区別しない) で、後ろに :ポート や名前の終わりの . が付いていてもよい。
 // curl の既定 (http://192.168.1.50/ なら Host: 192.168.1.50) と http://pix68k/ (Host: pix68k) は通る。
+// mDNS の名前 (http://pix68k.local/) も通す: name に .local を付けたものと、mdnsName (mDNS で名前がぶつかって
+// 付け直した名前。なければ nullptr か空) に .local を付けたもの (#421)。ほかのドメイン (.lan など) は断る。
 // Host: がないのは HTTP/1.0 だけ受ける (HTTP/1.1 では Host: が要る)
-inline HostCheck checkHost(const HttpRequest& r, const uint8_t self[4], const char* name) {
+inline HostCheck checkHost(const HttpRequest& r, const uint8_t self[4], const char* name, const char* mdnsName = nullptr) {
     if (!r.hasHost) return r.minorVersion == 0 ? HostCheck::OK : HostCheck::MISSING;
     size_t n = strlen(r.host);
     // :ポート (数字だけ) を除く
@@ -248,6 +250,14 @@ inline HostCheck checkHost(const HttpRequest& r, const uint8_t self[4], const ch
     ip[k] = 0;
     if (n == k && memcmp(r.host, ip, k) == 0) return HostCheck::OK;
     if (name != nullptr && name[0] != 0 && http_detail::equalNoCase(r.host, n, name)) return HostCheck::OK;
+    // <名前>.local
+    static const char kLocal[] = ".local";
+    const size_t ln = sizeof kLocal - 1;
+    if (n > ln && http_detail::equalNoCase(r.host + n - ln, ln, kLocal)) {
+        const size_t bn = n - ln;
+        if (name != nullptr && name[0] != 0 && http_detail::equalNoCase(r.host, bn, name)) return HostCheck::OK;
+        if (mdnsName != nullptr && mdnsName[0] != 0 && http_detail::equalNoCase(r.host, bn, mdnsName)) return HostCheck::OK;
+    }
     return HostCheck::OTHER;
 }
 

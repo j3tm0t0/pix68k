@@ -10,19 +10,20 @@
 //                         fd1=...           ドライブ 1
 //                         hd0=HUMAN.HDF     SASI ID 0 のハードディスクのイメージ (HDF、256 バイト / レコード)
 //                         clock=16          CPU のクロック (MHz): 10 (初代〜SUPER) か 16 (XVI、既定)。cpu=68060 では
-//                                           50 (実機の 060turbo、既定) か 75 (実機の 060turbo をオーバークロックした構成)。
+//                                           50 (実機の 060turbo、既定)、75 (実機の 060turbo をオーバークロックした構成)、
+//                                           100 (実機にはない速さ)。
 //                                           CPU に合わない値は使わない (その CPU の既定にする。platform::Settings::clockFor())
 //                         cpu=68000         CPU: 68000 (既定) か 68030 (X68030、25MHz。PIX68K_CPU020=0 のビルドを除く)。
 //                                           68030 なら IPL ROM は IPLROM30.DAT、SRAM は SRAM30.DAT / SRAM30.BAK
 //                         high_mem=0        X68030 のハイメモリ (MB、最大 16)
-//                         cpu=68060         060turbo (68060 50MHz、clock=75 で 75MHz。PIX68K_CPU020=0 のビルドを除く)。IPL ROM は IPLROM060.DAT (68060 で
+//                         cpu=68060         060turbo (68060 50MHz、clock=75 で 75MHz、clock=100 で 100MHz。PIX68K_CPU020=0 のビルドを除く)。IPL ROM は IPLROM060.DAT (68060 で
 //                                           動く IPL ROM。ROM30_060.DAT があれば $FC0000 からの ROM)、なければ
 //                                           IPLROM30.DAT。SRAM は SRAM060.DAT / SRAM060.BAK
 //                         local_mem=128     060turbo のローカルメモリ (MB、0 から 256。cpu=68060 のときの既定は 128。ホスト版と同じ)
 //                         max_speed=off     on なら CPU (68000 / 68030 / 68060) の命令を、実時間に間に合う範囲で一番速く
 //                                           動かす (x68k/max_speed.h。周辺機器と画面は実時間のまま)。そのときの速さは
 //                                           2 秒ごとにログに出す
-//                         speed060=100      060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %。5 から 3200)。
+//                         speed060=100      060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %。5 から 6400)。
 //                                           100 で命令のサイクル数が MC68060UM の表どおり。小さくすると実機より
 //                                           遅くなり、ホストの負荷が下がる
 //                         max_speed_limit=0 060turbo で、max_speed=on が上げる速さの上限 (同じ単位。0 は上限なし)
@@ -46,6 +47,8 @@
 //                                           割り込みはレベル 4) をつなぐ
 //                         mercury_rhythm=   YMF288 のリズム音源の音 (2608_BD.WAV など 6 つの WAV。platform/opn_rhythm.h) を置いた
 //                                           ディレクトリ (/ で始まらなければ /pix68k から。書かなければ /pix68k)。なければリズムは鳴らない
+//                         sprite_ram=32k    スプライトのメモリの量。64k ならスプライトのメモリを増設した状態にする (PCG を 512 個にする改造。
+//                                           CYNTHIA の 2 組目のチップセレクトに SRAM を足したもの。x68k/video.h の setSpriteRam())
 //                         neptune=off       on ならネットワークボード Neptune-X (NE2000 互換、$ECE000、IRQ2) をつなぐ。
 //                                           有線の Ethernet でフレームを出し入れする (net_bridge.h)
 //                         neptune_mac=...   ボードの MAC アドレス (既定 02:68:6b:00:00:01)。pi なら Pi の MAC アドレスを使う
@@ -120,6 +123,12 @@
 //   pix68k_crt_all=1    試験用。Pi 3 でも video_scale= と video_filter= のどの組み合わせも選べるようにする (時間を測るため。
 //                       CKernel::VideoAllowed())
 //   pix68k_fb_rows=0    試験用。変わっていない行も毎回フレームバッファに写す (platform/frame_scale.h の FrameRowCache)
+//   pix68k_update_tryboot=1 / 0  試験用。Pi だけでの更新 (#438) で、新しい版を 1 回だけ試してから切り替える (tryboot) かを、機種の
+//                       表 (CKernel::UpdateUsesTryboot()) によらずに決める
+//   pix68k_update_trial_wait=秒  試験用。tryboot で試している新しい版が、config.txt を書き換えて本採用にするまでの時間 (既定 30)。
+//                       延ばして、その間に再起動すると前の版に戻ることを確かめる
+//   pix68k_update_trial_hang=秒  試験用。tryboot で試している新しい版が、起動から この秒数のあとに固まる (ウォッチドッグを延ばさずに
+//                       止まる)。ウォッチドッグで再起動して前の版に戻ることを確かめる。本採用にしたあとは何もしない
 //   pix68k_wfe=0        試験用。待つ間 (コア 0 の主ループ、コア 1 が次のフレームの時刻を待つ間) を wfe で眠らせず、空回りで待つ
 //                       (event_wait.h。温度や速さを比べるため)
 #include <circle/bcmframebuffer.h>
@@ -147,6 +156,7 @@
 #include "x68k/fuk.h"
 #include "platform/floppy_restore.h"
 #include "platform/floppy_write_text.h"
+#include "platform/wifi_config.h"
 #include "x68k/fuk_reader.h"
 #include "platform/setting_warning.h"
 #include "platform/mt32_synth.h"
@@ -753,6 +763,8 @@ void CKernel::ApplySettings() {
     m_MaxSpeed = m_Settings.maxSpeed != 0;
     m_RenderCore = m_Settings.renderCore != 0;
     m_SoundCore = m_Settings.soundCore != 0;
+    // コアが 1 つの機種 (#432): 画面と音を合成するコアがないので、どちらも X68000 の文脈で行う
+    if (single_core::ON) m_RenderCore = m_SoundCore = false;
     m_HatBase = m_Settings.hat;
     m_PadLog = m_Settings.padLog != 0;
     m_KeyLayoutAuto = m_Settings.keyboard == 0;
@@ -1173,11 +1185,11 @@ bool CKernel::PauseForFukRead() {
         LeaveCritical();
         if (done) break;
         if (CTimer::GetClockTicks64() - t0 > 2 * CLOCKHZ) return false;
-        asm volatile("sev");
+        CoreSev();
     }
     emu->requestPause(true);
     while (!emu->paused()) {
-        asm volatile("sev");
+        CoreSev();
         if (CTimer::GetClockTicks64() - t0 > 5 * CLOCKHZ) {
             emu->requestPause(false);
             emu->setDiscardInput(false);
@@ -1212,7 +1224,7 @@ void CKernel::FinishFukRead() {
     m_OsdTicks = 0;
     m_pEmulator->requestPause(false);
     const u64 t0 = CTimer::GetClockTicks64();
-    while (m_pEmulator->paused() && CTimer::GetClockTicks64() - t0 < CLOCKHZ) asm volatile("sev");
+    while (m_pEmulator->paused() && CTimer::GetClockTicks64() - t0 < CLOCKHZ) CoreSev();
 }
 
 void CKernel::ServiceFukRead() {
@@ -1672,7 +1684,16 @@ int CKernel::OpenHardDiskImage(int disk, const char* name, bool cdrom, x68k::Har
     const unsigned size = (unsigned)fileSize;
     u8* data = new u8[size];
     UINT got = 0;
-    r = data != nullptr ? f_read(f, data, size, &got) : FR_NOT_ENOUGH_CORE;
+    r = data != nullptr ? FR_OK : FR_NOT_ENOUGH_CORE;
+    // 4MB ずつ読み、そのたびにウォッチドッグを延ばす (deploy と、tryboot で更新を試しているとき。大きいイメージでも 15 秒で切れないように)
+    while (r == FR_OK && got < size) {
+        const UINT want = size - got < (4u << 20) ? size - got : (4u << 20);
+        UINT n = 0;
+        r = f_read(f, data + got, want, &n);
+        got += n;
+        KeepAlive();
+        if (n != want) break;
+    }
     if (r != FR_OK || got != size) {
         // Circle は 512KB を超えるブロックを解放しても使い回さないので、解放した分のメモリは戻らない
         m_Logger.Write(FromMachine, LogWarning, "%s: cannot read %s (%u bytes, FRESULT %d)", label, (const char*)path,
@@ -2038,7 +2059,7 @@ bool CKernel::PauseAndFlushDisks() {
     m_pEmulator->requestPause(true);
     const u64 t0 = CTimer::GetClockTicks64();
     while (!m_pEmulator->paused()) {
-        asm volatile("sev");
+        CoreSev();
         if (CTimer::GetClockTicks64() - t0 > 5 * CLOCKHZ) {
             m_Logger.Write(FromMachine, LogWarning, "disks: core 1 did not pause; not written back");
             return false;
@@ -2250,6 +2271,10 @@ bool CKernel::StartMachine() {
         m_Logger.Write(FromMachine, ok ? LogNotice : LogWarning, "Mercury Unit at $ECC080%s", ok ? "" : ": out of memory");
         if (ok) LoadOpnRhythm();
     }
+    if (m_Settings.spriteRam) {
+        emu->machine().setSpriteRam(true);
+        m_Logger.Write(FromMachine, LogNotice, "Sprite RAM expansion (512 patterns)");
+    }
     if (m_Settings.neptune) {
 #if RASPPI <= 3
         // Pi 3 の有線の Ethernet は USB につながっている。neptune_mac=pi で Pi の MAC アドレスを使えるよう、
@@ -2355,6 +2380,8 @@ bool CKernel::StartMachine() {
     m_pDiskWriter->fs.log = &m_Logger;
     if (m_Settings.writeBack) emu->setDiskChannel(&m_pDiskWriter->channel);
     LogBootTime(BootSetUp, "X68000 set up");
+    // メニューの下書きは、ディスクのイメージを読む前に取る (読んだあとはイメージのキャッシュがヒープを使い、取れないことがある)
+    MenuCanvas();
     for (int d = 0; d < 2; d++)
         if (m_Settings.fd[d][0] != 0 || !m_FdExplicit[d]) LoadDisk(d, m_Settings.fd[d]);
     LoadHardDisk(m_Settings.hd0);
@@ -2455,7 +2482,7 @@ TShutdownMode CKernel::RunMachine() {
             WithComposerPresenting([this] { UpdateUsbDevices(); });
         ServiceFuk();
         // Circle のスピンロックを QEMU で待っているコアを起こす (RunM0() を参照)
-        asm volatile("sev");
+        CoreSev();
         unsigned mask = __atomic_load_n(&m_Cores.startedMask, __ATOMIC_RELAXED);
         if (mask != lastMask) {
             m_Logger.Write(FromMachine, LogNotice, "secondary cores started: mask=%X", mask);
@@ -2491,30 +2518,39 @@ TShutdownMode CKernel::RunMachine() {
         ServiceMessage();
         if (!m_FukReading) ServiceAutoType();
         ServiceMenu();
+#ifdef PIX68K_OTA
+        ServiceUpdateTrial(); // 更新を試している途中なら、仕上げか後始末 (update_menu.cpp)
+#endif
         // 設定メニューの Restart も、読み出しをやめ、戻し終えてから
         if (m_RebootRequested && (m_FukReading || m_FukReadRequest >= 0)) netFukCancel();
         ServiceFukRead();
         // ゲームパッドの Start + Select。設定メニューを開いている間と、deploy の再起動を待たせている間 (X68000 を止めている) は捨てる
         if (__atomic_exchange_n(&m_PadResetRequested, false, __ATOMIC_ACQ_REL) && !InputToMenu() && !m_DeployHeld && !m_FukReading)
             ResetFromGamePad();
-        if (m_RebootRequested && !m_FukReading) {
+        // 試している更新を本採用にしてから再起動するので、ほかの更新のタスク (HTTP の版の確認など) が終わるまで待つ (RestartMustWait())
+        if (m_RebootRequested && !m_FukReading && !RestartMustWait()) {
             m_Logger.Write(FromMachine, LogNotice, "restarting (requested in the settings menu)");
+            PrepareRestart();
             return ShutdownReboot;
         }
         // FUK のディスクを読み出している間に頼まれた再起動は、読み出しをやめ、モーターなどを戻し終えてから受け取る
         if ((m_FukReading || m_FukReadRequest >= 0) && (m_RebootRequest.pressed() || m_NetRebootAt != 0)) netFukCancel();
-        if (!m_FukReading && m_RebootRequest.take()) {
+        if (!m_FukReading && !RestartMustWait() && m_RebootRequest.take()) {
             if (RebootFromKeyboard()) {
                 m_Logger.Write(FromMachine, LogNotice, "restarting (Ctrl+Alt+Delete)");
+                PrepareRestart();
                 return ShutdownReboot;
             }
         }
         // ネットワークから頼まれた再起動 (POST /reboot)。Ctrl + Alt + Delete と同じく、ディスクと SRAM を書いてから
-        if (!m_FukReading && NetRebootDue()) {
+        if (!m_FukReading && !RestartMustWait() && NetRebootDue()) {
             if (RebootWritingBack("network reboot", m_NetReboot)) {
                 m_Logger.Write(FromMachine, LogNotice, "restarting (requested over the network)");
+                PrepareRestart();
                 return ShutdownReboot;
             }
+            // 断った: POST /update/apply か /reboot?tryboot=1 で頼んだ tryboot はやめる (関係のない次の再起動で試さないように)
+            DropTrybootWanted("network reboot refused");
             // 断った: POST /reboot?profile= で once 付きで書いた profile.sel を前回の選択に戻す (ほかの再起動で
             // 頼まれた組み合わせにならないように。60 秒以内に同じ要求を送り直せば、また書く)
             if (m_ProfileChoice.pending()) WhileComposerPresents([this] { CancelProfileChoice(); });
@@ -2566,11 +2602,12 @@ TShutdownMode CKernel::RunMachine() {
                 lastSram = now;
             }
         }
+        // deploy のときと、tryboot で更新を試しているときは、ウォッチドッグを 1 秒ごとに延ばす
+        if (WatchdogOn() && now - lastAlive >= CLOCKHZ) {
+            KeepAlive();
+            lastAlive = now;
+        }
         if (m_DeploySeconds != 0) {
-            if (now - lastAlive >= CLOCKHZ) {
-                KeepAlive();
-                lastAlive = now;
-            }
             // 決めた時間がたったら再起動する。書き戻せなければ再起動しない (書いた内容を捨てないように)。
             // X68000 は止めたまま 1 秒ごとに書き直し、入力は捨てる (止めたコア 1 の入力のキューが一杯にならないように)。
             // メニューは開ける (閉じても X68000 は止めたまま)。抜けるのは、書けたとき (そのまま再起動する) か、
@@ -2709,6 +2746,12 @@ platform::ImageCheck CKernel::netImageInUse(const char* const* paths, int count)
     return platform::ImageCheck::FREE;
 }
 
+platform::ImageCheck CKernel::netSecretFile(const char* path) {
+    if (m_BootDrive == nullptr) return platform::ImageCheck::UNKNOWN;
+    CBootDriveNames fs{m_BootDrive, {}};
+    return platform::wifiSecretFile(fs, path);
+}
+
 // SD カードの読み書きの前後。X68000 を動かしていて、メニューを開いていなければ、写す役を合成するコアに任せる
 // (WhileComposerPresents() と同じ。m_ComposerPresenting も立てるので、その中で WhileComposerPresents() を呼べば
 // そのまま呼ぶ)。ネットワークのタスク (TCP/IP、HTTP、syslog) は、ServiceHostNet() の中でこの組に囲んで動かすので、
@@ -2804,7 +2847,7 @@ bool CKernel::netSnapshotTs6bga(u8* rgb, unsigned capacity, int& width, int& hei
 // 頼まれたときは、フレームを待たずに最後に受け取ったフレームを写す。再開を頼む箇所 (メニューを閉じるとき、再起動をやめたとき) は paused() が false に
 // なるのを長くて 1 秒待ってから主ループに戻る (メニューを開き直すときに前の「止まった」を見ないためで、同じ間) ので、
 // ふつうはその間に HTTP のタスクは動かない。コア 1 が 1 秒たっても動き出さないときだけ起きる
-bool CKernel::netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& height) {
+bool CKernel::netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& height, bool withMenu) {
     if (m_pEmulator == nullptr) return false;
     const Emulator::Frame* f = nullptr;
     if (m_MenuActive) {
@@ -2822,6 +2865,19 @@ bool CKernel::netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& hei
         f = m_pEmulator->latestFrameWhilePaused();
     }
     if (f == nullptr) f = m_pLastFrame;
+    // 設定メニューを開いていて、トークンを確かめた要求なら、メニューを重ねた画面 (DrawMenu() の下書き。画面の大きさ) を
+    // 写す (#449。実機の試験でメニューの様子を見るため。メニューには SSID が出るので、トークンなしでは写さない。
+    // パスワードは画面でも * なので、ここにも出ない)
+    CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
+    const unsigned sw = m_Screen.GetWidth(), sh = m_Screen.GetHeight();
+    if (withMenu && m_MenuActive && m_Menu.isOpen() && m_pMenuCanvas != nullptr && fb != nullptr && fb->GetDepth() == 32 &&
+        m_MenuCanvasBytes >= (size_t)fb->GetPitch() * sh && sw * sh * 3 <= capacity) {
+        width = (int)sw;
+        height = (int)sh;
+        for (unsigned y = 0; y < sh; y++)
+            platform::xrgbToRgb((const uint32_t*)(m_pMenuCanvas + (size_t)y * fb->GetPitch()), rgb + (size_t)y * sw * 3, (int)sw);
+        return true;
+    }
     if (f == nullptr || f->width <= 0 || f->height <= 0 ||
         (unsigned)f->width * (unsigned)f->height * 3 > capacity)
         return false;
@@ -2912,6 +2968,34 @@ bool CKernel::netKeyReport(u8 modifiers, const u8 keys[6]) {
     return ok;
 }
 
+// メニューの下書き (m_pMenuCanvas)。はじめて呼んだときに、フレームバッファと同じ大きさを取る。
+// Circle の new は確保に失敗すると全体を止めるので、空きを確かめてから取る (足りなければ 1 回だけログに出し、nullptr を返す)
+u8* CKernel::MenuCanvas() {
+    CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
+    if (fb == nullptr || fb->GetDepth() != 32) return nullptr;
+    const size_t bytes = (size_t)fb->GetPitch() * m_Screen.GetHeight();
+    if (m_MenuCanvasWarned) return nullptr;
+    if (m_pMenuCanvas != nullptr) {
+        if (m_MenuCanvasBytes >= bytes) return m_pMenuCanvas;
+        // 画面が大きくなった (今は起きない)。前のものは解放しても使い回されないので、取り直さずに直接描く
+        m_MenuCanvasWarned = true;
+        m_Logger.Write(FromMachine, LogWarning, "menu: the screen grew beyond the canvas; drawing on the screen");
+        return nullptr;
+    }
+    size_t freeBytes = 0;
+    if (!HeapHasRoom(bytes, freeBytes)) {
+        m_MenuCanvasWarned = true;
+        m_Logger.Write(FromMachine, LogWarning, "menu: not enough memory for the canvas (%u KB, %u KB free); drawing on the screen",
+                       (unsigned)(bytes / 1024), (unsigned)(freeBytes / 1024));
+        return nullptr;
+    }
+    m_pMenuCanvas = new u8[bytes];
+    m_MenuCanvasBytes = bytes;
+    // 描く側はふつう全面を書くが、書き残しがあっても前の中身やゴミが出ないよう、不透明の黒にしておく
+    for (size_t i = 0; i + 4 <= bytes; i += 4) *(u32*)(m_pMenuCanvas + i) = 0xff000000u;
+    return m_pMenuCanvas;
+}
+
 // コア 1 / 2 が合成した画面があれば写す
 void CKernel::ShowNextFrame() {
     // 主ループが takeFrame() を見に行く間隔の最大 (ログ用)。メニューを開いている間は X68000 が止まっているので数えない
@@ -2924,7 +3008,9 @@ void CKernel::ShowNextFrame() {
 
 // コア 0 が受け取ったフレームを写す
 void CKernel::ShowTakenFrame(const Emulator::Frame* frame) {
-    ShowFrame(*frame);
+    // メニューを開いているとき (止める前に合成していたフレーム) は、下の DrawMenu() が写してメニューを描く。
+    // ここでフレームバッファに写すと、メニューのない画面が一瞬映る (#282。下書きがあれば DrawMenu() はそこに描いてから写す)
+    if (!m_Menu.isOpen()) ShowFrame(*frame);
     m_FramesShownByCore0++;
     UpdateOsd();
     m_pLastFrame = frame; // 次に takeFrame() を呼ぶまで、コア 1 / 2 はこのバッファに描かない
@@ -2938,7 +3024,7 @@ void CKernel::ShowTakenFrame(const Emulator::Frame* frame) {
 // 写す役を合成するコアから戻すのを待つ間 (ふつうは 1 フレーム、長くて 2 フレームを写す時間) に呼ぶ
 void CKernel::WaitComposerPresent(void* ctx) {
     CKernel* k = (CKernel*)ctx;
-    asm volatile("sev");
+    CoreSev();
     k->DrainNullAudio();
 }
 
@@ -3010,14 +3096,14 @@ unsigned CKernel::ServiceDisks(u64 now, bool io) {
 // ROM や SoundFont を読む合間 (CMidiFileSource など) に呼ばれたときは、USB の転送の途中ではないので読み書きする
 void CKernel::ServiceDuringUsbScan(bool insideUsbTransfer) {
     // Circle のスピンロックを QEMU で待っているコアを起こす (RunM0() を参照)
-    asm volatile("sev");
+    CoreSev();
     DrainNullAudio();
     // 画面は合成するコアが写している (PresentFromComposer())。コア 0 はフレームバッファに書かない
     const u64 now = CTimer::GetClockTicks64();
     ServiceDisks(now, platform::diskIoAllowed(m_BootOnUsb, insideUsbTransfer));
     // midi_out=uart: 主ループに入る前 (USB の装置を探す間、ROM を読む間) も、送るコアを決めて送る
     if (m_pUartMidi != nullptr) ServiceMidiUart();
-    if (m_DeploySeconds != 0 && now - m_ScanLastAlive >= CLOCKHZ) {
+    if (WatchdogOn() && now - m_ScanLastAlive >= CLOCKHZ) {
         KeepAlive();
         m_ScanLastAlive = now;
     }
@@ -3144,10 +3230,10 @@ const platform::BezelImage* CKernel::LoadBezel(int filter) {
 // コア 0 が USB の転送で止まっている間は合成するコアが呼ぶ (PresentFromComposer()。同時に 2 つのコアが呼ぶことはない)。
 // 合成するコアからも呼ぶので、ログには書かない
 // 32 ビットのフレームバッファの画素は X68000 の Renderer と同じ XRGB の並び
-void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped) {
+void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
     if (fb == nullptr || fb->GetDepth() != 32 || frame.width <= 0 || frame.height <= 0) return;
-    u8* base = (u8*)(uintptr)fb->GetBuffer();
+    u8* base = dest != nullptr ? dest : (u8*)(uintptr)fb->GetBuffer();
     const unsigned pitch = fb->GetPitch();
     const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
     // 画面の出し方 (video_scale= は上の 16 ビット、video_filter= は下の 16 ビット。CKernel::videoChanged())
@@ -3438,6 +3524,14 @@ void CKernel::ForceRows(int y0, int y1) {
 int CKernel::OsdPiModel() {
     switch (CMachineInfo::Get()->GetMachineModel()) {
     case MachineModel2B: return platform::OSD_PI_2B;
+    case MachineModelZero: return platform::OSD_PI_ZERO;
+    case MachineModelZeroW: return platform::OSD_PI_ZEROW;
+    case MachineModelA:
+    case MachineModelBRelease1MB256:
+    case MachineModelBRelease2MB256:
+    case MachineModelBRelease2MB512:
+    case MachineModelAPlus:
+    case MachineModelBPlus: return platform::OSD_PI_1;
     case MachineModel3B: return platform::OSD_PI_3B;
     case MachineModel3BPlus: return platform::OSD_PI_3BPLUS;
     case MachineModel3APlus: return platform::OSD_PI_3APLUS;
@@ -3552,9 +3646,17 @@ void CKernel::UpdateOsd() {
         {
             const u64 dtUs = dt * 1000000 / CLOCKHZ;
             platform::OsdBars bars;
-            for (int c = 0; c < platform::OSD_BAR_CORES; c++) {
-                const unsigned permille = platform::osdBarPermille(busy[c] - m_OsdBusyUs[c], dtUs, c == 0);
-                bars.pct[c] = m_OsdBarShown[c] = platform::osdBarShown(m_OsdBarShown[c], permille);
+            if (single_core::ON) {
+                // コアが 1 つの機種 (#432): コアの棒は 1 本だけ出す (残りの 3 本は出さない)。値は、X68000 がフレームの
+                // 仕事をしていた時間の割合 (Emulator::coreBusyUs(1))。その間に交代で動いた主ループの時間も入っているので、
+                // コア全体の使用率になる (X68000 が次のフレームの時刻を待つ間の主ループの時間だけ入らない)
+                const unsigned permille = platform::osdBarPermille(busy[1] - m_OsdBusyUs[1], dtUs, false);
+                bars.pct[0] = m_OsdBarShown[0] = platform::osdBarShown(m_OsdBarShown[0], permille);
+            } else {
+                for (int c = 0; c < platform::OSD_BAR_CORES; c++) {
+                    const unsigned permille = platform::osdBarPermille(busy[c] - m_OsdBusyUs[c], dtUs, c == 0);
+                    bars.pct[c] = m_OsdBarShown[c] = platform::osdBarShown(m_OsdBarShown[c], permille);
+                }
             }
             if (heap.lowBytes != 0) {
                 const unsigned permille = (unsigned)((uint64_t)(heap.lowBytes - heap.lowUnused) * 1000 / heap.lowBytes);
@@ -4075,7 +4177,7 @@ void CKernel::SilenceMidiUart(unsigned waitMs) {
     if (waitMs == 0) return;
     // 止めるバイトを FIFO に入れ終えるまで
     while (!m_pUartMidi->silenced(gen) && CTimer::GetClockTicks64() < end) {
-        if (m_pUartMidi->pumper() == platform::UartMidi::SELF) asm volatile("sev");
+        if (m_pUartMidi->pumper() == platform::UartMidi::SELF) CoreSev();
         else m_pUartMidi->pump(CTimer::GetClockTicks64()); // コア 0 か、まだ決めていない (誰も送っていない)
     }
     // FIFO に入れた分 (最大 12 バイト、3.8ms) が UART から出終えるまで。drainedAt() は silenced() のあとに読む
@@ -4418,6 +4520,27 @@ void CKernel::ReportSpeed() {
                    "speed: %u frames, emulated %u.%03u s in %u.%03u s (%u%% of real time; %u.%u%% in the last interval)",
                    (unsigned)frames, emuMs / 1000, emuMs % 1000, wallMs / 1000, wallMs % 1000, pct, pctNow / 10,
                    pctNow % 10);
+    // コアが 1 つの機種 (#432): 前のログからの時間のうち、X68000 の文脈にいた割合 (その間に入った割り込みと、主ループが
+    // 止まっている間に X68000 の文脈が自分でフレームバッファに写した時間を含む) と、主ループにいた割合 (割り込みを含む。
+    // X68000 が実時間に間に合って待っている間は、両方が時刻を見ながら交代するので、割合に意味はない。
+    // ふだんフレームバッファに写すのはここ)、主ループから X68000 に切り替えた回数と、その間隔の平均
+    if (single_core::ON) {
+        u64 otherTicks;
+        unsigned switches;
+        single_core::usage(otherTicks, switches);
+        const u64 now = CTimer::GetClockTicks64();
+        const u64 dt = now - m_SingleLoggedAt, dOther = otherTicks - m_SingleOtherLogged;
+        if (m_SingleLoggedAt != 0 && dt != 0) {
+            const unsigned other = (unsigned)(dOther * 1000 / dt);
+            m_Logger.Write(FromMachine, LogNotice,
+                           "single core: X68000 %u.%u%% of the time, main loop %u.%u%%, %u switches (one every %u us on average)",
+                           other / 10, other % 10, (1000 - other) / 10, (1000 - other) % 10, switches - m_SingleSwitchesLogged,
+                           switches != m_SingleSwitchesLogged ? (unsigned)(dt / (switches - m_SingleSwitchesLogged)) : 0);
+        }
+        m_SingleLoggedAt = now;
+        m_SingleOtherLogged = otherTicks;
+        m_SingleSwitchesLogged = switches;
+    }
     // midi_out=uart: 送ったバイト、捨てたバイト (リングがあふれた)、溜まった量の最大、音を止めた回数 (起動からの合計)
     if (m_pUartMidi != nullptr)
         m_Logger.Write("midi", LogNotice,
@@ -4743,7 +4866,7 @@ void CKernel::SendKeyReport(u8 mods, const u8 down[32]) {
         m_MixerActive = true;
         return;
     case platform::MenuKeyFilter::MENU:
-        for (int i = 0; i < nEvents; i++) PushMenuKey(events[i]);
+        for (int i = 0; i < nEvents; i++) PushMenuKey(events[i], mods);
         return;
     case platform::MenuKeyFilter::PASS:
         break;
@@ -4763,7 +4886,7 @@ bool CKernel::RebootWritingBack(const char* who, platform::RebootRequest& reques
     // メニューを開いているときと、deploy の再起動を待たせているときは、もう止まっている
     emu->requestPause(true);
     const u64 t0 = CTimer::GetClockTicks64();
-    while (!emu->paused() && CTimer::GetClockTicks64() - t0 < 5 * CLOCKHZ) asm volatile("sev");
+    while (!emu->paused() && CTimer::GetClockTicks64() - t0 < 5 * CLOCKHZ) CoreSev();
     const bool paused = emu->paused();
     if (!paused) m_Logger.Write(FromMachine, LogWarning, "%s: core 1 did not pause", who);
     // 止まらなければディスクは書き戻せない (書き戻すものがなければそれでよい)
@@ -4787,7 +4910,7 @@ bool CKernel::RebootWritingBack(const char* who, platform::RebootRequest& reques
             if (!m_MenuActive && !m_DeployHeld && !m_FukReading) {
                 emu->requestPause(false);
                 const u64 t1 = CTimer::GetClockTicks64();
-                while (emu->paused() && CTimer::GetClockTicks64() - t1 < CLOCKHZ) asm volatile("sev");
+                while (emu->paused() && CTimer::GetClockTicks64() - t1 < CLOCKHZ) CoreSev();
             }
             return false;
         }
@@ -4800,7 +4923,7 @@ bool CKernel::RebootWritingBack(const char* who, platform::RebootRequest& reques
         if (!m_MenuActive && !m_DeployHeld && !m_FukReading) {
             emu->requestPause(false);
             const u64 t1 = CTimer::GetClockTicks64();
-            while (emu->paused() && CTimer::GetClockTicks64() - t1 < CLOCKHZ) asm volatile("sev");
+            while (emu->paused() && CTimer::GetClockTicks64() - t1 < CLOCKHZ) CoreSev();
         }
         return false;
     }
@@ -4832,7 +4955,7 @@ void CKernel::ResetFromGamePad() {
     emu->requestPause(true);
     const u64 t0 = CTimer::GetClockTicks64();
     while (!emu->paused()) {
-        asm volatile("sev");
+        CoreSev();
         if (CTimer::GetClockTicks64() - t0 > 5 * CLOCKHZ) {
             m_Logger.Write(FromMachine, LogWarning, "gamepad Start+Select: core 1 did not pause; not reset");
             emu->requestPause(false);
@@ -4848,7 +4971,7 @@ void CKernel::ResetFromGamePad() {
     // コア 1 が動き出すまで待つ (CloseMenu() と同じ)
     emu->requestPause(false);
     const u64 t1 = CTimer::GetClockTicks64();
-    while (emu->paused() && CTimer::GetClockTicks64() - t1 < CLOCKHZ) asm volatile("sev");
+    while (emu->paused() && CTimer::GetClockTicks64() - t1 < CLOCKHZ) CoreSev();
 }
 
 bool CKernel::InputPending() const {

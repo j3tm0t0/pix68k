@@ -8,7 +8,7 @@
 //
 // X68030 と 060turbo の本体のバス (Config::busWait060 と busArea) のテスト。
 // - I/O の読み書きは 1.6 マイクロ秒ごとの区切りで終わる。スプライトは、そろえるとき (bus_sync_sprite=on) だけ (既定はそろえない。#218)。VRAM、SRAM、ROM、メインメモリは待たない
-// - si.r の system performance のループ (I/O を 1 回読む) は、キャッシュの有効 / 無効、50 / 75MHz、speed060、
+// - si.r の system performance のループ (I/O を 1 回読む) は、キャッシュの有効 / 無効、50 / 75 / 100MHz、speed060、
 //   最高速モードのどれでも 1 周 1.6 マイクロ秒 (実機の 177.82% = 毎秒 625000 周)
 // - si.r の processor performance のループは 1 周 1 サイクルのまま
 #include <initializer_list>
@@ -301,8 +301,8 @@ void testSync060Regions() {
         {0xf00000, false, false}, // CGROM
         {0xff0000, false, false}, // IPL ROM
     };
-    for (int mhz : {50, 75}) {
-        const uint64_t period = (uint64_t)mhz * 1600 / 1000; // 80 / 120 サイクル
+    for (int mhz : {50, 75, 100}) {
+        const uint64_t period = (uint64_t)mhz * 1600 / 1000; // 80 / 120 / 160 サイクル
         for (int v = 0; v < 2; v++) {
             Opt060 o;
             o.mhz = mhz;
@@ -352,7 +352,7 @@ void testSync060Regions() {
     }
     // 拡張スロットのボード ($EC0000-$ECFFFF。まーきゅりーゆにっとの $ECC091) も待つ。区切りちょうどの時刻では待たない
     // (Machine を直接呼ぶと busWait060 が入らないので、そろえた直後にもう一度読むと区切りちょうどになる)
-    for (int mhz : {50, 75}) {
+    for (int mhz : {50, 75, 100}) {
         Opt060 o;
         o.mhz = mhz;
         x68k::Machine* m = make060(o, {});
@@ -397,7 +397,12 @@ void testSiLoops060() {
         const char* name;
         Opt060 o;
     };
-    Case cases[6];
+    Case cases[8];
+    cases[6].name = "100MHz, cache on";
+    cases[6].o.mhz = 100;
+    cases[7].name = "100MHz, cache off";
+    cases[7].o.mhz = 100;
+    cases[7].o.cache = false;
     cases[0].name = "50MHz, cache on";
     cases[1].name = "50MHz, cache off";
     cases[1].o.cache = false;
@@ -435,17 +440,18 @@ void testSiLoops060() {
     CHECK_EQ(p > 4990000 && p <= 5000000, true);
 }
 
-// 上限を超えた時刻を戻す量 (ステートを読むときなど。state.h の stateKeptTime()) は 240 サイクルの倍数で、
-// 1.6 マイクロ秒の区切り (50MHz の 80 サイクル、75MHz の 120 サイクル) の位置を変えない
+// 上限を超えた時刻を戻す量 (ステートを読むときなど。state.h の stateKeptTime()) は 480 サイクルの倍数で、
+// 1.6 マイクロ秒の区切り (50MHz の 80 サイクル、75MHz の 120 サイクル、100MHz の 160 サイクル) の位置を変えない
 void testTimeShiftKeepsPhase() {
     const uint64_t max = x68k::STATE_CPU020_CYCLES_MAX, past = x68k::STATE_CPU_TIME_PAST;
     for (uint64_t t : {max + 1, max + 79, max + max / 2, max + max / 2 + 12345, 3 * max + 7, (uint64_t)1 << 50, ((uint64_t)1 << 50) - 1}) {
         const uint64_t kept = x68k::stateKeptTime(t, max, past);
         CHECK_EQ(kept < t, true);
-        CHECK_EQ((t - kept) % 240, 0);
+        CHECK_EQ((t - kept) % 480, 0);
         CHECK_EQ(kept % 40, t % 40); // 68030 の 25MHz
         CHECK_EQ(kept % 80, t % 80);
         CHECK_EQ(kept % 120, t % 120);
+        CHECK_EQ(kept % 160, t % 160); // 68060 の 100MHz
     }
 }
 
@@ -638,10 +644,10 @@ void testBusAreas() {
         delete m;
     }
     // pre、period、post を全部使う: RTC の読み出しを、100ns 足して 400ns の区切りに切り上げ、さらに 200ns
-    // (50MHz で 5、20、10 サイクル。75MHz で 7.5、30、15 サイクル)。書き込みは待ちなしにする。
+    // (50MHz で 5、20、10 サイクル。75MHz で 7.5、30、15 サイクル。100MHz で 10、40、20 サイクル)。書き込みは待ちなしにする。
     // 時刻は 1/SUB サイクル単位 (Cpu020::subCycles()) で比べる: 始まる時刻 + pre が区切りちょうどなら切り上げず、
     // 1 単位でも越えていれば次の区切りまで待つ
-    for (int mhz : {50, 75}) {
+    for (int mhz : {50, 75, 100}) {
         Opt060 o;
         o.mhz = mhz;
         o.tune = [](C& cfg) {
@@ -684,6 +690,8 @@ void testBusAreas() {
         const uint64_t SUB = m68k::Cpu020::SUB;
         CHECK_EQ(C::busNsToSub(75000000, 1600), 120 * SUB);
         CHECK_EQ(C::busNsToSub(25000000, 1600), 40 * SUB);
+        CHECK_EQ(C::busNsToSub(100000000, 1600), 160 * SUB);
+        CHECK_EQ(C::busNsToSub(100000000, C::BUS_NS_MAX), 100000ull * SUB);
         CHECK_EQ(C::busNsToSub(75000000, 0), 0u);
         CHECK_EQ(C::busNsToSub(75000000, -1), 0u);
         CHECK_EQ(C::busNsToSub(75000000, 1), 75000000ull * SUB / 1000000000ull); // 960
@@ -738,12 +746,13 @@ void testBusAreas() {
             CHECK_EQ(cfg.setBusAreaText(bad), false);
         CHECK_EQ(memcmp(&before.busArea, &cfg.busArea, sizeof cfg.busArea), 0);
     }
-    // 周期が 240 サイクルを割り切らないと、時刻を直したときに区切りの位置が動く: 1200ns は 50MHz で 60 サイクル (可)、
-    // 75MHz で 90 サイクル (不可)。68030 の 25MHz では 30 サイクル (可)
-    for (int v = 0; v < 3; v++) {
+    // 周期が 480 サイクルを割り切らないと、時刻を直したときに区切りの位置が動く: 1200ns は 50MHz で 60 サイクル (可)、
+    // 75MHz で 90 サイクル (不可)、100MHz で 120 サイクル (可)。68030 の 25MHz では 30 サイクル (可)
+    for (int v = 0; v < 4; v++) {
         Opt060 o;
         if (v == 0) o.cpu = 68030;
         if (v == 2) o.mhz = 75;
+        if (v == 3) o.mhz = 100;
         o.syncNs = 1200;
         x68k::Machine* m = make060(o, {});
         CHECK_EQ(m->busSyncKeepsPhase(), v != 2);

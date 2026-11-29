@@ -494,7 +494,7 @@ void testCpuSpeedStopWake() {
     m.run(1000);
     CHECK_EQ(m.cycles() - c0 >= 1000 && m.cycles() - c0 < 1010, true);
     CHECK_EQ(m.cpu().stopped(), true);
-    // NMI で起きる: 割り込みの処理 (44 サイクル) は 1/32 になる
+    // NMI で起きる: 割り込みの処理 (44 サイクル) は 1/64 になる
     m.cpu().setIPL(7);
     c0 = m.cycles();
     m.run(1);
@@ -577,7 +577,7 @@ void testCpuSpeedState() {
 }
 
 // 最高速モード (x68k/max_speed.h) を 68000 で使う: 0.25 秒分たまるごとに、ホストの使った時間が X68000 の時間の
-// 85% になるよう Machine::setCpuSpeed() で速さを変える。1 回に変える幅は 1/2 倍から 3/2 倍まで、68000 の範囲は
+// 85% になるよう Machine::setCpuSpeed() で速さを変える。上げるのは 1 回に 3/2 倍まで (下げる幅に下限はない)、68000 の範囲は
 // 100 から SPEED_MAX まで。そのあと runFrame() で 1 フレームに実行する命令が増える
 void testMaxSpeed68000() {
     x68k::Machine m;
@@ -616,14 +616,14 @@ void testMaxSpeed68000() {
     CHECK_EQ(m.cpuSpeed(), 400);
     ms.update(m, 50000, 42500);
     CHECK_EQ(m.cpuSpeed(), 400);
-    // 1 回に変える幅は 1/2 倍まで: 式の値は 400 * 85 / 1000 = 34 だが、200 で止まる
-    ms.update(m, 250000, 250000 * 10);
-    CHECK_EQ(m.cpuSpeed(), 200);
+    // 下げる幅に下限はない (#430 の前は 1/2 倍の 200 で止めた): 2 倍の時間を使っていれば 400 * 85 / 200 = 170
+    ms.update(m, 250000, 250000 * 2);
+    CHECK_EQ(m.cpuSpeed(), 170);
     // 1 回に変える幅は 3/2 倍まで: 負荷 10% なら式の値は 400 * 850 / 100 = 3400 だが、600 で止まる
     m.setCpuSpeed(400);
     ms.update(m, 250000, 25000);
     CHECK_EQ(m.cpuSpeed(), 600);
-    // 68000 の下限は 100: 150 から 1/2 倍の 75 にはならない
+    // 68000 の下限は 100: 150 から、式の値の 12 にはならない
     m.setCpuSpeed(150);
     ms.update(m, 250000, 250000 * 10);
     CHECK_EQ(m.cpuSpeed(), 100);
@@ -641,6 +641,152 @@ void testMaxSpeed68000() {
     const uint64_t n = frame();
     const uint64_t want = (uint64_t)n100 * x68k::Machine::SPEED_MAX / 100;
     CHECK_EQ(n * 50 > want * 49 && n * 50 < want * 51, true);
+}
+
+// 最高速モードの調整が、上限 (SPEED_MAX) に当たらないところで落ち着くこと (#430 で上限を 3200 から 6400 に上げた)。
+// ホストの使う時間を「周辺機器と画面の分 (速さによらない) + CPU の分 (速さに比例)」とする。釣り合う速さ s は
+// fixed + perSpeed x s = 85% になる値。調整の式は next = cur x 85% / (fixed + perSpeed x cur) なので、釣り合う速さの
+// 近くでの傾きは fixed / 85% (1 より小さい)。下からは行き過ぎずに近づき、振動しない
+void testMaxSpeedSettles() {
+    struct Load {
+        int fixedPermille; // 周辺機器と画面の分 (X68000 の時間の 1/1000)
+        int settle;        // 釣り合う速さ (%)
+    };
+    // 画面の分が軽い / 重い場合と、釣り合う速さが前の上限 (3200) の上 / 下の場合
+    const Load loads[] = {{100, 4500}, {400, 4500}, {100, 1000}, {700, 5000}, {50, 6000}};
+    for (const Load& l : loads) {
+        x68k::Machine m;
+        x68k::MaxSpeed ms;
+        // 速さ 1% あたりの CPU の分 (X68000 の時間に対する割合の 10^-9)
+        const uint64_t perSpeed = (uint64_t)(850 - l.fixedPermille) * 1000000 / (uint64_t)l.settle;
+        auto window = [&]() {
+            const uint64_t busy = 250000ull * ((uint64_t)l.fixedPermille * 1000000 + perSpeed * (uint64_t)m.cpuSpeed()) / 1000000000ull;
+            ms.update(m, 250000, busy);
+        };
+        int steps = 0, prev = m.cpuSpeed();
+        bool overshoot = false;
+        // 100 から始めて、釣り合う速さの 1% 以内に入るまでの回数
+        while (steps < 100 && (m.cpuSpeed() * 100 < l.settle * 99 || m.cpuSpeed() * 100 > l.settle * 101)) {
+            window();
+            if (m.cpuSpeed() < prev || m.cpuSpeed() * 100 > l.settle * 101) overshoot = true;
+            prev = m.cpuSpeed();
+            steps++;
+        }
+        printf("  fixed %d.%d%%, settles at %d%%: %d windows from 100%%, now %d%%\n", l.fixedPermille / 10,
+               l.fixedPermille % 10, l.settle, steps, m.cpuSpeed());
+        CHECK_EQ(steps < 100, true);
+        CHECK_EQ(overshoot, false);
+        // そのあと 100 回 (25 秒) 続けても 1% 以内から出ない
+        int lo = m.cpuSpeed(), hi = lo;
+        for (int i = 0; i < 100; i++) {
+            window();
+            if (m.cpuSpeed() < lo) lo = m.cpuSpeed();
+            if (m.cpuSpeed() > hi) hi = m.cpuSpeed();
+        }
+        CHECK_EQ(lo * 100 >= l.settle * 99 && hi * 100 <= l.settle * 101, true);
+        // 上限の速さから、同じ負荷に 0.25 秒分ずつ渡して戻るまでの回数 (この試験は 0.25 秒分を 1 回で渡すので、
+        // 間に合っていないときにその場で下げる動きは通らない。そちらは testMaxSpeedBehind)。周辺機器と画面の分が
+        // 大きいほど 1 回で近づく割合が小さく、70% のときは 6400 から 5000 へ 16 回 (4 秒) かかる
+        m.setCpuSpeed(x68k::Machine::SPEED_MAX);
+        steps = 0;
+        while (steps < 100 && m.cpuSpeed() * 100 > l.settle * 101) {
+            window();
+            steps++;
+        }
+        printf("    back from %d%%: %d windows, now %d%%\n", x68k::Machine::SPEED_MAX, steps, m.cpuSpeed());
+        CHECK_EQ(steps <= (l.fixedPermille >= 700 ? 20 : 6), true);
+        CHECK_EQ(m.cpuSpeed() * 100 >= l.settle * 99, true); // 下へ行き過ぎない
+    }
+}
+
+// 最高速モードで、実時間に間に合っていないとき (X68000 の時間が 0.25 秒分たまる前に、使った時間が 0.25 秒に届いた) は、
+// その場で速さを「X68000 の時間 x 85% / 使った時間」倍に下げる (#430)。
+// CPU が待っている間に上限まで上がった速さで重い処理が始まった場合の、落ち着くまでの実時間を見る
+void testMaxSpeedBehind() {
+    {
+        x68k::Machine m;
+        x68k::MaxSpeed ms;
+        // 間に合っているうちは、今までどおり 0.25 秒分たまるまで変えない
+        m.setCpuSpeed(1000);
+        ms.update(m, 18000, 200000); // 使った時間はまだ 0.25 秒に届かない
+        CHECK_EQ(m.cpuSpeed(), 1000);
+        ms.update(m, 18000, 100000); // 合わせて 0.3 秒: X68000 の時間は 36ms しかたまっていない
+        CHECK_EQ(m.cpuSpeed(), 1000 * 36 * 85 / (300 * 100)); // 102
+        // そのあとは新しく数え直す
+        ms.update(m, 18000, 1000);
+        CHECK_EQ(m.cpuSpeed(), 102);
+        // 68000 の下限は 100
+        ms.update(m, 18000, 2000000);
+        CHECK_EQ(m.cpuSpeed(), 100);
+        // 重いフレームが、ちょうど 0.25 秒分の区切りになるフレームに来たときも同じ (1/2 倍で止めない):
+        // 13 フレーム (234ms) を軽く動かしたあと、14 フレームめに 1.48 秒かかった
+        m.setCpuSpeed(6400);
+        for (int i = 0; i < 13; i++) ms.update(m, 18000, 3000);
+        CHECK_EQ(m.cpuSpeed(), 6400);
+        ms.update(m, 18000, 1480000);
+        CHECK_EQ(m.cpuSpeed(), (int)(6400ull * 252000 * 85 / ((39000 + 1480000) * 100ull))); // 902
+    }
+#ifndef PIX68K_NO_CPU020
+    // 060turbo: 下げる先は設定の速さ (speed060) まで。ディスクの読み書きなどで 1 フレームだけ 5 秒かかったあとは、
+    // 軽い負荷 (1 フレーム 3ms) なら 0.25 秒ごとに 3/2 倍ずつ上がって、上限 (max_speed_limit、0 なら SPEED_MAX) に戻る
+    struct Limit {
+        int speed060, limit;
+    };
+    for (const Limit& l : {Limit{100, 0}, Limit{5, 0}, Limit{400, 0}, Limit{100, 500}}) {
+        x68k::Config cfg;
+        CHECK_EQ(cfg.setCpu(68060), true);
+        CHECK_EQ(cfg.setClockMHz(100), true);
+        cfg.speed060 = l.speed060;
+        cfg.maxSpeedLimit060 = l.limit;
+        x68k::Machine* m = new x68k::Machine(cfg);
+        x68k::MaxSpeed ms;
+        const int top = l.limit ? l.limit : x68k::Machine::SPEED_MAX;
+        m->setCpuSpeed(top);
+        CHECK_EQ(m->cpuSpeed(), top);
+        ms.update(*m, 18000, 5000000);
+        // top x 18ms x 85% / 5s (6400 なら 19)。下限より小さければ下限
+        const int want = top * 18 * 85 / (5000 * 100);
+        CHECK_EQ(m->cpuSpeed(), want > l.speed060 ? want : l.speed060);
+        int frames = 0;
+        while (frames < 2000 && m->cpuSpeed() < top) {
+            ms.update(*m, 18000, 3000);
+            frames++;
+        }
+        // 19 から 6400 まで: 3/2 倍を 15 回 (切り捨てがあるので少し多い)、1 回は 14 フレーム
+        CHECK_EQ(m->cpuSpeed(), top);
+        CHECK_EQ(frames < 14 * 40, true);
+        delete m;
+    }
+#endif
+    // 1 フレーム (18ms) ごとに呼ぶ。使う時間は、周辺機器と画面の分 3ms + CPU の分 (速さに比例)。
+    // 釣り合う速さ (85%) が 100、400、2000 の負荷を、速さが上限の状態から始める
+    for (int settle : {100, 400, 2000}) {
+        x68k::Machine m;
+        x68k::MaxSpeed ms;
+        m.setCpuSpeed(x68k::Machine::SPEED_MAX);
+        const uint64_t frameUs = 18000, fixedUs = 3000;
+        const uint64_t cpuUsAtSettle = frameUs * 85 / 100 - fixedUs; // 釣り合う速さでの CPU の分
+        uint64_t wallUs = 0, lateUs = 0; // かかった実時間と、そのうちフレームの時間を超えた分
+        int frames = 0, low = m.cpuSpeed();
+        while (frames < 2000 && m.cpuSpeed() * 100 > settle * 115) {
+            const uint64_t busy = fixedUs + cpuUsAtSettle * (uint64_t)m.cpuSpeed() / (uint64_t)settle;
+            wallUs += busy > frameUs ? busy : frameUs;
+            if (busy > frameUs) lateUs += busy - frameUs;
+            ms.update(m, frameUs, busy);
+            if (m.cpuSpeed() < low) low = m.cpuSpeed();
+            frames++;
+        }
+        printf("  load settling at %d%%: from %d%% down to %d%% in %d frames, %llu ms of real time, %llu ms behind\n", settle,
+               x68k::Machine::SPEED_MAX, m.cpuSpeed(), frames, (unsigned long long)(wallUs / 1000),
+               (unsigned long long)(lateUs / 1000));
+        CHECK_EQ(frames < 2000, true);
+        // 遅れは、上限の速さで動かした最初の 1 フレームの分と、その次の数フレームの分まで
+        // (前は 0.25 秒分 = 14 フレームを上限の速さのまま動かし、そのあとも 1 回に 1/2 倍ずつだった)
+        const uint64_t firstFrame = fixedUs + cpuUsAtSettle * (uint64_t)x68k::Machine::SPEED_MAX / (uint64_t)settle;
+        CHECK_EQ(lateUs < firstFrame + 600000, true);
+        // 釣り合う速さより下には行かない (負荷が続いている間)
+        CHECK_EQ(low * 100 >= settle * 99, true);
+    }
 }
 
 void testRtc() {
@@ -1466,8 +1612,8 @@ void testSpeed060() {
     }
 }
 
-// 060turbo のクロック (Config::setClockMHz の 50 / 75)。75MHz では X68000 の 1 秒が 7500 万サイクルになり、
-// フレームの数 (時間) は 50MHz と同じで、同じ時間に実行する命令の数は 1.5 倍になる
+// 060turbo のクロック (Config::setClockMHz の 50 / 75 / 100)。75MHz では X68000 の 1 秒が 7500 万サイクルになり、
+// フレームの数 (時間) は 50MHz と同じで、同じ時間に実行する命令の数は 1.5 倍になる (100MHz では 1 億サイクルで 2 倍)
 void testClock060() {
     {
         x68k::Config cfg;
@@ -1484,6 +1630,11 @@ void testClock060() {
         CHECK_EQ(cfg.cpuHz, 75000000);
         CHECK_EQ(cfg.setClockMHz(50), true);
         CHECK_EQ(cfg.busWait060, 6);
+        CHECK_EQ(cfg.setClockMHz(100), true);
+        CHECK_EQ(cfg.cpuHz, 100000000);
+        CHECK_EQ(cfg.busWait060, 12); // 120ns は 100MHz の 12 サイクル
+        CHECK_EQ(cfg.setClockMHz(125), false);
+        CHECK_EQ(cfg.cpuHz, 100000000);
         CHECK_EQ(cfg.setClockMHz(75), true);
         x68k::Config back = cfg;
         CHECK_EQ(back.setCpu(68000), true);
@@ -1492,16 +1643,17 @@ void testClock060() {
         CHECK_EQ(c030.setCpu(68030), true);
         CHECK_EQ(c030.cpuHz, 25000000);
     }
-    // k = 0 / 1: 50MHz / 75MHz、cache = 1 で命令キャッシュとデータキャッシュを有効にする
+    // k = 0 / 1 / 2: 50MHz / 75MHz / 100MHz、cache = 1 で命令キャッシュとデータキャッシュを有効にする
     for (int cache = 1; cache >= 0; cache--) {
-        uint64_t frames[2] = {}, loops[2] = {};
-        for (int k = 0; k < 2; k++) {
+        static const int kMHz[3] = {50, 75, 100};
+        uint64_t frames[3] = {}, loops[3] = {};
+        for (int k = 0; k < 3; k++) {
             x68k::Config cfg;
             cfg.setCpu(68060);
-            cfg.setClockMHz(k ? 75 : 50);
+            cfg.setClockMHz(kMHz[k]);
             x68k::Machine* m = new x68k::Machine(cfg);
             CHECK_EQ(m->ok(), true);
-            CHECK_EQ(m->cpuHz(), k ? 75000000u : 50000000u);
+            CHECK_EQ(m->cpuHz(), (uint32_t)kMHz[k] * 1000000u);
             Rom rom;
             if (cache) rom.code({0x203c, 0x8000, 0x8000, 0x4e7b, 0x0002}); // move.l #$80008000,d0 / movec d0,cacr
             rom.code({0x7000});         // moveq #0,d0
@@ -1519,18 +1671,22 @@ void testClock060() {
             loops[k] = r.d[0] - d0;
             delete m;
         }
-        printf("  1 s, cache %s: 50MHz %llu frames %llu loops, 75MHz %llu frames %llu loops\n", cache ? "on" : "off",
-               (unsigned long long)frames[0], (unsigned long long)loops[0], (unsigned long long)frames[1],
-               (unsigned long long)loops[1]);
+        printf("  1 s, cache %s: 50MHz %llu frames %llu loops, 75MHz %llu frames %llu loops, 100MHz %llu frames %llu loops\n",
+               cache ? "on" : "off", (unsigned long long)frames[0], (unsigned long long)loops[0],
+               (unsigned long long)frames[1], (unsigned long long)loops[1], (unsigned long long)frames[2],
+               (unsigned long long)loops[2]);
         CHECK_EQ(frames[0] > 50 && frames[0] < 70, true);
         CHECK_EQ(frames[1] + 1 >= frames[0] && frames[1] <= frames[0] + 1, true);
+        CHECK_EQ(frames[2] + 1 >= frames[0] && frames[2] <= frames[0] + 1, true);
         if (cache) {
-            // キャッシュに当たる間は、命令の数は 1.5 倍 (1% まで)
+            // キャッシュに当たる間は、命令の数は 1.5 倍、100MHz では 2 倍 (1% まで)
             CHECK_EQ(loops[1] * 200 > loops[0] * 297 && loops[1] * 200 < loops[0] * 303, true);
+            CHECK_EQ(loops[2] * 100 > loops[0] * 198 && loops[2] * 100 < loops[0] * 202, true);
         } else {
             // キャッシュを切ると、命令の取り出しは毎回本体のバス (ROM) に出る。その時間はクロックによらないので、
             // 命令の数は 1.5 倍より少ない (このループは 50MHz で 1 周 25 サイクル、うち取り出し 2 回が 21 サイクル)
             CHECK_EQ(loops[1] > loops[0] && loops[1] * 100 < loops[0] * 115, true);
+            CHECK_EQ(loops[2] > loops[1] && loops[2] * 100 < loops[0] * 125, true);
         }
     }
 }
@@ -1545,9 +1701,9 @@ void putRomver13(Rom& rom) {
 // IOCS のワークの $0CB8 の書き換え: IPL ROM 1.3 が測った値を $0CB8 / $0CBA に書くところ ($FF0198: swap d2 /
 // move.l d2,(a0)) を、$FF0830 に置いた処理の呼び出しにする。$0CB8 は 8333 になり、$0CBA は測った値のまま。
 // 元の命令が違うとき、$FF0830 からが空いていない ($FF でない) とき、_ROMVER が 1.3 でないときは書き換えない。
-// k = 4 は 75MHz で、$0CB8 は cpuHz / 6000 = 12500
+// k = 4 は 75MHz で、$0CB8 は cpuHz / 6000 = 12500。k = 5 は 100MHz で 16666
 void testIplClockPatch060() {
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 6; k++) {
         Rom rom;
         if (k != 3) putRomver13(rom);
         rom.code({0x41f8, 0x0cb8});         // lea $0cb8.w,a0
@@ -1561,6 +1717,7 @@ void testIplClockPatch060() {
         x68k::Config cfg;
         CHECK_EQ(cfg.setCpu(68060), true);
         if (k == 4) CHECK_EQ(cfg.setClockMHz(75), true);
+        if (k == 5) CHECK_EQ(cfg.setClockMHz(100), true);
         x68k::Machine* m = new x68k::Machine(cfg);
         // runRom() は最後に end() を足すが、プログラムは $FF0198 から先で止まる
         Result r = runRom(*m, rom, 200000);
@@ -1569,10 +1726,10 @@ void testIplClockPatch060() {
         const uint32_t cb8 = (uint32_t)(m->peek8(0xcb8, ok) << 8 | m->peek8(0xcb9, ok));
         const uint32_t cba = (uint32_t)(m->peek8(0xcba, ok) << 8 | m->peek8(0xcbb, ok));
         const bool patched = m->peek8(0xff0198, ok) == 0x61;
-        CHECK_EQ(patched, k == 0 || k == 4);
-        CHECK_EQ(m->peek8(0xff0830, ok), k == 0 || k == 4 ? 0x48 : 0xff);
+        CHECK_EQ(patched, k == 0 || k >= 4);
+        CHECK_EQ(m->peek8(0xff0830, ok), k == 0 || k >= 4 ? 0x48 : 0xff);
         // $0CBA は測った値のまま (k = 1 は d2 を入れ替えないので $2222 と $1111)
-        CHECK_EQ(cb8, k == 0 ? 8333u : k == 4 ? 12500u : k == 1 ? 0x2222u : 0x1111u);
+        CHECK_EQ(cb8, k == 0 ? 8333u : k == 4 ? 12500u : k == 5 ? 16666u : k == 1 ? 0x2222u : 0x1111u);
         CHECK_EQ(cba, k == 1 ? 0x1111u : 0x2222u);
         delete m;
     }
@@ -1627,6 +1784,8 @@ int main() {
         {"68000 CPU speed: time does not go back", testCpuSpeedMonotonic},
         {"68000 CPU speed: state", testCpuSpeedState},
         {"68000 max speed", testMaxSpeed68000},
+        {"max speed settles below the cap", testMaxSpeedSettles},
+        {"max speed: behind real time", testMaxSpeedBehind},
         {"RTC", testRtc},
         {"RTC digit writes", testRtcDigitWrites},
         {"RTC carry", testRtcCarry},

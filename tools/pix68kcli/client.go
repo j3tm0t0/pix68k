@@ -92,9 +92,10 @@ type Client struct {
 func newClient(t *Target, verbose io.Writer) *Client {
 	tr := &http.Transport{
 		Proxy: nil, // token を LAN の外 (プロキシ) に出さない
-		DialContext: (&net.Dialer{
+		// <名前>.local は、mDNS で引けなければ OS で引く (mdns.go)
+		DialContext: dialContext(&net.Dialer{
 			Timeout: 5 * time.Second,
-		}).DialContext,
+		}),
 		DisableKeepAlives:  true, // 口は同時に 1 つしか受けず、毎回 Connection: close を返す
 		DisableCompression: true,
 		// 口は 100 Continue を、token や使用中のイメージを確かめたあとに返す (host_net.cpp の PutFile)。

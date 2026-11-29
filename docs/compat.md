@@ -10,7 +10,7 @@
 
 - **種類**: 市販、同人など
 - **媒体**: FD はフロッピーディスクのイメージ (XDF など)、SASI / SCSI の HD はハードディスクのイメージ (HDF / HDS)
-- **機種 / CPU**: 68000 10MHz / 16MHz (X68000 XVI 相当)、X68030 (68030 25MHz)、060turbo (68060 50MHz / 75MHz)。クロックが記録にないものは「68000」のように CPU だけを書く
+- **機種 / CPU**: 68000 10MHz / 16MHz (X68000 XVI 相当)、X68030 (68030 25MHz)、060turbo (68060 50MHz / 75MHz / 100MHz)。クロックが記録にないものは「68000」のように CPU だけを書く
 - **環境**
   - ホスト版: Mac で動かした `build/pix68k` (SDL2) か、試験用の `x68k_boot`
   - Pi 3 Linux: Raspberry Pi 3 Model B+ の Linux の上で `machine_bench` を動かしたもの (ベアメタル版ではない。値は実時間の何倍か)

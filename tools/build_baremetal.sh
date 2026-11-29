@@ -1,27 +1,28 @@
 #!/bin/sh
 # ベアメタル版をビルドする。
-#   使い方: tools/build_baremetal.sh <2|3|4|5> [--qemu]
+#   使い方: tools/build_baremetal.sh <1|2|3|4|5> [--qemu]
 #   PIX68K_CPU020=0 を付けると 68030 / 68060 のコアを入れない (68000 だけ)。既定は 1 (入れる)
-#   出力: build/baremetal-raspi<N>[-qemu]/app/kernel7.img (Pi 2) / kernel8.img (Pi 3) / kernel8-rpi4.img (Pi 4、Pi 400) /
+#   出力: build/baremetal-raspi<N>[-qemu]/app/kernel.img (Pi Zero / Zero W / Pi 1) / kernel7.img (Pi 2) / kernel8.img (Pi 3) / kernel8-rpi4.img (Pi 4、Pi 400) /
 #         kernel_2712.img (Pi 5)
-# Pi 2 (BCM2836、Cortex-A7) だけ 32 ビット (AArch32) で、コンパイラは arm-none-eabi-gcc (PREFIX32 で接頭辞を変えられる)。
+# Pi Zero / Zero W / Pi 1 (BCM2835、ARM1176。<N> は 1) は 32 ビットで、コアが 1 つ (baremetal/single_core.h。試験中、#432)。
+# Pi 2 (BCM2836、Cortex-A7) も 32 ビット (AArch32) で、どちらもコンパイラは arm-none-eabi-gcc (PREFIX32 で接頭辞を変えられる)。
 # Homebrew の 16.2.0 と Arm GNU Toolchain 15.2.Rel1 で確かめてある。Ubuntu のパッケージの 14.2.1 は使えない (Cortex-A7 で
 # 未定義命令になる ldrd を出す。ビルドの最後の tools/baremetal_arm32_check.sh が見つけて失敗にする)。
 # Pi 2 版は 68000 だけで、68030 / 68060 のコアと数値演算プロセッサボードは入らない (FPU の計算が 128 ビットの整数
 # (unsigned __int128) を使い、32 ビットの ARM の GCC にはないため)
 # Circle はビルド先ごとに設定が違うので、external/circle をビルドディレクトリに写してからビルドする。
 set -eu
-usage() { echo "usage: $0 <2|3|4|5> [--qemu]" >&2; exit 2; }
+usage() { echo "usage: $0 <1|2|3|4|5> [--qemu]" >&2; exit 2; }
 [ $# -ge 1 ] && [ $# -le 2 ] || usage
 N=$1
-case $N in 2|3|4|5) ;; *) usage ;; esac
+case $N in 1|2|3|4|5) ;; *) usage ;; esac
 QEMU=
 if [ $# -eq 2 ]; then
   [ "$2" = --qemu ] || usage
   [ "$N" = 3 ] || { echo "QEMU は raspi3b だけ対応している" >&2; exit 2; }
   QEMU=--qemu
 fi
-if [ "$N" = 2 ]; then
+if [ "$N" -le 2 ]; then
   PREFIX=${PREFIX32:-arm-none-eabi-}
 else
   PREFIX=${PREFIX64:-aarch64-elf-}
@@ -29,6 +30,26 @@ fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # USB-FDD の実物のディスクに書く関数 (#386) は Pi 4 / Pi 5 だけに入れる (使うには pix68k.cfg の experimental_usb_fdd_write= が要る)
 case $N in 4|5) UFD_WRITE=1 ;; *) UFD_WRITE= ;; esac
+# Pi だけで更新する機能 (#438。GitHub の Releases に HTTPS でつなぐ。BearSSL を使い、カーネルが約 160KB 大きくなる) は、
+# 既定で入れる。PIX68K_OTA=0 なら入れない。
+# Pi Zero / Pi 1 版 (N=1) には入れない。リリースの zip に Pi 1 のカーネルがなく、config.txt の kernel= の入れ替え
+# (src/platform/config_kernel.h の otherKernelName) にも Pi 1 の組がないので、更新できない
+if [ "$N" = 1 ]; then
+  [ "${PIX68K_OTA:-0}" = 0 ] || { echo "Pi Zero / Pi 1 版には Pi だけで更新する機能を入れられない (PIX68K_OTA=${PIX68K_OTA})" >&2; exit 2; }
+  OTA=0
+else
+  OTA=${PIX68K_OTA:-1}
+fi
+# Wi-Fi (#407、試作) を入れるのは PIX68K_WIFI=1 のときだけ (Pi 3 / Zero 2 W (#425)、Pi 4 / Pi 400、Pi 5 (#436))。既定のカーネルには入らない。
+# QEMU 用のビルドには入れない (Circle の configure --qemu が NO_SDHOST を付け、SD カードと Wi-Fi が同じ EMMC を取り合う)
+WIFI=
+if [ "${PIX68K_WIFI:-0}" = 1 ]; then
+  case $N in 3|4|5) ;; *) echo "PIX68K_WIFI=1 は Pi 3 / Zero 2 W 版、Pi 4 / Pi 400 版、Pi 5 版だけ" >&2; exit 2 ;; esac
+  [ -z "$QEMU" ] || { echo "PIX68K_WIFI=1 は QEMU 用のビルドには使えない" >&2; exit 2; }
+  WIFI=1
+  [ -f "$ROOT/external/circle/addon/wlan/hostap/README" ] ||
+    { echo "hostap がない (git -C external/circle submodule update --init --depth 1 addon/wlan/hostap)" >&2; exit 2; }
+fi
 OUT=$ROOT/build/baremetal-raspi$N${QEMU:+-qemu}
 mkdir -p "$OUT"
 # 前のビルドのイメージを先に消す。途中のどこで失敗しても (Circle の設定、ライブラリ、アプリ、最後の _end の検査)、
@@ -49,6 +70,7 @@ rsync -a --delete --exclude .git \
   --exclude /lib/bcm54213.cpp --exclude /include/circle/usb/pix68k_ufi_gate.h \
   "$ROOT/external/circle/" "$OUT/circle/"
 cd "$OUT/circle"
+if [ -n "$WIFI" ]; then sh "$ROOT/tools/circle_wlan_patch.sh" "$ROOT/external/circle" .; fi
 # FatFs の設定は tools/ffconf_patch.sh で書き換える (fast seek、UTF-8 のファイル名など。理由はそちらに書いた)。
 # submodule は変えず、写した先だけを書き換える (中身が変わったときだけ置き換え、毎回 FatFs を作り直さないようにする)
 FFCONF=addon/fatfs/ffconf.h
@@ -184,10 +206,13 @@ if cmp -s "$GENET.tmp" "$GENET"; then rm "$GENET.tmp"; else mv "$GENET.tmp" "$GE
 # そのときは 1 つもないことを確かめる。ただし今のカーネルは 2MB を超えるので、最後の _end の検査で必ず失敗する
 KERNEL_MAX_SIZE_MB=8
 KERNEL_MAX_SIZE=$((KERNEL_MAX_SIZE_MB * 0x100000))
-OPTS="-r $N -p $PREFIX --multicore --keymap US --kernel-max-size $KERNEL_MAX_SIZE_MB -f $QEMU"
+# Pi Zero / Pi 1 (BCM2835) はコアが 1 つなので --multicore を付けない
+if [ "$N" = 1 ]; then MULTICORE=; else MULTICORE=--multicore; fi
+OPTS="-r $N -p $PREFIX $MULTICORE --keymap US --kernel-max-size $KERNEL_MAX_SIZE_MB -f $QEMU"
 SHIM=$ROOT/baremetal/shim
 ADDONS="addon/SDCard addon/fatfs"
 [ "$N" = 5 ] && ADDONS="$ADDONS addon/nvme"
+[ -n "$WIFI" ] && ADDONS="$ADDONS addon/wlan"
 # Linux 向けの GCC (CI の baremetal の job。PREFIX64=aarch64-linux-gnu-) かどうか。下で Config.mk に書くオプションが変わる
 command -v "${PREFIX}gcc" >/dev/null 2>&1 ||
   { echo "コンパイラ ${PREFIX}gcc がない (PREFIX64 で接頭辞を変えられる。例: PREFIX64=aarch64-linux-gnu-。Pi 2 は PREFIX32)" >&2; exit 1; }
@@ -197,12 +222,16 @@ case $("${PREFIX}gcc" -dumpmachine) in
 esac
 # Pi 2 (32 ビット) は arm-none-eabi-gcc でだけ確かめてある。Linux 向けの GCC 用に下で足すオプションには AArch64 専用の
 # もの (-mno-outline-atomics) がある
-if [ "$N" = 2 ] && [ -n "$LINUX_GCC" ]; then
-  echo "Pi 2 版は Linux 向けの GCC (${PREFIX}gcc) ではビルドできない。arm-none-eabi-gcc を使うこと" >&2
+if [ "$N" -le 2 ] && [ -n "$LINUX_GCC" ]; then
+  echo "Pi Zero / Pi 2 版は Linux 向けの GCC (${PREFIX}gcc) ではビルドできない。arm-none-eabi-gcc を使うこと" >&2
   exit 1
 fi
 # 設定 (shim の場所を含む) が変わったときだけ作り直す
-CONFIG="$OPTS shim=$SHIM depth=32 fastseek=1 nocalibrate=1 msdelayhook=1 qemudwc2nak=1 qemuudpclosed=1 ufd1024=1 dmaresync=3 hotplug308=2 fuk295=1${UFD_WRITE:+ ufdwrite=1}${LINUX_GCC:+ nooutlineatomics=1 nounwind=1 nopie=1}"
+# Pi Zero / Pi 1 (RASPPI=1): 割り込みの入口で VFP のレジスタを退避させる。Circle は RASPPI >= 2 で GCC 12 以降のときだけ
+# 自動で有効にする (include/circle/sysconfig.h)。GCC は整数の 64 ビットの読み書きにも VFP のレジスタを使うことがあり、
+# 退避しないと、割り込みの処理が X68000 の計算の途中の値を壊す
+if [ "$N" = 1 ]; then SAVE_VFP=1; else SAVE_VFP=; fi
+CONFIG="$OPTS shim=$SHIM depth=32 fastseek=1 nocalibrate=1 msdelayhook=1 qemudwc2nak=1 qemuudpclosed=1 ufd1024=1 dmaresync=3 hotplug308=2 fuk295=1${UFD_WRITE:+ ufdwrite=1}${WIFI:+ wifi=1}${SAVE_VFP:+ savevfp=1}${LINUX_GCC:+ nooutlineatomics=1 nounwind=1 nopie=1}"
 if [ ! -f .pix68k-config ] || [ "$(cat .pix68k-config)" != "$CONFIG" ]; then
   # 設定をやり直している間は .pix68k-config を置かない。途中で失敗したとき、次のビルドが前の設定のまま
   # configure を飛ばさないようにする (書くのは、この if の最後まで成功したとき)
@@ -226,6 +255,7 @@ if [ ! -f .pix68k-config ] || [ "$(cat .pix68k-config)" != "$CONFIG" ]; then
   # 0.5 秒ほど、QEMU で 0.2 秒) が、結果を使うのは nsDelay() だけで、Circle も pix68k も使っていない
   # (Circle の include/circle/sysconfig.h の CALIBRATE_DELAY の注釈を参照)
   echo "DEFINE += -DNO_CALIBRATE_DELAY" >> Config.mk
+  if [ -n "$SAVE_VFP" ]; then echo "DEFINE += -DSAVE_VFP_REGS_ON_IRQ -DSAVE_VFP_REGS_ON_FIQ" >> Config.mk; fi
   # Linux 向けの GCC (aarch64-linux-gnu-) では、アトミックな操作 (__atomic_*) を、libgcc の関数の呼び出しにせず、
   # その場の命令にする。LSE のない CPU (Pi 3 の Cortex-A53、Pi 4 の Cortex-A72) では libgcc の関数 (__aarch64_cas4 など)
   # を呼ぶのが GCC の既定で、Linux 向けの libgcc のその関数は、LSE の有無を __getauxval() で調べるので、ベアメタルでは
@@ -249,6 +279,7 @@ if [ ! -f .pix68k-config ] || [ "$(cat .pix68k-config)" != "$CONFIG" ]; then
 fi
 ./makeall --nosample -j8 >/dev/null
 for d in $ADDONS; do make -C "$d" -j8 >/dev/null; done
+if [ -n "$WIFI" ]; then make -C addon/wlan/hostap/wpa_supplicant -f Makefile.circle -j8 >/dev/null; fi
 
 # アプリは毎回写し直す (--delete で app/ の生成物も消えるので、毎回すべてビルドし直す。3 ファイルなので数秒)
 rsync -a --delete "$ROOT/baremetal/" "$OUT/app/"
@@ -257,11 +288,14 @@ rsync -a --delete "$ROOT/baremetal/" "$OUT/app/"
 VER=${PIX68K_VERSION:-$(git -C "$ROOT" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo unknown)}
 COMMIT=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || echo unknown)
 VER=$(printf %s "$VER" | tr -c 'A-Za-z0-9._+-' _)
-printf '#define PIX68K_VERSION "%s"\n#define PIX68K_COMMIT "%s"\n' "$VER" "$COMMIT" > "$OUT/app/build_info.h"
+# コミットの時刻 (1970 年からの秒)。Pi だけで更新する機能 (#438) が、これより前の時刻を信じないために使う。分からなければ 0
+COMMIT_TIME=$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 0)
+case $COMMIT_TIME in ''|*[!0-9]*) COMMIT_TIME=0 ;; esac
+printf '#define PIX68K_VERSION "%s"\n#define PIX68K_COMMIT "%s"\n#define PIX68K_COMMIT_TIME %sU\n' "$VER" "$COMMIT" "$COMMIT_TIME" > "$OUT/app/build_info.h"
 # 68030 / 68060 のコアは Pi 3 / Pi 4 / Pi 5 のすべてに入れる。PIX68K_CPU020=0 を付けて実行すると入れない (68000 だけ)
 # Pi 2 版にはどちらも入れず、数値演算プロセッサボードも入れない (このファイルの先頭の説明を参照)
-if [ "$N" = 2 ]; then
-  [ "${PIX68K_CPU020:-0}" = 0 ] || { echo "Pi 2 版には 68030 / 68060 のコアを入れられない (PIX68K_CPU020=${PIX68K_CPU020})" >&2; exit 2; }
+if [ "$N" -le 2 ]; then
+  [ "${PIX68K_CPU020:-0}" = 0 ] || { echo "Pi Zero / Pi 2 版には 68030 / 68060 のコアを入れられない (PIX68K_CPU020=${PIX68K_CPU020})" >&2; exit 2; }
   CPU020=
   FPU_BOARD=0
 else
@@ -275,7 +309,7 @@ fi
 # アプリの make がイメージを作ったあとで失敗したときも (set -e で抜ける)、検査していないイメージを残さない
 trap 'rm -f "$OUT"/app/kernel*.img' EXIT
 make -C "$OUT/app" -j8 CIRCLEHOME="$OUT/circle" PIX68K_SRC="$ROOT/src" PIX68K_QEMU=${QEMU:+1} PIX68K_CPU020=$CPU020 \
-  PIX68K_FPU_BOARD=$FPU_BOARD
+  PIX68K_FPU_BOARD=$FPU_BOARD PIX68K_WIFI=$WIFI PIX68K_OTA=$OTA
 ls -l "$OUT"/app/kernel*.img
 # _end が上限を超えていたら失敗にする (超えたカーネルは実機で何も表示せずに止まり、原因が分かりにくい)。
 # 確かめられなかったとき (ELF がない、nm が失敗した、_end がない) も失敗にする。どちらでも、誤って SD カードに
@@ -288,6 +322,7 @@ fail() {
 # Circle の Rules.mk がビルド先ごとに決める名前 (app/ は毎回写し直すので、ほかの名前の ELF は残らない)
 # LOADADDR は Circle がカーネルを置く番地 (Rules.mk の LOADADDR、memorymap.h の MEM_KERNEL_START)
 case $N in
+  1) KERNEL=kernel; LOADADDR=0x8000 ;;
   2) KERNEL=kernel7; LOADADDR=0x8000 ;;
   3) KERNEL=kernel8; LOADADDR=0x80000 ;;
   4) KERNEL=kernel8-rpi4; LOADADDR=0x80000 ;;
@@ -317,11 +352,11 @@ grep -q 'bl.*<__wrap_InterruptHandler>' "$OUT/app/$KERNEL.lst" ||
 # いないことと、Circle のものがリンクされていないことも調べる (tools/baremetal_hot_mem.sh の説明を参照)
 # Pi 2 版では当面この検査をしない。tools/baremetal_hot_mem.sh は AArch64 の逆アセンブル (レジスタの名前、命令) を読むので、
 # 32 ビットの ARM の逆アセンブルには使えない。Circle の memcpy() / memset() がリンクされていないことだけ、map で確かめる
-if [ "$N" = 2 ]; then
+if [ "$N" -le 2 ]; then
   if grep -q 'util_fast\.o' "$OUT/app/$KERNEL.map"; then
     fail "Circle の memcpy() / memset() (lib/util_fast.S) がリンクされている ($OUT/app/$KERNEL.map)"
   fi
-  echo "Pi 2 版: memcpy() / memset() の逆アセンブルの検査 (tools/baremetal_hot_mem.sh) はしていない"
+  echo "32 ビット版: memcpy() / memset() の逆アセンブルの検査 (tools/baremetal_hot_mem.sh) はしていない"
   # Cortex-A7 で未定義命令の例外になる ldrd / strd がないこと (Ubuntu の arm-none-eabi-gcc 14.2.1 が出す。
   # tools/baremetal_arm32_check.sh の説明を参照)
   ARM32=$(sh "$ROOT/tools/baremetal_arm32_check.sh" "$OUT/app/$KERNEL.lst") ||

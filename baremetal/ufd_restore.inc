@@ -82,6 +82,17 @@ void CKernel::cancelFloppyWrite() {
     m_MenuKeyTail = m_MenuKeyHead; // 待っている間に押したキーは捨てる
 }
 
+// パスに .. のフォルダ (/pix68k/ の外に出る) があるか (GAME..XDF のような名前は構わない)
+static bool hasParentDir(const char* path) {
+    for (const char* p = path; *p;) {
+        const char* e = p;
+        while (*e && *e != '/') e++;
+        if (e - p == 2 && p[0] == '.' && p[1] == '.') return true;
+        p = *e ? e + 1 : e;
+    }
+    return false;
+}
+
 bool CKernel::prepareFloppyWrite(const char* name, FloppyWriteInfo& info, platform::MenuText& msg) {
     using R = platform::FloppyRestore;
     cancelFloppyWrite();
@@ -89,7 +100,7 @@ bool CKernel::prepareFloppyWrite(const char* name, FloppyWriteInfo& info, platfo
     if (unit < 0) return false;
     const size_t len = strlen(name);
     if (m_BootDrive == nullptr || len < 5 || len >= platform::Settings::PATH_SIZE || strcasecmp(name + len - 4, ".xdf") != 0 ||
-        strchr(name, '/') != nullptr || platform::isReplaceTempName(name)) {
+        hasParentDir(name) || platform::isReplaceTempName(name)) {
         msg.add("choose an .XDF file");
         return false;
     }
@@ -120,7 +131,8 @@ bool CKernel::prepareFloppyWrite(const char* name, FloppyWriteInfo& info, platfo
     u8* const old = image + R::IMAGE_BYTES;
     u8* const work = old + R::IMAGE_BYTES;
     CString path;
-    path.Format("%s/pix68k/%s", m_BootDrive, name);
+    if (name[0] == '/') path.Format("%s%s", m_BootDrive, name);
+    else path.Format("%s/pix68k/%s", m_BootDrive, name);
     {
         FIL f;
         if (f_open(&f, path, FA_READ | FA_OPEN_EXISTING) != FR_OK) {

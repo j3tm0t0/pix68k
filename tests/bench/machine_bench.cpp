@@ -6,9 +6,9 @@
 //
 //   --cpu 68030      X68030 (68030 25MHz)。IPL ROM の既定は IPLROM30.DAT
 //   --cpu 68060      060turbo (68060 50MHz)。IPL ROM の既定は IPLROM060.DAT、なければ IPLROM30.DAT
-//   --clock MHz      CPU のクロック。68000 は 10 か 16 (既定)、68060 は 50 (既定) か 75
+//   --clock MHz      CPU のクロック。68000 は 10 か 16 (既定)、68060 は 50 (既定)、75、100
 //   --speed percent  CPU (68000 / 68030 / 68060) の命令の速さ (既定 100。Machine::setCpuSpeed)。200 ならクロックを 2 倍にしたのと同じ。
-//                    060turbo では、選んだクロックの実機の 68060 を 100 とした % (5 から 3200。100 より小さくもできる)
+//                    060turbo では、選んだクロックの実機の 68060 を 100 とした % (5 から 6400。100 より小さくもできる)
 //                    speed が 1.00 以上なら、その速さで実時間に間に合う (最高速モードの上限の目安になる)
 //   --bus-wait N     060turbo で本体のバスの読み書き 1 回に足すサイクル数 (既定は Config::busWait060)
 //   --render-thread  画面の合成を別のスレッドで行う (ベアメタルで別のコアに置くのと同じしくみ)
@@ -468,7 +468,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (clock && !config.setClockMHz((int)clock)) {
-        fprintf(stderr, "--clock: 10 or 16 (68000), 50 or 75 (68060)\n");
+        fprintf(stderr, "--clock: 10 or 16 (68000), 50, 75 or 100 (68060)\n");
         return 2;
     }
     if (busWait >= 0) config.busWait060 = busWait; // setCpu() と setClockMHz() がクロックから決めた値を書き換える

@@ -23,7 +23,7 @@ X68K_OBJS = x68k_machine.o x68k_mfp.o x68k_rtc.o x68k_video.o x68k_devices.o x68
 	x68k_scc.o x68k_mouse.o x68k_ppi.o x68k_sasi.o x68k_spc.o x68k_cd_drive.o x68k_opm.o x68k_adpcm.o x68k_sound.o x68k_video_replay.o x68k_sound_replay.o x68k_state.o \
 	x68k_ts6bga.o $(FPU_BOARD_OBJS) x68k_mercury.o x68k_opn3.o x68k_neptune.o x68k_ym3802.o
 
-OBJS	= main.o mem_fast.o kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o update_menu.o config_switch.o net_bridge.o host_net.o fuk_usb.o pi5_fan.o m68k.o $(FPU_OBJS) $(X68K_OBJS) \
+OBJS	= main.o mem_fast.o single_core.o kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o update_menu.o wifi_menu.o config_switch.o net_bridge.o host_net.o mdns_task.o fuk_usb.o pi5_fan.o m68k.o $(FPU_OBJS) $(X68K_OBJS) \
 	platform_sf2_synth.o platform_mt32_synth.o munt_libc.o $(MUNT_OBJS) platform_sc55_synth.o $(NUKED_OBJS)
 
 # MT-32 の音源 Munt (external/munt、LGPL 2.1 以降)。ソースは変えずに、C++ の標準ライブラリと libm のかわりに
@@ -53,6 +53,22 @@ else
 DEFINE	+= -DPIX68K_NO_CPU020
 endif
 
+# Pi だけで更新する機能 (#438)。GitHub の Releases に HTTPS でつなぐ。PIX68K_OTA=0 のときだけ入れない (tools/build_baremetal.sh は
+# 既定で入れる。カーネルが約 160KB 大きくなる)。TLS は BearSSL (external/bearssl、MIT)。BearSSL は C のライブラリを
+# memcpy / memmove / memset / memcmp / strlen しか使わない (shim の <string.h> が Circle のものに置き換える)。時刻と乱数は
+# OS から取らせず、呼ぶ側が渡す (BR_USE_* を 0 にする)。
+# ソースは全部コンパイルして libbearssl.a にまとめ、リンクのときに使うものだけが入る (BearSSL はほぼ 1 関数 1 ファイル。
+# Circle の GC_SECTIONS は使っていないので、OBJS に並べると全部入って約 430KB 増える)
+ifneq ($(strip $(PIX68K_OTA)),0)
+BEARSSL_DIR = $(PIX68K_SRC)/../external/bearssl
+BEAR_SRCS = $(wildcard $(BEARSSL_DIR)/src/*.c $(BEARSSL_DIR)/src/*/*.c)
+BEAR_OBJS = $(patsubst %.c,bear_%.o,$(notdir $(BEAR_SRCS)))
+BEAR_DEFINE = -DBR_USE_UNIX_TIME=0 -DBR_USE_URANDOM=0 -DBR_USE_GETENTROPY=0 -DBR_USE_WIN32_TIME=0 -DBR_USE_WIN32_RAND=0
+OBJS	+= ota_net.o ota_update.o platform_https_get.o platform_ota_fetch.o
+DEFINE	+= -DPIX68K_OTA
+INCLUDE	+= -I $(BEARSSL_DIR)/inc
+endif
+
 LIBS	= $(CIRCLEHOME)/addon/fatfs/libfatfs.a \
 	  $(CIRCLEHOME)/addon/SDCard/libsdcard.a \
 	  $(CIRCLEHOME)/lib/usb/libusb.a \
@@ -63,7 +79,16 @@ LIBS	= $(CIRCLEHOME)/addon/fatfs/libfatfs.a \
 	  $(CIRCLEHOME)/lib/sched/libsched.a \
 	  $(CIRCLEHOME)/lib/libcircle.a
 
+ifneq ($(strip $(PIX68K_OTA)),0)
+LIBS	+= libbearssl.a
+endif
+
 INCLUDE	+= -I $(PIX68K_SRC) -I $(CIRCLEHOME)/addon
+# Wi-Fi (#407、試作。Pi 3 / Zero 2 W (#425)、Pi 4 / Pi 400、Pi 5 (#436) だけ。tools/build_baremetal.sh の PIX68K_WIFI=1)
+ifeq ($(strip $(PIX68K_WIFI)),1)
+DEFINE	+= -DPIX68K_WIFI
+LIBS	:= $(CIRCLEHOME)/addon/wlan/hostap/wpa_supplicant/libwpa_supplicant.a $(CIRCLEHOME)/addon/wlan/libwlan.a $(LIBS)
+endif
 DEFINE	+= -DPIX68K_CIRCLE
 # QEMU 用のビルド (tools/build_baremetal.sh 3 --qemu) では音の出力の既定を off にする
 ifeq ($(strip $(PIX68K_QEMU)),1)
@@ -190,6 +215,25 @@ platform_sc55_synth.o: $(PIX68K_SRC)/platform/sc55_synth.cpp $(PIX68K_SRC)/platf
 		$(PIX68K_SRC)/platform/sf2_synth.h $(PIX68K_SRC)/x68k/midi_out.h $(NUKED_DEPS)
 	@echo "  CPP   $@"
 	@$(CPP) $(CPPFLAGS) $(NUKED_INCLUDE) -fcheck-new -c -o $@ $<
+
+# Pi だけで更新する機能 (#438。PIX68K_OTA=0 でなければ OBJS に入る)
+ifneq ($(strip $(PIX68K_OTA)),0)
+vpath %.c $(sort $(dir $(BEAR_SRCS)))
+bear_%.o: %.c $(wildcard $(BEARSSL_DIR)/inc/*.h $(BEARSSL_DIR)/src/*.h)
+	@echo "  CC    $@"
+	@$(CC) $(CFLAGS) $(BEAR_DEFINE) -I $(BEARSSL_DIR)/src -w -std=gnu99 -c -o $@ $<
+
+libbearssl.a: $(BEAR_OBJS)
+	@echo "  AR    $@"
+	@rm -f $@
+	@$(AR) cr $@ $(BEAR_OBJS)
+
+platform_https_get.o platform_ota_fetch.o: platform_%.o: $(PIX68K_SRC)/platform/%.cpp $(wildcard $(PIX68K_SRC)/platform/*.h)
+	@echo "  CPP   $@"
+	@$(CPP) $(CPPFLAGS) -fcheck-new -c -o $@ $<
+ota_net.o ota_update.o: CPPFLAGS += -fcheck-new
+ota_net.o ota_update.o: $(wildcard $(PIX68K_SRC)/platform/*.h) ota_net.h ota_update.h config_switch.h
+endif
 
 kernel.o: $(wildcard $(PIX68K_SRC)/bench/*.h $(PIX68K_SRC)/m68k/*.h)
 kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o host_net.o fuk_usb.o pi5_fan.o: $(X68K_DEPS) $(wildcard $(PIX68K_SRC)/platform/*.h) emulator.h kernel.h sound_out.h host_net.h pi5_fan.h fuk_usb.h
