@@ -121,3 +121,62 @@ jobs:
         run: tools/build_baremetal.sh 4
       - name: ビルド (Pi 5)
         run: tools/build_baremetal.sh 5
+
+  host-windows:
+    # Windows (MSYS2 の UCRT64) でホスト版 (pix68k.exe) と試験をビルドする。手元でビルドする人向けの確かめで、
+    # リリースには載せない。SingleStepTests と Musashi は取らないので、それが要る試験は飛ばされる。
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      # 改行を CRLF にされると、sh の試験とスクリプトが動かない
+      - name: 改行を変えずに checkout する
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            git
+            diffutils
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-python
+      - name: submodule を取得 (circle_*_patch_test が Circle を使う)
+        run: git submodule update --init --depth 1
+      - name: ビルド
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPIX68K_REQUIRE_SDL2=ON
+          cmake --build build
+          test -f build/pix68k.exe
+      - name: テスト
+        run: |
+          cd build
+          rc=0
+          ctest -j 4 --timeout 300 --output-on-failure > ctest.log 2>&1 || rc=$?
+          echo '::group::ctest の出力 (全体)'
+          cat ctest.log
+          echo '::endgroup::'
+          tail -n 15 ctest.log
+          if [ -s Testing/Temporary/LastTestsFailed.log ]; then
+            echo '落ちた試験:'
+            cat Testing/Temporary/LastTestsFailed.log
+          fi
+          {
+            echo '### Windows の ctest'
+            grep -E 'tests passed|tests failed' ctest.log || true
+            if [ -s Testing/Temporary/LastTestsFailed.log ]; then
+              echo
+              echo '落ちた試験:'
+              sed 's/^[0-9]*:/- /' Testing/Temporary/LastTestsFailed.log
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc

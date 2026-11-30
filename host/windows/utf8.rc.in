@@ -1,0 +1,3 @@
+// utf8.manifest を、実行ファイルのマニフェスト (種類 RT_MANIFEST = 24、番号 CREATEPROCESS_MANIFEST_RESOURCE_ID = 1) として
+// 埋め込む。CMake の configure_file() でマニフェストのパスを絶対パスにしてから windres に渡す
+1 24 "@PIX68K_UTF8_MANIFEST@"

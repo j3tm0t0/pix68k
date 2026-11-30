@@ -29,7 +29,9 @@ trap 'rm -rf "$TMP"' EXIT
 trap 'exit 1' INT TERM HUP
 # ファイルの並び (標準入力の「blob の SHA-1 名前」) のうち、ディレクトリ $1 にあって中身が一覧と違うものの名前を出す
 differing() {
+  # Windows の Python は print の改行を CRLF にするので、LF にする (パイプで tr -d を通すと python3 の失敗が隠れる)
   python3 -I -c 'import hashlib,os,sys
+sys.stdout.reconfigure(newline="\n")
 for line in sys.stdin:
     want, name = line.split()
     try:

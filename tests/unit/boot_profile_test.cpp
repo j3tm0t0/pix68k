@@ -270,6 +270,26 @@ void testWriteSplit() {
     CHECK_EQ(same(prof3, "video_scale = aspect\n"), 1);
 }
 
+// 組み合わせで動いているときの保存でも、1 行目の前の書き方の行 (scale=、scanline=) を消すときに、どちらのファイルの
+// 先頭の UTF-8 の BOM も残す
+void testWriteProfileBom() {
+    auto warn = [](bool, const char*, const char*, SettingResult) {};
+    auto bad = [](bool, const char*) {};
+    ConfigText base, prof;
+    load(base, "\xef\xbb\xbf" "scale=off\nnet = on\n");
+    load(prof, "\xef\xbb\xbf" "scanline=on\nfd0 = GR2A.XDF\n");
+    Settings saved;
+    readProfileSettings(base, &prof, saved, false, warn, bad);
+    CHECK_EQ(saved.videoScale, (int)VIDEO_SCALE_OFF);
+    CHECK_EQ(strcmp(saved.fd[0], "GR2A.XDF"), 0);
+    bool cb = false, cp = false;
+    CHECK_EQ(writeProfileSettings(base, prof, saved, saved, cb, cp), 1);
+    CHECK_EQ(cb, 1);
+    CHECK_EQ(cp, 1);
+    CHECK_EQ(same(base, "\xef\xbb\xbf" "net = on\nvideo_scale=off\n"), 1);
+    CHECK_EQ(same(prof, "\xef\xbb\xbf" "fd0 = GR2A.XDF\nvideo_filter=scanline\n"), 1);
+}
+
 // osd_bars= (画面の右下の使用率のバー) は共通の項目: 組み合わせを選んでも pix68k.cfg の値を受け継ぎ、組み合わせに
 // 書けばそちらが勝つ。メニューで変えて保存すると、行のあるほうに書き、読み直すと同じ値になる
 void testOsdBarsProfile() {
@@ -1064,6 +1084,7 @@ int main() {
     testTitleSjis();
     testMerge();
     testWriteSplit();
+    testWriteProfileBom();
     testOsdBarsProfile();
     testVideoProfile();
     testList();

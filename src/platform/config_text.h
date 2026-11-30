@@ -1,6 +1,6 @@
 // pix68k.cfg の文字列を、行の並びと注釈を残したまま読み書きする。
 //
-// 形式: 1 行に 1 つ「キー=値」。# から行末までは注釈。キーと値の前後の空白は無視する。
+// 形式: 1 行に 1 つ「キー=値」。# から行末までは注釈。キーと値の前後の空白は無視する。先頭の UTF-8 の BOM も無視する。
 // 同じキーが何度も出てきたら、後の行が勝つ (読む側はすべての行を順に当てる)。
 // set() は、そのキーの最後の行の値だけを書き換える (前後の空白、行末の注釈、改行の形 (CRLF か LF) は残す)。
 // その行がなければ、ファイルの最後に「キー=値」の行を足す。知らないキーの行、注釈、空行はそのまま残る。
@@ -83,7 +83,7 @@ public:
         // 行を足す。最後の行に改行がなければ先に足す
         const char* nl = crlf ? "\r\n" : "\n";
         const size_t nlen = strlen(nl);
-        const bool needNl = len_ > 0 && buf_[len_ - 1] != '\n';
+        const bool needNl = len_ > bomSize() && buf_[len_ - 1] != '\n'; // BOM だけのファイルなら、BOM の直後に続ける
         if (!reserve(len_ + (needNl ? nlen : 0) + klen + 1 + vlen + nlen + 1)) return false;
         if (needNl) append(nl, nlen);
         append(key, klen);
@@ -101,6 +101,7 @@ public:
         while (pos < len_) {
             const Line l = parseLine(pos);
             if (l.eq >= 0 && l.keyEnd - l.keyStart == klen && memcmp(buf_ + l.keyStart, key, klen) == 0) {
+                if (pos == 0) pos = bomSize(); // 1 行目を消すときも、先頭の BOM は残す
                 memmove(buf_ + pos, buf_ + l.next, len_ - l.next);
                 len_ -= l.next - pos;
                 count++;
@@ -136,6 +137,10 @@ private:
     };
 
     static bool space(char c) { return c == ' ' || c == '\t'; }
+    // 先頭の UTF-8 の BOM (EF BB BF) の長さ (なければ 0)
+    size_t bomSize() const {
+        return len_ >= 3 && (uint8_t)buf_[0] == 0xef && (uint8_t)buf_[1] == 0xbb && (uint8_t)buf_[2] == 0xbf ? 3 : 0;
+    }
 
     Line parseLine(size_t pos) const {
         Line l;
@@ -150,6 +155,9 @@ private:
         size_t te = text;
         while (te > pos && (space(buf_[te - 1]) || buf_[te - 1] == '\r')) te--;
         size_t ks = pos;
+        // 先頭の UTF-8 の BOM (EF BB BF) は読み飛ばす (Windows のメモ帳の古い版は BOM を付けて保存する)。
+        // バッファからは消さないので、書き戻したファイルにも残る
+        if (pos == 0) ks = bomSize();
         while (ks < te && space(buf_[ks])) ks++;
         l.keyStart = ks;
         l.textEnd = te;

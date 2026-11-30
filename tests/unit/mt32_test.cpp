@@ -523,6 +523,7 @@ void testDroppedFromAnotherThread() {
     std::atomic<bool> done{false};
     int backwards = 0;
     unsigned reads = 0;
+    std::atomic<bool> started{false};
     std::thread reader([&] {
         uint32_t sysex = 0, messages = 0;
         while (!done.load(std::memory_order_acquire)) {
@@ -531,8 +532,11 @@ void testDroppedFromAnotherThread() {
             sysex = x;
             messages = y;
             reads++;
+            started.store(true, std::memory_order_release);
         }
     });
+    // 読むスレッドが 1 回読むまで待ってから足し始める (Windows では、待たないと足し終わるまでスレッドが動かないことがある)
+    while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
     const int rounds = 300;
     for (int i = 0; i < rounds; i++) {
         for (uint8_t b : m) s.midiByte(b);

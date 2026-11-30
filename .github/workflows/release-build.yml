@@ -1,11 +1,13 @@
 name: Release build
 
-# 配るもの (zip、pix68kcli の 7 つ、SHA256SUMS) を作り、artifact (release-files) に置く。ほかの workflow から呼ぶ
+# 配るもの (zip、pix68kcli の 7 つ、SHA256SUMS) を作り、3 つの artifact に分けて置く。ほかの workflow から呼ぶ
 # (workflow_call) だけで、単独では動かない。呼ぶのは release.yml (タグの Release と workflow_dispatch の予行) と、
 # 開発用リポジトリの nightly.yml (main の最新を pre-release に置く)。
 #   - release-zip: pix68k-<version>.zip (tools/make_release.sh。Pi 3 / 4 / 5 のカーネルは Wi-Fi 入り)
 #   - release-cli: pix68kcli-* (tools/pix68kcli/build.sh)
-#   - release-files: 上の 8 つと SHA256SUMS と、リリースの説明 (notes.md)
+#   - release-meta: SHA256SUMS (上の 8 つの SHA-256) と、リリースの説明 (notes.md)
+# 使う側は 3 つを同じディレクトリに落とす (release.yml の release の job と nightly.yml の publish の job)。
+# 前は 8 つと SHA256SUMS を release-files にもう一度まとめて置いていたが、artifact の容量が倍になるのでやめた。
 # 既定は GitHub のホストの runner (入力 runner で変えられる。release.yml は既定のまま)。権限は読むだけ。Release を作る、置き直すのは呼んだ側の job。
 # github.event_name などの github コンテキストは呼んだ側のもの (チェックアウトするのも呼んだ側のコミット)。
 on:
@@ -158,7 +160,7 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
 
-  # 載せるファイルをそろえ、SHA256SUMS とリリースの説明を作る (読むだけの権限)
+  # 載せるファイルをそろえて SHA256SUMS とリリースの説明を作り、その 2 つだけを置く (読むだけの権限)
   assemble:
     needs: [zip, cli]
     runs-on: ${{ fromJSON(inputs.runner) }}
@@ -216,8 +218,10 @@ jobs:
           ls -l dist
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-files
-          path: dist/
+          name: release-meta
+          path: |
+            dist/SHA256SUMS
+            dist/notes.md
           if-no-files-found: error
           retention-days: ${{ inputs.retention_days }}
 

@@ -1,5 +1,28 @@
 #include "host_serial.h"
 
+#ifdef _WIN32
+// Windows 版の TCP (Winsock) はまだ入れていない (#466 でも見送った)。rs232c= を書いたら、使えないことを知らせて
+// つながずに動かす
+#include <stdio.h>
+
+#include "platform/settings.h"
+
+x68k::SerialLink* openHostSerialLink(const char* spec, char* err, size_t errSize) {
+    if (errSize) err[0] = 0;
+    unsigned port;
+    char addr[64];
+    if (platform::parseRs232c(spec, port, addr, sizeof addr) == platform::Rs232cLink::OFF) return nullptr;
+    snprintf(err, errSize, "this Windows build has no RS-232C link yet");
+    return nullptr;
+}
+
+x68k::SerialLink* openHostSerialLinkAt(const char*, unsigned, unsigned*, char* err, size_t errSize) {
+    snprintf(err, errSize, "this Windows build has no RS-232C link yet");
+    return nullptr;
+}
+
+#else // _WIN32
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -240,3 +263,5 @@ x68k::SerialLink* openHostSerialLinkAt(const char* addr, unsigned port, unsigned
     printf("rs232c: listening on %s (connect with nc or socat)\n", link->name());
     return link;
 }
+
+#endif // _WIN32

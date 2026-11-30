@@ -879,12 +879,16 @@ void testLevelsFromAnotherThread() {
     std::atomic<bool> done{false};
     uint64_t total = 0;
     unsigned takes = 0;
+    std::atomic<bool> started{false};
     std::thread taker([&] {
         while (!done.load(std::memory_order_acquire)) {
             total += sound.takeLevels().clipped;
             takes++;
+            started.store(true, std::memory_order_release);
         }
     });
+    // 取るスレッドが 1 回取るまで待ってから音を作り始める (Windows では、待たないと作り終わるまでスレッドが動かないことがある)
+    while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
     run(sound);
     done.store(true, std::memory_order_release);
     taker.join();

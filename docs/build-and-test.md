@@ -29,12 +29,60 @@ Linux (Ubuntu 26.04 の GCC 15 で確かめている) では、次のパッケ�
 sudo apt install build-essential cmake ninja-build libsdl2-dev python3
 ```
 
+Windows では MSYS2 の UCRT64 端末でビルドできる。手元でビルドする人向けで、Windows 版はリリースに含めず、動作も保証しない。
+こちらでは Windows の実機で動かしておらず、確かめているのは公開リポジトリの CI (`host-windows`) のビルドと ctest だけ。
+ビルドの手順は x68k-xvi さんが用意したもの。
+
+1. [MSYS2](https://www.msys2.org/) を入れ、スタートメニューの「MSYS2 UCRT64」で端末を開く
+2. 要るパッケージを入れる (`git` と `diffutils` は、試験のスクリプトが使う)
+
+   ```sh
+   pacman -S git diffutils mingw-w64-ucrt-x86_64-{gcc,cmake,ninja,SDL2,python}
+   ```
+
+3. ソースを取ってビルドする。改行を CRLF に変えられると sh の試験とスクリプトが動かないので、clone の前に
+   `git config --global core.autocrlf false` にしておく
+
+   ```sh
+   git clone https://github.com/j3tm0t0/pix68k.git
+   cd pix68k
+   git submodule update --init --depth 1   # Circle を使う試験 (circle_*_patch_test) のため。ビルドだけなら要らない
+   cmake -S . -B build -G Ninja -DPIX68K_REQUIRE_SDL2=ON
+   cmake --build build
+   ```
+
+4. 試験を動かす (任意)。`tools/fetch_sst.sh` で SingleStepTests を取っておくと、`sst68000` も動く (取らなければ飛ばされる)
+
+   ```sh
+   (cd build && ctest -j 4 --output-on-failure)
+   ```
+
+libgcc と libstdc++ は静的にリンクするが、`build/pix68k.exe` を動かすには `SDL2.dll` が要る (UCRT64 端末の外から動かすときは、
+`C:\msys64\ucrt64\bin` を PATH に足すか、`SDL2.dll` を `pix68k.exe` と同じフォルダに置く)。ROM や SRAM のファイルの既定の置き場所は、
+ほかの OS と同じ `~/.cache/pix68k/` (環境変数 `HOME` がなければ `%USERPROFILE%\.cache\pix68k\`)。
+
+日本語などを含むファイル名とフォルダ名も使える。`pix68k.exe` に埋め込んだマニフェスト (`host/windows/utf8.manifest`) で、
+プロセスのコードページを UTF-8 にしているため。この設定は Windows 10 version 1903 以降でだけ有効になり、それより前の Windows では
+ファイルとフォルダの名前を英数字にしておく。確かめたのは MSYS2 UCRT64 でビルドしたものだけで、下のクロスビルドの exe (C ランタイムが違う) では確かめていない。
+設定ファイル (`pix68k.cfg` など) に日本語を含むパスを書くときは、ファイルを UTF-8 で保存する (Shift_JIS で保存するとパスが合わない)。
+先頭の BOM はあってもなくてもよい。
+
+今の Windows 版では、RS-232C の TCP (`--rs232c`)、FUK (`--fuk`)、Neptune-X の `pcap:IF` は使えない。
+次の試験は Windows ではビルドしない: `host_serial_test` (RS-232C の TCP がないため)、`host_fuk_test` (FUK の口がないため)、
+FatFs を使う `fatfs_names_test` など 3 つ (`ff.h` が読む `windows.h` のマクロが、pix68k のヘッダの名前とぶつかるため)。
+`state_test` は Windows でも動くが、`alarm()` がないので、1 回ごとの 60 秒の打ち切りはせず、ctest の 600 秒の時間切れだけで止める。
+
+Linux の上で MinGW-w64 を使って `pix68k.exe` をクロスビルドすることもできる (手順は `cmake/mingw-w64-x86_64.cmake` の先頭。試験は動かせない)。
+開発用のリポジトリの CI の `mingw` の job は、この手順でビルドだけを確かめる。
+
 CI は `.github/workflows/ci.yml`。開発用の非公開リポジトリでは持ち主の機械の self-hosted runner で動かし、公開リポジトリ (j3tm0t0/pix68k) に
-書き出すときに、`ci.yml` を GitHub のホストの runner の設定に差し替える。公開リポジトリの CI の job は 3 つある。
+書き出すときに、`ci.yml` を GitHub のホストの runner の設定に差し替える。公開リポジトリの CI の job は 5 つある。
 IPL ROM、CGROM、ディスクのイメージは置いていないので、それが要る試験は飛ばされる。
 
 - `host-linux` (Ubuntu、GCC): ホスト版のビルドと ctest、`pico_kbd` のホストの試験
 - `host-macos` (macOS、clang): ホスト版のビルドと ctest
+- `host-windows` (Windows、MSYS2 の UCRT64 の GCC): ホスト版のビルドと ctest
+- `pix68kcli` (Ubuntu、Go): HTTP の口を操作するコマンド (`tools/pix68kcli`) の go vet、go test、macOS / Linux / Windows 向けのクロスビルド
 - `baremetal` (Ubuntu、`aarch64-linux-gnu-gcc`): ベアメタル版 (QEMU 用の Raspberry Pi 3、Raspberry Pi 3 の 68000 だけの版、Raspberry Pi 3、Raspberry Pi 4、Raspberry Pi 5) のビルドと、
   ROM の要らない QEMU での起動の確認 (`tools/qemu_smoke.sh`)。ベアメタル版は `PREFIX64=aarch64-linux-gnu-` でビルドする。
   Raspberry Pi 2 の 32 ビット版は、開発用のリポジトリの CI では `arm-none-eabi-gcc` (Arm GNU Toolchain) でビルドだけする (QEMU での起動は確かめない)。公開リポジトリの CI ではビルドしない

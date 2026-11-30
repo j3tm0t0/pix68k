@@ -11,7 +11,7 @@ name: Release
 # 書く権限 (contents: write) は Release を作る job にだけ渡す。
 #
 # workflow_dispatch: タグを打たずに、作るところまでを試す (どのリポジトリでも、どのブランチでも動く)。Release は作らず、
-# 載せるはずのファイルとリリースの説明を artifact (release-files) に置く。版の名前は dryrun-<コミットの短い SHA>。
+# 載せるはずのファイルとリリースの説明を artifact (release-zip、release-cli、release-meta) に置く。版の名前は dryrun-<コミットの短い SHA>。
 # 公開リポジトリ以外で動かすと、make_release.sh が SOURCE.txt に「試しに作ったもの」と書く。
 # 入力 notes_tag (例: v0.2.0。v で始まる名前だけ) を渡すと、説明の本文を docs/releases/<notes_tag>.md で作る (タグを打つ前に、出す説明をそのまま確かめるため)。
 # 説明のファイルがない (か空) のと、同じタグの公開済みのリリースがあるのは、最初の version の job で調べて、zip のビルドの前に止める。
@@ -169,7 +169,7 @@ jobs:
             echo "::$STOP::"
           fi
 
-  # zip、pix68kcli、SHA256SUMS、リリースの説明を作り、artifact (release-files) に置く (release-build.yml)。workflow_dispatch ではここまで
+  # zip、pix68kcli、SHA256SUMS、リリースの説明を作り、artifact (release-zip、release-cli、release-meta) に置く (release-build.yml)。workflow_dispatch ではここまで
   build:
     needs: version
     permissions:
@@ -192,9 +192,18 @@ jobs:
       VERSION: ${{ needs.version.outputs.name }}
       PRERELEASE: ${{ needs.version.outputs.prerelease }}
     steps:
+      # release-build.yml が置く 3 つ (zip、pix68kcli の 7 つ、SHA256SUMS と説明) を 1 つのディレクトリに集める
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-files
+          name: release-zip
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-cli
+          path: dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-meta
           path: dist
       - name: Release に載せる
         env:
@@ -204,6 +213,7 @@ jobs:
           cd dist
           mv notes.md ../notes.md
           test "$(ls | wc -l)" = 9   # zip、pix68kcli の 7 つ、SHA256SUMS
+          sha256sum -c SHA256SUMS
           # 公開リポジトリは immutable releases なので、すでにあるリリースには載せ直せない。あれば止める。
           # gh release create は、添付があると下書きで作って添付を載せてから公開する。途中で落ちると下書きが残ることがある
           # (新しい gh は消す)。下書きなら、消してから再実行すればよい

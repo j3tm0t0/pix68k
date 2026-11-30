@@ -122,6 +122,59 @@ void testCrlf() {
     CHECK_EQ(same(d, "#fd0=OLD.XDF\nfd1=C.XDF # a=b\nfd0=NEW.XDF\n"), 1);
 }
 
+void testBom() {
+    printf("bom\n");
+    // 先頭の UTF-8 の BOM は読み飛ばす。書き換えても BOM は残る
+    const char* text = "\xef\xbb\xbf" "fd0 = 表ディスク.XDF\r\nclock=16\r\n";
+    ConfigText c;
+    c.load(text, strlen(text));
+    int entries = 0, bad = 0;
+    c.forEach([&](const ConfigText::Entry&) { entries++; }, [&](const char*) { bad++; });
+    CHECK_EQ(entries, 2);
+    CHECK_EQ(bad, 0);
+    char v[64];
+    CHECK_EQ(c.get("fd0", v, sizeof v), 1);
+    CHECK_EQ(strcmp(v, "表ディスク.XDF"), 0);
+    CHECK_EQ(c.set("fd0", "B.XDF"), 1);
+    CHECK_EQ(same(c, "\xef\xbb\xbf" "fd0 = B.XDF\r\nclock=16\r\n"), 1);
+    // BOM のあとがすぐ注釈、BOM だけ、BOM のあとに空白
+    const char* t2 = "\xef\xbb\xbf# 注釈\ncpu=68030\n";
+    ConfigText d;
+    d.load(t2, strlen(t2));
+    entries = bad = 0;
+    d.forEach([&](const ConfigText::Entry&) { entries++; }, [&](const char*) { bad++; });
+    CHECK_EQ(entries, 1);
+    CHECK_EQ(bad, 0);
+    ConfigText e;
+    e.load("\xef\xbb\xbf", 3);
+    bad = 0;
+    e.forEach([&](const ConfigText::Entry&) {}, [&](const char*) { bad++; });
+    CHECK_EQ(bad, 0);
+    ConfigText f;
+    f.load("\xef\xbb\xbf  clock = 10\n", 16);
+    CHECK_EQ(f.get("clock", v, sizeof v), 1);
+    CHECK_EQ(strcmp(v, "10"), 0);
+    // BOM だけのファイルに足すときは、BOM の直後に続ける (改行を挟まない)
+    CHECK_EQ(e.set("fd0", "A.XDF"), 1);
+    CHECK_EQ(same(e, "\xef\xbb\xbf" "fd0=A.XDF\n"), 1);
+    // 1 行目を消しても BOM は残る (2 行目以降の同じキーも消す)
+    const char* t3 = "\xef\xbb\xbf" "crt=full\ncpu=68030\ncrt=off\n";
+    ConfigText h;
+    h.load(t3, strlen(t3));
+    CHECK_EQ(h.removeLines("crt"), 2);
+    CHECK_EQ(same(h, "\xef\xbb\xbf" "cpu=68030\n"), 1);
+    // 続く 1 行目も同じキーなら、それも消す
+    const char* t4 = "\xef\xbb\xbf" "crt=full\r\ncrt=off\r\n";
+    ConfigText k;
+    k.load(t4, strlen(t4));
+    CHECK_EQ(k.removeLines("crt"), 2);
+    CHECK_EQ(same(k, "\xef\xbb\xbf"), 1);
+    // BOM でない 3 バイト (「表」の UTF-8 は E8 A1 A8) は読み飛ばさない
+    ConfigText g;
+    g.load("\xe8\xa1\xa8=1\n", 6);
+    CHECK_EQ(g.get("\xe8\xa1\xa8", v, sizeof v), 1);
+}
+
 void testSettings() {
     printf("settings\n");
     Settings s;
@@ -753,6 +806,23 @@ void testLegacySave() {
         CHECK_EQ(same(c, "video_filter=curve\n"), 1);
     }
     {
+        // 1 行目が前の書き方の行でも、先頭の UTF-8 の BOM は残す (removeLines() で 1 行目を消すとき)
+        const char* text = "\xef\xbb\xbf" "scale=off\r\nscanline=on\r\nclock=10\r\n";
+        ConfigText c;
+        c.load(text, strlen(text));
+        const Settings base = read(c);
+        CHECK_EQ(base.videoScale, VIDEO_SCALE_OFF);
+        CHECK_EQ(base.videoFilter, CRT_SCANLINE);
+        CHECK_EQ(writeSettings(c, base, base), 1);
+        CHECK_EQ(same(c, "\xef\xbb\xbf" "clock=10\r\nvideo_scale=off\r\nvideo_filter=scanline\r\n"), 1);
+        // 前の書き方の行しかないファイルでも、BOM の直後に続けて書く
+        const char* text2 = "\xef\xbb\xbf" "scanline=on";
+        ConfigText c2;
+        c2.load(text2, strlen(text2));
+        CHECK_EQ(migrateLegacySettings(c2, read(c2)), 1);
+        CHECK_EQ(same(c2, "\xef\xbb\xbf" "video_filter=scanline\n"), 1);
+    }
+    {
         // removeLines() は key の行をすべて消す (注釈の行、ほかのキーは残す)
         const char* text = "# crt=full\ncrt=full\ncrtx=1\n crt = off # x\n";
         ConfigText c;
@@ -768,6 +838,7 @@ int main() {
     testRead();
     testWrite();
     testCrlf();
+    testBom();
     testSettings();
     testEject();
     testBusSyncSpriteSave();

@@ -121,6 +121,35 @@
 // ROM がなければ、そのことを表示してテストパターンを出す (ROM のない CI でも host_smoke が通るように)。
 #include <SDL.h>
 #include <dirent.h>
+
+#ifdef _WIN32
+// Windows (MinGW) にない POSIX の関数の置き換え
+#include <io.h>
+#include <stdlib.h>
+extern "C" __declspec(dllimport) int __stdcall MoveFileExA(const char*, const char*, unsigned long);
+extern "C" __declspec(dllimport) unsigned __stdcall GetConsoleOutputCP(void);
+extern "C" __declspec(dllimport) int __stdcall SetConsoleOutputCP(unsigned);
+static inline int fsync(int fd) { return _commit(fd); }
+#include <mbctype.h>
+// パスの区切りの \ を / にそろえる。ふだんはマニフェストでコードページを UTF-8 にしてあり、UTF-8 の 2 バイト目以降に
+// 0x5C は出てこない。マニフェストが無視される古い Windows (CP932) のために、2 バイト文字の 2 バイト目 (「表」は 95 5C) は変えない
+extern "C" __declspec(dllimport) unsigned __stdcall GetACP(void);
+static void toSlashes(char* s) {
+    const bool utf8 = GetACP() == 65001; // UTF-8 の多バイトの扱いは _ismbblead に任せない
+    for (unsigned char* c = (unsigned char*)s; *c; c++) {
+        if (!utf8 && _ismbblead(*c) && c[1]) c++;
+        else if (*c == '\\') *c = '/';
+    }
+}
+// _fullpath は区切りを \ で返すので / にそろえる (cfgValue() は / で、設定ファイルのディレクトリの中かを見る)。
+// out が nullptr なら、realpath() と同じく malloc した領域を返す
+static inline char* realpath(const char* p, char* out) {
+    char* r = _fullpath(out, p, PATH_MAX);
+    if (!r) return nullptr;
+    toSlashes(r);
+    return r;
+}
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -868,7 +897,12 @@ uint8_t* loadRom(const char* path, size_t& size, bool (*sizeOk)(uint64_t)) {
 bool saveFile(const char* path, const uint8_t* buf, size_t size) {
     char tmp[1200];
     snprintf(tmp, sizeof tmp, "%s.tmp%ld", path, (long)getpid());
+#ifdef _WIN32
+    // テキストモードだと 0x0A を 0x0D 0x0A にしてしまう
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
+#else
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+#endif
     if (fd < 0) return false;
     bool ok = true;
     for (size_t done = 0; ok && done < size;) {
@@ -879,13 +913,24 @@ bool saveFile(const char* path, const uint8_t* buf, size_t size) {
     }
     if (ok && fsync(fd) != 0) ok = false;
     if (close(fd) != 0) ok = false;
+#ifdef _WIN32
+    // Windows の rename は置き換え先があると失敗する。MOVEFILE_REPLACE_EXISTING (1) | MOVEFILE_WRITE_THROUGH (8)
+    if (ok && !MoveFileExA(tmp, path, 1 | 8)) {
+        errno = EACCES;
+        ok = false;
+    }
+#else
     if (ok && rename(tmp, path) != 0) ok = false;
+#endif
     if (!ok) {
         int e = errno;
         unlink(tmp);
         errno = e;
         return false;
     }
+#ifdef _WIN32
+    return true; // ディレクトリは open で開けない (MOVEFILE_WRITE_THROUGH で書き終えている)
+#endif
     char dir[1200];
     snprintf(dir, sizeof dir, "%s", path);
     char* slash = strrchr(dir, '/');
@@ -933,9 +978,19 @@ void unescape(const char* in, char* out, size_t size) {
 // 今の地方時を「1970 年からの秒数」で返す (Machine::setTime() は地方時を受け取る)
 int64_t localSeconds() {
     time_t now = time(nullptr);
+#ifdef _WIN32
+    // tm_gmtoff がないので、地方時と UTC を同じように mktime() に通した差を時差にする
+    struct tm lt, gt;
+    localtime_s(&lt, &now);
+    gmtime_s(&gt, &now);
+    lt.tm_isdst = 0;
+    gt.tm_isdst = 0;
+    return (int64_t)now + (int64_t)difftime(mktime(&lt), mktime(&gt));
+#else
     struct tm lt;
     localtime_r(&now, &lt);
     return (int64_t)now + lt.tm_gmtoff;
+#endif
 }
 
 struct Options {
@@ -1143,15 +1198,44 @@ void unloadDisk(x68k::Machine& m, int drive, Disk& d, bool writeBack) {
 void dirName(const char* path, char* dir, size_t size) {
     snprintf(dir, size, "%s", path);
     char* slash = strrchr(dir, '/');
+#ifdef _WIN32
+    char* back = strrchr(dir, '\\'); // Windows は \ も区切り (--config C:\dir\pix68k.cfg)
+    if (back && (!slash || back > slash)) slash = back;
+    if (slash && slash == dir + 2 && dir[1] == ':') { // ドライブの直下 (C:\pix68k.cfg) なら C:\ を返す
+        slash[1] = 0;
+        return;
+    }
+#endif
     if (slash == dir) slash[1] = 0;
     else if (slash) *slash = 0;
     else snprintf(dir, size, ".");
+}
+
+// 絶対パスか (Windows はドライブ付きと \ で始まるものも)
+bool isAbsolutePath(const char* p) {
+    if (p[0] == '/') return true;
+#ifdef _WIN32
+    if (p[0] == '\\') return true;
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':') return true;
+#endif
+    return false;
 }
 
 // 相対パスを、今のディレクトリを前に付けて絶対パスにする。. と .. と重なった / は、文字の上で畳む
 // (シンボリックリンクはたどらない。リンクの置き場所を基準に書いた設定の値の意味を変えないため)。入りきらなければそのまま
 void absolutePath(char* path, size_t size) {
     if (path[0] == 0) return;
+#ifdef _WIN32
+    // ドライブ付きのパスは下の / の扱いでは畳めないので、_fullpath (GetFullPathName。リンクはたどらず、文字の上で
+    // . と .. を畳む) に任せ、区切りを / にそろえる
+    {
+        char full[PATH_MAX + 1100];
+        if (!_fullpath(full, path, sizeof full)) return;
+        toSlashes(full);
+        if (strlen(full) < size) memcpy(path, full, strlen(full) + 1);
+        return;
+    }
+#endif
     char in[PATH_MAX + 1100];
     if (path[0] == '/') {
         snprintf(in, sizeof in, "%s", path);
@@ -1195,7 +1279,7 @@ const char* underDir(const char* path, const char* dir) {
 
 // 設定ファイルの値のファイル名: / で始まらなければ、設定ファイルのあるディレクトリから
 void configPath(const char* cfg, const char* value, char* out, size_t size) {
-    if (value[0] == 0 || value[0] == '/' || !cfg[0]) {
+    if (value[0] == 0 || isAbsolutePath(value) || !cfg[0]) {
         snprintf(out, size, "%s", value);
         return;
     }
@@ -1278,7 +1362,7 @@ void restartPath(const Options& opt, const char* value, char* cur, size_t size) 
         const char* r = underDir(abs, opt.imageDir);
         if (r && strcmp(r, value) == 0) return;
     }
-    if (value[0] != 0 && value[0] != '/') {
+    if (value[0] != 0 && !isAbsolutePath(value)) {
         char path[1100];
         snprintf(path, sizeof path, "%s/%s", opt.imageDir, value);
         if (access(path, R_OK) == 0) {
@@ -1303,7 +1387,7 @@ void cfgValue(const Options& opt, const char* value, const char* base, char* out
     platform::copyString(trunc, sizeof trunc, resolved);
     // 絶対パスどうしは . と .. を畳んでから比べる (動いている値は畳んである。runningSettings())
     bool same = false;
-    if (value[0] == '/' && resolved[0] == '/') {
+    if (isAbsolutePath(value) && isAbsolutePath(resolved)) {
         char a[1100], b[1100];
         snprintf(a, sizeof a, "%s", value);
         snprintf(b, sizeof b, "%s", resolved);
@@ -1322,7 +1406,7 @@ void cfgValue(const Options& opt, const char* value, const char* base, char* out
     if (!strchr(value, '/')) {
         snprintf(path, sizeof path, "%s/%s", opt.imageDir, value);
         if (access(path, R_OK) != 0) configPath(opt.config, value, path, sizeof path);
-    } else if (value[0] != '/') {
+    } else if (!isAbsolutePath(value)) {
         // メニューで --image-dir の下のフォルダから選んだもの (games/x.hdf など) は --image-dir から
         // (メニューの値は --image-dir からの相対パス。HostMenu::diskName())。--image-dir になければ、今のディレクトリからのパス
         char inImages[1100];
@@ -1330,7 +1414,7 @@ void cfgValue(const Options& opt, const char* value, const char* base, char* out
         if (access(inImages, R_OK) == 0) platform::copyString(path, sizeof path, inImages);
     }
     char abs[PATH_MAX];
-    if (path[0] != '/' && realpath(path, abs)) platform::copyString(path, sizeof path, abs);
+    if (!isAbsolutePath(path) && realpath(path, abs)) platform::copyString(path, sizeof path, abs);
     char dir[1100], dirAbs[PATH_MAX];
     dirName(opt.config, dir, sizeof dir);
     if (realpath(dir, dirAbs)) {
@@ -1597,7 +1681,7 @@ bool loadCdImage(const char* path, uint8_t*& data, size_t& size, x68k::CdToc*& t
             err = "a FILE name is too long";
             break;
         }
-        if (name[0] == '/') snprintf(file, sizeof file, "%s", name);
+        if (isAbsolutePath(name)) snprintf(file, sizeof file, "%s", name);
         else snprintf(file, sizeof file, "%s/%s", dir, name);
         size_t partSize = 0;
         uint8_t* part = loadWhole(file, partSize);
@@ -1683,7 +1767,7 @@ public:
     // --image-dir と設定ファイルは絶対パスにしてあるので、相対パスの値はメニューで選んだもの (--image-dir から)、
     // 絶対パスの値は設定ファイルかコマンドラインのもの
     bool toListPath(const char* value, char* out, size_t size) override {
-        if (value[0] != '/') {
+        if (!isAbsolutePath(value)) {
             platform::copyString(out, size, value);
             return true;
         }
@@ -2772,8 +2856,19 @@ bool parseRange(const char* s, int lo, int hi, int& out) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // 文字列は UTF-8 (host/windows/utf8.manifest でコードページを UTF-8 にしてある)。コマンドプロンプトに出すパスが
+    // 化けないよう、コンソールの出力のコードページを UTF-8 にし、終わるときに戻す。マニフェストが無視される
+    // Windows 10 1903 より前では、文字列は ANSI のコードページ (CP932 など) のままなので、コンソールも変えない
+    static unsigned consoleCp = GetConsoleOutputCP();
+    if (GetACP() == 65001 && consoleCp != 0 && consoleCp != 65001 && SetConsoleOutputCP(65001))
+        atexit([] { SetConsoleOutputCP(consoleCp); });
+#endif
     static Options opt;
     const char* home = getenv("HOME");
+#ifdef _WIN32
+    if (!home) home = getenv("USERPROFILE");
+#endif
     snprintf(opt.romDir, sizeof opt.romDir, "%s/.cache/pix68k/rom", home ? home : ".");
     snprintf(opt.sram, sizeof opt.sram, "%s/.cache/pix68k/sram.dat", home ? home : ".");
     snprintf(opt.stateDir, sizeof opt.stateDir, "%s/.cache/pix68k", home ? home : ".");

@@ -3,6 +3,25 @@
 // termios.h の ECHO などのマクロが settings.h の名前とぶつかるので、先に読む
 #include "platform/settings.h"
 
+#ifdef _WIN32
+// Windows 版の COM ポートの口はまだ入れていない (#466 でも見送った)。fuk= を書いたら、使えないことを知らせて
+// 内蔵の FDC のまま動かす
+#include <stdio.h>
+
+x68k::FukLink* openHostFukLinkAt(const char*, const char*, char* err, size_t errSize) {
+    snprintf(err, errSize, "this Windows build has no FUK link yet");
+    return nullptr;
+}
+
+x68k::FukLink* openHostFukLink(const char* spec, char* err, size_t errSize) {
+    if (errSize) err[0] = 0;
+    char a[platform::Settings::PATH_SIZE], b[platform::Settings::PATH_SIZE];
+    if (platform::parseFuk(spec, a, b, sizeof a) == platform::FukPorts::OFF) return nullptr;
+    return openHostFukLinkAt(a, b, err, errSize);
+}
+
+#else // _WIN32
+
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -285,3 +304,5 @@ x68k::FukLink* openHostFukLink(const char* spec, char* err, size_t errSize) {
     }
     return openHostFukLinkAt(a, b, err, errSize);
 }
+
+#endif // _WIN32
