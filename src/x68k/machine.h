@@ -12,7 +12,8 @@
 //   $EAFA00-$EAFA0F  MIDI ボード CZ-6BM1 (YM3802。setMidiBoard() でつないだときだけ。x68k/ym3802.h)
 //   $ECC080-$ECC0FF  まーきゅりーゆにっと (setMercury() でつないだときだけ。$ECC000-$ECDFFF のほかはバスエラー)
 //   $ECE000-$ECE3FF  ネットワークボード Neptune-X (setNeptune() でつないだときだけ。x68k/neptune.h)
-//   ($EC0000-$ECFFFF はユーザ I/O 領域で、ユーザモードからも使える。ほかの I/O はスーパーバイザ専用: userBlocked())
+//   ($EC0000-$ECFFFF はユーザ I/O 領域で、ユーザモードからも使える。ほかの I/O はスーパーバイザ専用: userBlocked()。
+//   ただし FC2 ピンをカットした本体 (Config::cutFc2Pin) では、スーパーバイザ保護自体が働かない)
 //   $ED0000-$ED3FFF  SRAM (16KB)
 //   $F00000-$FBFFFF  CGROM (768KB)
 //   $FC0000-$FDFFFF  SCSI の ROM (内蔵 SCSI の機種だけ。なければバスエラー)
@@ -279,6 +280,14 @@ struct Config {
         if (cpuModel == m68k::CpuModel::M68000) return;
         setBusSync(BUS_SYNC_NS, on ? (uint8_t)(BUS_SYNC_IO | BUS_SYNC_SPRITE) : BUS_SYNC_DEFAULT);
     }
+    // FC2 ピンをカットした本体かどうか (既定はカットしていない)。カットすると、本体は CPU の
+    // ファンクションコードでユーザモードとスーパーバイザモードを区別できなくなるので、
+    // スーパーバイザ保護 (Machine::userBlocked()) が働かなくなる。060turbo で NetBSD を動かす
+    // ときの改造で、NetBSD の X サーバのようにユーザプロセスが /dev/grf を mmap して CRTC や
+    // VRAM へ直接アクセスする OS ではこれが要る (保護は MMU のページテーブルが担う)。
+    // pix68k.cfg の cut_fc2_pin=on (ホスト版は --fc2-cut) で入れる
+    bool cutFc2Pin = false;
+    void setCutFc2Pin(bool on) { cutFc2Pin = on; }
     // 060turbo の 68060 の命令の速さ (選んだクロック (cpuHz) の実機の 68060 を 100 とした %。SPEED060_MIN から
     // Machine::SPEED_MAX)。100 で、命令のサイクル数が MC68060UM 10 章の表どおりになる (m68k/cpu060_cycles.inc)。
     // 75MHz の 100 は、50MHz の 150 と同じ命令の速さ (本体のバスの時間は除く)。100 より小さくすると、

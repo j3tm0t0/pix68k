@@ -217,6 +217,46 @@ void testUserIo() {
     }
 }
 
+// FC2 ピンをカットした本体 (cut_fc2_pin=on) では、本体がユーザモードとスーパーバイザモードを
+// 区別できないので、スーパーバイザ保護 (Machine::userBlocked()) が働かない。NetBSD の X サーバの
+// ように、ユーザプロセスが /dev/grf を mmap して CRTC ($E80028 は R20) へ直接アクセスする OS では
+// これが要る。カットしていない本体 (既定) の保護は testUserIo と testBusErrors が見る
+void testCutFc2Pin() {
+    auto run = [](int cpu, bool cut, std::initializer_list<uint16_t> insn, bool user) {
+        x68k::Config cfg;
+        cfg.setCpu(cpu);
+        cfg.setCutFc2Pin(cut);
+        x68k::Machine m(cfg);
+        CHECK_EQ(m.ok(), true);
+        Rom rom;
+        if (user) rom.code({0x027c, 0xdfff}); // andi #$dfff,sr
+        rom.code(insn);
+        const Result r = runRom(m, rom);
+        CHECK_EQ(r.d6 == 1 || r.d7 == 1, true);
+        return r.d7 == 1;
+    };
+    const int cpus[] = {68000,
+#ifndef PIX68K_NO_CPU020
+        68030, 68060,
+#endif
+    };
+    for (int cpu : cpus) {
+        // カットしていない本体: ユーザモードからの I/O とエリアセットの範囲はバスエラー
+        CHECK_EQ(run(cpu, false, {0x3039, 0x00e8, 0x0028}, true), true);  // move.w $e80028,d0 (CRTC R20)
+        CHECK_EQ(run(cpu, false, {0x1039, 0x00e8, 0x8001}, true), true);  // move.b $e88001,d0 (MFP)
+        CHECK_EQ(run(cpu, false, {0x1039, 0x0000, 0x0000}, true), true);  // move.b $000000,d0 (エリアセットの範囲)
+        // カットした本体: ユーザモードでも読める
+        CHECK_EQ(run(cpu, true, {0x3039, 0x00e8, 0x0028}, true), false);
+        CHECK_EQ(run(cpu, true, {0x1039, 0x00e8, 0x8001}, true), false);
+        CHECK_EQ(run(cpu, true, {0x1039, 0x0000, 0x0000}, true), false);
+        // スーパーバイザモードでは、どちらでも読める
+        CHECK_EQ(run(cpu, false, {0x3039, 0x00e8, 0x0028}, false), false);
+        CHECK_EQ(run(cpu, true, {0x3039, 0x00e8, 0x0028}, false), false);
+        // つながっていない場所は、カットしてもバスエラーのまま
+        CHECK_EQ(run(cpu, true, {0x1039, 0x00ec, 0x0000}, true), true); // move.b $ec0000,d0 (ボードなし)
+    }
+}
+
 void testSramWriteProtect() {
     x68k::Machine m;
     Rom rom;
@@ -1772,6 +1812,7 @@ int main() {
         {"memory map (peek)", testMemoryMapPeek},
         {"bus errors", testBusErrors},
         {"user I/O area", testUserIo},
+        {"FC2 pin cut", testCutFc2Pin},
         {"68000 memory (12MB, no high memory)", testMemory68000},
         {"SRAM write protect", testSramWriteProtect},
         {"SRAM memory size", testSramMemorySize},

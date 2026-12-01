@@ -32,6 +32,7 @@ struct Settings {
     int speed060 = 100;         // speed060= (060turbo の命令の速さ。選んだクロックの実機の 68060 を 100 とした %)
     int maxSpeedLimit = 0;      // max_speed_limit= (060turbo の最高速モードの上限。同じ単位。0 は上限なし)
     int busSyncSprite = 0;      // bus_sync_sprite= (X68030 と 060turbo で、スプライトの読み書きも 1.6 マイクロ秒ごとにそろえる)
+    int cutFc2Pin = 0;          // cut_fc2_pin= (FC2 ピンをカットした本体にする。スーパーバイザ保護が働かなくなる)
     int renderCore = 1;         // render_core= (ベアメタル版だけ)
     int soundCore = 1;          // sound_core= (ベアメタル版だけ)
     int hat = -1;               // hat= (ベアメタル版だけ。-1 auto、0、1)
@@ -122,6 +123,7 @@ struct Settings {
         c.setCpu(cpu);
         c.setClockMHz(effectiveClockMHz());
         c.setBusSyncSprite(busSyncSprite != 0);
+        c.setCutFc2Pin(cutFc2Pin != 0);
         c.ramSize = (uint32_t)ramMB << 20;
         c.highMemSize = (uint32_t)highMemMB << 20;
         c.localMemSize = (uint32_t)(localMemMB >= 0 ? localMemMB : (cpu == 68060 ? 128 : 0)) << 20;
@@ -192,6 +194,7 @@ static const SettingKey kSettingKeys[] = {
     {"speed060",     SettingKey::INT,    PIX68K_OFF(speed060),        5, x68k::Machine::SPEED_MAX, nullptr, nullptr, nullptr,                                                         true,  true},
     {"max_speed_limit", SettingKey::INT, PIX68K_OFF(maxSpeedLimit),   0, x68k::Machine::SPEED_MAX, nullptr, nullptr, nullptr,                                                         true,  true},
     {"bus_sync_sprite", SettingKey::ONOFF, PIX68K_OFF(busSyncSprite), 0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"cut_fc2_pin",  SettingKey::ONOFF,  PIX68K_OFF(cutFc2Pin),     0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"render_core",  SettingKey::ONOFF,  PIX68K_OFF(renderCore),      0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sound_core",   SettingKey::ONOFF,  PIX68K_OFF(soundCore),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sram_memsize", SettingKey::CHOICE, PIX68K_OFF(fixSramMemsize),  0, 0,   nullptr, settings_detail::kSramChoices, settings_detail::kSramValues,               true,  true},

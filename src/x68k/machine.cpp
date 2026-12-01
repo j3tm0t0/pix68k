@@ -1362,6 +1362,9 @@ bool Machine::setTs6bga(bool on, uint32_t base) {
 
 bool Machine::userBlocked(uint32_t addr, int fc) const {
     if (fc != m68k::FC_USER_DATA && fc != m68k::FC_USER_PROG) return false;
+    // FC2 ピンをカットした本体では、本体がユーザモードとスーパーバイザモードを区別できないので、
+    // スーパーバイザ保護は働かない (060turbo で NetBSD を動かすときの改造。Config::cutFc2Pin)
+    if (config_.cutFc2Pin) return false;
     // エリアセット ($E86001) で決めた RAM の先頭と、I/O 領域はスーパーバイザ専用。ただし、拡張ボードのための
     // ユーザ I/O 領域 ($EC0000-$ECFFFF) はユーザモードでも使える (Inside X68000 の PDF 26 ページ、1 章の「ユーザ I/O, SRAM」)
     if (addr < ((uint32_t)areaSet_ + 1) * 0x2000) return true;
