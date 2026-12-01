@@ -9,7 +9,8 @@ void Ts6bga::reset() {
     memset(palette_, 0, sizeof palette_);
     si_ = ci_ = gi_ = ai_ = dacReads_ = hiddenDac_ = 0;
     dacRead_ = dacWrite_ = control_ = 0; dacMask_ = 255;
-    attrData_ = false; dirty_ = true;
+    attrData_ = false; dirty_ = true; vramDirty_ = visiblePages_ = 0; cpuDirty_ = false;
+    ++selectChanges_; // リセットもゲストが選び直したことにする
     resetBlt();
 }
 unsigned Ts6bga::bankAddress(unsigned off) const {
@@ -30,7 +31,21 @@ void Ts6bga::memoryWrite(unsigned off, uint8_t v) {
         }
         return;
     }
-    vram_[bankAddress(off)] = v; dirty_ = true;
+    vram_[bankAddress(off)] = v; cpuDirty_ = true;
+}
+void Ts6bga::memoryWrite16(unsigned off, uint16_t v) {
+    if (gr_[0x31] & 1) {
+        // FIFO completion can end the BLT between the two bytes.
+        memoryWrite(off, uint8_t(v >> 8));
+        memoryWrite(off + 1, uint8_t(v));
+        return;
+    }
+    const bool bank16K = (gr_[11] & 0x20) != 0;
+    const unsigned mask = bank16K ? VRAM_SIZE - 1 : 0xfffff;
+    const unsigned address = ((unsigned(gr_[9]) << (bank16K ? 14 : 12)) + off) & mask;
+    vram_[address] = uint8_t(v >> 8);
+    vram_[(address + 1) & mask] = uint8_t(v);
+    cpuDirty_ = true;
 }
 int Ts6bga::read(unsigned off, bool retrace) {
     switch (off) {
@@ -57,17 +72,17 @@ bool Ts6bga::write(unsigned off, uint8_t v) {
     switch (off) {
     case 0x210: control_ = (control_ & 255) | (uint16_t(v) << 8); break;
     case 0x211:
-        if ((control_ ^ v) & 0x40) dirty_ = true;
+        if ((control_ ^ v) & 0x40) { dirty_ = true; ++selectChanges_; }
         control_ = (control_ & 0xff00) | (v & ~2); break;
     case 0x3c5: si_ = v; break;
     case 0x3c4:
-        if (sr_[si_] != v) dirty_ = true;
+        if (sr_[si_] != v) { dirty_ = true; visiblePages_ = 0; }
         sr_[si_] = v; break;
     case 0x3cf: gi_ = v; break;
     case 0x3ce: graphicsWrite(gi_, v); break;
     case 0x3d5: ci_ = v; break;
     case 0x3d4:
-        if (cr_[ci_] != v) dirty_ = true;
+        if (cr_[ci_] != v) { dirty_ = true; visiblePages_ = 0; }
         cr_[ci_] = v; break;
     case 0x3c1:
         if (attrData_) ar_[ai_ & 31] = v;
@@ -76,7 +91,7 @@ bool Ts6bga::write(unsigned off, uint8_t v) {
     // TS-6BGA は VGA ポートの隣接バイトが逆の配置。
     case 0x3c7:
         if (dacReads_ == 4) {
-            if (hiddenDac_ != v) dirty_ = true;
+            if (hiddenDac_ != v) { dirty_ = true; visiblePages_ = 0; }
             hiddenDac_ = v;
         } else {
             if (dacMask_ != v) dirty_ = true;
@@ -95,7 +110,10 @@ bool Ts6bga::write(unsigned off, uint8_t v) {
 }
 // BitBLT のアドレスは GD5434 側のバイト順。CPU 窓の順とは A0 が逆になる。
 uint8_t Ts6bga::chipRead(uint32_t a) const { return vram_[(a ^ 1) & (VRAM_SIZE - 1)]; }
-void Ts6bga::chipWrite(uint32_t a, uint8_t v) { vram_[(a ^ 1) & (VRAM_SIZE - 1)] = v; dirty_ = true; }
+void Ts6bga::chipWrite(uint32_t a, uint8_t v) {
+    const unsigned address = (a ^ 1) & (VRAM_SIZE - 1);
+    vram_[address] = v; vramDirty_ |= 1u << (address >> 16);
+}
 unsigned Ts6bga::bltWord(unsigned i) const {
     const unsigned v = unsigned(gr_[i]) | (unsigned(gr_[i + 1]) << 8);
     return i == 0x22 ? v & 0x3ff : (i == 0x20 || i == 0x24 || i == 0x26) ? v & 0x1fff : v;
@@ -124,6 +142,7 @@ void Ts6bga::graphicsWrite(unsigned i, uint8_t v) {
     case 0x30: v &= 0xfd; break; // bit1 は予約 (system destination はない)
     default: break;
     }
+    if ((i == 9 || i == 11) && gr_[i] != v) flushCpuWrites();
     gr_[i] = v;
 }
 void Ts6bga::ropWrite(uint32_t dest, uint8_t src) {
@@ -182,7 +201,7 @@ void Ts6bga::startBlt() {
         // 重なりがあるときは指定方向の1バイト転送を守る (memmove に置き換えない)。
         if (!mono && !pattern && !backward && gr_[0x32] == 0x0d && !((dr | sr | w) & 1) &&
             d + w <= VRAM_SIZE && s + w <= VRAM_SIZE && (d + w <= s || s + w <= d)) {
-            memcpy(vram_ + d, vram_ + s, w); dirty_ = true;
+            memcpy(vram_ + d, vram_ + s, w); markRange(d, w);
             continue;
         }
         for (unsigned x = 0; x < w; ++x) {
@@ -234,6 +253,38 @@ unsigned Ts6bga::stride() const {
     if (depth() == 32) n *= 2;
     return n;
 }
+void Ts6bga::flushCpuWrites() const {
+    if (!cpuDirty_) return;
+    // A CPU aperture is at most 64 KiB and intersects at most two 64 KiB pages.
+    // Defer its conservative dirty mask until bank changes or the frame is queried.
+    vramDirty_ |= (1u << (bankAddress(0) >> 16)) | (1u << (bankAddress(0xffff) >> 16));
+    cpuDirty_ = false;
+}
+void Ts6bga::markRange(unsigned address, unsigned bytes) {
+    while (bytes) {
+        vramDirty_ |= 1u << (address >> 16);
+        const unsigned remaining = 0x10000 - (address & 0xffff);
+        const unsigned n = bytes < remaining ? bytes : remaining;
+        bytes -= n; address = (address + n) & (VRAM_SIZE - 1);
+    }
+}
+uint32_t Ts6bga::visiblePages() const {
+    if (visiblePages_) return visiblePages_;
+    const unsigned rows = scanDouble() ? (height() + 1) / 2 : height();
+    // Conservative contiguous envelope, including stride gaps and byte-pair swap.
+    const uint64_t bytes = uint64_t(rows - 1) * stride() + width() * ((depth() + 7) / 8);
+    if (bytes >= VRAM_SIZE) return visiblePages_ = ~uint32_t(0);
+    unsigned a = start() & (VRAM_SIZE - 1);
+    unsigned left = (unsigned(bytes) + 1) & ~1u;
+    uint32_t mask = 0;
+    while (left) {
+        mask |= 1u << (a >> 16);
+        const unsigned remaining = 0x10000 - (a & 0xffff);
+        const unsigned n = left < remaining ? left : remaining;
+        left -= n; a = (a + n) & (VRAM_SIZE - 1);
+    }
+    return visiblePages_ = mask;
+}
 unsigned Ts6bga::start() const {
     return (unsigned(cr_[0x0d]) | (unsigned(cr_[0x0c]) << 8) |
             ((cr_[0x1b] & 1) << 16) | ((cr_[0x1b] & 0x0c) << 15) |
@@ -241,7 +292,9 @@ unsigned Ts6bga::start() const {
 }
 uint32_t Ts6bga::pixel(unsigned x, unsigned y) const {
     const unsigned bits = depth(), bytes = (bits + 7) / 8;
-    unsigned a = start() + y * stride() + x * bytes;
+    // CR9[7] repeats each scanline in non-interlaced modes (Alpine TRM 6-18).
+    const unsigned row = scanDouble() ? y >> 1 : y;
+    unsigned a = start() + row * stride() + x * bytes;
     auto get = [&]() { return unsigned(chipRead(a++)); };
     unsigned r, g, b;
     if (bits == 8) {
@@ -265,7 +318,14 @@ bool Ts6bga::snapshotRgb(uint8_t* rgb, unsigned capacity, int& w, int& h) const 
     const unsigned sw = width(), sh = height();
     if (!rgb || uint64_t(sw) * sh * 3 > capacity) return false;
     w = int(sw); h = int(sh);
+    const bool repeat = scanDouble();
+    const unsigned rowBytes = sw * 3;
     for (unsigned y = 0; y < sh; ++y) {
+        if (repeat && (y & 1)) { // 前のラスタの繰り返し
+            memcpy(rgb, rgb - rowBytes, rowBytes);
+            rgb += rowBytes;
+            continue;
+        }
         for (unsigned x = 0; x < sw; ++x) {
             const uint32_t c = pixel(x, y);
             *rgb++ = uint8_t(c >> 16); *rgb++ = uint8_t(c >> 8); *rgb++ = uint8_t(c);
@@ -281,23 +341,27 @@ void Ts6bga::render(uint32_t* dst, unsigned w, unsigned h, unsigned pitch) const
         memcpy(t.dst + y * t.pitch, row, n * sizeof *row);
     }, &target);
 }
-void Ts6bga::renderRows(unsigned w, unsigned h, RowWriter write, void* ctx, const Image* passthrough) const {
+void Ts6bga::renderRows(unsigned w, unsigned h, RowWriter write, void* ctx, const Image* passthrough,
+                        bool ignoreSelect) const {
     if (!w || w > 4096 || !h || !write) return;
     // RAM の行を再利用。Device 属性の HDMI メモリを読み戻さない。
     alignas(16) uint32_t row[4096];
-    const bool pass = !selected() && passthrough && passthrough->pixels && passthrough->width &&
+    const bool sel = ignoreSelect || selected();
+    const bool pass = !sel && passthrough && passthrough->pixels && passthrough->width &&
                       passthrough->height && passthrough->pitch >= passthrough->width;
     const unsigned sw = pass ? passthrough->width : width(), sh = pass ? passthrough->height : height();
+    const bool repeat = !pass && scanDouble();
     unsigned dw = w, dh = unsigned(uint64_t(w) * sh / sw);
     if (dh > h) { dh = h; dw = unsigned(uint64_t(h) * sw / sh); }
     const unsigned ox = (w - dw) / 2, oy = (h - dh) / 2;
-    const bool on = pass || (selected() && (sr_[7] & 1) && !(sr_[1] & 0x20));
+    const bool on = pass || (sel && (sr_[7] & 1) && !(sr_[1] & 0x20));
     unsigned prevY = ~0u;
     const unsigned step = dw ? sw / dw : 0, remainder = dw ? sw % dw : 0;
     for (unsigned y = 0; y < h; ++y) {
         const bool active = on && y >= oy && y - oy < dh;
         const unsigned sy = active ? unsigned(uint64_t(y - oy) * sh / dh) : ~0u;
-        if (y && sy == prevY) { write(ctx, row, y, w); continue; }
+        const unsigned rowKey = active && repeat ? sy >> 1 : sy;
+        if (y && rowKey == prevY) { write(ctx, row, y, w); continue; }
         for (unsigned x = 0; x < w; ++x) row[x] = 0xff000000u;
         if (active) {
             unsigned sx = 0, error = 0;
@@ -309,7 +373,7 @@ void Ts6bga::renderRows(unsigned w, unsigned h, RowWriter write, void* ctx, cons
             }
         }
         write(ctx, row, y, w);
-        prevY = sy;
+        prevY = rowKey;
     }
 }
 void Ts6bga::state(StateIO& s) {
@@ -339,6 +403,6 @@ void Ts6bga::state(StateIO& s) {
             s.fail("invalid TS-6BGA idle BitBLT state");
         }
     } else if (s.applying()) resetBlt();
-    if (s.applying()) dirty_ = true;
+    if (s.applying()) { dirty_ = true; vramDirty_ = visiblePages_ = 0; cpuDirty_ = false; ++selectChanges_; }
 }
 } // namespace x68k

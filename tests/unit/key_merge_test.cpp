@@ -76,6 +76,7 @@ struct Pipeline {
         uint8_t outMods = 0, outDown[32], ev[6];
         int n = 0;
         switch (menu.filterBits(mods, down, menuOpen || mixerOpen, outMods, outDown, ev, n)) {
+        case platform::MenuKeyFilter::SWITCH_SCREEN: // TS-6BGA と画面を共有していないとき (CKernel::SendKeyReport())
         case platform::MenuKeyFilter::OPEN:
             keys.releaseAll(sink);
             menuOpen = true;
@@ -496,6 +497,34 @@ void testFilterBits() {
         CHECK_EQ((int)f.filterBits(0, down, false, outMods, out, ev, n), (int)platform::MenuKeyFilter::PASS);
         CHECK_EQ(has(out, 0x47), 0);
         CHECK_EQ(has(out, A), 1);
+    }
+    {
+        // Ctrl + メニューのキーは SWITCH_SCREEN、Ctrl + Shift + メニューのキーはミキサー (#476)
+        platform::MenuKeyFilter f;
+        bits(down, 0x47);
+        CHECK_EQ((int)f.filterBits(LCTRL, down, false, outMods, out, ev, n), (int)platform::MenuKeyFilter::SWITCH_SCREEN);
+        bits(down);
+        f.filterBits(LCTRL, down, false, outMods, out, ev, n);
+        bits(down, 0x65);
+        CHECK_EQ((int)f.filterBits(RCTRL, down, false, outMods, out, ev, n), (int)platform::MenuKeyFilter::SWITCH_SCREEN);
+        bits(down);
+        f.filterBits(0, down, false, outMods, out, ev, n);
+        bits(down, 0x76);
+        CHECK_EQ((int)f.filterBits(LCTRL | LSHIFT, down, false, outMods, out, ev, n), (int)platform::MenuKeyFilter::OPEN_MIXER);
+    }
+    {
+        // SWITCH_SCREEN のときも、メニューのキーを除いたレポートを out に入れる (同じレポートで A を離したことを送る)
+        platform::MenuKeyFilter f;
+        bits(down, A);
+        CHECK_EQ((int)f.filterBits(LCTRL, down, false, outMods, out, ev, n), (int)platform::MenuKeyFilter::PASS);
+        CHECK_EQ(has(out, A), 1);
+        bits(down, 0x47);
+        CHECK_EQ((int)f.filterBits(LCTRL, down, false, outMods, out, ev, n), (int)platform::MenuKeyFilter::SWITCH_SCREEN);
+        CHECK_EQ(has(out, A), 0);
+        CHECK_EQ(has(out, 0x47), 0);
+        CHECK_EQ(outMods, LCTRL);
+        // 押したままなら、次のレポートは PASS (切り替えは 1 回だけ)
+        CHECK_EQ((int)f.filterBits(LCTRL, down, false, outMods, out, ev, n), (int)platform::MenuKeyFilter::PASS);
     }
     {
         // closed() のときに押していたキーと修飾キーは、離すまで送らない。離して押し直せば送る

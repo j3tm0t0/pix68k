@@ -266,7 +266,13 @@ void Fpu::frestore060(int mode, int reg) {
     cycles(10);
 }
 
-void Cpu020::opFpu(uint16_t op) { fpu_->execute(op); }
+void Cpu020::opFpu(uint16_t op) {
+    if (!is060() && !fpuEnabled030_) { lineF(); return; }
+    fpu_->execute(op);
+    // 命令が終わった。次の命令の読み込みのページフォルトで、済んだ演算の FPSR を戻さない (バスエラーで
+    // 打ち切ったときはここへ来ず、busError() の undoFault() が false にする)
+    fpu_->undoFpsrValid_ = false;
+}
 
 // 条件。68882 の条件は FpuCore::cond881
 bool Fpu::cond(int cc) const {
@@ -324,6 +330,8 @@ uint32_t Fpu::eaData(int mode, int reg, int size) {
         // バイトのイミディエイトは 1 語の下位
         int n = size == 1 ? 2 : size;
         for (int i = 0; i < n; i += 2) cpu_->xfetch16();
+        // 値はこのあと a から読み直す。命令の中の値なので、68030 の MMU ではプログラム空間で変換する
+        if (!m060()) cpu_->pcRel030_ = 1;
         return size == 1 ? a + 1 : a;
     }
     return cpu_->xeaAddr(mode, reg, size);
@@ -511,6 +519,8 @@ void Fpu::general(uint16_t op) {
         nullState_ = false;
         // 例外で結果を捨てるときに戻す条件コード (消す前に取っておく)
         const uint32_t keepCc = fpsr_ & 0xff000000u;
+        undoFpsr_ = fpsr_;
+        undoFpsrValid_ = true;
         fpsr_ &= 0x00ff00ff;
         fpiar_ = cpu_->pc0_;
         X src;
@@ -688,6 +698,7 @@ void Fpu::moveControl(uint16_t op, uint16_t w, bool toMem) {
         // 68060 はイミディエイトから 2 つ以上の制御レジスタに入れられない (ベクタ 60)
         if (count > 1 && m060() && unimpEa060()) return;
         a = cpu_->pc_;
+        if (!m060()) cpu_->pcRel030_ = 1; // イミディエイトを a から読む (eaData() と同じ)
         for (int i = 0; i < count * 2; i++) cpu_->xfetch16();
     } else {
         a = cpu_->xeaAddr(mode, reg, 4 * count);
@@ -795,15 +806,14 @@ void Fpu::scc(uint16_t op) {
             cpu_->xfetch16();
             return;
         }
+        // 変位の語を先に読む。Dn を変えてから読むと、その語のページフォルトのあと RTE でやり直したときに
+        // もう一度減らす (D レジスタは undoLog() が戻さない)
+        uint32_t base = cpu_->pc_;
+        int16_t disp = (int16_t)cpu_->xfetch16();
         uint32_t& d = cpu_->d_[reg];
         uint16_t lo = (uint16_t)(d - 1);
         d = (d & 0xffff0000u) | lo;
-        if (lo == 0xffff) {
-            cpu_->xfetch16();
-            return;
-        }
-        uint32_t base = cpu_->pc_;
-        int16_t disp = (int16_t)cpu_->xfetch16();
+        if (lo == 0xffff) return;
         cpu_->xjumpTo(base + (int32_t)disp);
     } else if (mode == 7 && reg >= 2) { // FTRAPcc (.W / .L / なし)
         if (reg == 2) cpu_->xfetch16();

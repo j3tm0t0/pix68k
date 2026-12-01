@@ -33,6 +33,7 @@
 #include "platform/bezel.h"
 #include "platform/crt_effect.h"
 #include "platform/display_select.h"
+#include "platform/ts6bga_output.h"
 #include "platform/boot_profile.h"
 #include "platform/frame_scale.h"
 #include "platform/snapshot_wait.h"
@@ -534,6 +535,12 @@ private:
     void netFukStatus(CString& out) override;
     const u8* netFukImage(unsigned& bytes) override;
     void ShowTsFrame();
+    void ShowTsShared(bool fromLoop);
+    uint32_t MainFramesShown() const;
+    uint32_t MainFramesPainted() const;
+    void RestoreMainScreen();
+    const Emulator::Frame* PausedMainFrame() const;
+    void ShowLastMainFrame();
     void netRequestReboot() override;
     const char* netUpdateEnv(struct OtaWriteEnv& env) override;
     void netUpdateWritten(bool tryboot) override { m_TrybootWanted = tryboot; }
@@ -616,6 +623,7 @@ private:
     void ReportMouse();
     void UpdateUsbDevices();
     void SetupKeyLayout(int slot, const char* name);
+    uint32_t RpiCountryCode(); // device tree の /chosen/rpi-country-code (なければ 0。#359)
     int HatBase(CUSBGamePadDevice* pad, bool known);
     void ReportFrameTiming();
     void ReportCoreWork();
@@ -633,6 +641,19 @@ private:
     CDeviceNameService m_DeviceNameService;
     CScreenDevice m_Screen;
     CBcmFrameBuffer* m_TsDisplay = nullptr;
+    bool m_TsShared = false; // 画面が 1 つで、X68000 の画面と同じフレームバッファに出す (#476)
+    platform::TsShareSwitch m_TsSwitch; // 画面を共有するとき、いまどちらを出しているか (コア 0)
+    // TS-6BGA を出している間は true。コア 0 が書き、合成するコアも読む (PresentFromComposer())
+    bool m_TsOwnsScreen = false;
+    bool MainOwnsScreen() const { return !__atomic_load_n(&m_TsOwnsScreen, __ATOMIC_ACQUIRE); }
+    // ログ用 (コア 0)
+    uint32_t m_TsRenders = 0, m_TsSwitchCount = 0, m_TsLogged[2] = {};
+    platform::TsMainWait m_TsMainWait; // X68000 の画面に戻したあと、次のフレームを待つ
+    uint32_t m_TsToggleReq = 0; // Ctrl + メニューのキーを押した回数 (USB の割り込みが足し、主ループが 0 にする)
+    uint32_t m_MainPainted = 0; // ShowFrame() がフレームバッファに描いた数 (MainFramesPainted())
+    uint32_t m_TsSkipped = 0; // TS-6BGA を出していて写さなかった X68000 のフレーム (コア 0 と合成するコアが足す)
+    bool m_TsOsdNoRoom = false;      // 数字の絵のメモリを確保できなかった
+    u64 m_TsRenderTicks = 0, m_TsRenderTicksLogged = 0, m_TsRenderMax = 0;
     const x68k::Ts6bga* m_TsFrame = nullptr; // 次に takeTs6bga() するまで読み手が所有
     uint32_t m_TsMainShown = ~0u;
     bool m_TsChanged = false;
@@ -986,7 +1007,7 @@ private:
     platform::RebootKeyFilter m_RebootKeys; // Ctrl + Alt + Delete (Raspberry Pi の再起動) を見つけ、X68000 に送らない
     // Ctrl + Alt + Delete を押したこと (USB の割り込みから主ループへ) と、書けずに断ったあと 60 秒以内の 2 回目の扱い
     platform::RebootRequest m_RebootRequest{60 * (uint64_t)CLOCKHZ};
-    bool m_KeyLayoutAuto = true;       // pix68k.cfg の keyboard=auto (つないだキーボードの VID:PID から決める)
+    bool m_KeyLayoutAuto = true;       // pix68k.cfg の keyboard=auto (VID:PID と、Pi 400 では rpi-country-code から決める)
     platform::KeyLayout m_KeyLayoutCfg = platform::KeyLayout::STANDARD; // keyboard= で決めた種類 (auto でないとき)
     platform::KeyTracker m_Keys;       // USB キーボードの押しているキーと、X68000 に送ったキー
     platform::MouseTracker m_Mouse;    // USB マウスの、まだ X68000 に送っていない移動量とボタン

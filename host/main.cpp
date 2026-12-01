@@ -90,9 +90,10 @@
 //   --max-speed-limit N  060turbo で、--max-speed が上げる速さの上限 (同じ単位。既定の 0 は上限なし。100 で実機の速さまで)
 //   --bus-sync-sprite  X68030 と 060turbo で、スプライト ($EB0000-$EBFFFF) の読み書きも、I/O と同じ 1.6 マイクロ秒ごとの
 //                    区切りにそろえる (既定はそろえない。測っていない仮定の値。設定ファイルの bus_sync_sprite=on)
-//   --fc2-cut        FC2 ピンをカットした本体にする。本体がユーザモードとスーパーバイザモードを区別できなくなり、
-//                    スーパーバイザ保護が働かなくなる (既定はカットしていない。設定ファイルの cut_fc2_pin=on)。
-//                    060turbo で NetBSD を動かすときの改造で、ユーザプロセスがデバイスを mmap して使う OS では要る
+//   --fc2-cut        FC2 ピンをカットした本体にする。本体が CPU のユーザモードとスーパーバイザモードを区別できなくなり、
+//                    CPU のアクセスにスーパーバイザ保護が働かなくなる (DMAC の転送には働く。既定はカットしていない。
+//                    設定ファイルの cut_fc2_pin=on)。
+//                    NetBSD/x68k の X サーバを動かすときの改造 (機種や CPU を問わない) で、ユーザプロセスがスーパーバイザ専用の I/O を mmap して直接使う OS では要る
 //   --sram-memsize fix|keep  fix (既定) なら起動のたびに、SRAM に書かれたメインメモリの容量をエミュレータの容量
 //                    (--ram、既定 4MB) に書き換える。keep なら SRAM の値をそのまま使う (設定ファイルの sram_memsize=)
 //   --joy-keys       カーソルキーと Z / X をジョイスティック 1 (上下左右とトリガ A / B) にする。
@@ -1019,9 +1020,11 @@ struct Options {
     bool noAudio = false;
     const char* wav = nullptr;
     int64_t startTime = -1; // --time (-1 ならホストの今の地方時)
+    bool cpuDiagnostics = false; // read-only exit JSON on stdout
     bool dumpText = false;  // --dump-text
     bool joyKeys = false;
     int clockMHz = 16;
+    bool fpu030 = true;
     int cpu = 68000;
     const char* ipl = nullptr;
     int highMemMB = 0;
@@ -1321,6 +1324,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     for (int id = 0; id < 7; id++) configPath(opt.config, s.sc[id], opt.sc[id], sizeof opt.sc[id]);
     configPath(opt.config, s.cd, opt.cd, sizeof opt.cd);
     opt.cdId = s.cdId;
+    opt.fpu030 = s.fpu030 != 0;
     opt.fpuBoard = s.fpuBoard;
     opt.mercury = s.mercury != 0;
     configPath(opt.config, s.mercuryRhythm, opt.mercuryRhythm, sizeof opt.mercuryRhythm);
@@ -1487,6 +1491,7 @@ platform::Settings runningSettings(const Options& opt) {
     for (int id = 0; id < 7; id++) platform::copyString(s.sc[id], sizeof s.sc[id], opt.sc[id]);
     platform::copyString(s.cd, sizeof s.cd, opt.cd);
     s.cdId = opt.cdId;
+    s.fpu030 = opt.fpu030;
     s.fpuBoard = opt.fpuBoard;
     s.mercury = opt.mercury;
     platform::copyString(s.mercuryRhythm, sizeof s.mercuryRhythm, opt.mercuryRhythm);
@@ -2221,6 +2226,39 @@ x68k::MidiOut* loadMidiSynth(const Options& opt, int rate) {
     return synth;
 }
 
+// Read-only observation after runFrame() has returned and before Machine teardown.
+// CPU execution is synchronous in this host loop; no CPU worker can mutate these
+// fields while the exit diagnostic is formatted.
+void printCpuDiagnostics(x68k::Machine& m) {
+    const auto& cfg = m.config();
+    const int model = cfg.cpuModel == m68k::CpuModel::M68030 ? 68030 :
+                      cfg.cpuModel == m68k::CpuModel::M68060 ? 68060 : 68000;
+    m68k::Registers regs;
+    uint32_t tc = 0;
+    bool translation = false, backend = false, legacy = false;
+    unsigned atc = 0;
+    const char* fpu = "none";
+#ifndef PIX68K_NO_CPU020
+    if (auto* c = m.cpu020()) {
+        c->getRegisters(regs);
+        tc = model == 68030 ? c->tc030_ : c->tc060_;
+        legacy = model == 68030 && c->legacyMmu030_;
+        translation = !legacy && ((tc & (model == 68030 ? 0x80000000u : 0x8000u)) != 0);
+        backend = c->mmuOn_;
+        fpu = model == 68060 ? "68060" : c->fpuEnabled030_ ? "68882" : "none";
+        if (model == 68030) for (const auto& e : c->atc030_) if (e.valid) atc++;
+    } else
+#endif
+        m.cpu().getRegisters(regs);
+    printf("CPU_DIAGNOSTICS {\"model\":%d,\"clock_hz\":%u,\"ram_bytes\":%u,"
+           "\"fpu\":\"%s\",\"pc\":\"0x%08x\",\"sr\":\"0x%04x\",\"tc\":\"0x%08x\","
+           "\"translation_enabled\":%s,\"backend_active\":%s,\"legacy_mmu030\":%s,"
+           "\"atc030_valid\":%u,\"halted\":%s}\n",
+           model, (unsigned)m.cpuHz(), (unsigned)cfg.ramSize, fpu, regs.pc, regs.sr, tc,
+           translation ? "true" : "false", backend ? "true" : "false", legacy ? "true" : "false",
+           atc, m.halted() ? "true" : "false");
+}
+
 int runMachine(Options& opt) {
     bool restart = false;
     std::unique_ptr<x68k::EtherLink> etherLink; // Neptune-X の送受信の口 (Machine を消したあとに閉じる)
@@ -2255,6 +2293,7 @@ int runMachine(Options& opt) {
     // Machine は大きいので (メイン RAM、SRAM、FDC のバッファなど) ヒープに置く
     x68k::Config config;
     config.setCpu(opt.cpu);
+    config.fpu030 = opt.fpu030;
     config.setClockMHz(platform::Settings::clockFor(opt.cpu, opt.clockMHz));
     config.setBusSyncSprite(opt.busSyncSprite);
     config.setCutFc2Pin(opt.cutFc2Pin);
@@ -2721,6 +2760,7 @@ int runMachine(Options& opt) {
             baseCycles = m->totalCycles();
         }
     }
+    if (opt.cpuDiagnostics) printCpuDiagnostics(*m);
     double emuSec = (double)(m->totalCycles() - startCycles) / cpuHz;
     double wallSec = (double)(SDL_GetPerformanceCounter() - startTicks) / (double)freq;
     printf("%ld frames: emulated %.3f s, wall %.3f s (%.1f%% of real time), %.2f frames/s emulated\n", frame, emuSec,
@@ -2837,8 +2877,8 @@ void usage(const char* argv0) {
     fprintf(stderr,
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
             "          [--sram file | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
-            "          [--no-audio] [--wav out.wav] [--time seconds] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|50|75|100]\n"
-            "          [--sram-memsize fix|keep] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
+            "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|50|75|100]\n"
+            "          [--sram-memsize fix|keep] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
             "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--config file] [--profile name] [--image-dir dir]\n"
@@ -2945,6 +2985,8 @@ int main(int argc, char** argv) {
             // 続く引数がちょうど 1 か 2 なら枚数として読む (ほかの引数はみな - で始まるので、取り違えない)
             opt.fpuBoard = 1;
             if (hasArg && (!strcmp(argv[i + 1], "1") || !strcmp(argv[i + 1], "2"))) opt.fpuBoard = argv[++i][0] - '0';
+        } else if (!strcmp(a, "--no-fpu")) {
+            opt.fpu030 = false;
         } else if (!strcmp(a, "--no-fpu-board")) {
             opt.fpuBoard = 0;
         } else if (!strcmp(a, "--mercury") || !strcmp(a, "--no-mercury")) {
@@ -3107,6 +3149,8 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "--time: want seconds since 1970-01-01 00:00:00 local time (0 or more), got '%s'\n", v);
                 return 2;
             }
+        } else if (!strcmp(a, "--cpu-diagnostics")) {
+            opt.cpuDiagnostics = true;
         } else if (!strcmp(a, "--dump-text")) {
             opt.dumpText = true;
         } else if (!strcmp(a, "--test-pattern")) {

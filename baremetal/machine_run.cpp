@@ -29,11 +29,13 @@
 //                         max_speed_limit=0 060turbo で、max_speed=on が上げる速さの上限 (同じ単位。0 は上限なし)
 //                         bus_sync_sprite=off  on なら X68030 と 060turbo で、スプライト ($EB0000-$EBFFFF) の読み書きも I/O と同じ
 //                                           1.6 マイクロ秒ごとの区切りにそろえる (測っていない仮定の値。x68k/machine.h の setBusSync())
+//                         cut_fc2_pin=off   on なら FC2 ピンをカットした本体にする。CPU のユーザモードのアクセスにも本体の
+//                                           スーパーバイザ保護が働かない (DMAC の転送には働く。x68k/machine.h の Machine::busFc())
 //                         render_core=on    画面の合成をコア 2 で行う (既定)。off ならコア 1 が X68000 と合成の両方をする
 //                         sound_core=on     音 (OPM と ADPCM) の合成をコア 3 で行う (既定)。off ならコア 1 が行う
 //                         hat=auto          ゲームパッドのハットの値の範囲: auto (レポート記述子か値から決める、既定)、
 //                                           0 (0-7、離すと 8 以上)、1 (1-8、離すと 0)
-//                         keyboard=auto     キーボードの種類: auto (つないだキーボードの VID:PID から決める、既定)、usb (普通の
+//                         keyboard=auto     キーボードの種類: auto (VID:PID と、Pi 400 では rpi-country-code から決める、既定)、usb (普通の
 //                                           USB キーボード)、pi400us / pi400jp (Pi 400 の英語版 / 日本語版。platform/key_remap.h)
 //                         sram_memsize=fix  fix (既定) なら電源投入のたびに、SRAM に書かれたメインメモリの容量を ram= の
 //                                           値に書き換える。keep なら SRAM の値をそのまま使う
@@ -183,6 +185,16 @@ const unsigned kMaxSpeedReportInterval = 2; // 最高速モードの CPU の速�
 alignas(16) uint32_t s_OsdImage[platform::OSD_IMAGE_PIXELS];
 // 画面の右下の使用率のバーの絵 (platform::renderOsdBars()。38KB)
 alignas(16) uint32_t s_BarsImage[platform::OSD_BAR_PIXELS];
+// TS-6BGA の上に重ねる隅の数字と負荷のバー (画面を共有するとき。#476)。X68000 の画面の分 (s_OsdImage など) は
+// 合成するコアも書くので、分けて持つ。使うのはコア 0 だけ。初めて TS-6BGA を写すときにヒープに確保する
+struct TsOsdMem {
+    platform::OsdState osd, bars;
+    alignas(16) uint32_t osdImage[platform::OSD_IMAGE_PIXELS];
+    alignas(16) uint32_t barsImage[platform::OSD_BAR_PIXELS];
+    alignas(16) uint32_t composed[4096]; // 数字を重ねた 1 行 (スタックに置かない。renderRows() の行も 16KB ある)
+};
+TsOsdMem* s_pTsOsd = nullptr;
+
 // 画面の左上のメッセージ (POST /message。platform/osd_message.h) に使うメモリ (85KB ほど)。初めて POST /message が来たときに
 // コア 0 がヒープに確保し、s_pMsg に置く (.bss に置くと、aarch64-linux-gnu-gcc のビルドでカーネルの大きさの上限を超えるため。
 // 使わなければ確保しない)。一度確保したら放さない。
@@ -2296,14 +2308,38 @@ bool CKernel::StartMachine() {
             m_Logger.Write(FromMachine, LogWarning, "Neptune-X is not connected");
         }
     }
-#if RASPPI >= 4
-    // 明示的な opt-in。接続済みの第2ディスプレイだけを使う。
+    // 明示的な opt-in (#476)。画面が 1 つなら X68000 の画面と共有し、2 つ以上 (Pi 4 / 5) なら第 2 の画面に出す
     const unsigned tsPort = m_Options.GetAppOptionDecimal("pix68k_ts6bga", 0);
     if (tsPort != 0) {
         // 主の画面に選ばなかった方の口 (#329。モニタのある口を選ぶので、主の画面が番号 1 のこともある。番号 1 と決め打ちしない)
         const DisplayChoice& dc = s_Display;
         const int tsIndex = platform::otherDisplay(dc.info, dc.n, dc.index);
-        if ((tsPort == 1 || tsPort == 2) && CBcmFrameBuffer::GetNumDisplays() >= 2 && tsIndex >= 0) {
+        const platform::TsOutput out = platform::chooseTsOutput(tsPort, RASPPI, dc.n, tsIndex);
+        const uint32_t tsBase = platform::tsBase(tsPort);
+        if (out == platform::TsOutput::SHARED) {
+            // 画面をもう 1 つ作らず、X68000 の画面のフレームバッファを使う。ゲストの表示選択 bit で、コア 0 が
+            // どちらを書くかを切り替える (ShowTsShared())
+            CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
+            const bool fits = fb != nullptr && fb->GetDepth() == 32 && fb->GetWidth() <= 4096 &&
+                              fb->GetPitch() >= fb->GetWidth() * 4;
+            // TS-6BGA の VRAM (2MB) を含む Ts6bga を、Machine の 1 つとスナップショットの 3 つで 4 つ確保する。
+            // Circle の new は足りないと止まるので、先にヒープの空きを見る (ヘッダなどの分を 64KB 足す)
+            size_t freeBytes = 0;
+            const bool room = HeapHasRoom(4 * sizeof(x68k::Ts6bga) + 64 * 1024, freeBytes);
+            if (fits && room && emu->initTs6bga(tsBase, false)) {
+                m_TsDisplay = fb;
+                m_TsShared = true;
+                m_Logger.Write(FromMachine, LogNotice, "TS-6BGA at $%X, shares display 0 (%ux%u) with the X68000 screen",
+                               tsBase, fb->GetWidth(), fb->GetHeight());
+            } else {
+                m_Logger.Write(FromMachine, LogWarning, "TS-6BGA: %s; not connected",
+                               !fits   ? "the screen is not a 32-bit framebuffer up to 4096 wide"
+                               : !room ? "not enough heap for VRAM"
+                                       : "cannot allocate VRAM");
+            }
+        }
+#if RASPPI >= 4
+        else if (out == platform::TsOutput::SECOND) {
             CBcmPropertyTags tags;
             TPropertyTagSimple select;
             select.nValue = (unsigned)tsIndex;
@@ -2333,7 +2369,7 @@ bool CKernel::StartMachine() {
                         (!primary || hi <= primary->GetBuffer() ||
                          lo >= uint64_t(primary->GetBuffer()) + primary->GetSize());
             }
-            if (!ready || !emu->initTs6bga(tsPort == 2 ? 0xef0000 : 0xee0000)) {
+            if (!ready || !emu->initTs6bga(tsBase)) {
                 delete m_TsDisplay; m_TsDisplay = nullptr;
                 m_Logger.Write(FromMachine, LogWarning, "TS-6BGA: cannot initialize the second display or allocate VRAM");
             } else {
@@ -2343,17 +2379,22 @@ bool CKernel::StartMachine() {
                         (m_TsDisplay->GetBuffer() + y * m_TsDisplay->GetPitch()), 0xff000000u,
                         m_TsDisplay->GetWidth());
                 m_Logger.Write(FromMachine, LogNotice, "TS-6BGA at $%X, %s %ux%u, scanout on core 0",
-                               tsPort == 2 ? 0xef0000 : 0xee0000,
+                               tsBase,
                                platform::displayIdName(dc.info[tsIndex].idKnown, dc.info[tsIndex].id),
                                m_TsDisplay->GetWidth(), m_TsDisplay->GetHeight());
             }
             select.nValue = dc.index; // 主の画面に戻す
             tags.GetTag(PROPTAG_SET_DISPLAY_NUM, &select, sizeof select, 4);
-        } else {
-            m_Logger.Write(FromMachine, LogWarning, "TS-6BGA: use pix68k_ts6bga=1 or 2; two connected displays required");
+        }
+#endif
+        else if (out == platform::TsOutput::BAD_OPTION) {
+            m_Logger.Write(FromMachine, LogWarning, "TS-6BGA: use pix68k_ts6bga=1 or 2");
+        } else if (out == platform::TsOutput::NEEDS_PI3) {
+            m_Logger.Write(FromMachine, LogWarning, "TS-6BGA: needs a Pi 3 or later; not connected");
+        } else if (out != platform::TsOutput::SHARED) {
+            m_Logger.Write(FromMachine, LogWarning, "TS-6BGA: cannot use the second display; not connected");
         }
     }
-#endif
     // RS-232C (SCC のチャネル A): rs232c=tcp:PORT なら、ネットワークの口 (net=on) の TCP のタスクとつなぐリングを、
     // コア 1 を動かす前につなぐ (つながる相手が来るまでは DCD と CTS が 0)
     {
@@ -2780,6 +2821,10 @@ void CKernel::netEndHeavy() {
 // コア0専用。表示とスクショは同じ、読み手が所有するスナップショットを使う。
 void CKernel::ShowTsFrame() {
     if (!m_TsDisplay) return;
+    if (m_TsShared) {
+        ShowTsShared(true);
+        return;
+    }
     if (const auto* frame = m_pEmulator->takeTs6bga()) {
         m_TsFrame = frame;
         m_TsChanged = true;
@@ -2814,6 +2859,195 @@ void CKernel::ShowTsFrame() {
         }, this, &pass);
 }
 
+// X68000 の画面を写した数 (コア 0 と合成するコアの合計。TS-6BGA から戻したあと、新しいフレームを写したかを見る)
+uint32_t CKernel::MainFramesShown() const {
+    return m_FramesShownByCore0 + m_pEmulator->framesSelfPresented() - __atomic_load_n(&m_TsSkipped, __ATOMIC_RELAXED);
+}
+
+// 共有するフレームバッファに X68000 の画面を実際に描いた数 (幅や高さが 0 のフレームは数えない)。
+// TS-6BGA から戻したあと、描き直したかを見る
+uint32_t CKernel::MainFramesPainted() const { return __atomic_load_n(&m_MainPainted, __ATOMIC_ACQUIRE); }
+
+// 止まっている間に X68000 の画面を描き直すときのフレーム。画面を共有するときは retainSelfFrames() を使わないので、
+// 合成するコアが写したフレームはコア 0 に渡らず、m_pLastFrame はそれより古いことがある。そのときは、止まっていれば
+// 最後に合成したもの (latestFrameWhilePaused()) を使う。共有していなければ m_pLastFrame (前と同じ)
+const Emulator::Frame* CKernel::PausedMainFrame() const {
+    if (m_TsShared)
+        if (const Emulator::Frame* f = m_pEmulator->latestFrameWhilePaused()) return f;
+    return m_pLastFrame;
+}
+
+// 受け渡しを待っているフレームがあればそれを写し (ShowNextFrame())、描けなければ最後のフレームを写す
+void CKernel::RestoreMainScreen() {
+    const uint32_t before = MainFramesPainted();
+    ShowNextFrame();
+    m_TsMainWait.stop();
+    if (!MainOwnsScreen()) return; // その中で TS-6BGA がまた選ばれた
+    if (MainFramesPainted() == before) ShowLastMainFrame();
+}
+
+// TS-6BGA から X68000 の画面に戻して、次のフレームが来ないとき: 最後のフレームを写す。
+// 描けるフレームを 1 枚も受け取っていなければ (幅や高さが 0 のフレームだけのときも) 黒にする
+void CKernel::ShowLastMainFrame() {
+    m_TsMainWait.stop();
+    if (m_Menu.isOpen()) return; // メニューが描く
+    const Emulator::Frame* last = PausedMainFrame();
+    if (last != nullptr && last->width > 0 && last->height > 0) {
+        ShowFrame(*last, m_pEmulator->paused());
+        return;
+    }
+    for (unsigned y = 0; y < m_TsDisplay->GetHeight(); ++y)
+        platform::frame_scale_detail::fillRow<platform::DeviceStore>(
+            (uint32_t*)(uintptr_t)(m_TsDisplay->GetBuffer() + y * m_TsDisplay->GetPitch()), 0xff000000u,
+            m_TsDisplay->GetWidth());
+}
+
+// 画面が 1 つで、X68000 の画面と TS-6BGA が同じフレームバッファを使うとき (#476)。コア 0 専用。
+// ゲストの表示選択 bit が 1 の間は TS-6BGA を写し、X68000 の画面は写さない (ShowTakenFrame()、PresentFromComposer() が
+// MainOwnsScreen() を見る)。0 に戻ったら X68000 の画面をすべて写し直す。
+// fromLoop が false (ShowTakenFrame() から) なら、どちらを出すかを決めるだけで、写さない。ShowTakenFrame() はこのあと
+// 新しいフレームを写し、TS-6BGA は主ループの ShowTsFrame() が写す。ShowTakenFrame() は /screen.ppm の HTTP のタスク
+// (スタック 32KB) からも呼ばれ、renderRows() の行 (16KB) を置けないため。
+// 画面の隅の数字 (osd=on) と負荷のバー (osd_bars=on) は、X68000 の画面と同じ配置と字形で TS-6BGA の上に重ねる
+// (TS-6BGA の VRAM とスクリーンショットの元の画像は変えない)。POST /message の字と左下のミキサーは、TS-6BGA を
+// 出している間は出ない
+void CKernel::ShowTsShared(bool fromLoop) {
+    if (const auto* frame = m_pEmulator->takeTs6bga()) {
+        m_TsFrame = frame;
+        m_TsChanged = true;
+    }
+    // メニューを開いている間は、メニューが最後の X68000 の画面の上に描く。閉じたら TS-6BGA を写し直す
+    // (メニューからのリセットなどで表示選択 bit が変わっていれば、閉じたあとのスナップショットで切り替える)
+    if (m_Menu.isOpen()) {
+        m_TsChanged = true;
+        __atomic_store_n(&m_TsToggleReq, 0u, __ATOMIC_RELAXED); // 開く前に押した切り替えは、閉じたあとに持ち越さない
+        return;
+    }
+    // Ctrl + メニューのキー (SendKeyReport()): ゲストが選んでいない方を出す / ゲストに従うに戻す。
+    // TS-6BGA のスナップショットをまだ受け取っていなければ、TS-6BGA は出せないので何もしない
+    bool toggled = false;
+    // メニュー、ミキサー、ゲームパッドの設定を開いているか開くよう頼まれていれば (InputToMenu())、切り替えは捨てる
+    const unsigned presses = __atomic_exchange_n(&m_TsToggleReq, 0u, __ATOMIC_ACQ_REL);
+    if ((presses & 1) != 0 && !InputToMenu() && m_TsFrame != nullptr) {
+        m_TsSwitch.toggle();
+        toggled = true;
+    }
+    const bool wasManual = m_TsSwitch.manual;
+    // ミキサーとゲームパッドの設定は X68000 の画面に重ねて描くので、開いている間は X68000 の画面を出す
+    const platform::TsShareSwitch::Step step =
+        m_TsSwitch.update(m_TsFrame != nullptr && m_TsFrame->selected(),
+                          m_TsFrame != nullptr ? m_TsFrame->selectChanges() : 0, m_MixerActive || m_PadSetupActive);
+    if (toggled || step != platform::TsShareSwitch::KEEP || wasManual != m_TsSwitch.manual) {
+        // 隅の数字の「X68000」「TS-6BGA」を、次に数える (1 秒ごと) のを待たずに替える
+        PublishOsd(platform::osdWithScreen(LoadOsd(),
+                                           m_TsSwitch.tsShown ? platform::OSD_SCREEN_TS6BGA : platform::OSD_SCREEN_X68000,
+                                           m_TsSwitch.notGuest()));
+        if (toggled)
+            m_Logger.Write(FromMachine, LogNotice, "ts6bga: Ctrl + menu key: showing %s (%s)",
+                           m_TsSwitch.tsShown ? "TS-6BGA" : "X68000",
+                           m_TsSwitch.manual ? "not the screen the guest selects" : "following the guest again");
+    }
+    switch (step) {
+    case platform::TsShareSwitch::SHOW_TS:
+        __atomic_store_n(&m_TsOwnsScreen, true, __ATOMIC_RELEASE);
+        m_TsChanged = true;
+        if (s_pTsOsd) {
+            s_pTsOsd->osd.invalidate();
+            s_pTsOsd->bars.invalidate();
+        }
+        m_TsSwitchCount++;
+        break;
+    case platform::TsShareSwitch::SHOW_MAIN:
+        __atomic_store_n(&m_TsOwnsScreen, false, __ATOMIC_RELEASE);
+        m_ShownWidth = -1; // 枠の外、数字、メッセージを含めて、すべて描き直す (ShowFrame())
+        m_TsSwitchCount++;
+        // 動いていれば次のフレームで描き直す (m_pLastFrame は TS-6BGA を写していた分だけ古い)。止まっていれば今写す。
+        // 0.1 秒たってもフレームが来なければ (X68000 の画面の表示期間がないときなど)、最後のフレームを写す (下)
+        m_TsMainWait.start(CTimer::GetClockTicks64(), MainFramesPainted());
+        if (fromLoop && m_pEmulator->paused()) RestoreMainScreen();
+        return;
+    case platform::TsShareSwitch::KEEP:
+        break;
+    }
+    if (!m_TsSwitch.tsShown && m_TsMainWait.waiting() && fromLoop) {
+        if (m_TsMainWait.check(CTimer::GetClockTicks64(), MainFramesPainted(), CLOCKHZ / 10, m_pEmulator->paused()) ==
+            platform::TsMainWait::EXPIRED) {
+            RestoreMainScreen();
+        }
+    }
+    if (!m_TsSwitch.tsShown || !fromLoop) return;
+    // TS-6BGA の中身が変わらなくても、X68000 のフレームごとに隅の数字が変わったかを見る (主ループのたびには見ない)
+    // 合成したフレームの数で見る (画面を共有するときは、合成するコアが写したフレームはコア 0 に来ないので、
+    // m_FramesShownByCore0 はほとんど進まない)
+    uint32_t published, dropped;
+    m_pEmulator->frameCounts(published, dropped);
+    const bool newMain = m_TsMainShown != published;
+    if (!m_TsChanged && !newMain) return;
+    m_TsMainShown = published;
+    const int sw = (int)m_TsDisplay->GetWidth(), sh = (int)m_TsDisplay->GetHeight();
+    const platform::TsFit fit = platform::tsFit(sw, sh, m_TsFrame->width(), m_TsFrame->height());
+    if (!s_pTsOsd && !m_TsOsdNoRoom) {
+        // Circle の new は足りないと全体を止めるので、先に空きを見る。足りなければ数字なしで写す
+        size_t freeBytes;
+        if (HeapHasRoom(sizeof(TsOsdMem), freeBytes))
+            s_pTsOsd = new TsOsdMem;
+        else
+            m_TsOsdNoRoom = true;
+    }
+    if (TsOsdMem* const mem = s_pTsOsd) {
+        const int mode = __atomic_load_n(&m_Settings.osd, __ATOMIC_RELAXED);
+        const bool on = mode != 0 && !m_MenuActive;
+        const platform::OsdValue value = LoadOsd();
+        const auto rect = platform::chooseOsd(mode, sw, sh, fit.x, fit.y, fit.w, fit.h,
+            platform::osdChars(value), platform::osdRows(value),
+            platform::osdRowsNarrow(value), platform::osdRows(value, false));
+        __atomic_store_n(&m_OsdPlaced, rect.w > 0, __ATOMIC_RELAXED); // ShowFrame() の代わりに置く (UpdateOsd())
+        const auto osd = mem->osd.update(on, value, rect);
+        platform::OsdValue barsValue;
+        barsValue.a = __atomic_load_n(&m_OsdBars, __ATOMIC_RELAXED);
+        const auto barsRect = platform::placeOsdBars(mode, sw, sh, fit.x, fit.y, fit.w, fit.h,
+            mem->osd.shown ? mem->osd.rect : platform::OsdRect());
+        const auto bars = mem->bars.update(mem->osd.shown &&
+            __atomic_load_n(&m_Settings.osdBars, __ATOMIC_RELAXED) != 0, barsValue, barsRect);
+        if (osd.draw) platform::renderOsd(mem->osdImage, rect, value);
+        if (bars.draw) platform::renderOsdBars(mem->barsImage, barsRect, barsValue.a);
+        // 数字を描いた、消した、動かしたときは、TS-6BGA が変わっていなくても写し直す
+        m_TsChanged |= osd.draw || osd.erase || bars.draw || bars.erase;
+    }
+    if (!m_TsChanged) return;
+    m_TsChanged = false;
+    const u64 t0 = CTimer::GetClockTicks64();
+    m_TsFrame->renderRows(sw, sh,
+        [](void* ctx, const uint32_t* row, unsigned y, unsigned n) {
+            auto* k = static_cast<CKernel*>(ctx);
+            auto* fb = k->m_TsDisplay;
+            auto* dst = (uint32_t*)(uintptr_t)(fb->GetBuffer() + y * fb->GetPitch());
+            // 数字は RAM の行に重ねてからフレームバッファに書く (書いてから重ねると、その間 TS-6BGA の画面が見えてちらつく)。
+            // renderRows() が使い回す行は変えない
+            uint32_t* const composed = s_pTsOsd ? s_pTsOsd->composed : nullptr;
+            bool copied = false;
+            auto overlay = [&](const platform::OsdState& state, const uint32_t* image) {
+                const auto& r = state.rect;
+                if (!state.shown || (int)y < r.y || (int)y >= r.y + r.h) return;
+                const int x0 = r.x < 0 ? 0 : r.x;
+                const int x1 = r.x + r.w > (int)n ? (int)n : r.x + r.w;
+                if (x0 >= x1 || !composed) return;
+                if (!copied) { memcpy(composed, row, n * sizeof(uint32_t)); copied = true; }
+                memcpy(composed + x0, image + ((int)y - r.y) * r.w + x0 - r.x, (x1 - x0) * sizeof(uint32_t));
+            };
+            if (s_pTsOsd) {
+                overlay(s_pTsOsd->osd, s_pTsOsd->osdImage);
+                overlay(s_pTsOsd->bars, s_pTsOsd->barsImage);
+            }
+            platform::frame_scale_detail::storeRow<platform::DeviceStore>(dst, copied ? composed : row, n);
+        }, this, nullptr, true); // 利用者が切り替えたときは、表示選択 bit が 0 でも VRAM の絵を出す
+    // 写した回数と時間 (10 秒ごとのログ。ReportSpeed())
+    const u64 dt = CTimer::GetClockTicks64() - t0;
+    m_TsRenders++;
+    m_TsRenderTicks += dt;
+    if (dt > m_TsRenderMax) m_TsRenderMax = dt;
+}
+
 bool CKernel::netSnapshotTs6bga(u8* rgb, unsigned capacity, int& width, int& height, bool output) {
     if (!m_TsDisplay || !m_pEmulator) return false;
     if (const auto* frame = m_pEmulator->takeTs6bga()) {
@@ -2821,7 +3055,9 @@ bool CKernel::netSnapshotTs6bga(u8* rgb, unsigned capacity, int& width, int& hei
         m_TsChanged = true; // スクショが受け取ったフレームも次の表示で写す
     }
     if (!m_TsFrame) return false;
-    if (output && !m_TsFrame->selected()) return netSnapshotScreen(rgb, capacity, width, height);
+    // output: HDMI に出している方。画面を共有していれば、利用者の切り替え (Ctrl + メニューのキー) も含めて決まっている
+    const bool shown = m_TsShared ? m_TsSwitch.tsShown : m_TsFrame->selected();
+    if (output && !shown) return netSnapshotScreen(rgb, capacity, width, height);
     // RGBへの変換が終わるまでタスクを譲らない。コア1はこのコピーを上書きしない。
     return m_TsFrame->snapshotRgb(rgb, capacity, width, height);
 }
@@ -2851,7 +3087,8 @@ bool CKernel::netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& hei
     if (m_pEmulator == nullptr) return false;
     const Emulator::Frame* f = nullptr;
     if (m_MenuActive) {
-        // メニューの下に描くフレーム (m_pLastFrame) をそのまま写す
+        // メニューの下に描くフレーム (DrawMenu() と同じ PausedMainFrame()。共有していなければ m_pLastFrame) をそのまま写す
+        f = PausedMainFrame();
     } else if (const Emulator::Frame* latest = m_pEmulator->latestFrameWhilePaused()) {
         f = latest;
     } else if (!m_ComposerPresenting || !m_pEmulator->hasPresenter()) {
@@ -3010,11 +3247,16 @@ void CKernel::ShowNextFrame() {
 void CKernel::ShowTakenFrame(const Emulator::Frame* frame) {
     // メニューを開いているとき (止める前に合成していたフレーム) は、下の DrawMenu() が写してメニューを描く。
     // ここでフレームバッファに写すと、メニューのない画面が一瞬映る (#282。下書きがあれば DrawMenu() はそこに描いてから写す)
-    if (!m_Menu.isOpen()) ShowFrame(*frame);
+    // 画面を TS-6BGA と共有するときは、先に表示選択 bit を見て、どちらを写すかを決める (#476)
+    if (m_TsShared) ShowTsShared(false);
+    if (!m_Menu.isOpen() && MainOwnsScreen())
+        ShowFrame(*frame);
+    else if (!MainOwnsScreen())
+        __atomic_fetch_add(&m_TsSkipped, 1u, __ATOMIC_RELAXED); // 写した fps に数えない
     m_FramesShownByCore0++;
     UpdateOsd();
     m_pLastFrame = frame; // 次に takeFrame() を呼ぶまで、コア 1 / 2 はこのバッファに描かない
-    ShowTsFrame(); // 通常画面はフィルター前の新しいフレームから第2 HDMIへ写す
+    if (!m_TsShared) ShowTsFrame(); // 通常画面はフィルター前の新しいフレームから第2 HDMIへ写す
     if (__atomic_load_n(&m_BootTicks[BootFrame], __ATOMIC_RELAXED) == 0)
         __atomic_store_n(&m_BootTicks[BootFrame], CTimer::GetClockTicks64(), __ATOMIC_RELAXED);
     LogShownScreen();
@@ -3074,7 +3316,10 @@ void CKernel::LogShownScreen() {
 // 参照)
 void CKernel::PresentFromComposer(void* ctx, const Emulator::Frame& frame) {
     CKernel* k = (CKernel*)ctx;
-    k->ShowFrame(frame);
+    if (k->MainOwnsScreen())
+        k->ShowFrame(frame);
+    else
+        __atomic_fetch_add(&k->m_TsSkipped, 1u, __ATOMIC_RELAXED); // TS-6BGA を出している間は写さない (#476)
     if (__atomic_load_n(&k->m_BootTicks[BootFrame], __ATOMIC_RELAXED) == 0)
         __atomic_store_n(&k->m_BootTicks[BootFrame], CTimer::GetClockTicks64(), __ATOMIC_RELEASE);
 }
@@ -3233,6 +3478,7 @@ const platform::BezelImage* CKernel::LoadBezel(int filter) {
 void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
     if (fb == nullptr || fb->GetDepth() != 32 || frame.width <= 0 || frame.height <= 0) return;
+    if (dest == nullptr) __atomic_fetch_add(&m_MainPainted, 1u, __ATOMIC_RELEASE); // コア 0 か合成するコア
     u8* base = dest != nullptr ? dest : (u8*)(uintptr)fb->GetBuffer();
     const unsigned pitch = fb->GetPitch();
     const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
@@ -3584,7 +3830,7 @@ void CKernel::UpdateOsd() {
     if (m_OsdTicks != 0 && now - m_OsdTicks < CLOCKHZ) return;
     uint32_t published, dropped;
     m_pEmulator->frameCounts(published, dropped);
-    const uint32_t shown = m_FramesShownByCore0 + m_pEmulator->framesSelfPresented();
+    const uint32_t shown = MainFramesShown(); // TS-6BGA を出していて写さなかったフレームは数えない
     uint64_t cycles, us, frames;
     m_pEmulator->stats(cycles, us, frames);
     // 画面の右下の使用率のバー: 各コアが仕事をした時間の合計 (0 番目はコア 0 が待った時間の合計)
@@ -3670,6 +3916,11 @@ void CKernel::UpdateOsd() {
         if (m_pHostNet != nullptr) s.ipv4 = m_pHostNet->IPv4();
         // 音源の行 (縦に並べるときの数字の下。#310)。鳴ったかは、ミキサーの画面と同じ値の、前に見てから閉じた 1 秒の区間で見る
         platform::osdSound(s, platform::soundSources(m_Settings, m_MidiFault), m_SoundWindow.takeUnread());
+        // TS-6BGA と画面を共有しているとき (#476): いま出している画面と、利用者が切り替えたか
+        if (m_TsShared) {
+            s.screen = m_TsSwitch.tsShown ? platform::OSD_SCREEN_TS6BGA : platform::OSD_SCREEN_X68000;
+            s.screenManual = m_TsSwitch.notGuest();
+        }
         // 1 枚も合成していなければ (X68000 が止まっている) 出さない (ExpireOsd())
         PublishOsd(published != m_OsdFrames[0] ? platform::packOsd(s) : platform::OsdValue());
     }
@@ -3700,8 +3951,11 @@ void CKernel::ExpireOsd() {
     if (now - m_OsdPublishedTicks < 2 * CLOCKHZ) return;
     PublishOsd(platform::OsdValue());
     m_OsdTicks = 0; // フレームが来たら数え直す
-    if ((m_OsdState.shown || m_BarsState.shown) && m_pLastFrame != nullptr && m_pEmulator->paused())
-        ShowFrame(*m_pLastFrame, true);
+    if (const Emulator::Frame* main = PausedMainFrame();
+        MainOwnsScreen() && (m_OsdState.shown || m_BarsState.shown) && main != nullptr && m_pEmulator->paused())
+        ShowFrame(*main, true);
+    // TS-6BGA を出していれば、次の ShowTsFrame() で数字を見直して消す (フレームが来なくても)
+    if (!MainOwnsScreen()) m_TsMainShown = ~0u;
 }
 
 // POST /message (CHttpTask、コア 0) から呼ぶ。字を並べて字形にし、写す役のコアに渡す。消す時刻は ShowFrame() が見る。
@@ -3763,7 +4017,8 @@ void CKernel::ServiceMessage() {
     }
     if (!need) return;
     m_MsgRedraw = false;
-    if (m_pLastFrame != nullptr && m_pEmulator->paused()) ShowFrame(*m_pLastFrame, true);
+    if (const Emulator::Frame* main = PausedMainFrame(); main != nullptr && m_pEmulator->paused() && MainOwnsScreen())
+        ShowFrame(*main, true);
 }
 
 // コア 1 が読んだテキスト画面が前回と違えば、UART のログに出す。tools/qemu_human68k.sh が読む
@@ -4576,6 +4831,21 @@ void CKernel::ReportSpeed() {
         m_ScreenLogged[2] = m_FramesShownByCore0;
         m_ScreenLogged[3] = self;
     }
+    // 画面を共有する TS-6BGA (#476): 前のログからの、TS-6BGA を写した回数と 1 回の平均と最大、出す方を切り替えた回数
+    if (m_TsShared) {
+        const uint32_t n = m_TsRenders - m_TsLogged[0];
+        const uint64_t ticks = m_TsRenderTicks - m_TsRenderTicksLogged;
+        m_Logger.Write(FromMachine, LogNotice,
+                       "ts6bga: last 10 s: %u renders, %u us each on average, %u us at most; %u switches; showing %s%s",
+                       n, n ? (unsigned)(ticks * 1000000 / CLOCKHZ / n) : 0u,
+                       (unsigned)(m_TsRenderMax * 1000000 / CLOCKHZ), m_TsSwitchCount - m_TsLogged[1],
+                       m_TsSwitch.tsShown ? "TS-6BGA" : "X68000",
+                       m_TsOsdNoRoom ? "; no memory for osd= on TS-6BGA" : "");
+        m_TsLogged[0] = m_TsRenders;
+        m_TsLogged[1] = m_TsSwitchCount;
+        m_TsRenderTicksLogged = m_TsRenderTicks;
+        m_TsRenderMax = 0;
+    }
     // 1 フレームを写す時間は、前のログからの区間で出す (最大は、合成するコアが同時に書き換えると 1 フレーム分
     // ずれることがある。ログ用なので気にしない)
     const uint32_t copies = __atomic_load_n(&m_CopyCount, __ATOMIC_RELAXED);
@@ -4852,14 +5122,25 @@ void CKernel::SendKeyReport(u8 mods, const u8 down[32]) {
     u8 outMods = 0, outDown[32], events[6];
     int nEvents = 0;
     switch (m_MenuKeys.filterBits(mods, down, InputToMenu(), outMods, outDown, events, nEvents)) {
+    case platform::MenuKeyFilter::SWITCH_SCREEN:
+        // Ctrl + メニューのキー: TS-6BGA と画面を共有していれば、出す画面を切り替える (押した回数を数え、主ループの
+        // ShowTsShared() が奇数回なら切り替える)。同じレポートのほかのキーの変化は、メニューのキーを除いて X68000 に送る。
+        // 共有していなければメニューを開く (前と同じ)
+        if (m_TsShared) {
+            __atomic_fetch_add(&m_TsToggleReq, 1u, __ATOMIC_RELEASE);
+            break;
+        }
+        [[fallthrough]];
     case platform::MenuKeyFilter::OPEN:
         m_Keys.releaseAll([emu](uint8_t u, bool d) { return emu->keyEvent(u, d); });
+        __atomic_store_n(&m_TsToggleReq, 0u, __ATOMIC_RELAXED); // それまでの Ctrl + メニューのキーは捨てる
         m_MenuActive = true; // 主ループがコア 1 を止めてから開く
         return;
     case platform::MenuKeyFilter::OPEN_MIXER:
         // X68000 が止まっている間 (deploy の再起動待ちなど) は開かない。何も送らない
         if (m_DeployHeld || m_pEmulator->paused()) return;
         m_MenuKeyHead = m_MenuKeyTail = 0;
+        __atomic_store_n(&m_TsToggleReq, 0u, __ATOMIC_RELAXED); // それまでの Ctrl + メニューのキーは捨てる (#476)
         // 主ループが開く (ServiceMixer())。X68000 は止めない。キーもマウスもゲームパッドも離したことにする (送れなかった分は
         // 主ループの ResendKeys() と ResendInput() が送り直す)
         ReleaseInput();

@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ff.h" // diskio.h より先に
+#include "ff_host.h" // diskio.h より先に
 #include "diskio.h"
 #include "platform/config_kernel.h"
 #include "platform/net_files.h"

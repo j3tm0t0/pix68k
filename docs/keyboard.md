@@ -14,7 +14,7 @@ USB キーボードは 4 台まで使える (Circle の `ukbd1`〜`ukbd8` のう
   タイムアウトがないので、LED の要求に答えないキーボードがあると主ループが回らなくなり、Ctrl + Alt + Delete も受け付けない (前からある制約)
 - 合わせたあとの押しているキーが 6 つを超えても、すべて X68000 に送る。1 台のキーボードが ErrorRollOver (押しすぎ) を送ってきたときは、
   そのキーボードの前の状態のままにする
-- 接続したときのログに `keyboard attached (0627:0001, country 0, layout usb, auto, ukbd1, keyboard 1)` のように、
+- 接続したときのログに `keyboard attached (0627:0001, country 0, rpi-country 0, layout usb, auto, ukbd1, keyboard 1)` のように、
   Circle の装置の名前と、何台目の枠に入れたかを出す
 
 USB キーボードの Ctrl + Alt + Delete で Raspberry Pi を再起動する (離れた場所にある pix68k 専用の Pi を、USB キーボードとして動く
@@ -48,15 +48,17 @@ USB キーボードの Ctrl + Alt + Delete で Raspberry Pi を再起動する (
 
 ## Pi 400 のキーボード
 
-Pi 400 の本体のキーボードは、Pi の中では USB の HID キーボードとして見える (VID:PID は `04d9:0007` のはず。下を参照)。
+Pi 400 の本体のキーボードは、Pi の中では USB の HID キーボードとして見える (VID:PID は `04d9:0007`。US 版と日本語版で同じ)。
+対応しているのは日本語版と英語 (US) 版で、ほかの国の配列 (英国版など) の Pi 400 は US 版として扱う (`keyboard=auto` では、`rpi-country-code` が 7 でなく、`bCountryCode` も 15 でなければ `pi400us` になる)。
 X68000 にしかないキーを置ける余りのキーがないので、ラズベリーのキー (左 GUI) を押している間、ほかのキーを X68000 のキーに置き換える
 (`src/platform/key_remap.h`)。Fn はキーボードの中で処理されて USB に出てこないので、切り替えには使えない。
 置き換えた先は、普通の USB キーボードの F13〜F24 などと同じ usage ID なので、X68000 の側は区別しない。
 
-| X68000 のキー | 普通の USB キーボード | Pi 400 (英語版、日本語版) |
+| X68000 のキー | 普通の USB キーボード | Pi 400 (英語 (US) 版、日本語版) |
 | --- | --- | --- |
 | 設定メニュー | Scroll Lock、Application、Menu | ラズベリー + M |
 | 音を鳴らしたまま変えるミキサー (X68000 のキーではない) | Shift + Scroll Lock、Application、Menu | Shift + ラズベリー + M |
+| X68000 の画面と TS-6BGA の切り替え (X68000 のキーではない。TS-6BGA と画面を共有しているときだけ。[ts6bga.md](ts6bga.md)) | Ctrl + Scroll Lock、Application、Menu | Ctrl + ラズベリー + M |
 | XF1 | 左 Alt、F11、F20 | 左 Alt、F11、ラズベリー + 1 |
 | XF2 | F12、無変換、F21 | F12、ラズベリー + 2 (日本語版は 無変換 も) |
 | XF3 | 変換、F22 | ラズベリー + 3 (日本語版は 変換 も) |
@@ -81,7 +83,7 @@ X68000 にしかないキーを置ける余りのキーがないので、ラズ�
 | ROLL UP | Page Down | ラズベリー + ↓ |
 | ROLL DOWN | Page Up | ラズベリー + ↑ |
 | _ (JIS の ろ) | ろ、ISO 配列の左 SHIFT の右 | ラズベリー + / (日本語版は ろ も) |
-| ¥ | ` (JIS の 半角/全角 の位置)、¥ | 英語版は `、日本語版は ¥ |
+| ¥ | ` (JIS の 半角/全角 の位置)、¥ | US 版は `、日本語版は ¥ |
 | テンキー | テンキー | Num Lock を点けたときのキーボードのテンキー (下を参照) |
 
 ほかのキーは普通の USB キーボードと同じで、JIS 配列で同じ位置にある X68000 のキーになる。
@@ -94,11 +96,13 @@ X68000 にしかないキーを置ける余りのキーがないので、ラズ�
 - Raspberry Pi の説明書によると、Pi のキーボードは Num Lock がオンの間、一部の文字のキーがテンキーとして動く。
   X68000 の INS の状態に合わせて Num Lock をオンにすると文字が打てなくなるので、Pi 400 では INS の状態を Num Lock の LED に反映しない。
   Num Lock のキーは X68000 に送らず、Num Lock のオンとオフ (LED と、キーボードの中のテンキー) を切り替える。CLR はラズベリー + L で打つ
-- Pi 400 の上で、接続したキーボードの VID:PID が `04d9:0007` なら Pi 400 のキーボードとして扱う (`04d9` は Holtek の VID でほかのキーボードにもあるので、ほかの機種では自動で切り替えない)。英語版と日本語版は VID:PID が同じなので、HID 記述子の
-  `bCountryCode` (国のコード) が 15 (日本) のときだけ日本語版とする。日本語版で処理が変わるのは、半角/全角 のキーを ¥ ではなく 全角 にすることだけ。
+- Pi 400 の上で、接続したキーボードの VID:PID が `04d9:0007` なら Pi 400 のキーボードとして扱う (`04d9` は Holtek の VID でほかのキーボードにもあるので、ほかの機種では自動で切り替えない)。US 版と日本語版は VID:PID が同じで、日本語版の HID 記述子の
+  `bCountryCode` (国のコード) も 0 だった。そこで、ファームウェアが device tree の `/chosen/rpi-country-code` に入れる配列の番号が 7 (日本) のとき、
+  または `bCountryCode` が 15 (日本) のときに日本語版とする (#359)。Raspberry Pi OS の初回設定 (piwiz) も `rpi-country-code` で配列を決めていて、
+  その表では 1 が英国、4 が米国、7 が日本 (0 は不明)。日本語版で処理が変わるのは、半角/全角 のキーを ¥ ではなく 全角 にすることだけ。
   自動で見分けられなければ、`pix68k.cfg` に `keyboard=pi400jp` と書いて選ぶ。`keyboard=usb` と書くと置き換えをしない
 - 外付けの USB キーボードもいっしょに使える。置き換えをするのは、Pi 400 の本体のキーボード (`04d9:0007`) だけ (`keyboard=auto` のとき。上の「USB キーボードと Ctrl + Alt + Delete」を参照)
-- 接続したときのログに `keyboard attached (04d9:0007, country 0, layout pi400us, auto, ukbd1, keyboard 1)` のように、VID:PID、`bCountryCode`、選んだキーボードの種類を出す
+- 接続したときのログに `keyboard attached (04d9:0007, country 0, rpi-country 4, layout pi400us, auto, ukbd1, keyboard 1)` のように、VID:PID、`bCountryCode`、`rpi-country-code` (読まなかったときとなかったときは 0。読むのは Pi 400 で `keyboard=auto` のときだけ)、選んだキーボードの種類を出す
 - Ctrl + Alt + Delete は Raspberry Pi の再起動になる。X68000 のリセット (ホットリスタート、CTRL + OPT.1 + DEL) は Ctrl + ラズベリー + O + Delete で打つ (ラズベリー + O を押してから Delete。ラズベリーを押していても、OPT.1 を押している間は Delete を INS に置き換えない)
 
 ほかの機種で、Scroll Lock、Application、Menu のどれもないキーボードを使うときは、`pix68k.cfg` に `keyboard=pi400us` (日本語配列は `keyboard=pi400jp`) と書いて起動し直すと、左 Windows (Command) キーがラズベリーのキーの代わりになる。左 Windows + M で設定メニュー、Shift + 左 Windows + M でミキサーを開く (Pi 5 と、Scroll Lock などのないキーボードで `pi400us` を確かめた)。
@@ -109,12 +113,17 @@ X68000 にしかないキーを置ける余りのキーがないので、ラズ�
 
 実機で確かめたこと:
 
-- 日本語版の Pi 400 (c03130) のキーボードは VID:PID が `04d9:0007` で、`bCountryCode` は 0 だった。自動では英語版 (`pi400us`) と判定されるので、`pix68k.cfg` に `keyboard=pi400jp` と書く (#359)
-- 英語版の Pi 400 で、Num Lock をオンにするとキーボードの中のテンキーを使えた
+- 日本語版の Pi 400 (c03130) のキーボードは VID:PID が `04d9:0007` で、`bCountryCode` は 0 だった。`bCountryCode` だけで見ていた前の版では US 版 (`pi400us`) と判定されたため、`pix68k.cfg` に `keyboard=pi400jp` と書く必要があった (#359)
+- `rpi-country-code` は、日本語版 (400J) で 7、US 版 (400us) で 4 だった。どちらも `keyboard=auto` で正しい種類になった (#359)
+- US 版のキーボードも VID:PID は `04d9:0007` だった
+- US 版の Pi 400 で、Num Lock をオンにするとキーボードの中のテンキーを使えた
+- 日本語版の Pi 400 (400J) で `keyboard=pi400jp` を指定し、Human68k 3.02 のコマンドラインで、半角/全角 のキーで 全角 になること、¥ のキーで ¥ が入ること、Shift + ろ で _ が入ることを確かめた
+  (かなでないとき、X68000 の _ のキーは Shift なしでは文字にならない)
 
 実機で確かめていないこと:
 
-- 英語版のキーボードの VID:PID (`04d9:0007` は [pi400kb](https://github.com/Gadgetoid/pi400kb) の説明による)
+- ファームウェアが古いときに `rpi-country-code` が入るか。入らなければ 0 になり、`bCountryCode` が 15 でなければ US 版 (`pi400us`) と判定される
 - 日本語版の Num Lock とキーボードの中のテンキー
+- 日本語版の 無変換、変換、カタカナひらがな のキー
 - Fn + Delete (Insert) 以外の Fn の組み合わせ (Home、Page Up など) で送られる usage ID。
   Fn の組み合わせを使わずに打てるよう、HOME、ROLL UP、ROLL DOWN、INS もラズベリーのキーとの組み合わせに割り当てた

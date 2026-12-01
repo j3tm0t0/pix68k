@@ -29,6 +29,9 @@ static constexpr uint16_t PI400_KEYBOARD_VID = 0x04d9;
 static constexpr uint16_t PI400_KEYBOARD_PID = 0x0007;
 // HID 記述子の bCountryCode で日本語配列を表す値 (HID 1.11 の 6.2.1。15 = Japan (Katakana))
 static constexpr uint8_t HID_COUNTRY_JAPAN = 15;
+// Pi 400 の配列の番号。VideoCore のファームウェアが device tree の /chosen/rpi-country-code (32 ビット) に入れる。
+// Raspberry Pi OS の初回設定 (piwiz) が、この値で国とキーボードの配列を決めている (1 = 英国、4 = 米国、7 = 日本など。0 は不明)
+static constexpr uint32_t RPI_COUNTRY_JAPAN = 7;
 
 inline const char* keyLayoutName(KeyLayout l) {
     switch (l) {
@@ -51,13 +54,13 @@ inline bool parseKeyLayout(const char* s, KeyLayout& layout, bool& detect) {
     return true;
 }
 
-// つないだキーボードの VID:PID と、HID 記述子の bCountryCode (なければ 0) から種類を決める。
-// pi400 は動いている機種が Pi 400 か。04d9 は Holtek の VID でほかのキーボードにもあるので、Pi 400 の上でだけ
-// Pi 400 のキーボードとみなす。Pi 400 の英語版と日本語版は VID:PID が同じなので、bCountryCode が日本 (15) のときだけ
-// 日本語版とする (実機の日本語版 (c03130) は 0 を返し、英語版と判定された。そのときは pix68k.cfg の keyboard=pi400jp で選ぶ。#359)
-inline KeyLayout detectKeyLayout(uint16_t vid, uint16_t pid, uint8_t country, bool pi400) {
+// つないだキーボードの VID:PID と、HID 記述子の bCountryCode (なければ 0)、device tree の rpi-country-code (なければ 0)
+// から種類を決める。pi400 は動いている機種が Pi 400 か。04d9 は Holtek の VID でほかのキーボードにもあるので、Pi 400 の上でだけ
+// Pi 400 のキーボードとみなす。Pi 400 の英語版と日本語版は VID:PID が同じで、日本語版 (c03130) の bCountryCode も 0 だった。
+// そこで rpi-country-code が日本 (7) か、bCountryCode が日本 (15) のときに日本語版とする (#359)
+inline KeyLayout detectKeyLayout(uint16_t vid, uint16_t pid, uint8_t country, uint32_t rpiCountry, bool pi400) {
     if (!pi400 || vid != PI400_KEYBOARD_VID || pid != PI400_KEYBOARD_PID) return KeyLayout::STANDARD;
-    return country == HID_COUNTRY_JAPAN ? KeyLayout::PI400_JP : KeyLayout::PI400_US;
+    return rpiCountry == RPI_COUNTRY_JAPAN || country == HID_COUNTRY_JAPAN ? KeyLayout::PI400_JP : KeyLayout::PI400_US;
 }
 
 // Pi 400 で、ラズベリーのキーを押している間に置き換えるキー (USB の usage ID)。

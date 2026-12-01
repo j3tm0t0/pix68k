@@ -44,12 +44,14 @@ namespace platform {
 
 static constexpr int OSD_CHARS = 27;   // 「999/999/999 999% 127.9C THR」が入る文字数 (ホスト版の横 1 行。IP アドレスは出さない)
 static constexpr int OSD_CHARS_BASE = 23; // 「999/999/999 999% 127.9C」が入る文字数 (横 1 行。THR を出さないとき)
-static constexpr int OSD_CHARS_MAX = OSD_CHARS + 16; // 横 1 行の上限 (「 255.255.255.255」を足したとき)
+// 横 1 行の上限 (「 255.255.255.255」と、TS-6BGA と画面を共有しているときの「 TS-6BGA*」(#476) を足したとき)
+static constexpr int OSD_CHARS_MAX = OSD_CHARS + 16 + 9;
 static constexpr int OSD_V_COLS = 15;  // 縦に並べるときの 1 行の文字数 (「255.255.255.255」)
 static constexpr int OSD_V_ITEM = 11;  // IP アドレスのほかの行の文字数の上限 (上の注釈を参照)
 static constexpr int OSD_V_ITEMS = 8;  // IP アドレスのほかの行の数 (Pi、MPU、フレーム、速さ、ヒープ、温度、ファン、クロックを下げたか)
 static constexpr int OSD_V_SOUND_ROWS = 4; // 音源の行の数の上限 (OPM と ADPCM、まーきゅりーゆにっと、MIDI、CD。#310)
-static constexpr int OSD_V_ROWS = OSD_V_ITEMS + OSD_V_SOUND_ROWS + 1; // 縦に並べるときの行数の上限 (音源と IP アドレスの行を足す)
+// 縦に並べるときの行数の上限 (TS-6BGA と画面を共有しているときの出している画面の行 (#476)、音源と IP アドレスの行を足す)
+static constexpr int OSD_V_ROWS = OSD_V_ITEMS + 1 + OSD_V_SOUND_ROWS + 1;
 static constexpr int OSD_V_ROWS_NARROW = OSD_V_ROWS + 1; // 狭い並び (1 行 OSD_V_ITEM 文字) の行数の上限 (IP アドレスが 2 行)
 // formatOsdRows() が作る文字数の上限 (横 1 行より多い。狭い並びの OSD_V_ITEM * OSD_V_ROWS_NARROW = 154 より多い)
 static constexpr int OSD_TEXT_MAX = OSD_V_COLS * OSD_V_ROWS;
@@ -84,6 +86,8 @@ inline const char* osdMidiFaultText(int midiOut, int fault) {
     if (fault == OSD_MIDI_FAILED || midiOut == 1) return "failed"; // uart にファイルはない
     return midiOut == 0 ? "no SF2" : "no ROM";
 }
+// TS-6BGA と画面を共有しているとき (#476)、いま出している画面 (OsdStats::screen)
+enum OsdScreen { OSD_SCREEN_NONE = 0, OSD_SCREEN_X68000 = 1, OSD_SCREEN_TS6BGA = 2 };
 // 詰められるいちばん大きい値 (これより大きい値はこの値にする)
 static constexpr unsigned OSD_FPS_DECI_MAX = 9999; // fps (0.1 単位。999.9)
 static constexpr unsigned OSD_COUNT_MAX = 999;     // 置き換わった数、速さ (%)
@@ -166,6 +170,11 @@ struct OsdStats {
     unsigned soundSources = 0, soundActive = 0;
     int midiOut = 0;
     int midiFault = OSD_MIDI_OK; // MIDI の音源を用意できなかったか (OsdMidiFault)
+    // TS-6BGA と画面を共有しているとき (#476)、いま出している画面 (OsdScreen。縦に並べるときだけ、数字の下、音源の上に
+    // 「X68000」「TS-6BGA」と出す)。screenManual は利用者が Ctrl + メニューのキーで切り替えた (ゲストの表示選択と違う方を
+    // 出している) か。そのときは「*」を付ける
+    int screen = OSD_SCREEN_NONE;
+    bool screenManual = false;
 };
 
 // 詰めた数字。a が 0 なら「まだ数字がない」(a の bit 63 が 1 なら数字がある)。下位からの並び:
@@ -175,7 +184,8 @@ struct OsdStats {
 //      (0 なら出さない)、24-25 MPU (0 出さない、1 68000、2 68030、3 68060)、26-33 MPU のクロック (MHz)、
 //      34-38 Pi のモデル (OsdPi)、39-47 ARM のクロック (10MHz 単位)、48-61 最高速モードの実効のクロック (MHz。0 なら出さない)
 //   c: 0-31 IP アドレス (0 なら出さない)、32-37 つないでいる音源、38-43 鳴った音源、44-46 MIDI の行き先 (#310)、
-//      47-48 MIDI の音源を用意できなかったか (OsdMidiFault。#362)
+//      47-48 MIDI の音源を用意できなかったか (OsdMidiFault。#362)、49-50 出している画面 (OsdScreen。#476)、
+//      51 利用者が画面を切り替えた
 struct OsdValue {
     uint64_t a = 0, b = 0, c = 0;
     bool valid() const { return a != 0; }
@@ -188,6 +198,16 @@ struct OsdValue {
 namespace osd_detail {
 inline uint64_t capTo(unsigned v, unsigned max) { return v > max ? max : v; }
 } // namespace osd_detail
+
+// 詰めた値の、出している画面 (#476) だけを替える (切り替えたときに、次に数えるのを待たずに出し直すため)。
+// 数字がなければそのまま
+inline OsdValue osdWithScreen(OsdValue v, int screen, bool manual) {
+    if (!v.valid()) return v;
+    v.c &= ~(7ull << 49);
+    if (screen == OSD_SCREEN_X68000 || screen == OSD_SCREEN_TS6BGA)
+        v.c |= (uint64_t)screen << 49 | (uint64_t)(manual ? 1 : 0) << 51;
+    return v;
+}
 
 inline OsdValue packOsd(const OsdStats& s) {
     using osd_detail::capTo;
@@ -212,7 +232,7 @@ inline OsdValue packOsd(const OsdStats& s) {
     // MIDI ボードがなければ 0 にする (出ない値の違いで描き直さないように)
     if ((s.soundSources & OSD_SND_MIDI) && s.midiFault > OSD_MIDI_OK && s.midiFault <= OSD_MIDI_FAULT_MAX)
         v.c |= (uint64_t)s.midiFault << 47;
-    return v;
+    return osdWithScreen(v, s.screen, s.screenManual);
 }
 
 // 詰めた値を数字に戻す。packOsd() を通していない値 (ビットがすべて 1 など) でも、詰められるいちばん大きい値までにする
@@ -246,6 +266,9 @@ inline OsdStats unpackOsd(const OsdValue& v) {
     s.midiOut = midi <= 4 ? (int)midi : 2;
     const unsigned fault = (unsigned)(v.c >> 47 & 3);
     s.midiFault = fault <= OSD_MIDI_FAULT_MAX ? (int)fault : OSD_MIDI_FAILED;
+    const unsigned screen = (unsigned)(v.c >> 49 & 3);
+    s.screen = screen == 0 ? OSD_SCREEN_NONE : screen == 1 ? OSD_SCREEN_X68000 : OSD_SCREEN_TS6BGA;
+    s.screenManual = screen != 0 && (v.c >> 51 & 1) != 0;
     return s;
 }
 
@@ -353,6 +376,13 @@ inline void piRow(Text& t, const OsdStats& s) {
         return;
     }
 }
+// TS-6BGA と画面を共有しているとき (#476)、出している画面: 「TS-6BGA」「X68000」。利用者が切り替えたときは「*」を付ける。
+// space なら前に空白を 1 つ置く (横 1 行)
+inline void screenItem(Text& t, const OsdStats& s, bool space) {
+    if (space) t.ch(' ');
+    t.str(s.screen == OSD_SCREEN_TS6BGA ? "TS-6BGA" : "X68000");
+    if (s.screenManual) t.ch('*');
+}
 // 「192.168.100.200」(15 文字まで)
 inline void ipRow(Text& t, uint32_t ip) {
     for (int i = 0; i < 4; i++) {
@@ -431,6 +461,11 @@ inline int soundRowCount(const OsdStats& s) {
 inline int osdChars(const OsdValue& packed) {
     const OsdStats s = unpackOsd(packed);
     int n = OSD_CHARS_BASE + (s.throttled ? 4 : 0);
+    if (s.screen != OSD_SCREEN_NONE) {
+        osd_detail::Text t;
+        osd_detail::screenItem(t, s, true);
+        n += t.n; // 「 TS-6BGA*」(#476)
+    }
     if (packed.hasIp()) {
         osd_detail::Text t;
         osd_detail::ipRow(t, s.ipv4);
@@ -445,7 +480,8 @@ inline int osdRows(const OsdValue& packed, bool sound = true) {
     if (!packed.valid()) return OSD_V_ITEMS;
     const OsdStats s = unpackOsd(packed);
     int n = s.throttled ? 8 : s.fanLevel >= 0 ? 7 : s.tempDeciC >= 0 ? 6 : s.heapMB >= 0 ? 5 : 4; // 速さの行 (4 行目) はいつもある
-    return n + (sound ? osd_detail::soundRowCount(s) : 0) + (packed.hasIp() ? 1 : 0);
+    return n + (s.screen != OSD_SCREEN_NONE ? 1 : 0) + (sound ? osd_detail::soundRowCount(s) : 0) +
+           (packed.hasIp() ? 1 : 0);
 }
 
 // 狭い並び (1 行 OSD_V_ITEM 文字) のときの行数。IP アドレスが 11 文字を超えるときは 2 行に分けるので 1 行多い
@@ -470,6 +506,7 @@ inline void formatOsd(char* out, const OsdValue& packed, int width = OSD_CHARS) 
             t.ch('C');
         }
         if (s.throttled) t.str(" THR");
+        if (s.screen != OSD_SCREEN_NONE) osd_detail::screenItem(t, s, true); // 「 TS-6BGA*」(#476)
         if (packed.hasIp()) {
             t.ch(' ');
             osd_detail::ipRow(t, s.ipv4);
@@ -546,6 +583,8 @@ inline void formatOsdRows(char* out, const OsdValue& packed, int rows_ = OSD_V_I
         // 音源の行 (#310) は数字の最後の行のすぐ下、IP アドレスはその下
         int k = OSD_V_ITEMS;
         while (k > 0 && rows[k - 1].n == 0) k--;
+        // TS-6BGA と画面を共有しているとき (#476): 出している画面。利用者が切り替えたときは「*」を付ける
+        if (s.screen != OSD_SCREEN_NONE) osd_detail::screenItem(rows[k++], s, false);
         if (sound) k += osd_detail::soundRows(rows + k, s, narrow);
         if (packed.hasIp()) {
             if (narrow && osd_detail::ipNeedsTwoRows(s.ipv4))

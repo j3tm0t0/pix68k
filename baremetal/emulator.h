@@ -77,10 +77,24 @@ public:
     bool init(const uint8_t* ipl, const uint8_t* cg, int64_t localSeconds, const x68k::Config& config = x68k::Config(),
               bool renderCore = true, bool soundCore = true, const uint8_t* scsiRom = nullptr);
     x68k::Machine& machine() { return *machine_; }
-    bool initTs6bga(uint32_t base);
+    // retainMain: 合成するコアが写した X68000 のフレームもコア 0 に渡す (FrameHandoff::retainSelfFrames())。第2 HDMI に
+    // X68000 の画面を写す 2 画面のときだけ要る。画面を共有するとき (#476) は false (渡すとコア 0 が同じフレームを
+    // もう一度フレームバッファに写し、写した fps も 2 倍に数える)
+    bool initTs6bga(uint32_t base, bool retainMain = true);
     const x68k::Ts6bga* takeTs6bga() {
         const int i = tsHandoff_.take();
         return i < 0 ? nullptr : tsFrames_ + i;
+    }
+    // コア 0 で、X68000 を止めている間 (paused()) に呼ぶ。メニューでのリセットやステートの読み込みで TS-6BGA が変わっていれば、
+    // コア 1 が動き出すのを待たずにスナップショットを渡す (止まっている間はコア 1 は渡さないので、渡す側が入れ替わるだけ。
+    // 動き出すときの requestPause(false) の release で、コア 1 は更新した書き先を見る)
+    void publishTs6bgaPaused() {
+        // 再開を頼んだあと (pauseReq_ が 0)、コア 1 が動き出すまでの間も paused() は true なので、頼みも見る
+        if (tsFrames_ == nullptr || !paused() || __atomic_load_n(&pauseReq_, __ATOMIC_ACQUIRE) == 0) return;
+        x68k::Ts6bga* b = machine_->ts6bga();
+        if (b == nullptr || !b->dirty()) return;
+        b->snapshot(tsFrames_[tsHandoff_.writer()]);
+        tsHandoff_.publish([](unsigned) {});
     }
 
     // ---- コア 1 ----

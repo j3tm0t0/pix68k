@@ -19,15 +19,16 @@ fuk=on
 - 使い始めたあとに抜くと、FDC のコマンドは「ノットレディ」で異常終了します。挿し直せば、また使えます。
 - Pi 2 と Pi 3 では使えません (`fuk=on` を書いても、警告を出して内蔵の FDC を使います)。Pi 2 と Pi 3 の USB のコントローラは、同じ装置への受信と送信を同時に進められないためです。
 
-### ホスト版 (Linux、macOS)
+### ホスト版 (Linux、macOS、Windows)
 
 ```
 pix68k -r ~/x68k --fuk on                                          # Linux
 pix68k -r ~/x68k --fuk /dev/cu.usbmodem101,/dev/cu.usbmodem103     # macOS
+pix68k -r ~/x68k --fuk COM3,COM4                                   # Windows
 ```
 
 - `on` は Linux だけで、`/dev/serial/by-id/usb-TNB_Factory._FDC_emulator-if00` と `-if02` を開きます。
-- ほかの OS では、2 本のシリアルポートの名前を `,` で区切って書きます。順番はどちらでもかまいません。
+- ほかの OS では、2 本のシリアルポートの名前を `,` で区切って書きます。順番はどちらでもかまいません。Windows では COM ポートの名前を書きます (Windows の実機ではまだ試していません)。
 - 名前を書いていないポートには、何も送りません。
 - 設定ファイルの `fuk=` にも同じ値を書けます。
 - 環境変数 `PIX68K_FUK_TRACE` を設定すると、送受信したバイトを時刻付きで標準エラーに出します (調べるとき用)。
@@ -41,6 +42,7 @@ FUK につないだ FDD のディスクを、XDF のイメージ (1,261,568 バ�
 ```
 pix68k --fuk on --fuk-read 0 disk.xdf                                        # Linux
 pix68k --fuk /dev/cu.usbmodem101,/dev/cu.usbmodem103 --fuk-read 0 disk.xdf   # macOS
+pix68k --fuk COM3,COM4 --fuk-read 0 disk.xdf                                 # Windows
 ```
 
 `0` は FUK のドライブの番号 (0〜3) です。

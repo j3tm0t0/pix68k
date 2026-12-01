@@ -8,7 +8,7 @@
 //
 // 形式 (数値はすべてリトルエンディアン):
 //   +0   "PIX68KST" (8 バイト)
-//   +8   版 (STATE_VERSION)。違う版は読まない (版 2 は、拡張ボードのない Machine にだけ読む。版 3 から版 17 も読む。
+//   +8   版 (STATE_VERSION)。違う版は読まない (版 2 は、拡張ボードのない Machine にだけ読む。版 3 から版 23 も読む。
 //        版 11 までの SASI と SPC の状態は読み飛ばす)
 //   +12  ヘッダの大きさ (HEADER_SIZE)
 //   +16  CPU の種類 (m68k::CpuModel の値)、+20 メイン RAM、+24 ハイメモリ、+28 ローカルメモリ (バイト)、
@@ -17,7 +17,7 @@
 //   +48  中身の大きさ (64 ビット)、+56 中身の CRC-32、
 //   +60  つないでいる拡張ボード (bit0 数値演算プロセッサボード、bit1 まーきゅりーゆにっと、bit2 Neptune-X、bit3 MIDI ボード、
 //        bit4 2 枚目の数値演算プロセッサボード (版 16 から)、bit5 TS-6BGA、bit6 TS-6BGA が $EF0000 (版 17 から)、
-//        bit7 スプライトのメモリの増設 (版 23 から))
+//        bit7 スプライトのメモリの増設 (版 23 から)、bit8 68882 のない X68030 (版 24 から))
 //   +64  中身 (各部の状態を決まった順に並べたもの。メモリは 4KB ごとに、全部 0 なら省く)
 // 機種、メモリの大きさ、クロック、ROM (IPL、内蔵 SCSI、外付け SCSI ボード)、拡張ボードのどれかが違えば読まない (Machine を作り直してから読むこと)。
 //
@@ -41,7 +41,7 @@ class Machine;
 class Sound;
 class Video;
 
-static constexpr uint32_t STATE_VERSION = 23; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
+static constexpr uint32_t STATE_VERSION = 24; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
                                              // 4: SPC の、TEMP に入れるバイトの読み込みを待っているか (Spc::tempPending_)
                                              // 5: 68000 の速さを変えて動かしたときの時間の端数 (Machine::speedFrac_)
                                              // 6: 68000 のバスのウェイトと DRAM リフレッシュの端数 (Machine の TIME の最後)
@@ -63,6 +63,9 @@ static constexpr uint32_t STATE_VERSION = 23; // 3: 拡張ボード (+60 と、�
                                              //     1/12800 サイクル (Cpu020::SUB) になった。14 までは読むときに 16 倍する
                                              // 16: 2 枚目の数値演算プロセッサボード ($E9E080)。+60 の bit4 と、中身の "FPU2"
                                              //     (1 枚目の "FPUB" の次。2 枚目があるときだけ)。0 枚か 1 枚なら並びは 15 と同じ
+// 24: 68030 の MMU のアドレス変換。ATC の 22 項目 ("03AT"。Cpu020::stateMmu030()) と、+60 の bit8 (68882 のない X68030)。
+//     23 までの 68030 のステートは、MMU のレジスタを持つだけで変換をしなかったので、読んだあとも PMOVE で TC、TT0、TT1 を
+//     書くまでは変換しない (Cpu020::legacyMmu030_)
 // 23: スプライトのメモリの増設 (Video::setSpriteRam())。+60 の bit7 と、増設しているときだけ Video の最後に拡張側の SRAM 32KB。
 //     増設していなければ並びは 22 と同じ (拡張側は全部 $FF で、ステートには入れない)
 // 22: 並びは 21 と同じ。システムポートのコントラストを画面に反映する (Video には SysPort の値を入れる)。21 までの 0 は、
@@ -85,6 +88,7 @@ static constexpr uint32_t STATE_FPU_BOARD2 = 16;
 static constexpr uint32_t STATE_MERCURY_OPN = 19;
 static constexpr uint32_t STATE_SOUND_FIR = 20;
 static constexpr uint32_t STATE_MERCURY_PCM_FIR = 21;
+static constexpr uint32_t STATE_MMU030 = 24;
 static constexpr uint64_t STATE_CPU020_SUB_OLD = 800; // 版 14 までの Cpu020::sub_ の単位 (1/800 サイクル)
 static constexpr size_t STATE_HEADER_SIZE = 64;
 // 読むステートの CPU の時刻 (電源を入れてからのサイクル数) を、そのまま使う上限。これを超える時刻のステートは

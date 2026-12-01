@@ -59,6 +59,9 @@ public:
     enum Result {
         PASS, // X68000 に送る (out のレポート)
         OPEN_MIXER, // Shift + メニューのキーが押された (filterBits() だけ)。押しているキーをすべて離してから、ミキサー (platform/mixer.h) を開く
+        SWITCH_SCREEN, // Ctrl + メニューのキーが押された (filterBits() だけ。Shift も押していればミキサー)。TS-6BGA と画面を
+                       // 共有しているときは、出す画面を切り替え、out (メニューのキーを除いたレポート) を PASS と同じく
+                       // X68000 に送る (#476)。共有していなければ、呼び手が OPEN と同じに扱う
         OPEN, // メニューのキーが押された。押しているキーをすべて離してからメニューを開く
         MENU, // メニュー (かミキサー) が開いている。events の usage (新しく押したキー) をメニューに渡す
     };
@@ -122,12 +125,13 @@ public:
         maskedMods_ &= mods;
         if (menuOpen) return MENU;
         nEvents = 0;
-        if (menuPressed) return (mods & 0x22) ? OPEN_MIXER : OPEN; // 0x22 は左右の Shift
+        if (menuPressed && (mods & 0x22)) return OPEN_MIXER; // 0x22 は左右の Shift
+        if (menuPressed && !(mods & 0x11)) return OPEN;      // 0x11 は左右の Ctrl
         outMods = (uint8_t)(mods & ~maskedMods_);
         for (int b = 0; b < 32; b++) outDown[b] = (uint8_t)(down[b] & ~masked_[b]);
         static constexpr uint8_t kMenuKeys[3] = {menu_key::SCROLL_LOCK, menu_key::APPLICATION, menu_key::MENU};
         for (uint8_t u : kMenuKeys) outDown[u >> 3] &= (uint8_t)~(1u << (u & 7));
-        return PASS;
+        return menuPressed ? SWITCH_SCREEN : PASS;
     }
     // メニューを閉じた (コア 0 から。USB の割り込みを止めて呼ぶ)。いま押しているキーは、一度離すまで送らない
     void closed(uint8_t mods) {

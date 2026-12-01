@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "ff.h" // diskio.h より先に (diskio.h は ff.h の型を使う)
+#include "ff_host.h" // diskio.h より先に
 #include "diskio.h"
 #include "platform/menu.h"
 #include "platform/menu_fat_list.h"

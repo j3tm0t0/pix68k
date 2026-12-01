@@ -46,7 +46,7 @@ Windows では MSYS2 の UCRT64 端末でビルドできる。手元でビルド
    ```sh
    git clone https://github.com/j3tm0t0/pix68k.git
    cd pix68k
-   git submodule update --init --depth 1   # Circle を使う試験 (circle_*_patch_test) のため。ビルドだけなら要らない
+   git submodule update --init --depth 1   # Circle を使う試験 (circle_*_patch_test、fatfs_names_test など) のため。ビルドだけなら要らない
    cmake -S . -B build -G Ninja -DPIX68K_REQUIRE_SDL2=ON
    cmake --build build
    ```
@@ -67,9 +67,13 @@ libgcc と libstdc++ は静的にリンクするが、`build/pix68k.exe` を動�
 設定ファイル (`pix68k.cfg` など) に日本語を含むパスを書くときは、ファイルを UTF-8 で保存する (Shift_JIS で保存するとパスが合わない)。
 先頭の BOM はあってもなくてもよい。
 
-今の Windows 版では、RS-232C の TCP (`--rs232c`)、FUK (`--fuk`)、Neptune-X の `pcap:IF` は使えない。
-次の試験は Windows ではビルドしない: `host_serial_test` (RS-232C の TCP がないため)、`host_fuk_test` (FUK の口がないため)、
-FatFs を使う `fatfs_names_test` など 3 つ (`ff.h` が読む `windows.h` のマクロが、pix68k のヘッダの名前とぶつかるため)。
+Windows 版でも、RS-232C の TCP (`--rs232c`)、FUK (`--fuk`)、Neptune-X の `pcap:IF` を使える。Windows 11 で試験 (下の 5 つ) は通したが、
+FUK を実物の COM ポートでつないだことと、Npcap を入れて `pcap:IF` を使ったことはまだない。
+FUK は `--fuk COM3,COM4` のように 2 本の COM ポートの名前を書く (`on` でポートを探すのは Linux だけ)。
+`pcap:IF` は [Npcap](https://npcap.com/) の `wpcap.dll` を起動したあとに読み込む (ビルドに Npcap の SDK は要らない)。Npcap が入っていなければ、
+そう知らせて `echo` で動く。IF は `\Device\NPF_{...}` の形の名前で、開けない名前やイーサネットでないインタフェースを書くと、Npcap が見つけたインタフェース (ループバックは除く) の名前を並べて終わる。
+`host_serial_test`、`host_fuk_test` (pty の代わりに名前付きパイプの先に偽物の装置を置く)、FatFs を使う `fatfs_names_test` など 3 つの試験も、
+Windows でビルドする。
 `state_test` は Windows でも動くが、`alarm()` がないので、1 回ごとの 60 秒の打ち切りはせず、ctest の 600 秒の時間切れだけで止める。
 
 Linux の上で MinGW-w64 を使って `pix68k.exe` をクロスビルドすることもできる (手順は `cmake/mingw-w64-x86_64.cmake` の先頭。試験は動かせない)。

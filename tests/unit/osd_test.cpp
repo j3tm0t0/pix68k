@@ -460,6 +460,41 @@ void testIp() {
     CHECK_EQ(strcmp(rows + (OSD_V_ROWS - 1) * OSD_V_COLS, "255.255.255.255"), 0);
 }
 
+// TS-6BGA と画面を共有しているとき (#476): 出している画面の行は、数字の下、IP アドレスの上
+void testScreenRow() {
+    printf("screen row\n");
+    char rows[OSD_TEXT_MAX + 1];
+    OsdStats e;
+    e.composedDeci = e.shownDeci = 555;
+    e.speedPct = 100;
+    e.ipv4 = 0x0a00020fu;
+    CHECK_EQ(osdRows(packOsd(e)), 5);
+    e.screen = OSD_SCREEN_TS6BGA;
+    CHECK_EQ(osdRows(packOsd(e)), 6);
+    CHECK_EQ(osdRowsNarrow(packOsd(e)), 6);
+    formatOsdRows(rows, packOsd(e), 6);
+    CHECK_EQ(strncmp(rows + 4 * OSD_V_COLS, "        TS-6BGA", OSD_V_COLS), 0);
+    CHECK_EQ(strcmp(rows + 5 * OSD_V_COLS, "      10.0.2.15"), 0);
+    e.screen = OSD_SCREEN_X68000;
+    e.screenManual = true;
+    const OsdValue v = packOsd(e);
+    CHECK_EQ(unpackOsd(v).screen, (int)OSD_SCREEN_X68000);
+    CHECK_EQ(unpackOsd(v).screenManual, true);
+    formatOsdRows(rows, v, 6, OSD_V_ITEM); // 狭い並びにも入る
+    CHECK_EQ(strncmp(rows + 4 * OSD_V_ITEM, "    X68000*", OSD_V_ITEM), 0);
+    // 画面だけ替える。数字は変えない
+    const OsdValue w = osdWithScreen(v, OSD_SCREEN_TS6BGA, false);
+    CHECK_EQ(w.a, v.a);
+    CHECK_EQ(w.b, v.b);
+    CHECK_EQ(unpackOsd(w).screen, (int)OSD_SCREEN_TS6BGA);
+    CHECK_EQ(unpackOsd(w).screenManual, false);
+    CHECK_EQ(unpackOsd(w).ipv4, 0x0a00020fu);
+    CHECK_EQ(osdRows(osdWithScreen(v, OSD_SCREEN_NONE, true)), 5);
+    CHECK_EQ(osdWithScreen(OsdValue(), OSD_SCREEN_TS6BGA, false).valid(), false); // 数字がなければそのまま
+    // 横 1 行にも出す (画面を共有していなければ、文字数は前と同じ)
+    CHECK_EQ(osdChars(v), osdChars(osdWithScreen(v, OSD_SCREEN_NONE, false)) + 8); // 「 X68000*」
+}
+
 // IP アドレスが出たり消えたり変わったりしたとき: 行数 (場所) が変われば前の場所を消して描き、アドレスだけ変われば
 // 同じ場所の枠全体を描き直す (前の文字は残らない)。重ねるときも同じ
 void testIpRedraw() {
@@ -986,9 +1021,18 @@ void testChars() {
     CHECK_EQ(strcmp(w, " 55.0/55.0/0 100% 52.3C THR 192.168.1.27"), 0);
     big.throttled = true;
     big.ipv4 = 0xffffffffu;
+    CHECK_EQ(osdChars(packOsd(big)), OSD_CHARS_MAX - 9);
+    formatOsd(w, packOsd(big), OSD_CHARS_MAX - 9);
+    CHECK_EQ(strcmp(w, "999/999/999 999% 127.9C THR 255.255.255.255"), 0);
+    // TS-6BGA と画面を共有しているとき (#476): 出している画面を IP アドレスの前に足す。いちばん長いときに OSD_CHARS_MAX
+    big.screen = OSD_SCREEN_TS6BGA;
+    big.screenManual = true;
     CHECK_EQ(osdChars(packOsd(big)), OSD_CHARS_MAX);
     formatOsd(w, packOsd(big), OSD_CHARS_MAX);
-    CHECK_EQ(strcmp(w, "999/999/999 999% 127.9C THR 255.255.255.255"), 0);
+    CHECK_EQ(strcmp(w, "999/999/999 999% 127.9C THR TS-6BGA* 255.255.255.255"), 0);
+    big.screen = OSD_SCREEN_X68000;
+    big.screenManual = false;
+    CHECK_EQ(osdChars(packOsd(big)), OSD_CHARS_MAX - 2);
 }
 
 void testPlace() {
@@ -1330,6 +1374,7 @@ void testCoverage() {
     st.soundSources = OSD_SND_ALL; // 音源の行もいちばん多く (#310)
     st.soundActive = OSD_SND_OPM | OSD_SND_MIDI;
     st.midiOut = 3;
+    st.screen = OSD_SCREEN_TS6BGA; // TS-6BGA と画面を共有しているときの行も (#476)
     const OsdValue v = packOsd(st);
     CHECK_EQ(osdRows(v), OSD_V_ROWS);
     struct Size { int w, h, gx, gy; const char* note; };
@@ -1388,16 +1433,16 @@ void testCoverage() {
             const bool overlap =
                 r.x < fs.dstX + fs.dstW && fs.dstX < r.x + r.w && r.y < fs.dstY + fs.dstH && fs.dstY < r.y + r.h;
             CHECK_EQ(overlap, r.overlay);
-            // IP アドレスが入る (縦なら音源の行 (#310) の下の 13 行目、横 1 行ならいちばん右)
+            // IP アドレスが入る (縦なら音源の行 (#310) の下の 14 行目、横 1 行ならいちばん右)
             if (narrow) {
                 // 狭い並び: IP アドレスは最後の 2 行に分かれる
                 CHECK_EQ(r.h, OSD_V_ROWS_NARROW * 16);
                 formatOsdRows(text, v, r.h / 16, OSD_V_ITEM);
-                CHECK_EQ(strcmp(text + (8 + OSD_V_SOUND_ROWS) * OSD_V_ITEM, "   192.168.    100.200"), 0);
+                CHECK_EQ(strcmp(text + (8 + 1 + OSD_V_SOUND_ROWS) * OSD_V_ITEM, "   192.168.    100.200"), 0);
             } else if (r.vertical) {
                 CHECK_EQ(r.h, OSD_V_ROWS * 16);
                 formatOsdRows(text, v, r.h / 16);
-                CHECK_EQ(strncmp(text + (8 + OSD_V_SOUND_ROWS) * OSD_V_COLS, "192.168.100.200", OSD_V_COLS), 0);
+                CHECK_EQ(strncmp(text + (8 + 1 + OSD_V_SOUND_ROWS) * OSD_V_COLS, "192.168.100.200", OSD_V_COLS), 0);
             } else {
                 formatOsd(text, v, r.w / 8);
                 CHECK_EQ(strcmp(text + r.w / 8 - 15, "192.168.100.200"), 0);
@@ -1484,6 +1529,8 @@ void testNarrow() {
     s.fanRpm = 2200;
     s.soundSources = OSD_SND_ALL;
     s.midiOut = 4;
+    s.screen = OSD_SCREEN_X68000;
+    s.screenManual = true;
     const OsdValue v3 = packOsd(s);
     CHECK_EQ(osdRowsNarrow(v3), OSD_V_ROWS_NARROW);
     CHECK_EQ(OSD_V_ITEM * OSD_V_ROWS_NARROW <= OSD_TEXT_MAX, true);
@@ -1641,6 +1688,7 @@ int main() {
     testPiRow();
     testIp();
     testIpRedraw();
+    testScreenRow();
     testOverlayVertical();
     testOsdBounds();
     testRpm();

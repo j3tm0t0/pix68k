@@ -37,7 +37,13 @@ void Cpu020::updateMmu() {
     for (int i = 0; i < 2; i++) {
         if ((dtt_[i] & 0x8004) == 0x8004) on = true;
     }
-    mmuOn_ = is060() && on;
+    // 68030: TC か TT0 / TT1 の E が 1 なら translate030() を通す。直接読み書きするための表は、有効な間は
+    // 使わないので空にする (tlbFill())
+    mmuOn_ = is060() ? on : (!legacyMmu030_ && ((tc030_ & 0x80000000u) || ((tt030_[0] | tt030_[1]) & 0x8000)));
+    if (!is060()) {
+        for (auto& kinds : tlb_) for (auto& space : kinds) for (auto& e : space) e.tag = TLB_INVALID;
+        fetchPage_ = TLB_INVALID;
+    }
 }
 
 void Cpu020::flushAtc() {

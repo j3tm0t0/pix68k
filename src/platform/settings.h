@@ -24,6 +24,7 @@ struct Settings {
     char fd[2][PATH_SIZE] = {}; // fd0= / fd1= (空なら、ベアメタル版は /pix68k/fd<N>.{xdf,dim,d88} を探す)
     char hd0[PATH_SIZE] = {};   // hd0= (SASI ID 0)
     int clockMHz = 16;          // clock= (68000 では 10 か 16、68060 では 50、75、100。clockFor() が CPU に合わせて読む)
+    int fpu030 = 1;             // fpu030= (off なら X68030 から 68882 を外す。68030 の MMU はそのまま)
     int cpu = 68000;            // cpu= (68000、68030、68060)
     int ramMB = 4;              // ram= (本体のメモリ、1..12)
     int highMemMB = 0;          // high_mem= (X68030 のハイメモリ)
@@ -32,7 +33,7 @@ struct Settings {
     int speed060 = 100;         // speed060= (060turbo の命令の速さ。選んだクロックの実機の 68060 を 100 とした %)
     int maxSpeedLimit = 0;      // max_speed_limit= (060turbo の最高速モードの上限。同じ単位。0 は上限なし)
     int busSyncSprite = 0;      // bus_sync_sprite= (X68030 と 060turbo で、スプライトの読み書きも 1.6 マイクロ秒ごとにそろえる)
-    int cutFc2Pin = 0;          // cut_fc2_pin= (FC2 ピンをカットした本体にする。スーパーバイザ保護が働かなくなる)
+    int cutFc2Pin = 0;          // cut_fc2_pin= (FC2 ピンをカットした本体にする。CPU のアクセスにスーパーバイザ保護が働かなくなる)
     int renderCore = 1;         // render_core= (ベアメタル版だけ)
     int soundCore = 1;          // sound_core= (ベアメタル版だけ)
     int hat = -1;               // hat= (ベアメタル版だけ。-1 auto、0、1)
@@ -121,6 +122,7 @@ struct Settings {
     // x68k::Config に写す。cpu と clock の組み合わせが合わなければ (68030 で clock=10 など) clock は使わない
     void toConfig(x68k::Config& c) const {
         c.setCpu(cpu);
+        c.fpu030 = fpu030 != 0;
         c.setClockMHz(effectiveClockMHz());
         c.setBusSyncSprite(busSyncSprite != 0);
         c.setCutFc2Pin(cutFc2Pin != 0);
@@ -212,6 +214,7 @@ static const SettingKey kSettingKeys[] = {
     {"sc6",          SettingKey::PATH,   PIX68K_OFF(sc[6]),           0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"cd",           SettingKey::PATH,   PIX68K_OFF(cd),              0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"cd_id",        SettingKey::INT,    PIX68K_OFF(cdId),            0, 6,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"fpu030",       SettingKey::ONOFF,  PIX68K_OFF(fpu030),          0, 1,   nullptr, nullptr, nullptr, true, true},
     {"fpu_board",    SettingKey::CHOICE, PIX68K_OFF(fpuBoard),        0, 0,   nullptr, settings_detail::kFpuBoardChoices, settings_detail::kFpuBoardValues,       true,  true},
     {"mercury",      SettingKey::ONOFF,  PIX68K_OFF(mercury),         0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"mercury_rhythm", SettingKey::PATH, PIX68K_OFF(mercuryRhythm),   0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},

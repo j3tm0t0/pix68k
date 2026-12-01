@@ -622,7 +622,7 @@ void testNarrowBoundaries() {
 
 } // namespace
 
-// 右上の数字がいちばん多い行数 (音源の行 (#310) と IP アドレスを含む 13 行、狭い並びは 14 行) でも、Pi 2 の 960x540
+// 右上の数字がいちばん多い行数 (出している画面の行 (#476)、音源の行 (#310)、IP アドレスを含む 14 行、狭い並びは 15 行) でも、Pi 2 の 960x540
 // (gpu_scale=2)、720p、1080p で、X68000 の画面のどのモードでも、バーは出て、右上の数字にぶつからない
 void testTallTop() {
     printf("bars under the tallest top OSD (sound rows)\n");
@@ -640,6 +640,7 @@ void testTallTop() {
     st.throttled = true;
     st.ipv4 = 0xc0a864c8u;
     st.soundSources = OSD_SND_ALL;
+    st.screen = OSD_SCREEN_TS6BGA; // TS-6BGA と画面を共有しているときの行も (#476)
     const OsdValue v = packOsd(st);
     CHECK_EQ(osdRows(v), OSD_V_ROWS);
     struct Size { int w, h; };

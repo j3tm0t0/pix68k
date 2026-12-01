@@ -23,6 +23,7 @@ Machine::Machine(const Config& config)
 #ifndef PIX68K_NO_CPU020
     if (config_.cpuModel != m68k::CpuModel::M68000) {
         cpu020_ = new m68k::Cpu020(this, config_.cpuModel);
+        if (cpu020_) cpu020_->fpuEnabled030_ = config_.fpu030;
         if (cpu020_ && !cpu020_->fpu()) { // FPU が確保できなかった
             delete cpu020_;
             cpu020_ = nullptr;
@@ -189,7 +190,8 @@ void Machine::updateFastPages() {
     }
 #endif
     if (!ok()) return;
-    const uint32_t userStart = ((uint32_t)areaSet_ + 1) * 0x2000;
+    // FC2 ピンをカットした本体では、エリアセットの範囲もユーザモードから読み書きできる (busFc())
+    const uint32_t userStart = config_.cutFc2Pin ? 0 : ((uint32_t)areaSet_ + 1) * 0x2000;
     for (uint32_t a = 0; a < config_.ramSize; a += 0x10000) {
         setFastPage(true, (int)(a >> 16), ram_ + a, ram_ + a);
         if (a >= userStart) setFastPage(false, (int)(a >> 16), ram_ + a, ram_ + a);
@@ -1362,9 +1364,6 @@ bool Machine::setTs6bga(bool on, uint32_t base) {
 
 bool Machine::userBlocked(uint32_t addr, int fc) const {
     if (fc != m68k::FC_USER_DATA && fc != m68k::FC_USER_PROG) return false;
-    // FC2 ピンをカットした本体では、本体がユーザモードとスーパーバイザモードを区別できないので、
-    // スーパーバイザ保護は働かない (060turbo で NetBSD を動かすときの改造。Config::cutFc2Pin)
-    if (config_.cutFc2Pin) return false;
     // エリアセット ($E86001) で決めた RAM の先頭と、I/O 領域はスーパーバイザ専用。ただし、拡張ボードのための
     // ユーザ I/O 領域 ($EC0000-$ECFFFF) はユーザモードでも使える (Inside X68000 の PDF 26 ページ、1 章の「ユーザ I/O, SRAM」)
     if (addr < ((uint32_t)areaSet_ + 1) * 0x2000) return true;
@@ -1704,14 +1703,15 @@ void Machine::busError(uint32_t addr, bool write, int fc) {
 
 uint8_t Machine::read8(uint32_t addr, int fc) {
     busWait(addr & 0xffffff, false);
-    int v = readByte(addr, fc);
+    int v = readByte(addr, busFc(fc));
     if (v == BUS_ERROR) busError(addr, false, fc);
     return (uint8_t)v;
 }
 
 uint16_t Machine::read16(uint32_t full, int fc) {
     uint32_t addr = full & 0xffffff;
-    if (addr < config_.ramSize && !(fc == m68k::FC_USER_DATA || fc == m68k::FC_USER_PROG))
+    const int bfc = busFc(fc); // 本体の保護を決める FC (バスエラーの例外には CPU の FC の fc を渡す)
+    if (addr < config_.ramSize && !(bfc == m68k::FC_USER_DATA || bfc == m68k::FC_USER_PROG))
         return (uint16_t)((ram_[addr] << 8) | ram_[addr + 1]);
     busWait(addr, false);
     // IPL ROM と CGROM とテキスト VRAM (68000 でウェイトを入れるときは表 (updateFastPages) になく、ここを通る)。
@@ -1731,24 +1731,25 @@ uint16_t Machine::read16(uint32_t full, int fc) {
 #ifndef PIX68K_NO_FPU_BOARD
     if ((addr & ~(FPU_BOARD_SELECT | (FpuBoard::SIZE - 1))) == FpuBoard::BASE) {
         FpuBoard* b = fpuBoards_[(addr & FPU_BOARD_SELECT) ? 1 : 0];
-        if (b && !userBlocked(addr, fc)) return b->read16(addr & (FpuBoard::SIZE - 1));
+        if (b && !userBlocked(addr, bfc)) return b->read16(addr & (FpuBoard::SIZE - 1));
     }
 #endif
-    int hi = readByte(addr, fc);
+    int hi = readByte(addr, bfc);
     if (hi == BUS_ERROR) busError(full, false, fc);
-    int lo = readByte(addr + 1, fc);
+    int lo = readByte(addr + 1, bfc);
     if (lo == BUS_ERROR) busError(full, false, fc);
     return (uint16_t)((hi << 8) | lo);
 }
 
 void Machine::write8(uint32_t addr, uint8_t value, int fc) {
     busWait(addr & 0xffffff, true);
-    if (!writeByte(addr, value, fc)) busError(addr, true, fc);
+    if (!writeByte(addr, value, busFc(fc))) busError(addr, true, fc);
 }
 
 void Machine::write16(uint32_t full, uint16_t value, int fc) {
     uint32_t addr = full & 0xffffff;
-    if (addr < config_.ramSize && !(fc == m68k::FC_USER_DATA || fc == m68k::FC_USER_PROG)) {
+    const int bfc = busFc(fc);
+    if (addr < config_.ramSize && !(bfc == m68k::FC_USER_DATA || bfc == m68k::FC_USER_PROG)) {
         ram_[addr] = (uint8_t)(value >> 8);
         ram_[addr + 1] = (uint8_t)value;
         return;
@@ -1757,15 +1758,20 @@ void Machine::write16(uint32_t full, uint16_t value, int fc) {
 #ifndef PIX68K_NO_FPU_BOARD
     if ((addr & ~(FPU_BOARD_SELECT | (FpuBoard::SIZE - 1))) == FpuBoard::BASE) {
         FpuBoard* b = fpuBoards_[(addr & FPU_BOARD_SELECT) ? 1 : 0];
-        if (b && !userBlocked(addr, fc)) {
+        if (b && !userBlocked(addr, bfc)) {
             b->write16(addr & (FpuBoard::SIZE - 1), value);
             return;
         }
     }
 #endif
+    // Preserve the existing single word bus wait. Boundary/privilege failures use the byte path.
+    if (addr >= 0xee0000 && ts6bga_ && ts6bga_->window(addr) && (addr & 0xffff) != 0xffff && !userBlocked(addr, fc)) {
+        ts6bga_->memoryWrite16(addr & 0xffff, value);
+        return;
+    }
     // 上位バイトの書き込みでバスエラーになれば、下位バイトは書かない
-    if (!writeByte(addr, (uint8_t)(value >> 8), fc)) busError(full, true, fc);
-    if (!writeByte(addr + 1, (uint8_t)value, fc)) busError(full, true, fc);
+    if (!writeByte(addr, (uint8_t)(value >> 8), bfc)) busError(full, true, fc);
+    if (!writeByte(addr + 1, (uint8_t)value, bfc)) busError(full, true, fc);
 }
 
 uint8_t Machine::peek8(uint32_t addr, bool& ok) {

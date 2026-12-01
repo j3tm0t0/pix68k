@@ -6,6 +6,7 @@
 #include "platform/net_files.h"
 
 #include <circle/bcmpropertytags.h>
+#include <circle/devicetreeblob.h>
 #include <circle/machineinfo.h>
 #include <circle/memio.h>
 #include <circle/memorymap.h>
@@ -1391,7 +1392,25 @@ void CKernel::UpdateUsbDevices() {
     }
 }
 
-// つないだキーボードの VID:PID と HID 記述子の bCountryCode を読み、キーの書き換え方を決めてログに出す
+// device tree の /chosen/rpi-country-code (Pi 400 の配列の番号。なければ 0) を読む。Circle の GetDTB() は Pi 4 以降だけにある。
+// FindProperty() は見つからないと警告をログに出すので、読むのは起動して最初の 1 回だけにし、あとは覚えた値を返す
+uint32_t CKernel::RpiCountryCode() {
+    static bool read = false;
+    static uint32_t value = 0;
+    if (read) return value;
+    read = true;
+#if RASPPI >= 4
+    if (const CDeviceTreeBlob* dtb = CMachineInfo::Get()->GetDTB()) {
+        if (const TDeviceTreeNode* chosen = dtb->FindNode("/chosen")) {
+            const TDeviceTreeProperty* prop = dtb->FindProperty(chosen, "rpi-country-code");
+            if (prop != nullptr && dtb->GetPropertyValueLength(prop) >= 4) value = dtb->GetPropertyValueWord(prop, 0);
+        }
+    }
+#endif
+    return value;
+}
+
+// つないだキーボードの VID:PID と HID 記述子の bCountryCode (Pi 400 では device tree の rpi-country-code も) を読み、キーの書き換え方を決めてログに出す
 // (pix68k.cfg の keyboard= が auto でなければ、その種類にする)。Pi 400 の本体のキーボードは 04d9:0007。
 // キーボードごとに決めるので、Pi 400 に外付けの USB キーボードをつないでも、外付けのほうは普通のキーボードとして扱う
 void CKernel::SetupKeyLayout(int slot, const char* name) {
@@ -1409,16 +1428,19 @@ void CKernel::SetupKeyLayout(int slot, const char* name) {
         platform::hidCountryCode((const uint8_t*)config, config->wTotalLength, kb->GetInterfaceNumber(), country);
     // 自動のときは、Pi 400 の上でだけ Pi 400 のキーボードとみなす (04d9 はほかのキーボードにもある VID のため)
     const bool pi400 = CMachineInfo::Get()->GetMachineModel() == MachineModel400;
-    platform::KeyLayout layout =
-        m_KeyLayoutAuto ? platform::detectKeyLayout((uint16_t)vid, (uint16_t)pid, country, pi400) : m_KeyLayoutCfg;
+    // Pi 400 の配列の番号 (device tree の /chosen/rpi-country-code。ファームウェアが入れる。7 = 日本、4 = 米国。#359)
+    const uint32_t rpiCountry = pi400 && m_KeyLayoutAuto ? RpiCountryCode() : 0;
+    platform::KeyLayout layout = m_KeyLayoutAuto
+                                     ? platform::detectKeyLayout((uint16_t)vid, (uint16_t)pid, country, rpiCountry, pi400)
+                                     : m_KeyLayoutCfg;
     // 書き換え方は USB の割り込みからも読むので、割り込みを止めて変える
     EnterCritical();
     m_KeyRemap[slot].setLayout(layout);
     m_KeyMerge.clear(slot);
     LeaveCritical();
     m_Leds[slot].reset();
-    m_Logger.Write(FromKernel, LogNotice, "keyboard attached (%04x:%04x, country %u, layout %s%s, %s, keyboard %d)", vid,
-                   pid, (unsigned)country, platform::keyLayoutName(layout), m_KeyLayoutAuto ? ", auto" : "", name,
+    m_Logger.Write(FromKernel, LogNotice, "keyboard attached (%04x:%04x, country %u, rpi-country %u, layout %s%s, %s, keyboard %d)",
+                   vid, pid, (unsigned)country, (unsigned)rpiCountry, platform::keyLayoutName(layout), m_KeyLayoutAuto ? ", auto" : "", name,
                    slot + 1);
     if (m_BootTicks[BootKeyboard] == 0) LogBootTime(BootKeyboard, "keyboard attached");
 }
@@ -1597,6 +1619,7 @@ void CKernel::GamePadStatusHandler(unsigned index, const TGamePadState* state) {
             Emulator* emu = k->m_pEmulator;
             k->m_PadWant[slot] = 0;
             k->m_Keys.releaseAll([emu](uint8_t u, bool d) { return emu->keyEvent(u, d); });
+            __atomic_store_n(&k->m_TsToggleReq, 0u, __ATOMIC_RELAXED); // それまでの Ctrl + メニューのキーは捨てる (#476)
             k->m_MenuActive = true;
             return;
         }

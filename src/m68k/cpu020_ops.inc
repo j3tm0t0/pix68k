@@ -223,9 +223,11 @@ template <bool M060> void Cpu020::opTas(uint16_t op, For<M060>) {
         return;
     }
     uint32_t addr = eaAddr<M060>(mode, reg, 1);
+    if (!M060) rmw030_ = true;
     uint8_t v = read8(addr);
     logic<1>(v);
     write8(addr, v | 0x80);
+    if (!M060) rmw030_ = false;
 }
 
 template <bool M060> void Cpu020::opScc(uint16_t op, For<M060>) {
@@ -357,6 +359,25 @@ template <int S, bool M060> void Cpu020::opMovemToReg(uint16_t op, For<M060>) {
     uint16_t mask = fetch16<M060>();
     tick060(__builtin_popcount(mask)); // MC68060UM 表 10-20: レジスタ 1 つに 1 サイクル
     uint32_t addr = mode == 3 ? a_[reg] : eaAddr<M060>(mode, reg, S);
+    // 68030: インデックス付きのアドレッシングで D レジスタに読むときは、全部を読み終えてからレジスタに入れる。
+    // 途中のバスエラー (ページフォルト) のあと RTE で命令をはじめからやり直すので、インデックスに使った Dn を
+    // 先に書き換えると、やり直しで違うアドレスから読む (A レジスタは undoLog() が戻す)
+    // MMU が無効なら、これまでどおり読んだ順に入れる
+    if (!M060 && mmuOn_ && (mask & 0xff) && (mode == 6 || (mode == 7 && reg == 3))) {
+        uint32_t vals[16];
+        int n = 0;
+        for (uint32_t m = mask; m; m &= m - 1, addr += S) {
+            const uint32_t v = readS<S>(addr);
+            vals[n++] = S == 2 ? sext16(v) : v;
+        }
+        n = 0;
+        for (uint32_t m = mask; m; m &= m - 1) {
+            const int r = __builtin_ctz(m);
+            if (r < 8) d_[r] = vals[n++];
+            else { logA(r - 8); a_[r - 8] = vals[n++]; }
+        }
+        return;
+    }
     for (uint32_t m = mask; m; m &= m - 1) {
         int r = __builtin_ctz(m);
         uint32_t v = readS<S>(addr);
@@ -530,6 +551,9 @@ void Cpu020::opRte(uint16_t) {
             exception(14, 0, pc0_);
             return;
         }
+        // 68030 の MMU: バスエラーのフレームは、両端を読めるか先に確かめる (MC68030UM 8.1.13)。下で読むのは
+        // 前のほうだけなので、最後の語がないページにあってもここでバスエラーにする
+        if (!is060() && mmuOn_ && size >= 32) (void)read16(sp + (uint32_t)size - 2);
         // 68060 で PC が奇数: アドレスエラー (フォーマット $2)。フォーマットの検査が先 (上のフォーマットエラーが優先)。
         // MC68060UM 8.4 で決まるのは、積む SR の上位バイト (S、T、割り込みマスク) が RTE を始めたときの値で、PC が
         // RTE の番地であること。フレームを外してから例外にすること (SSP は進む) と、CCR を「新しい SR が 0 なら Z、
@@ -1036,11 +1060,13 @@ template <int S> void Cpu020::opCas(uint16_t op) {
     uint32_t a = eaAddr(MODE, REG, S);
     // 68060 は境界にそろっていないオペランドの CAS を実行しない (未実装整数命令)
     if (S > 1 && (a & (S - 1)) && is060() && unimpl060()) return;
+    rmw030_ = !is060();
     uint32_t m = readS<S>(a);
     cmp<S>(d_[dc], m);
     tick(8);
     if (flagZ_) writeS<S>(a, d_[du]);
     else setD<S>(dc, m);
+    rmw030_ = false;
 }
 
 // CAS2 Dc1:Dc2,Du1:Du2,(Rn1):(Rn2)
@@ -1050,6 +1076,7 @@ template <int S> void Cpu020::opCas2(uint16_t) {
     uint32_t a1 = r1 < 8 ? d_[r1] : a_[r1 - 8];
     uint32_t a2 = r2 < 8 ? d_[r2] : a_[r2 - 8];
     int dc1 = w1 & 7, du1 = (w1 >> 6) & 7, dc2 = w2 & 7, du2 = (w2 >> 6) & 7;
+    rmw030_ = !is060();
     uint32_t m1 = readS<S>(a1);
     uint32_t m2 = readS<S>(a2);
     tick(16);
@@ -1059,9 +1086,11 @@ template <int S> void Cpu020::opCas2(uint16_t) {
         if (flagZ_) {
             writeS<S>(a1, d_[du1]);
             writeS<S>(a2, d_[du2]);
+            rmw030_ = false;
             return;
         }
     }
+    rmw030_ = false;
     if (S == 2) {
         d_[dc1] = (d_[dc1] & 0xffff0000u) | m1;
         d_[dc2] = (d_[dc2] & 0xffff0000u) | m2;
@@ -1400,6 +1429,9 @@ void Cpu020::opBitField(uint16_t op) {
     }
     uint64_t m64 = (uint64_t)mask << sh;
     data = (data & ~m64) | ((uint64_t)nf << sh);
+    // 68030 の MMU: ページをまたぐなら、後ろのバイトから書く前に、先頭のバイト (最後に書く) に書けるかを調べる
+    // (probeWrite030() と同じ理由。BFCHG を 2 回反転しない)。後ろのページに書けなければ、最初の書き込みで止まる
+    if (crosses030(a, (unsigned)nbytes)) probeWrite030(a, 1, (uint8_t)(data >> (8 * (nbytes - 1))), fcData());
     for (int i = nbytes - 1; i >= 0; i--) {
         write8(a + i, (uint8_t)data);
         data >>= 8;
@@ -1408,80 +1440,94 @@ void Cpu020::opBitField(uint16_t op) {
 
 // ---------------------------------------------------------------- 68030 の MMU 命令
 
-// PMOVE / PFLUSH / PTEST / PLOAD (コプロセッサ ID 0)。XEiJ の説明書 (feature.htm) と同じくアドレス変換はせず
-// (MC68EC030 として扱う)、PMOVE はレジスタの値を読み書きするだけ、PFLUSH / PTEST / PLOAD は何もしない
+// PMOVE、PFLUSH、PLOAD、PTEST。命令の形は M68000PRM の各命令の項 (MC68030 only)、動きは MC68030UM 9.7、9.8
 void Cpu020::opMmu030(uint16_t op) {
-    if (is060()) {
-        lineF();
-        return;
-    }
-    if (!sflag_) {
-        privilege();
-        return;
-    }
-    uint16_t w = fetch16();
-    int mode = MODE, reg = REG;
-    int kind = w >> 13;
+    if (is060()) { lineF(); return; }
+    if (!sflag_) { privilege(); return; }
+    if (op & 0x01c0) { lineF(); return; } // 68030 にない MC68851 の命令 (9.8)。拡張語は読まない
+    const uint16_t w = fetch16();
+    const int mode = MODE, reg = REG, kind = w >> 13;
+    const bool control = mode == 2 || mode == 5 || mode == 6 || (mode == 7 && reg < 2);
     if (kind == 0 || kind == 2 || kind == 3) {
-        // PMOVE
-        bool toMem = (w & 0x200) != 0;
-        if (kind == 0) { // TT0 / TT1
-            int n = (w >> 10) & 1;
-            if (!(w & 0x0800)) {
-                lineF();
-                return;
-            }
-            if (toMem) {
-                uint32_t a = mode >= 2 ? eaAddr(mode, reg, 4) : 0;
-                if (mode == 0) d_[reg] = tt030_[n];
-                else if (mode == 1) a_[reg] = tt030_[n];
-                else write32(a, tt030_[n]);
-            } else {
-                tt030_[n] = mode == 0 ? d_[reg] : mode == 1 ? a_[reg] : read32(eaAddr(mode, reg, 4));
-            }
-            return;
-        }
-        if (kind == 3) { // MMUSR
-            if (toMem) {
-                if (mode == 0) setD<2>(reg, mmusr030_);
-                else write16(eaAddr(mode, reg, 2), mmusr030_);
-            } else {
-                mmusr030_ = mode == 0 ? (d_[reg] & 0xffff) : read16(eaAddr(mode, reg, 2));
-            }
-            return;
-        }
-        int preg = (w >> 10) & 7; // 0 TC, 2 SRP, 3 CRP
-        if (preg == 0) {
-            if (toMem) {
-                if (mode == 0) d_[reg] = tc030_;
-                else write32(eaAddr(mode, reg, 4), tc030_);
-            } else {
-                tc030_ = mode == 0 ? d_[reg] : read32(eaAddr(mode, reg, 4));
-            }
-            return;
-        }
-        if (preg == 2 || preg == 3) {
+        const bool toMem = (w & 0x200) != 0, fd = (w & 0x100) != 0;
+        const int preg = (w >> 10) & 7;
+        if (!control || (w & 0xff) || (toMem && fd) ||
+            (kind == 0 && preg != 2 && preg != 3) ||
+            (kind == 2 && preg != 0 && preg != 2 && preg != 3) ||
+            (kind == 3 && (preg != 0 || fd))) { lineF(); return; }
+        const int size = kind == 3 ? 2 : kind == 2 && preg != 0 ? 8 : 4;
+        const uint32_t a = eaAddr(mode, reg, size);
+        if (size == 8) {
             uint64_t& rp = preg == 2 ? srp030_ : crp030_;
-            uint32_t a = eaAddr(mode, reg, 8);
-            if (toMem) {
-                write32(a, (uint32_t)(rp >> 32));
-                write32(a + 4, (uint32_t)rp);
-            } else {
-                uint64_t hi = read32(a);
-                rp = (hi << 32) | read32(a + 4);
+            if (toMem) { write32(a, (uint32_t)(rp >> 32)); write32(a + 4, (uint32_t)rp); }
+            else {
+                const uint32_t hi = read32(a), lo = read32(a + 4);
+                rp = ((uint64_t)hi << 32) | lo;
             }
+        } else {
+            uint32_t& r = kind == 0 ? tt030_[preg - 2] : kind == 3 ? mmusr030_ : tc030_;
+            if (toMem) { if (size == 2) write16(a, r); else write32(a, r); }
+            else r = size == 2 ? read16(a) : read32(a);
+            // 使っていないビットは 0 と読める (MC68030UM 9.7.2 の TC の bit30-26、9.7.3 の TT の bit14-11、7、3)
+            if (!toMem && kind == 2) r &= 0x83ffffffu;
+            if (!toMem && kind == 0) r &= 0xffff8777u;
+            if (!toMem && kind == 3) r &= 0xee47u; // MMUSR (図 9-38)
+        }
+        if (!toMem && kind != 3) {
+            if (!fd) flush030();
+            // 版 23 までのステートを読んだあとは、TC、TT0、TT1 を書くまで変換しない (CRP、SRP だけを書いても、
+            // 検査していない古い TC の E で変換を始めない。state.h の版 24)
+            if (kind == 0 || preg == 0) legacyMmu030_ = false;
+            updateMmu();
+            // MMU コンフィギュレーション例外 (9.7.5.3)。レジスタに値を入れたあとで起きる。TC は E が 1 のときだけ
+            // 調べ、合わなければ E を 0 にする
+            bool invalid = size == 8 && !((preg == 2 ? srp030_ : crp030_) >> 32 & 3);
+            if (kind == 2 && preg == 0 && (tc030_ & 0x80000000u)) {
+                invalid = !tcValid030();
+            }
+            if (invalid) {
+                if (kind == 2 && preg == 0) { tc030_ &= 0x7fffffffu; updateMmu(); }
+                trapFormat2(56);
+            }
+        }
+        return;
+    }
+    const int f = w & 31;
+    int fc = f >= 16 && f < 24 ? f & 7 : f >= 8 && f < 16 ? d_[f & 7] & 7 : f == 0 ? sfc_ : f == 1 ? dfc_ : -1;
+    if (kind == 1) {
+        const int fm = (w >> 10) & 7;
+        if (w == 0x2400) { flush030(); return; }
+        if (fc < 0) { lineF(); return; }
+        if ((w & 0xfdE0) == 0x2000) { // PLOADR/W
+            if (!control) { lineF(); return; }
+            const uint32_t a = eaAddr(mode, reg, 1);
+            load030(a, fc, !(w & 0x200)); // TC の E が 0 でも表を引く (M68000PRM の PLOAD)
             return;
         }
-        lineF();
-        return;
+        if ((fm == 4 || fm == 6) && !(w & 0x300)) {
+            if (fm == 6 && !control) { lineF(); return; }
+            const uint32_t a = fm == 6 ? eaAddr(mode, reg, 1) : 0;
+            flush030(fc, (w >> 5) & 7, fm == 6, a);
+            return;
+        }
+        lineF(); return;
     }
-    if (kind == 1) { // PLOAD / PFLUSH / PFLUSHA
-        if (mode >= 2) eaAddr(mode, reg, 1);
-        return;
-    }
-    if (kind == 4) { // PTEST
-        if (mode >= 2) eaAddr(mode, reg, 1);
-        mmusr030_ = 0;
+    if (kind == 4) {
+        const int level = (w >> 10) & 7;
+        if (!control || fc < 0 || (!level && (w & 0x1e0)) || (!(w & 0x100) && (w & 0xe0))) { lineF(); return; }
+        const uint32_t a = eaAddr(mode, reg, 1);
+        if (!level) {
+            if (transparent030(a, fc, !(w & 0x200))) mmusr030_ = 0x40;
+            else {
+                const auto* e = find030(a, fc);
+                mmusr030_ = !e ? 0x400 : (e->status & 0x8e00);
+                if (e && (e->status & 0xe400)) mmusr030_ |= 0x8400;
+            }
+        } else {
+            const auto r = walk030(a, fc, false, level, false);
+            mmusr030_ = r.status;
+            if (w & 0x100) { logA((w >> 5) & 7); a_[(w >> 5) & 7] = r.descriptor; }
+        }
         return;
     }
     lineF();

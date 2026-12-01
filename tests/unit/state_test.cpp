@@ -468,9 +468,8 @@ void poke32(x68k::Machine& m, uint32_t a, uint32_t v) {
 
 #ifndef PIX68K_NO_CPU020
 
-// 68030 の MMU のレジスタ (TC、TT0、TT1、CRP、SRP、MMUSR) を初期値でない値にして保存する。X68030 はアドレス変換を
-// しない (MC68EC030 として扱う) ので、ATC はなく、レジスタの値だけが状態になる。読んだあとに PMOVE でメモリに
-// 書き出した値を見る
+//030 MMU register round trip. Translation is disabled in this fixture;
+// TT0 covers the supervisor program/data while the registers are exercised.
 void mmu030() {
     static const uint16_t prog[] = {
         0x41f9, 0x0031, 0x0100, //         LEA $310100,A0
@@ -503,7 +502,7 @@ void mmu030() {
         0x60fe,                 // done:   BRA.S done
     };
     static const uint32_t values[] = {
-        0x80f08630, 0,          // TC (E = 1)
+        0x00f08630, 0,          // TC (E = 0; register-only fixture)
         0x00ff8507, 0,          // TT0 (E = 1)
         0xc03f8143, 0,          // TT1 (E = 1)
         0x7fff0002, 0x00123450, // CRP
@@ -527,6 +526,60 @@ void mmu030() {
                 CHECK_EQ(peek32(m, 0x310200 + (uint32_t)i * 4), want);
             }
         });
+}
+
+// A stale030 ATC mapping must survive save/load; rebuilding it from changed
+// descriptors would alter the MOVES result. Guest instruction encodings:PRM MOVES.
+void mmu030Atc(bool cachedFault = false) {
+    static const uint16_t prog[] = {
+        0x4ab9, 0x0031, 0x0000, 0x67f8, // wait:TST.L$310000;BEQwait
+        0x207c, 0x0040, 0x3000, // MOVEA.L#$403000,A0
+        0x7001, 0x4e7b, 0x0000, // MOVEQ#1,D0;MOVEC D0,SFC
+        0x0e90, 0x1000, // MOVES.L(A0),D1 (userFC1)
+        0x23c1, 0x0031, 0x0008, // MOVE.L D1,$310008
+        0x60fe
+    };
+    static const uint16_t faultProg[] = {
+        0x4ab9, 0x0031, 0x0000, 0x67f8, // wait for release
+        0x207c, 0x0040, 0x3000, // MOVEA.L#$403000,A0
+        0xf010, 0x8211, // PTESTR#1,(A0),#0:cached fault remainsB+I
+        0x43f9, 0x0031, 0x0008, // LEA$310008,A1
+        0xf011, 0x6200, // PMOVE MMUSR,(A1)
+        0x60fe
+    };
+    x68k::Config config; config.setCpu(68030); config.fpu030 = false;
+    threeWay(cachedFault ? "030 cached fault survives save/load" : "030 stale mapping and noFPU save/load", config, 3, 3,
+        [cachedFault](x68k::Machine& m) {
+            CHECK_EQ(scene::jumpTo(m, cachedFault ? faultProg : prog,
+                                  cachedFault ? sizeof faultProg / 2 : sizeof prog / 2), true);
+            poke32(m, 0x320004, 0x321002);
+            poke32(m, 0x32100c, cachedFault ? 0 : 0x330001);
+            poke32(m, 0x330000, 0x12345678);
+            poke32(m, 0x340000, 0x87654321);
+            auto* c = m.cpu020();
+            c->tc030_ = 0x80c0aa00;
+            c->crp030_ = (uint64_t(0x7fff0002) << 32) | 0x320000;
+            c->tt030_[0] = 0x00ff8153;
+            c->updateMmu(); c->load030(0x403000, 1, false);
+            poke32(m, 0x32100c, 0x340019); // no flush:ATC retains330000
+        },
+        [](x68k::Machine& m) { scene::poke8(m, 0x310003, 1); },
+        [cachedFault](x68k::Machine& m) {
+            CHECK_EQ(peek32(m, 0x310008), cachedFault ? 0x84000000u : 0x12345678u);
+            CHECK_EQ(m.cpu020()->fpuEnabled030_, false);
+        });
+}
+
+// 版 23 までの並びには 68030 の ATC がない。変換が無効でも ATC に項目があれば (PLOAD のあとなど)、古い版では書かない
+void mmu030OldVersion() {
+    x68k::Config config; config.setCpu(68030);
+    Box a(config);
+    std::vector<uint8_t> buf(x68k::stateSize(*a.m) + 4096);
+    size_t n = 0;
+    CHECK_EQ(x68k::saveState(*a.m, buf.data(), buf.size(), n, x68k::STATE_MMU030 - 1), true);
+    a.m->cpu020()->load030(0x403000, 1, false);
+    CHECK_EQ(x68k::saveState(*a.m, buf.data(), buf.size(), n, x68k::STATE_MMU030 - 1), false);
+    CHECK_EQ(x68k::saveState(*a.m, buf.data(), buf.size(), n), true);
 }
 
 // 68060 の MMU を有効にし、表を引いた結果が ATC と TLB に入っている状態で保存する。
@@ -3628,6 +3681,9 @@ int main(int argc, char** argv) {
     stopTimerWake(68030);
     stopTimerWake(68060);
     mmu030();
+    mmu030Atc();
+    mmu030Atc(true);
+    mmu030OldVersion();
     mmu060();
 #endif
     rejects();

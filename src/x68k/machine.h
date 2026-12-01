@@ -13,7 +13,7 @@
 //   $ECC080-$ECC0FF  まーきゅりーゆにっと (setMercury() でつないだときだけ。$ECC000-$ECDFFF のほかはバスエラー)
 //   $ECE000-$ECE3FF  ネットワークボード Neptune-X (setNeptune() でつないだときだけ。x68k/neptune.h)
 //   ($EC0000-$ECFFFF はユーザ I/O 領域で、ユーザモードからも使える。ほかの I/O はスーパーバイザ専用: userBlocked()。
-//   ただし FC2 ピンをカットした本体 (Config::cutFc2Pin) では、スーパーバイザ保護自体が働かない)
+//   ただし FC2 ピンをカットした本体 (Config::cutFc2Pin) では、CPU のアクセスには保護が働かない。DMAC の転送には働く)
 //   $ED0000-$ED3FFF  SRAM (16KB)
 //   $F00000-$FBFFFF  CGROM (768KB)
 //   $FC0000-$FDFFFF  SCSI の ROM (内蔵 SCSI の機種だけ。なければバスエラー)
@@ -106,6 +106,7 @@ struct Config {
 
     // CPU。M68030 なら X68030 (68030 と 68882)
     m68k::CpuModel cpuModel = m68k::CpuModel::M68000;
+    bool fpu030 = true; // X68030 に 68882 があるか。false なら FPU の命令は F ライン例外になる (MMU はそのまま)
     // X68030 のハイメモリ (TS-6BE16 相当。$01000000 から。0 ならなし)。1MB 単位、最大 16MB。
     // 68000 (アドレスが 24 ビット) と 060turbo では使わない (Machine が 0 にする)
     uint32_t highMemSize = 0;
@@ -282,9 +283,10 @@ struct Config {
     }
     // FC2 ピンをカットした本体かどうか (既定はカットしていない)。カットすると、本体は CPU の
     // ファンクションコードでユーザモードとスーパーバイザモードを区別できなくなるので、
-    // スーパーバイザ保護 (Machine::userBlocked()) が働かなくなる。060turbo で NetBSD を動かす
-    // ときの改造で、NetBSD の X サーバのようにユーザプロセスが /dev/grf を mmap して CRTC や
-    // VRAM へ直接アクセスする OS ではこれが要る (保護は MMU のページテーブルが担う)。
+    // CPU のアクセスにはスーパーバイザ保護 (Machine::userBlocked()) が働かなくなる (Machine::busFc())。DMAC の
+    // 転送は DMAC が自分の FC を出すので、今までどおり保護される。NetBSD/x68k の X サーバを動かす
+    // ときの改造 (機種や CPU を問わない) で、NetBSD の X サーバのようにユーザプロセスが /dev/grf を mmap して CRTC や
+    // ビデオコントローラへ直接アクセスする OS ではこれが要る (保護は MMU のページテーブルが担う)。
     // pix68k.cfg の cut_fc2_pin=on (ホスト版は --fc2-cut) で入れる
     bool cutFc2Pin = false;
     void setCutFc2Pin(bool on) { cutFc2Pin = on; }
@@ -598,6 +600,13 @@ private:
     }
     bool boardWrite(uint32_t addr, uint8_t v);
     bool userBlocked(uint32_t addr, int fc) const;
+    // CPU のアクセスで、本体のスーパーバイザ保護 (userBlocked()) の判定に使う FC。FC2 ピンをカットした本体
+    // (Config::cutFc2Pin) では、本体は CPU のユーザモードとスーパーバイザモードを区別できないので、ユーザモードの
+    // アクセスもスーパーバイザのアクセスとして扱う。CPU のアクセス (read8 / read16 / write8 / write16) だけに使う。
+    // DMAC は MFC / DFC / BFC の値を自分の FC として出すので、DMAC の転送は CPU のピンをカットしても今までどおり保護される
+    int busFc(int fc) const {
+        return config_.cutFc2Pin && (fc == m68k::FC_USER_DATA || fc == m68k::FC_USER_PROG) ? fc | 4 : fc;
+    }
     bool use020() const { return Config::has020() && cpu020_; }
     [[noreturn]] void busError(uint32_t addr, bool write, int fc);
     void setFastPage(bool supervisor, int page, const uint8_t* read, uint8_t* write);

@@ -238,6 +238,13 @@ void m68k::Cpu020::state(x68k::StateIO& s) {
     s.range(dfc_, 0u, 7u);
     s.io(cacr_);
     s.io(caar_);
+    // 版 23 までの並びには ATC がない。変換が有効なときと、E が 0 でも ATC に項目があるとき (PLOAD のあとや、
+    // リセットで E だけが 0 になったあと。PTEST #0 の結果が変わる) は、古い版では書かない
+    if (s.saving() && s.version() < x68k::STATE_MMU030 && !is060()) {
+        bool used = mmuOn_;
+        for (const auto& e : atc030_) used = used || e.valid;
+        if (used) s.fail("030 PMMU state requires version 24");
+    }
     s.io(tc030_);
     s.io(tt030_);
     s.io(mmusr030_);
@@ -313,8 +320,23 @@ void m68k::Cpu020::state(x68k::StateIO& s) {
     if (s.applying()) {
         // 速く読み書きするための表は作り直す (fast page は Machine::updateFastPages() が作る)。68060 の MMU が
         // 有効な間の TLB と ATC は、そのあとに stateTlb() で戻す
+        legacyMmu030_ = !is060() && s.version() < x68k::STATE_MMU030;
+        if (!is060()) {
+            // 使っていないビットは 0 (版 23 までは PMOVE で書いた値をそのまま持っていた)。版 23 までには ATC が
+            // ないので、入れ替える順も始めから
+            tc030_ &= 0x83ffffffu;
+            tt030_[0] &= 0xffff8777u;
+            tt030_[1] &= 0xffff8777u;
+            mmusr030_ &= 0xee47u;
+            if (legacyMmu030_) replace030_ = 0;
+            // 版 23 までは TC を検査せずに持っていた。使えない値で E が 1 なら、実機が PMOVE のときにするように
+            // E を 0 にする (あとで TT0 / TT1 を書いて変換を始めたときに、検査していない TC を使わない)
+            if (legacyMmu030_ && (tc030_ & 0x80000000u) && !tcValid030()) tc030_ &= 0x7fffffffu;
+            inTableWalk_ = false; // 68030 は表を引く途中で止まらない (true のままだと busError() が戻る先がない)
+        }
         updateMmu();
         flushTlb();
+        flush030();
         attn_ = 1; // 次の命令の前に、停止・割り込み・トレースを調べる (cpu020.h の attn_)
     }
     // 68060 のサイクル数の数え方の状態 (同時実行、分岐の折りたたみ、分岐キャッシュ、命令の取り出しの位置) は、
@@ -354,14 +376,14 @@ void m68k::Cpu020::stateTiming060(x68k::StateIO& s) {
 // 読んだあとに同じページを使うたびに表を引き直す (時間がかかり、PFLUSH せずに書き換えたデスクリプタが使われる) ので、
 // 保存しなかったときと結果が変わる。TLB はホストのポインタを持つので、物理アドレスのページにして保存し、読むときに
 // physPtr() でポインタに戻す (fast page を使うので、Machine::updateFastPages() のあとに呼ぶ)。
-// MMU が無効なら (68030 はいつも)、TLB は結果を変えないので保存せず、空のままにする
+// MMU が無効なら TLB は結果を変えないので保存せず、空のままにする。68030 は TLB を使わず、ATC を stateMmu030() で保存する
 void m68k::Cpu020::stateTlb(x68k::StateIO& s) {
     s.tag(0x544c4220); // "TLB "
-    uint8_t keep = mmuOn_;
+    uint8_t keep = is060() && mmuOn_;
     s.loc(keep);
     if (keep > 1) s.fail();
     if (!keep) return;
-    const bool apply = s.applying() && mmuOn_;
+    const bool apply = s.applying() && is060() && mmuOn_;
     for (int k = 0; k < 3; k++) {
         for (int sv = 0; sv < 2; sv++) {
             for (int i = 0; i < TLB_SIZE; i++) {
@@ -429,6 +451,29 @@ void m68k::Cpu020::stateTlb(x68k::StateIO& s) {
             }
         }
     }
+}
+
+// 68030 の ATC (版 24 から、68030 のときだけ)。変換できなかった結果の項目や、表を書き換えたあと PFLUSH していない
+// 古い変換も、そのまま保存する (読んだあとに表から作り直すと、続きの結果が変わる)。ホストのポインタは持たない。
+// 版 23 までのステートは、読んだあとも PMOVE で TC、TT0、TT1 のどれかを書くまで変換しない (cpu020.h の legacyMmu030_)
+void m68k::Cpu020::stateMmu030(x68k::StateIO& s) {
+    s.tag(0x30334154); // "03AT"
+    s.io(legacyMmu030_);
+    s.range(replace030_, uint8_t(0), uint8_t(21));
+    for (auto& e : atc030_) {
+        s.io(e.valid);
+        s.io(e.logical);
+        s.io(e.physical);
+        s.io(e.status);
+        s.range(e.fc, uint8_t(0), uint8_t(7));
+        s.range(e.ps, uint8_t(8), uint8_t(15));
+        if (s.applying()) {
+            e.logical &= ~255u;
+            e.physical &= ~255u;
+            e.status &= 0xee00;
+        }
+    }
+    if (s.applying()) updateMmu();
 }
 
 void m68k::Fpu::state(x68k::StateIO& s) {
@@ -1332,6 +1377,7 @@ void Machine::state(StateIO& s) {
     if (cpu020_ && s.version() >= 9) cpu020_->stateTlb(s);
     // 68060 のサイクル数の数え方の状態 (版 10 から。版 9 までは、Cpu020::state() が空にしたまま)
     if (cpu020_ && s.version() >= 10) cpu020_->stateTiming060(s);
+    if (cpu020_ && !cpu020_->is060() && s.version() >= STATE_MMU030) cpu020_->stateMmu030(s);
 #endif
     s.tag(0x454e4421); // "END!"
     if (s.applying()) {
@@ -1410,7 +1456,8 @@ size_t stateSizeBound(Machine& m) {
 static uint32_t boardBits(Machine& m) {
     return (m.fpuBoard() ? 1u : 0u) | (m.mercury() ? 2u : 0u) | (m.neptune() ? 4u : 0u) | (m.midiBoard() ? 8u : 0u) |
            (m.fpuBoard(1) ? 16u : 0u) | (m.ts6bga() ? 32u : 0u) |
-           (m.ts6bga() && m.ts6bga()->window(0xef0000) ? 64u : 0u) | (m.video().spriteRam() ? 128u : 0u);
+           (m.ts6bga() && m.ts6bga()->window(0xef0000) ? 64u : 0u) | (m.video().spriteRam() ? 128u : 0u) |
+           (m.config().cpuModel == m68k::CpuModel::M68030 && !m.config().fpu030 ? 256u : 0u); // bit8: 68882 のない X68030
 }
 
 bool saveState(Machine& m, uint8_t* out, size_t cap, size_t& written, uint32_t version) {
@@ -1420,6 +1467,7 @@ bool saveState(Machine& m, uint8_t* out, size_t cap, size_t& written, uint32_t v
     if (version < 17 && m.ts6bga()) return false;
     if (version < STATE_SPRITE_RAM && m.video().spriteRam()) return false; // 版 22 までの並びに拡張側の SRAM はない
     if (version < 18 && m.ts6bga() && m.ts6bga()->bltBusy()) return false;
+    if (version < STATE_MMU030 && m.config().cpuModel == m68k::CpuModel::M68030 && !m.config().fpu030) return false;
     if (version < STATE_FPU_BOARD2 && m.fpuBoard(1)) return false; // 版 15 までの並びには 2 枚目のボードがない
     StateIO s(StateIO::SAVE, out + STATE_HEADER_SIZE, cap - STATE_HEADER_SIZE, version);
     m.state(s);
@@ -1478,7 +1526,7 @@ bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error)
     // 版 15 までのファイルに 2 枚目のボード (bit4) はない (あれば作ったファイル。2 枚目をつないだ Machine とは
     // ボードの組み合わせが合わないので、どちらにしても読まない)
     const uint32_t boards = get32(data + 60);
-    if ((version < 17 && (boards & 96u)) || (version < STATE_SPRITE_RAM && (boards & 128u)) || boards != boardBits(m) || (version < STATE_FPU_BOARD2 && (boards & 16u))) {
+    if ((version < 17 && (boards & 96u)) || (version < STATE_SPRITE_RAM && (boards & 128u)) || (version < STATE_MMU030 && (boards & 256u)) || boards != boardBits(m) || (version < STATE_FPU_BOARD2 && (boards & 16u))) {
         error = "expansion boards differ";
         return false;
     }

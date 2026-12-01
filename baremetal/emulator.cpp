@@ -50,7 +50,7 @@ Emulator::~Emulator() {
     delete[] dump_;
 }
 
-bool Emulator::initTs6bga(uint32_t base) {
+bool Emulator::initTs6bga(uint32_t base, bool retainMain) {
     if (!machine_) return false;
     if (tsFrames_) return machine_->ts6bga() && machine_->ts6bga()->window(base);
     tsFrames_ = new x68k::Ts6bga[3];
@@ -58,7 +58,7 @@ bool Emulator::initTs6bga(uint32_t base) {
         delete[] tsFrames_; tsFrames_ = nullptr;
         return false;
     }
-    handoff_.retainSelfFrames();
+    if (retainMain) handoff_.retainSelfFrames();
     return true;
 }
 

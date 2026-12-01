@@ -14,13 +14,18 @@ using platform::KeyRemap;
 
 void testDetect() {
     printf("detect\n");
-    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 0, true), (int)KeyLayout::PI400_US);
-    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 33, true), (int)KeyLayout::PI400_US);
-    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 15, true), (int)KeyLayout::PI400_JP);
+    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 0, 0, true), (int)KeyLayout::PI400_US);
+    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 33, 0, true), (int)KeyLayout::PI400_US);
+    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 15, 0, true), (int)KeyLayout::PI400_JP);
+    // device tree の rpi-country-code (4 = 米国、1 = 英国、7 = 日本)。日本語版の bCountryCode は 0 (#359)
+    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 0, 4, true), (int)KeyLayout::PI400_US);
+    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 0, 1, true), (int)KeyLayout::PI400_US);
+    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 0, 7, true), (int)KeyLayout::PI400_JP);
     // Pi 400 でなければ、同じ VID:PID でも普通の USB キーボード (04d9 は Holtek の VID でほかのキーボードにもある)
-    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 0, false), (int)KeyLayout::STANDARD);
-    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0006, 15, true), (int)KeyLayout::STANDARD); // 単体の Pi のキーボード
-    CHECK_EQ((int)platform::detectKeyLayout(0x046d, 0xc31c, 0, true), (int)KeyLayout::STANDARD);
+    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 0, 0, false), (int)KeyLayout::STANDARD);
+    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0007, 0, 7, false), (int)KeyLayout::STANDARD);
+    CHECK_EQ((int)platform::detectKeyLayout(0x04d9, 0x0006, 15, 7, true), (int)KeyLayout::STANDARD); // 単体の Pi のキーボード
+    CHECK_EQ((int)platform::detectKeyLayout(0x046d, 0xc31c, 0, 7, true), (int)KeyLayout::STANDARD);
 
     KeyLayout l = KeyLayout::STANDARD;
     bool detect = false;

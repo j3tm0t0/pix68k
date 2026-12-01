@@ -420,6 +420,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--clock") && i + 1 < argc) clockMHz = atoi(argv[++i]); // --cpu のあとで選ぶ
         else if (!strcmp(argv[i], "--cpu") && i + 1 < argc && config.setCpu(atoi(argv[i + 1]))) i++;
         else if (!strcmp(argv[i], "--ipl") && i + 1 < argc) iplPath = argv[++i];
+        else if (!strcmp(argv[i], "--no-fpu")) config.fpu030 = false;
         else if (!strcmp(argv[i], "--fpu-board")) fpuBoard = true;
         else if (!strcmp(argv[i], "--mercury")) mercury = true;
         else if (!strcmp(argv[i], "--ts6bga")) ts6bga = true;

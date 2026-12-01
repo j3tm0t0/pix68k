@@ -55,6 +55,15 @@ public:
     void execute(uint16_t op);
 
     bool nullState_ = true; // リセット後、まだ FPU の命令を実行していない (FSAVE は NULL のフレームを書く)
+    // 68030: 演算の命令がオペランドを読む前の FPSR。条件コードと例外のバイトを消してから読むので、読み出しの
+    // バスエラー (ページフォルト) で命令を打ち切るときに戻す (RTE のやり直しで、消したあとの値を「命令の前の値」と
+    // して使わないように)。命令の中だけで使い、ステートには入れない
+    bool undoFpsrValid_ = false;
+    uint32_t undoFpsr_ = 0;
+    void undoFault() {
+        if (undoFpsrValid_) fpsr_ = undoFpsr_;
+        undoFpsrValid_ = false;
+    }
     bool excPending_ = false; // FRESTORE した IDLE のフレームで例外が保留されていた
     uint32_t pendingFrame_[14] = {}; // そのときの IDLE のフレームのヘッダより後 (FSAVE でそのまま書き戻す)
     // 68060: 例外の状態 (EXCP)。0 ならなし、そうでなければ 0x80 | 例外の種類 (MC68060UM 図 6-11 の V2-V0)

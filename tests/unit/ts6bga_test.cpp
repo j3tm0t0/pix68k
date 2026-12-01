@@ -1,6 +1,7 @@
 #include "x68k/machine.h"
 #include "x68k/state.h"
 #include "platform/frame_handoff.h"
+#include "platform/ts6bga_output.h"
 #include <stdio.h>
 #include <vector>
 #include <thread>
@@ -62,6 +63,23 @@ static void pixels() {
     }, out, &pass);
     CHECK(out[0] == 0xffff0000 && out[1] == 0xffff0000 && out[3] == 0xff0000ff);
     CHECK(out[4] == 0xffff0000 && out[7] == 0xff0000ff);
+    // 表示選択 bit が 0 でも、ignoreSelect なら VRAM の絵を出す (画面を共有していて、利用者が切り替えたとき。#476)
+    for (auto& v : out) v = 0;
+    b->renderRows(4, 2, [](void* ctx, const uint32_t* row, unsigned y, unsigned n) {
+        auto* out = static_cast<uint32_t*>(ctx);
+        for (unsigned x = 0; x < n; ++x) out[y * n + x] = row[x];
+    }, out, nullptr, true);
+    CHECK(out[0] == 0xffff0000 && out[3] == 0xff000000);
+    // 表示選択 bit を変えた回数: 変えたとき、リセットで増える。同じ値を書いても増えない
+    {
+        const uint32_t c0 = b->selectChanges();
+        CHECK(b->write(0x211, 0)); CHECK(b->selectChanges() == c0);
+        CHECK(b->write(0x211, 0x40)); CHECK(b->selectChanges() == c0 + 1);
+        CHECK(b->write(0x211, 0)); CHECK(b->selectChanges() == c0 + 2);
+        auto* copy = new x68k::Ts6bga; b->snapshot(*copy); CHECK(copy->selectChanges() == c0 + 2); delete copy;
+        auto fresh = std::make_unique<x68k::Ts6bga>();
+        const uint32_t r0 = fresh->selectChanges(); fresh->reset(); CHECK(fresh->selectChanges() == r0 + 1);
+    }
     mode(*b, true); CHECK(b->width() == 1024 && b->height() == 768);
     mode(*b, false, true);
     b->memoryWrite(0, 0x23); b->memoryWrite(1, 0x45);
@@ -103,6 +121,9 @@ static void mappingAndState(uint32_t base) {
     m->write16(base, 0x7c00, m68k::FC_SUPER_DATA);
     m->write8(0xe9e3ce, 0, m68k::FC_SUPER_DATA);
     CHECK(b.pixel(0, 8) == 0xffff0000);
+    // 窓の最後の語も 1 回の書き込みで入る (Machine::write16() の早道)
+    m->write16(base + 0xfffe, 0x1234, m68k::FC_SUPER_DATA);
+    CHECK(m->read16(base + 0xfffe, m68k::FC_SUPER_DATA) == 0x1234);
     std::vector<uint8_t> state(x68k::stateSize(*m)); size_t n = 0;
     CHECK(x68k::saveState(*m, state.data(), state.size(), n));
     size_t old = 0; CHECK(!x68k::saveState(*m, state.data(), state.size(), old, 16));
@@ -158,4 +179,122 @@ static void dirtyTracking() {
     b->write(0x3c8, 63); CHECK(b->dirty()); b->snapshot(*copy);
     b->memoryWrite(0, 0x7c); CHECK(b->dirty());
 }
-int main() { dirtyTracking(); pixels(); mappingAndState(0xee0000); mappingAndState(0xef0000); handoff(); return failures ? 1 : 0; }
+static void wordWrites() {
+    auto bytes = std::make_unique<x68k::Ts6bga>();
+    auto words = std::make_unique<x68k::Ts6bga>();
+    auto state = [](x68k::Ts6bga& b) {
+        x68k::StateIO size(x68k::StateIO::SIZE, nullptr, 0); b.state(size);
+        CHECK(size.ok());
+        std::vector<uint8_t> data(size.pos());
+        x68k::StateIO save(x68k::StateIO::SAVE, data.data(), data.size()); b.state(save);
+        CHECK(save.ok()); return data;
+    };
+    auto same = [&] {
+        CHECK(bytes->dirty() == words->dirty());
+        CHECK(state(*bytes) == state(*words));
+    };
+    auto write = [&](unsigned off, unsigned value) {
+        bytes->memoryWrite(off, uint8_t(value >> 8));
+        bytes->memoryWrite(off + 1, uint8_t(value));
+        words->memoryWrite16(off, uint16_t(value));
+    };
+    // Odd writes, 4/16KB bank carries, 1/2MiB VRAM wrap and the last legal word.
+    for (unsigned bankMode : {0u, 0x20u}) for (unsigned bank : {0u, 63u, 127u, 255u}) {
+        bytes->reset(); words->reset();
+        for (auto* b : {bytes.get(), words.get()}) {
+            reg(*b, 0x3cf, 11, bankMode); reg(*b, 0x3cf, 9, bank);
+        }
+        for (unsigned off : {0u, 1u, 0xfffu, 0x3fffu, 0x7fffu, 0xfffdu, 0xfffeu})
+            write(off, 0x7c11u ^ off);
+        same();
+    }
+    // FIFO padding and completion between the high and low byte must follow
+    // the byte path, including ordinary VRAM writes after the BLT has ended.
+    for (unsigned mode : {4u, 0x0cu, 0x14u, 0x84u})
+        for (unsigned width : {1u, 3u, 5u}) for (unsigned prefix = 0; prefix < 4; ++prefix) {
+            bytes->reset(); words->reset();
+            for (auto* b : {bytes.get(), words.get()}) {
+                auto pair = [&](unsigned i, unsigned v) {
+                    reg(*b, 0x3cf, i, v); reg(*b, 0x3cf, i + 1, v >> 8);
+                };
+                pair(0x20, width - 1); pair(0x22, 1);
+                pair(0x24, width); pair(0x26, width);
+                pair(0x28, 0xfff0); reg(*b, 0x3cf, 0x2a, 0x1f);
+                pair(0x2c, 0); reg(*b, 0x3cf, 0x2e, 0);
+                reg(*b, 0x3cf, 0x30, mode); reg(*b, 0x3cf, 0x32, 0x0d);
+                reg(*b, 0x3cf, 0x31, 2);
+                for (unsigned i = 0; i < prefix; ++i) b->memoryWrite(i, uint8_t(0x80 + i));
+            }
+            for (unsigned i = 0; i < 16; ++i) write(i * 4095, 0xa500u + i);
+            same();
+        }
+}
+
+// 画面を共有するとき、隅の数字の置き場所は platform::tsFit() で決める (#476)。renderRows() が絵を置く枠と同じか
+static void fitMatchesRender() {
+    auto b = std::make_unique<x68k::Ts6bga>();
+    b->write(0x211, 0); // 表示選択 0: 渡した画像をそのまま拡大縮小する
+    struct Size { unsigned iw, ih, w, h; };
+    for (const Size& z : {Size{640, 480, 1920, 1080}, Size{768, 512, 1280, 1024}, Size{512, 512, 720, 480},
+                          Size{768, 512, 1824, 984}, Size{1024, 768, 1366, 768}, Size{640, 400, 1023, 767}}) {
+        std::vector<uint32_t> src(size_t(z.iw) * z.ih, 0xffffffffu);
+        x68k::Ts6bga::Image pass{src.data(), z.iw, z.ih, z.iw};
+        struct Box { int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1; } box;
+        b->renderRows(z.w, z.h, [](void* ctx, const uint32_t* row, unsigned y, unsigned n) {
+            auto& bx = *static_cast<Box*>(ctx);
+            for (unsigned x = 0; x < n; ++x) {
+                if (row[x] != 0xffffffffu) continue;
+                if ((int)x < bx.x0) bx.x0 = (int)x;
+                if ((int)x > bx.x1) bx.x1 = (int)x;
+                if ((int)y < bx.y0) bx.y0 = (int)y;
+                if ((int)y > bx.y1) bx.y1 = (int)y;
+            }
+        }, &box, &pass);
+        const platform::TsFit f = platform::tsFit(int(z.w), int(z.h), z.iw, z.ih);
+        CHECK(box.x0 == f.x && box.y0 == f.y && box.x1 - box.x0 + 1 == f.w && box.y1 - box.y0 + 1 == f.h);
+    }
+}
+
+// CR9 bit7: インターレースでないとき、各ラスタを 2 回出す (CR1A bit0 のインターレースでは出さない)
+static void scanDoubling() {
+    auto b = std::make_unique<x68k::Ts6bga>(); mode(*b);
+    b->memoryWrite(0, 0x7c); b->memoryWrite(1, 0);       // 1 行目: 赤
+    b->memoryWrite(2048, 3); b->memoryWrite(2049, 0xe0); // 2 行目: 緑
+    CHECK(b->pixel(0, 1) == 0xff00ff00);
+    reg(*b, 0x3d5, 9, 0x80);
+    CHECK(b->pixel(0, 0) == 0xffff0000 && b->pixel(0, 1) == 0xffff0000);
+    CHECK(b->pixel(0, 2) == 0xff00ff00 && b->pixel(0, 3) == 0xff00ff00);
+    std::vector<uint8_t> rgb(768u * 512u * 3u);
+    int w = 0, h = 0;
+    CHECK(b->snapshotRgb(rgb.data(), unsigned(rgb.size()), w, h));
+    CHECK(rgb[768 * 3] == 255 && rgb[768 * 3 + 1] == 0);     // 2 ラスタ目は 1 行目の繰り返し
+    CHECK(rgb[2 * 768 * 3] == 0 && rgb[2 * 768 * 3 + 1] == 255);
+    std::vector<uint32_t> out(768u * 512u);
+    b->render(out.data(), 768, 512, 768); // 等倍: 0, 1 行目が赤、2, 3 行目が緑
+    CHECK(out[0] == 0xffff0000 && out[768] == 0xffff0000);
+    CHECK(out[2 * 768] == 0xff00ff00 && out[3 * 768] == 0xff00ff00);
+    reg(*b, 0x3d5, 0x1a, 1);
+    CHECK(b->pixel(0, 1) == 0xff00ff00);
+}
+// 表示範囲の外の VRAM に書いても、スナップショットは取り直さない。開始位置を動かせば取り直す
+static void visiblePages() {
+    auto b = std::make_unique<x68k::Ts6bga>(); mode(*b);
+    auto copy = std::make_unique<x68k::Ts6bga>();
+    b->snapshot(*copy); CHECK(!b->dirty());
+    reg(*b, 0x3cf, 9, 96); // 16KB 単位で 1.5MiB: 768x512 の表示 (約 1MiB) の外
+    b->memoryWrite(0, 0x55);
+    CHECK(!b->dirty());
+    b->memoryWrite16(0x100, 0x1234);
+    CHECK(!b->dirty());
+    reg(*b, 0x3cf, 9, 0); // 表示範囲の中
+    b->memoryWrite(0, 0x7c);
+    CHECK(b->dirty()); b->snapshot(*copy); CHECK(!b->dirty());
+    // 開始位置を 1.5MiB に (CR1B bit2,3 が bit17,18。4 バイト単位なので 0x60000 x 4)
+    reg(*b, 0x3d5, 0x1b, 0x32 | 0x0c);
+    CHECK(b->dirty()); b->snapshot(*copy);
+    reg(*b, 0x3cf, 9, 96);
+    b->memoryWrite(2, 0x11);
+    CHECK(b->dirty());
+}
+
+int main() { scanDoubling(); visiblePages(); fitMatchesRender(); wordWrites(); dirtyTracking(); pixels(); mappingAndState(0xee0000); mappingAndState(0xef0000); handoff(); return failures ? 1 : 0; }

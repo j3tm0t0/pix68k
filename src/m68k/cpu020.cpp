@@ -181,6 +181,9 @@ const uint8_t* Cpu020::physPtr(uint32_t pa, bool write, bool super) const {
 
 // TLB にページを入れる。直接読み書きできないページなら false
 bool Cpu020::tlbFill(int kind, uint32_t addr, int fc, TlbEntry& e) {
+    // 68030 の MMU が有効な間は直接読み書きしない: ページが 4KB より小さいことがあり、FC の 3 ビットで変換が
+    // 変わり、U と M の更新も要るので、毎回 translate030() を通す
+    if (!is060() && mmuOn_) return false;
     bool super = (fc & 4) != 0;
     uint32_t pa = translate(addr, fc, kind == TLB_WRITE, kind == TLB_FETCH) & ~0xfffu;
     const uint8_t* p = physPtr(pa, kind == TLB_WRITE, super);
@@ -363,6 +366,7 @@ __attribute__((noinline, cold)) uint64_t Cpu020::replayAccess(uint32_t a, int fc
 }
 
 uint8_t Cpu020::slowRead8(uint32_t a, int fc) {
+    if (pcRel030_) fc = readFc030(fc);
     tickSlow16();
     TlbEntry& e = tlb_[TLB_READ][(fc >> 2) & 1][(a >> 12) & (TLB_SIZE - 1)];
     busCycle_ = BUS_BYTE; // 表を引く途中のアクセスエラーでも使うので、tlbFill() の前に入れる
@@ -375,11 +379,14 @@ uint8_t Cpu020::slowRead8(uint32_t a, int fc) {
         return *(const uint8_t*)(e.base + a);
     }
     noteBus(a, fc, BUS_BYTE, false);
-    return busWaited()->read8(busAddr(a, fc, false), fc);
+    const uint32_t pa = busAddr(a, fc, false);
+    if (const uint8_t* p = ext030(pa, 1)) return *p;
+    return busWaited()->read8(pa, fc);
 }
 
 uint16_t Cpu020::slowRead16(uint32_t a, int fc) {
-    if ((a & 0xfff) == 0xfff) { // ページをまたぐ
+    if (pcRel030_) fc = readFc030(fc);
+    if ((a & 0xfff) == 0xfff || crosses030(a, 2)) {
         beginSplit(a, BUS_WORD);
         uint16_t hi = memRead8(a, fc);
         uint16_t v = (uint16_t)((hi << 8) | memRead8(a + 1, fc));
@@ -399,6 +406,7 @@ uint16_t Cpu020::slowRead16(uint32_t a, int fc) {
     }
     noteBus(a, fc, BUS_WORD, false);
     uint32_t pa = busAddr(a, fc, false);
+    if (const uint8_t* p = ext030(pa, 2)) return ld16((uintptr_t)p);
     if (a & 1) {
         uint16_t hi = busWaited()->read8(pa, fc);
         return (uint16_t)((hi << 8) | busWaited()->read8(pa + 1, fc));
@@ -407,7 +415,8 @@ uint16_t Cpu020::slowRead16(uint32_t a, int fc) {
 }
 
 uint32_t Cpu020::slowRead32(uint32_t a, int fc) {
-    if ((a & 0xfff) > 0xffc || (a & 1)) {
+    if (pcRel030_) fc = readFc030(fc);
+    if ((a & 0xfff) > 0xffc || (a & 1) || crosses030(a, 4)) {
         beginSplit(a, BUS_LONG);
         uint32_t v;
         if (a & 1) {
@@ -438,6 +447,7 @@ uint32_t Cpu020::slowRead32(uint32_t a, int fc) {
     tickSlow32();
     noteBus(a, fc, BUS_LONG, false);
     uint32_t pa = busAddr(a, fc, false);
+    if (const uint8_t* p = ext030(pa, 4)) return ld32((uintptr_t)p);
     uint32_t hi = busWaited()->read16(pa, fc);
     return (hi << 16) | busWaited()->read16(pa + 2, fc);
 }
@@ -454,11 +464,61 @@ void Cpu020::slowWrite8(uint32_t a, uint8_t v, int fc) {
     }
     noteBus(a, fc, BUS_BYTE, true);
     dob_ = v;
-    busWaited()->write8(busAddr(a, fc, true), v, fc);
+    const uint32_t pa = busAddr(a, fc, true);
+    if (mmuOn_ && !is060()) logMem030(pa, 1, fc);
+    if (uint8_t* p = ext030(pa, 1)) { *p = v; return; }
+    busWaited()->write8(pa, v, fc);
+}
+
+// 68030 の MMU: ページをまたぐ書き込みは、前のページに書く前に、後ろのページに書けるかを調べる。
+// 調べずに前のページへ書いてから後ろのページでバスエラーになると、RTE で命令をはじめからやり直すときに、
+// 書いたあとの値を読んでもう一度演算する (ADD.L D0,(A0) などの、読んでから同じ所に書く命令)。実機は命令の
+// 途中から続けるので、そうはならない (MC68030UM 8.2)。
+// バスエラーのフレームは、分けた書き込みのうち後ろのページの先頭にかかるもの (アドレス、大きさ、データ出力
+// バッファ) と同じにする。DF を 0 にした RTE のやり直しの間 (replayN_) は調べない (処理ルーチンが書き込みを
+// 済ませただけで、ページは直していないことがある)
+__attribute__((noinline, cold)) void Cpu020::probeWrite030(uint32_t a, unsigned size, uint32_t v, int fc) {
+    if (replayN_) return;
+    const uint32_t b = (a + size - 1) & ~((1u << ((tc030_ >> 20) & 15)) - 1);
+    // ロングは、偶数番地ならワード 2 つ、奇数番地ならバイト・ワード・バイトに分ける (slowWrite32())。ワードは
+    // バイト 2 つ。前のページ (分けた 1 つ目) を先に調べ、バスエラーの順番を、調べないときと同じにする
+    // size が 1 なら a だけを調べる (ビットフィールドの命令が、最後に書くバイトを先に調べる)
+    const uint32_t starts[2] = {a, b};
+    for (const uint32_t p : starts) {
+        if (p == b && size == 1) break;
+        const unsigned off = p - a;
+        const bool word = size == 4 && off == ((a & 1) ? 1u : off ? 2u : 0u);
+        const unsigned len = word ? 2 : 1;
+        busCycle_ = word ? BUS_WORD : BUS_BYTE;
+        dob_ = (v >> (8 * (size - off - len))) & (word ? 0xffffu : 0xffu);
+        noteBus(p, fc, busCycle_, true);
+        busAddr(p, fc, true); // 書けなければここでバスエラー (戻ってこない)
+        busN_--;              // 書けた: 記録を取り消す (このあとの書き込みが自分で記録する)
+    }
+}
+
+Cpu020::MemUndo030 Cpu020::memUndo_[Cpu020::MEM_UNDO];
+
+// 書く前の値を記録する (cpu020.h の memUndo_)。例外のフレームを積む書き込みは記録しない (打ち切る命令のものではない)
+__attribute__((noinline)) void Cpu020::logMem030(uint32_t pa, unsigned size, int fc) {
+    const unsigned n = memUndoN_;
+    if (inException_ || n >= MEM_UNDO || (pa & 0xfff) + size > 0x1000) return;
+    // スーパーバイザ用の表で探す。ユーザーが Bus 経由で書ける RAM でも、ユーザー用の直接読み書きの表には
+    // ないことがある (Machine が 64KB の一部だけをユーザーに許しているとき)。Bus が書き込みを断ったときは、
+    // 元の値を書き戻すだけなので変わらない
+    (void)fc;
+    const uint8_t* page = physPtr(pa & ~0xfffu, true, true);
+    if (!page || page == openBusWrite_) return;
+    MemUndo030& u = memUndo_[n];
+    u.p = (uint8_t*)page + (pa & 0xfff);
+    u.size = (uint8_t)size;
+    for (unsigned k = 0; k < size; k++) u.old[k] = u.p[k];
+    memUndoN_ = (uint8_t)(n + 1);
 }
 
 void Cpu020::slowWrite16(uint32_t a, uint16_t v, int fc) {
-    if ((a & 0xfff) == 0xfff) {
+    if ((a & 0xfff) == 0xfff || crosses030(a, 2)) {
+        if (crosses030(a, 2)) probeWrite030(a, 2, v, fc);
         beginSplit(a, BUS_WORD);
         memWrite8(a, (uint8_t)(v >> 8), fc);
         memWrite8(a + 1, (uint8_t)v, fc);
@@ -477,6 +537,8 @@ void Cpu020::slowWrite16(uint32_t a, uint16_t v, int fc) {
     noteBus(a, fc, BUS_WORD, true);
     dob_ = v;
     uint32_t pa = busAddr(a, fc, true);
+    if (mmuOn_ && !is060()) logMem030(pa, 2, fc);
+    if (uint8_t* p = ext030(pa, 2)) { st16((uintptr_t)p, v); return; }
     if (a & 1) {
         busWaited()->write8(pa, (uint8_t)(v >> 8), fc);
         busWaited()->write8(pa + 1, (uint8_t)v, fc);
@@ -486,7 +548,8 @@ void Cpu020::slowWrite16(uint32_t a, uint16_t v, int fc) {
 }
 
 void Cpu020::slowWrite32(uint32_t a, uint32_t v, int fc) {
-    if ((a & 0xfff) > 0xffc || (a & 1)) {
+    if ((a & 0xfff) > 0xffc || (a & 1) || crosses030(a, 4)) {
+        if (crosses030(a, 4)) probeWrite030(a, 4, v, fc);
         beginSplit(a, BUS_LONG);
         if (a & 1) {
             memWrite8(a, (uint8_t)(v >> 24), fc);
@@ -511,6 +574,8 @@ void Cpu020::slowWrite32(uint32_t a, uint32_t v, int fc) {
     noteBus(a, fc, BUS_LONG, true);
     dob_ = v;
     uint32_t pa = busAddr(a, fc, true);
+    if (mmuOn_ && !is060()) logMem030(pa, 4, fc);
+    if (uint8_t* p = ext030(pa, 4)) { st32((uintptr_t)p, v); return; }
     busWaited()->write16(pa, (uint16_t)(v >> 16), fc);
     busWaited()->write16(pa + 2, (uint16_t)v, fc);
 }
@@ -538,7 +603,8 @@ uint16_t Cpu020::slowFetch16() {
         pc_ = a + 2;
         return ld16(e.base + a);
     }
-    uint16_t v = busWaited()->read16(busAddr(a, fc, false, true), fc);
+    const uint32_t pa = busAddr(a, fc, false, true);
+    uint16_t v = ext030(pa, 2) ? ld16((uintptr_t)ext030(pa, 2)) : busWaited()->read16(pa, fc);
     pc_ = a + 2;
     return v;
 }
@@ -653,6 +719,7 @@ void Cpu020::trapFormat2(int vector) { exception(vector, 2, pc_, pc0_); }
 
 void Cpu020::interrupt(int level) {
     stopped_ = false;
+    pcRel030_ = 0; // 前の命令のもの (ベクタの読み出しはデータ空間)
     uint16_t old = getSR();
     if (!sflag_) {
         usp_ = a_[7];
@@ -791,14 +858,14 @@ static void pushBusFault(Cpu020* c, int vector, uint32_t addr, uint16_t ssw, uin
     c->jumpTo(v);
 }
 
-// TAS、CAS、CAS2 (読んで書く命令。SSW の RM)
-static bool readModifyWrite(uint16_t op) {
-    if ((op & 0xffc0) == 0x4ac0) return op != 0x4afc && (op & 0x38) != 0; // TAS <ea> (ILLEGAL と TAS Dn を除く)
-    return (op & 0xf9c0) == 0x08c0 && (op & 0x0600) != 0;                   // CAS、CAS2
-}
-
 void Cpu020::busError(uint32_t addr, bool write, int fc) {
+    if (inTableWalk_ && !is060()) M68K_LONGJMP(walkAbort030_, 1);
     if (inIack_) M68K_LONGJMP(iackAbort_, 1);
+    // TAS、CAS、CAS2 がオペランドを読んで書いている途中か (SSW の RM)。メモリ間接のポインタの読み出しや命令の
+    // 読み込みは、これらの命令の中でも RM を立てない (立てると、処理ルーチンがポインタを補って DF を 0 にした
+    // RTE で、命令全体を済ませたものとして飛ばしてしまう)。命令を打ち切るので false に戻す
+    const bool rm = rmw030_;
+    rmw030_ = false;
     if (inException_) {
         halted_ = true;
         M68K_LONGJMP(abort_, 1);
@@ -817,18 +884,28 @@ void Cpu020::busError(uint32_t addr, bool write, int fc) {
         if (inTableWalk_) accessFault(walkAddr_, 0x40u, walkWrite_, walkFc_, walkFetch_);
         accessFault(logical_, write ? 0x10u : 0x20u, write, fc, busCycle_ == BUS_FETCH);
     }
+    if (mmuOn_) addr = logical_; // 68030 の MMU: フレームに積むのは、変換する前の論理アドレス
+    if (!is060()) {
+        undoMem030(); // undoLog() が記録の数を 0 にする前に
+        if ((op_ & 0xfe00) == 0xf200) fpu_->undoFault(); // 68882 の演算の途中: FPSR を命令の前の値に戻す
+    }
     undoLog();
     inException_ = true;
     // SSW (MC68030UM 図 8-9): 命令の読み込みなら FC/RC か FB/RB、データなら DF と RM、RW、SIZE、FC2-0
     uint16_t ssw;
     uint32_t stageB = pc0_ + 4;
     if (busCycle_ == BUS_FETCH) {
+        // 処理ルーチンは、FB ならステージ B のアドレス、FC ならその 2 つ前を、読めなかった語のアドレスとして使う
+        // (MC68030UM 8.2: ステージ C の語のアドレスは、ステージ B の語のアドレス - 2)。ページを割り当てて RTE でやり直す OS が違うページを
+        // 直さないよう、どの語で止まってもこの関係が成り立つようにする
         if (addr == pc0_ + 4) ssw = 0x4000 | 0x1000; // FB | RB
-        else ssw = 0x8000 | 0x2000;                  // FC | RC
-        if (addr > pc0_ + 4) stageB = addr; // 拡張語の途中: その語をステージ B とする
+        else {
+            ssw = 0x8000 | 0x2000; // FC | RC
+            stageB = addr + 2;
+        }
         pushBusFault(this, 2, addr, ssw, stageB, -1);
     } else {
-        ssw = (uint16_t)(0x0100 | (readModifyWrite(op_) ? 0x80 : 0) | (write ? 0 : 0x40) | ((busCycle_ & 3) << 4) |
+        ssw = (uint16_t)(0x0100 | (rm ? 0x80 : 0) | (write ? 0 : 0x40) | ((busCycle_ & 3) << 4) |
                          (fc & 7));
         // アドレスは Bus に出したアクセス (slowRead / slowWrite の 1 回分) の先頭。Bus が 16 ビットずつ分けたうちの
         // 2 回目でも、分ける前のアドレスにする
@@ -909,8 +986,10 @@ void Cpu020::reset() {
     cacr_ = 0;
     clearTiming060(); // 同時実行、折りたたみ、分岐キャッシュ、命令の取り出しの位置
     updateCacheCosts();
-    tc030_ = 0;
-    tt030_[0] = tt030_[1] = 0;
+    legacyMmu030_ = false;
+    tc030_ &= 0x7fffffffu;
+    tt030_[0] &= ~0x8000u;
+    tt030_[1] &= ~0x8000u;
     // 68060: TC、TTR の E、BUSCR、PCR の書けるビットを 0 にする (MC68060UM 8.2.10)。PCR の上位は ID ($0430) と
     // リビジョン (値に意味は持たせず 6 にしておく)
     tc060_ = 0;
@@ -1241,7 +1320,9 @@ template <bool M060> CPU020_INLINE uint32_t Cpu020::indexAddr(uint32_t base, boo
 
 // (d8,An,Xn) / (bd,An,Xn) / ([bd,An],Xn,od) / ([bd,An,Xn],od)。base は An か拡張語のアドレス (PC 相対)
 template <bool M060> uint32_t Cpu020::extAddr(uint32_t base, bool pcRel) {
-    (void)pcRel;
+    // PC 相対なら、メモリ間接のポインタとオペランドをプログラム空間から読む。PC 相対でないもの (MOVE の
+    // 転送先のメモリ間接など) は、前のオペランドが PC 相対でもデータ空間
+    if (!M060) pcRel030_ = pcRel;
     uint16_t ext = fetch16<M060>();
     int r = (ext >> 12) & 15;
     uint32_t x = r < 8 ? d_[r] : a_[r - 8];
@@ -1299,6 +1380,7 @@ template <bool M060> CPU020_INLINE uint32_t Cpu020::eaAddr(int mode, int reg, in
         case 1: return fetch32<M060>();
         case 2: {
             uint32_t b = pc_;
+            if (!M060) pcRel030_ = 1; // (d16,PC): プログラム空間の参照 (cpu020.h の pcRel030_)
             return b + sext16(fetch16<M060>());
         }
         case 3: return indexAddr<M060>(pc_, true);
@@ -1449,4 +1531,5 @@ uint8_t Cpu020::sbcd(uint8_t s, uint8_t d) {
 
 #include "m68k/cpu020_ops.inc"
 #include "m68k/cpu060.inc"
+#include "m68k/cpu030_mmu.inc"
 #include "m68k/cpu020_decode.inc"

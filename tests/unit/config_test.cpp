@@ -178,6 +178,11 @@ void testBom() {
 void testSettings() {
     printf("settings\n");
     Settings s;
+    CHECK_EQ(s.fpu030, 1);
+    CHECK_EQ((int)applySetting(s, "fpu030", "off"), (int)SettingResult::OK);
+    x68k::Config noFpuConfig; s.toConfig(noFpuConfig);
+    CHECK_EQ(noFpuConfig.fpu030, false);
+    CHECK_EQ((int)applySetting(s, "fpu030", "on"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(s, "clock", "10"), (int)SettingResult::OK);
     CHECK_EQ(s.clockMHz, 10);
     CHECK_EQ((int)applySetting(s, "clock", "12"), (int)SettingResult::BAD_VALUE);
@@ -207,6 +212,22 @@ void testSettings() {
     CHECK_EQ((int)applySetting(s, "bus_sync_sprite", "1600"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ((int)applySetting(s, "bus_sync_sprite", "off"), (int)SettingResult::OK);
     CHECK_EQ(s.busSyncSprite, 0);
+    CHECK_EQ(s.cutFc2Pin, 0); // 既定はカットしていない
+    CHECK_EQ((int)applySetting(s, "cut_fc2_pin", "on"), (int)SettingResult::OK);
+    CHECK_EQ(s.cutFc2Pin, 1);
+    {
+        x68k::Config cfg;
+        s.toConfig(cfg);
+        CHECK_EQ(cfg.cutFc2Pin, true);
+    }
+    CHECK_EQ((int)applySetting(s, "cut_fc2_pin", "2"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "cut_fc2_pin", "off"), (int)SettingResult::OK);
+    CHECK_EQ(s.cutFc2Pin, 0);
+    {
+        x68k::Config cfg;
+        s.toConfig(cfg);
+        CHECK_EQ(cfg.cutFc2Pin, false);
+    }
     CHECK_EQ((int)applySetting(s, "max_speed_limit", "100"), (int)SettingResult::OK);
     CHECK_EQ(s.maxSpeedLimit, 100);
     CHECK_EQ((int)applySetting(s, "max_speed_limit", "-1"), (int)SettingResult::BAD_VALUE);

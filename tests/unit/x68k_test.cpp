@@ -217,8 +217,9 @@ void testUserIo() {
     }
 }
 
-// FC2 ピンをカットした本体 (cut_fc2_pin=on) では、本体がユーザモードとスーパーバイザモードを
-// 区別できないので、スーパーバイザ保護 (Machine::userBlocked()) が働かない。NetBSD の X サーバの
+// FC2 ピンをカットした本体 (cut_fc2_pin=on) では、本体が CPU のユーザモードとスーパーバイザモードを
+// 区別できないので、CPU のアクセスにスーパーバイザ保護 (Machine::userBlocked()) が働かない (Machine::busFc())。
+// DMAC の転送は DMAC が自分の FC を出すので、今までどおり保護される。NetBSD の X サーバの
 // ように、ユーザプロセスが /dev/grf を mmap して CRTC ($E80028 は R20) へ直接アクセスする OS では
 // これが要る。カットしていない本体 (既定) の保護は testUserIo と testBusErrors が見る
 void testCutFc2Pin() {
@@ -252,8 +253,162 @@ void testCutFc2Pin() {
         // スーパーバイザモードでは、どちらでも読める
         CHECK_EQ(run(cpu, false, {0x3039, 0x00e8, 0x0028}, false), false);
         CHECK_EQ(run(cpu, true, {0x3039, 0x00e8, 0x0028}, false), false);
-        // つながっていない場所は、カットしてもバスエラーのまま
+        // つながっていない場所は、カットしてもバスエラーのまま。$E9E000 は保護される I/O 領域で、数値演算
+        // プロセッサボードをつないでいなければバスエラー (保護を外した先のデコードで止まる)
         CHECK_EQ(run(cpu, true, {0x1039, 0x00ec, 0x0000}, true), true); // move.b $ec0000,d0 (ボードなし)
+        CHECK_EQ(run(cpu, true, {0x1039, 0x00e9, 0xe000}, true), true); // move.b $e9e000,d0
+        CHECK_EQ(run(cpu, true, {0x3039, 0x00e9, 0xe000}, true), true); // move.w $e9e000,d0
+        CHECK_EQ(run(cpu, true, {0x33c0, 0x00e9, 0xe000}, true), true); // move.w d0,$e9e000
+        CHECK_EQ(run(cpu, false, {0x1039, 0x00e9, 0xe000}, false), true);
+        // 書き込み: カットしていなければバスエラー。カットしていれば書けて、読み戻せる
+        CHECK_EQ(run(cpu, false, {0x33fc, 0x0015, 0x00e8, 0x0028}, true), true); // move.w #$15,$e80028 (CRTC R20)
+        CHECK_EQ(run(cpu, false, {0x13fc, 0x005a, 0x0000, 0x1000}, true), true); // move.b #$5a,$1000
+        CHECK_EQ(run(cpu, false, {0x33fc, 0x1234, 0x0000, 0x1002}, true), true); // move.w #$1234,$1002
+        {
+            x68k::Config cfg;
+            cfg.setCpu(cpu);
+            cfg.setCutFc2Pin(true);
+            x68k::Machine m(cfg);
+            CHECK_EQ(m.ok(), true);
+            Rom rom;
+            rom.code({0x027c, 0xdfff});                     // andi #$dfff,sr
+            rom.code({0x33fc, 0x0015, 0x00e8, 0x0028});     // move.w #$15,$e80028 (CRTC R20)
+            rom.code({0x3239, 0x00e8, 0x0028});             // move.w $e80028,d1
+            rom.code({0x13fc, 0x005a, 0x0000, 0x1000});     // move.b #$5a,$1000 (エリアセットの範囲)
+            rom.code({0x33fc, 0x1234, 0x0000, 0x1002});     // move.w #$1234,$1002
+            rom.code({0x3439, 0x0000, 0x1002});             // move.w $1002,d2
+            const Result r = runRom(m, rom);
+            CHECK_EQ(r.d6, 1u);
+            CHECK_EQ(r.d7, 0u);
+            m68k::Registers regs;
+            m.getRegisters(regs);
+            CHECK_EQ(regs.d[1] & 0xffff, 0x0015u);
+            CHECK_EQ(regs.d[2] & 0xffff, 0x1234u);
+            CHECK_EQ(m.read8(0x1000, m68k::FC_SUPER_DATA), 0x5a);
+        }
+        // 保護される I/O へのバイト書き込み (Machine::write8 を通る。$E8E001 はコントラスト)
+        CHECK_EQ(run(cpu, false, {0x13c0, 0x00e8, 0xe001}, true), true); // move.b d0,$e8e001
+        CHECK_EQ(run(cpu, true, {0x13c0, 0x00e8, 0xe001}, true), false);
+#ifndef PIX68K_NO_FPU_BOARD
+        // 数値演算プロセッサボードをつないだとき、CIR のワードの読み書き (read16 / write16 のボードの経路)
+        for (bool cut : {false, true}) {
+            for (int k = 0; k < 2; k++) {
+                x68k::Config cfg;
+                cfg.setCpu(cpu);
+                cfg.setCutFc2Pin(cut);
+                x68k::Machine m(cfg);
+                CHECK_EQ(m.ok(), true);
+                CHECK_EQ(m.setFpuBoards(1), true);
+                Rom rom;
+                rom.code({0x027c, 0xdfff}); // andi #$dfff,sr
+                if (k == 0) rom.code({0x3039, 0x00e9, 0xe000}); // move.w $e9e000,d0 (応答 CIR)
+                else rom.code({0x33fc, 0x0000, 0x00e9, 0xe002}); // move.w #0,$e9e002 (制御 CIR)
+                const Result r = runRom(m, rom);
+                CHECK_EQ(r.d7, cut ? 0u : 1u);
+                CHECK_EQ(r.d6, cut ? 1u : 0u);
+            }
+        }
+        // カットした本体のユーザモードでも、CIR のワードの読み書きは 16 ビットで 1 回 (バイトの読み書き 2 回に
+        // 分かれない)。コマンド $0422 (FADD FP1,FP0) をワードで書くと、応答は $0900 のあと $0802。バイトに分かれると
+        // $0404 と $2222 の 2 つのコマンドになり、応答の上位バイトを読んだ時点で次の応答へ進む
+        {
+            x68k::Config cfg;
+            cfg.setCpu(cpu);
+            cfg.setCutFc2Pin(true);
+            x68k::Machine m(cfg);
+            CHECK_EQ(m.ok(), true);
+            CHECK_EQ(m.setFpuBoards(1), true);
+            Rom rom;
+            rom.code({0x027c, 0xdfff});                 // andi #$dfff,sr
+            rom.code({0x33fc, 0x0422, 0x00e9, 0xe00a}); // move.w #$0422,$e9e00a (コマンド CIR)
+            rom.code({0x3239, 0x00e9, 0xe000});         // move.w $e9e000,d1 (応答 CIR)
+            rom.code({0x3439, 0x00e9, 0xe000});         // move.w $e9e000,d2
+            const Result r = runRom(m, rom);
+            CHECK_EQ(r.d6, 1u);
+            CHECK_EQ(r.d7, 0u);
+            m68k::Registers regs;
+            m.getRegisters(regs);
+            CHECK_EQ(regs.d[1] & 0xffff, 0x0900u);
+            CHECK_EQ(regs.d[2] & 0xffff, 0x0802u);
+        }
+#endif
+        // バスエラーの例外のフレームには、本体が見た FC ではなく CPU の FC (ユーザデータの 1) を積む
+        {
+            x68k::Config cfg;
+            cfg.setCpu(cpu);
+            cfg.setCutFc2Pin(true);
+            x68k::Machine m(cfg);
+            CHECK_EQ(m.ok(), true);
+            Rom rom;
+            rom.put16(0x0f00, 0x280f); // move.l sp,d4 (バスエラーの処理の先頭で、フレームの位置を残す)
+            rom.put16(0x0f02, 0x7e01); // moveq #1,d7
+            rom.put16(0x0f04, 0x60fe); // bra.s *
+            rom.code({0x027c, 0xdfff});             // andi #$dfff,sr
+            rom.code({0x1039, 0x00e9, 0xe000});     // move.b $e9e000,d0 (ボードなし)
+            const Result r = runRom(m, rom);
+            CHECK_EQ(r.d7, 1u);
+            m68k::Registers regs;
+            m.getRegisters(regs);
+            const uint32_t sp = regs.d[4];
+            const int fc = m68k::FC_SUPER_DATA;
+            int frameFc;
+            if (cpu == 68000) frameFc = m.read16(sp, fc) & 7;              // 最初の語の FC
+            else if (cpu == 68030) frameFc = m.read16(sp + 0x0a, fc) & 7;  // SSW の FC
+            else frameFc = (m.read16(sp + 0x0c, fc) & 7);                  // FSLW の TM (ビット 18-16)
+            CHECK_EQ(frameFc, m68k::FC_USER_DATA);
+        }
+        // DMAC の転送は、DMAC が MFC / DFC / BFC の値を自分の FC として出す。CPU の FC2 ピンをカットしても、
+        // ユーザの FC でエリアセットの範囲を読み書きする転送はエラーになる。チャネル 2、オートリクエスト (最大の速さ)
+        // kind 0: エリアセットの範囲 ($001000) へ書く (DFC)、1: エリアセットの範囲から読む (MFC)、
+        // 2: アレイチェーンの記述子をエリアセットの範囲 ($001000) から読む (BFC)
+        for (bool cut : {false, true}) {
+            for (int kind = 0; kind < 3; kind++) {
+                for (int tfc : {m68k::FC_USER_DATA, m68k::FC_SUPER_DATA}) {
+                    x68k::Config cfg;
+                    cfg.setCpu(cpu);
+                    cfg.setCutFc2Pin(cut);
+                    x68k::Machine m(cfg);
+                    CHECK_EQ(m.ok(), true);
+                    Rom rom;
+                    rom.code({0x60fe}); // bra.s *
+                    runRom(m, rom, 1000);
+                    const int fc = m68k::FC_SUPER_DATA;
+                    const uint32_t src = kind == 1 ? 0x001000 : 0x100000;
+                    const uint32_t dst = kind == 0 ? 0x001000 : 0x200000;
+                    for (int i = 0; i < 4; i++) m.write8(src + i, (uint8_t)(0xa0 + i), fc);
+                    const uint32_t b = 0xe84080; // チャネル 2
+                    m.write8(b + 0x04, 0x00, fc);                     // DCR
+                    m.write8(b + 0x05, kind == 2 ? 0x09 : 0x01, fc);  // OCR: メモリから DAR へ、バイト (2 はアレイチェーン)
+                    m.write8(b + 0x06, 0x05, fc);                     // SCR: MAR と DAR を増やす
+                    if (kind == 2) {
+                        // 記述子 ($001000): MAR = $100000、4 バイト
+                        m.write16(0x1000, 0x0010, fc);
+                        m.write16(0x1002, 0x0000, fc);
+                        m.write16(0x1004, 4, fc);
+                        m.write16(b + 0x1a, 1, fc);      // BTC
+                        m.write16(b + 0x1c, 0x0000, fc); // BAR = $001000
+                        m.write16(b + 0x1e, 0x1000, fc);
+                    } else {
+                        m.write16(b + 0x0a, 4, fc); // MTC
+                        m.write16(b + 0x0c, (uint16_t)(src >> 16), fc);
+                        m.write16(b + 0x0e, (uint16_t)src, fc);
+                    }
+                    m.write16(b + 0x14, (uint16_t)(dst >> 16), fc);
+                    m.write16(b + 0x16, (uint16_t)dst, fc);
+                    m.write8(b + 0x29, (uint8_t)(kind == 1 ? tfc : fc), fc); // MFC
+                    m.write8(b + 0x31, (uint8_t)(kind == 0 ? tfc : fc), fc); // DFC
+                    m.write8(b + 0x39, (uint8_t)(kind == 2 ? tfc : fc), fc); // BFC
+                    m.write8(b + 0x07, 0x80, fc);                            // CCR: 開始
+                    m.run(20000);
+                    const bool user = tfc == m68k::FC_USER_DATA;
+                    const int before = failures;
+                    CHECK_EQ(m.read8(b, fc) & 0x10, user ? 0x10 : 0x00); // CSR の ERR
+                    CHECK_EQ(m.read8(b + 1, fc) != 0, user);             // CER
+                    CHECK_EQ(m.read8(dst, fc) == 0xa0, !user);
+                    if (failures != before) printf("  cpu %d cut %d kind %d fc %d\n", cpu, (int)cut, kind, tfc);
+                }
+            }
+        }
     }
 }
 

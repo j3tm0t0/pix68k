@@ -42,6 +42,7 @@ class Cpu020 {
 public:
     void state(x68k::StateIO& s); // 状態の保存と復元 (x68k/state.h、state.cpp)
     void stateTiming060(x68k::StateIO& s); // 68060 のサイクル数の数え方の状態 (state.cpp)
+    void stateMmu030(x68k::StateIO& s); // 68030 の ATC (版 24 から。state.cpp)
     void stateTlb(x68k::StateIO& s); // 68060 の MMU が有効な間の TLB と ATC (fast page を決めたあとに呼ぶ。state.cpp)
     Cpu020(Bus* bus, CpuModel model);
     ~Cpu020();
@@ -157,6 +158,9 @@ public:
     void (*onAccessFault)(void* ctx, uint32_t pc, uint32_t addr, uint32_t fslw) = nullptr;
 
     Fpu* fpu() { return fpu_; }
+    // 68030 に 68882 をつないでいるか。false なら FPU の命令は F ライン例外 (コプロセッサが応答しないときの動き。
+    // MC68030UM 10.5.2.2)。Machine が Config::fpu030 から入れる
+    bool fpuEnabled030_ = true;
 
     // ---- 以下は命令の実装とテストから使う ----
     uint32_t d_[8];
@@ -172,7 +176,7 @@ public:
 
     // 制御レジスタ
     uint32_t vbr_ = 0, sfc_ = 0, dfc_ = 0, cacr_ = 0, caar_ = 0;
-    // 68030 の MMU のレジスタ (アドレス変換はしない。XEiJ の説明書 (feature.htm) と同じく X68030 は MC68EC030 として扱う)
+    // 68030 の MMU のレジスタ (MC68030UM 9.7)。アドレス変換は cpu030_mmu.inc
     uint32_t tc030_ = 0, tt030_[2] = {0, 0}, mmusr030_ = 0;
     uint64_t crp030_ = 0, srp030_ = 0;
     // 68060 の制御レジスタ
@@ -492,8 +496,78 @@ public:
     // ---- 68060 の MMU (cpu060.inc) ----
     // 論理アドレスを物理アドレスにする。変換できなければアクセスエラー (戻ってこない)
     uint32_t translate(uint32_t addr, int fc, bool write, bool fetch) {
-        return mmuOn_ ? translateSlow(addr, fc, write, fetch) : addr;
+        return mmuOn_ ? (is060() ? translateSlow(addr, fc, write, fetch) : translate030(addr, fc, write, fetch)) : addr;
     }
+    // ---- 68030 の MMU (cpu030_mmu.inc) ----
+    // ATC は 22 項目で、命令とデータで共通。FC の 3 ビットと論理アドレスで引く (MC68030UM 9.4)。
+    // status は MMUSR と同じ並び (B、L、S、W、I、M)
+    struct Atc030Entry {
+        uint32_t logical = 0, physical = 0;
+        uint16_t status = 0;
+        uint8_t fc = 0, ps = 8;
+        bool valid = false;
+    };
+    Atc030Entry atc030_[22];
+    // TAS、CAS、CAS2 がオペランドを読んで書いている間だけ true (読んで書くサイクル。MC68030UM 9.2.1 の図 9-8、9.3)。
+    // 命令の読み込み、メモリ間接のポインタの読み出し、例外の処理は、これらの命令の中でも普通の読み書き。
+    // バスエラーで命令を打ち切るときは busError() が false に戻す
+    bool rmw030_ = false;
+    uint8_t replace030_ = 0;
+    // 版 23 までのステートを読んだあと true。そのころの 68030 はレジスタを持つだけで変換しなかったので、PMOVE で
+    // TC、TT0、TT1 のどれかを書くかリセットするまで、変換しないままにする
+    bool legacyMmu030_ = false;
+    struct Walk030Result { uint32_t physical, descriptor; uint16_t status; uint32_t frame = 0; };
+    jmp_buf walkAbort030_;
+    uint32_t translate030(uint32_t addr, int fc, bool write, bool fetch);
+    Walk030Result walk030(uint32_t addr, int fc, bool write, int level, bool update);
+    bool transparent030(uint32_t addr, int fc, bool write, bool rmw = false) const;
+    bool crosses030(uint32_t addr, unsigned size) const {
+        const unsigned ps = (tc030_ >> 20) & 15;
+        return !is060() && mmuOn_ && (tc030_ & 0x80000000u) && ps >= 8 &&
+               (addr & ((1u << ps) - 1)) > (1u << ps) - size;
+    }
+    void probeWrite030(uint32_t a, unsigned size, uint32_t v, int fc); // cpu020.cpp
+    // PC 相対のオペランドの読み出し (と、PC 相対のメモリ間接のポインタの読み出し) の FC。データ空間の FC (1 / 5) を
+    // プログラム空間 (2 / 6) にする。MOVES (SFC の FC) と例外の処理は変えない
+    int readFc030(int fc) const {
+        return mmuOn_ && !is060() && !inException_ && fc == fcData() ? fc + 1 : fc;
+    }
+    // 68030 の MMU が有効な間、命令がメモリに書く前の値を記録し、バスエラー (ページフォルト) で命令を打ち切るときに
+    // 戻す。RTE は命令をはじめからやり直すので、書いたあとの値を読み直すと結果が変わる命令がある (UNPK -(A0),-(A1)
+    // で 1 バイト目を書いたあと 2 バイト目でフォルトしたときなど)。実機は命令の途中から続けるので、そうはならない。
+    // 記録するのは、ホストのメモリで直接読み書きできる所 (RAM、ハイメモリ) だけ。I/O は読むと状態が変わりうる。
+    // VRAM は書き込みが Bus 経由で、1 回の書き込みで複数のプレーンが変わることがあり、ROM は書けないので、
+    // どれも記録しない
+    // 1 つの命令の書き込みは、多くて FSAVE の BUSY のフレーム (ロング 54 個) を奇数番地に書いたときの 162 回
+    // (busSig_ の説明と同じ数え方) なので、192 あれば足りる
+    static constexpr int MEM_UNDO = 192;
+    struct MemUndo030 { uint8_t* p; uint8_t size; uint8_t old[4]; };
+    static MemUndo030 memUndo_[MEM_UNDO]; // 命令の中だけで使う。Cpu020 の中に置くと、ほかのメンバーの位置が変わる
+    void logMem030(uint32_t pa, unsigned size, int fc); // cpu020.cpp
+    void undoMem030() {
+        for (int i = memUndoN_ - 1; i >= 0; i--)
+            for (int k = 0; k < memUndo_[i].size; k++) memUndo_[i].p[k] = memUndo_[i].old[k];
+        memUndoN_ = 0;
+    }
+    // Bus に出す物理アドレスがハイメモリ (setExtMemory()) なら、そのポインタ。ハイメモリは Bus (24 ビット) からは
+    // 届かず、ふだんは tlbFill() が直接読み書きする。68030 の MMU が有効な間は tlbFill() を使わないので、変換した
+    // あとの物理アドレスをここで見る (MMU が無効なら、ハイメモリのアドレスが Bus に出るのは RTE のやり直しの間だけ)
+    uint8_t* ext030(uint32_t pa, unsigned size) const {
+        return extSize_ >= size && pa - extStart_ <= extSize_ - size ? ext_ + (pa - extStart_) : nullptr;
+    }
+    // TC の値が使えるか (MC68030UM 9.7.5.3: PS が 8 以上で、PS + IS + TIA... の合計が 32)
+    bool tcValid030() const {
+        int sum = ((tc030_ >> 20) & 15) + ((tc030_ >> 16) & 15);
+        for (int n = 12; n >= 0; n -= 4) {
+            const int bits = (tc030_ >> n) & 15;
+            if (!bits) break;
+            sum += bits;
+        }
+        return ((tc030_ >> 20) & 15) >= 8 && sum == 32;
+    }
+    void flush030(int fc = 0, int mask = 0, bool page = false, uint32_t addr = 0);
+    Atc030Entry* find030(uint32_t addr, int fc);
+    void load030(uint32_t addr, int fc, bool write);
     uint32_t translateSlow(uint32_t addr, int fc, bool write, bool fetch);
     uint32_t tableWalk(uint32_t addr, bool super, bool write, bool fetch, int fc, bool& writable);
     uint32_t physRead32(uint32_t pa);
@@ -513,7 +587,7 @@ public:
     };
     static constexpr int ATC_SIZE = 256;
     void flushAtc();
-    bool mmuOn_ = false; // 68060 で、変換か書き込み保護をする設定になっている
+    bool mmuOn_ = false; // 変換か保護をする設定になっている (68060 は TC と TTR、68030 は TC か TT0 / TT1 の E)
     bool inTableWalk_ = false;
     // 表を引くもとになったアクセス (表を引く途中のバスエラーで積む)
     uint32_t walkAddr_ = 0;
@@ -697,7 +771,11 @@ public:
     uint8_t busN_ = 0;  // この命令で Bus に出したデータのアクセスの数 (busSig_)
     uint8_t replayN_ = 0; // DF を 0 にした RTE のやり直しの間 1 (replaySig_ のアクセスをまだ済ませていない)
     uint8_t undoFull_ = 0; // 68060: この命令で saveUndo() を呼んだ (undoAddressRegs() は写しに戻す)
-    uint8_t undoPad_[2] = {}; // 8 バイトにして、clearUndoLog() を 1 回の書き込みにする
+    uint8_t memUndoN_ = 0; // 68030 の MMU: この命令でメモリに書く前の値を記録した数 (memUndo_)
+    // 68030: この命令のオペランドが PC 相対 (プログラム空間の参照。MC68030UM 2.4 の PC 相対の各モード)。MMU が
+    // 有効な間、このあとのデータの読み出しを FC = 2 / 6 で変換する (readFc030())。ほかの 7 バイトと一緒に、
+    // 命令の始めに 0 になる
+    uint8_t pcRel030_ = 0;
 
     const uint8_t* fastRead_[2][FAST_PAGES];
     uint8_t* fastWrite_[2][FAST_PAGES];
@@ -791,7 +869,8 @@ public:
         busN_ = 0;
         replayN_ = 0;
         undoFull_ = 0;
-        undoPad_[0] = undoPad_[1] = 0;
+        memUndoN_ = 0;
+        pcRel030_ = 0;
     }
     void undoLog() {
         const int n = undoN_ & ~UNDO_CCR;
@@ -814,7 +893,7 @@ public:
     // で A0 と A1 が同じ番地など、同じ所を何回も読み書きする命令があるので、バスエラーのときに、同じアクセスが前に
     // 何回あったかを数えておく (busSig_)。
     // 記録するのは Bus に出したアクセスと、やり直しでデータ入力バッファで済ませたアクセス (直接読み書きしたものは
-    // 数えない)。やり直しは同じアクセスをすべて数えるが、今の 68030 の実装 (変換をする mmuOn_ は 68060 だけ) では
+    // 数えない)。やり直しは同じアクセスをすべて数えるが、68030 の実装では
     // 数は同じになる。アドレス、FC、読み書きが同じなら、直接読み書きできるかどうか (tlbFill()) は setFastPage() などで
     // 表を変えない限り同じで、バスエラーになったアクセスと同じものは、前のものもすべて Bus に出ているため。FC を
     // キーに入れないと、MOVES でユーザーの空間を読むときに、同じ番地をスーパーバイザで直接読んだもの (間接参照の

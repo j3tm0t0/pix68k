@@ -17,7 +17,7 @@ The documentation is in Japanese. License: GPLv3.
   - Raspberry Pi 2 Model B (BCM2836 の版を実機で確かめている。32 ビットのカーネルで、X68000 の 68000 の機種だけ。X68030、060turbo、数値演算プロセッサボードは使えない。[baremetal.md](docs/baremetal.md) の「Raspberry Pi 2」)
   - Raspberry Pi 3 Model B+ (実機で確かめている)。Raspberry Pi 3 Model B も同じカーネルで動かすが、実機では確かめていない
   - Raspberry Pi 4 Model B (実機で確かめている)
-  - Raspberry Pi 400 (Raspberry Pi 4 Model B と同じカーネルで動かす。まだ正式には対応していない。実機では、起動、HDMI の画面、Ethernet を確かめた。ゲームの動作は一部しか確かめていない)
+  - Raspberry Pi 400 (日本語版と英語 (US) 版に対応。ほかの国の配列の Pi 400 は US 版として扱う。Raspberry Pi 4 Model B と同じカーネルで動かす。実機では、起動、HDMI の画面、Ethernet を確かめた。ゲームの動作は一部しか確かめていない)
   - Raspberry Pi 5 (実機で確かめている)
   - QEMU の raspi3b でも動く (試験用)
 - 機種: X68000 (68000、10MHz / 16MHz)、X68030 (68030 25MHz と 68882)、060turbo (X68030 に 68060 50MHz / 75MHz / 100MHz を載せた構成。100MHz は実機にない速さ)
@@ -99,11 +99,13 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `clock` | `10`、`16` / `50`、`75`、`100` | `16` / `50` | CPU のクロック (MHz)。68000 は 10 か 16、68060 は 50、75、100 のどれか。68030 は 25 で固定 | ○ |
 | `ram` | `1`〜`12` | `4` | 本体のメモリ (MB) | ○ |
 | `high_mem` | `0`〜`16` | `0` | X68030 のハイメモリ (MB) ([x68030.md](docs/x68030.md)) | ○ |
+| `fpu030` | `on`、`off` | `on` | X68030 の 68882。`off` で外す (68030 の MMU はそのまま。[m68030-pmmu.md](docs/m68030-pmmu.md)) | ○ |
 | `local_mem` | `0`〜`256` | `128` | 060turbo のローカルメモリ (MB) ([060turbo.md](docs/060turbo.md)) | ○ |
 | `max_speed` | `on`、`off` | `off` | 最高速モード。実時間に間に合う範囲で CPU をいちばん速く動かす ([060turbo.md](docs/060turbo.md)) | ○ |
 | `speed060` | `5`〜`6400` | `100` | 060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %) | ○ |
 | `max_speed_limit` | `0`〜`6400` | `0` (上限なし) | 060turbo の最高速モードの上限 (`speed060` と同じ単位) | ○ |
 | `bus_sync_sprite` | `on`、`off` | `off` | X68030 と 060turbo で、スプライト ($EB0000-$EBFFFF) の読み書きも I/O と同じ 1.6 マイクロ秒ごとの区切りにそろえる。測っていない仮定の値で、`on` にすると Outrun (CBX68) のスプライトが崩れる ([060turbo.md](docs/060turbo.md)) | ○ |
+| `cut_fc2_pin` | `on`、`off` | `off` | FC2 ピンをカットした本体にする。CPU のユーザモードのアクセスにも、I/O 領域とエリアセットの範囲の保護が働かなくなる (DMAC の転送には働く)。NetBSD/x68k の X サーバを動かすときに使う (設定は機種や CPU を問わず使える。[060turbo.md](docs/060turbo.md) の「NetBSD を動かすとき」) | ○ |
 | `sram_memsize` | `fix`、`keep` | `fix` | `fix` は起動のたびに SRAM のメインメモリの容量を `ram` に合わせる | ○ |
 | `scsi_ex` | `on`、`off` | `off` | 外付け SCSI ボード ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
 | `scsi_ex_rom` | ファイル名 | `SCSIEXROM.DAT` | 外付け SCSI ボードの ROM | ○ |
@@ -138,7 +140,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `net_allow` | CIDR かアドレスの並び | なし | ネットワークの口を使ってよい相手 | - |
 | `net_token` | 文字列 | なし | 書き込みとファイルの読み出しに要るトークン | - |
 | `syslog` | `アドレス:ポート` | なし | ログを UDP の syslog で送る先 (ポートを省くと 514) | - |
-| `keyboard` | `auto`、`usb`、`pi400us`、`pi400jp` | `auto` | キーボードの種類。`auto` は VID:PID から決める ([keyboard.md](docs/keyboard.md)) | - |
+| `keyboard` | `auto`、`usb`、`pi400us`、`pi400jp` | `auto` | キーボードの種類。`auto` は VID:PID から決める。Pi 400 の英語 (US) 版と日本語版は、ファームウェアが渡す配列の番号か、キーボードが返す国のコードで見分ける (ほかの国の配列は US 版として扱う) ([keyboard.md](docs/keyboard.md)) | - |
 | `hat` | `auto`、`0`、`1` | `auto` | ゲームパッドのハットの値の範囲を 0-7 / 1-8 に固定する | - |
 | `pad_log` | `on`、`off` | `off` | ゲームパッドのボタンとハットの生の値が変わるたびにログに出す (配置の分からないゲームパッドの並びを調べるため。調べ終えたら `off` に戻す) | - |
 | `video_scale` | `off`、`integer`、`aspect`、`full` | `aspect` (Raspberry Pi 2 は `integer`) | 画面の拡大の仕方 (下の「画面の出し方」) | ○ |
@@ -244,6 +246,7 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
 - `pix68k_fan=auto` / `full` / `off`: Raspberry Pi 5 のファン
 - `pix68k_drive=auto` / `usb` / `sd` / `nvme`: `/pix68k` を読むドライブ
 - `width=1920 height=1080`: フレームバッファの大きさ (Circle のオプション)
+- `pix68k_ts6bga=1` / `2`: TS-6BGA 互換のフレームバッファをつなぐ (Pi 3 / 4 / 5)。Pi 4 / 5 で画面が 2 つなら、X68000 の画面でないほうの HDMI に出す。Pi 3 のように画面が 1 つなら、X68000 の画面と切り替えて出す ([ts6bga.md](docs/ts6bga.md))
 - `pix68k_net=on` など: `pix68k.cfg` のネットワークのキーに `pix68k_` を付けて書くと、こちらを使う
 
 全部の一覧は [config-reference.md](docs/config-reference.md) にある。
@@ -275,11 +278,14 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
   FD の入れ替え、CD-ROM の入れ替え、機種と拡張ボードの選択、ステートの保存と読み込み、リセット、設定の保存ができる。
   開いている間は X68000 を止める ([settings-menu.md](docs/settings-menu.md))
 - 音を鳴らしたまま変えるミキサー: Shift + 設定メニューのキー (ホスト版は Shift + F12 でも) で開く / 閉じる ([docs/settings-menu.md](docs/settings-menu.md))
+- TS-6BGA と画面を共有しているとき (Pi 3 など、画面が 1 つ): Ctrl + 設定メニューのキーで、X68000 の画面と TS-6BGA を切り替える
+  (ふだんはゲストの表示選択に従う。[docs/ts6bga.md](docs/ts6bga.md))
 - Ctrl + Alt + Delete: 書き戻していないディスクと SRAM を書いてから Raspberry Pi を再起動する。
   X68000 のリセット (CTRL + OPT.1 + DEL) は Ctrl + GUI (Windows / Command のキー) + Delete で打つ ([keyboard.md](docs/keyboard.md))
 - キーボード: ホストのキーを、JIS 配列で同じ位置の X68000 のキーにする。XF1〜XF5、かな、OPT.1 / OPT.2 などの割り当ては [keyboard.md](docs/keyboard.md) の表にある。
   USB キーボードは 4 台までいっしょに使える
-- Raspberry Pi 400: 本体のキーボードは、ラズベリーのキーを押している間ほかのキーを X68000 にしかないキーに置き換える (ラズベリー + 1〜5 が XF1〜XF5 など)
+- Raspberry Pi 400: 本体のキーボードは、ラズベリーのキーを押している間ほかのキーを X68000 にしかないキーに置き換える (ラズベリー + 1〜5 が XF1〜XF5 など)。
+  英語 (US) 版と日本語版は自動で見分ける (日本語版では 半角/全角 のキーが 全角 になる)。ほかの国の配列の Pi 400 は US 版として扱う
 - マウスとゲームパッド: USB マウスは X68000 のマウス、USB ゲームパッドはジョイスティック 1、2 になる。
   ゲームパッドの Start と Select を同時に押すと、X68000 をリセットする (設定メニューの Reset と同じ。ベアメタル版では、Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S と PCEngine PAD) か、`pads.txt` に Start と Select を割り当てたゲームパッドで使える。`pads.txt` は設定メニューの Gamepad setup で作れる ([docs/settings-menu.md](docs/settings-menu.md)))
   ホスト版では、ウィンドウの中を左クリックするとマウスを取り込み、中ボタンのクリックか Ctrl + Alt で戻す ([build-and-test.md](docs/build-and-test.md))
@@ -430,6 +436,7 @@ RetroPie 用の独立モジュールと導入手順は [retropie/README.md](retr
 | [expansion.md](docs/expansion.md) | 数値演算プロセッサボード、まーきゅりーゆにっと、Neptune-X、RS-232C |
 | [midi.md](docs/midi.md) | MIDI ボード CZ-6BM1 と音源 (SoundFont、Munt、Nuked-SC55、UART)。試験的な機能 |
 | [video.md](docs/video.md) | 画面の合成の決まり |
+| [ts6bga.md](docs/ts6bga.md) | TS-6BGA 互換のフレームバッファ (Pi 3 / 4 / 5 のベアメタル版) |
 | [compat.md](docs/compat.md) | ゲームとソフトの動作の記録 |
 | [perf-060-astra.md](docs/perf-060-astra.md) | 68060 のコアのホストでの計測の記録 |
 | [tools/pico_kbd/README.md](tools/pico_kbd/README.md) | 実機の試験に使う Pico のファームウェア (USB キーボード、UART の中継) |

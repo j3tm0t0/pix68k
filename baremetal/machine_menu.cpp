@@ -192,8 +192,16 @@ void CKernel::CloseMenu() {
     if (m_Menu.restartRequested()) DropTrybootWanted("menu restart cancelled");
     // メニューを消す (X68000 の画面の外にも描いたので、全体を描き直す)
     m_ShownWidth = -1;
-    // X68000 が止まっていれば次のフレームは来ないので、効果の表は最後まで作る (ShowFrame())
-    if (m_pLastFrame != nullptr) ShowFrame(*m_pLastFrame, m_pEmulator->paused());
+    // X68000 が止まっていれば次のフレームは来ないので、効果の表は最後まで作る (ShowFrame())。
+    // 画面を共有する TS-6BGA を出している間は、主ループの ShowTsFrame() が写し直す (#476)
+    // 画面を共有するときは、止まっていれば最後に合成したフレーム (PausedMainFrame())
+    if (const Emulator::Frame* main = PausedMainFrame(); main != nullptr && MainOwnsScreen())
+        ShowFrame(*main, m_pEmulator->paused());
+    if (m_TsShared) {
+        m_TsChanged = true; // 開いてすぐ閉じたときも (ShowTsShared() が開いているのを見ていなくても)
+        // メニューでリセットやステートの読み込みをしていれば、止めたまま閉じる (m_DeployHeld など) ときも新しい表示選択で写す
+        m_pEmulator->publishTs6bgaPaused();
+    }
     EnterCritical();
     m_MenuKeys.closed(m_LastMods);
     ClosedPadMenu();
@@ -229,17 +237,18 @@ void CKernel::DrawMenu() {
     const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
     u8* const shown = (u8*)(uintptr)fb->GetBuffer();
     // 下書きは、最後の X68000 の画面があるときだけ使う (ないときは描き直す下の画面がないので、フレームバッファに重ねる)
-    u8* const canvas = m_pLastFrame != nullptr ? MenuCanvas() : nullptr;
+    const Emulator::Frame* const main = PausedMainFrame(); // 画面を共有するときは、最後に合成したフレーム (#476)
+    u8* const canvas = main != nullptr ? MenuCanvas() : nullptr;
     u8* const base = canvas != nullptr ? canvas : shown;
     // 下書きには前のメニューが残っているので、X68000 の画面はすべての行を写す
     if (canvas != nullptr) m_RowCache.valid = false;
     // X68000 が止まっていれば次のフレームは来ないので、効果の表は最後まで作る (ShowFrame())
-    if (m_pLastFrame != nullptr) ShowFrame(*m_pLastFrame, m_pEmulator->paused(), canvas);
+    if (main != nullptr) ShowFrame(*main, m_pEmulator->paused(), canvas);
     // メニューの枠は X68000 の画面の外にもはみ出すので、前に描いた枠が残らないよう外側も塗り直す
     // 枠を写しているときは、枠の外を枠の絵にする (platform/bezel.h)
-    if (m_pLastFrame != nullptr && m_BezelShown != 0)
+    if (main != nullptr && m_BezelShown != 0)
         platform::drawBezelOutside(base, pitch, m_Bezel[m_BezelShown - 1]);
-    else if (m_pLastFrame != nullptr)
+    else if (main != nullptr)
         platform::fillOutside(base, pitch, sw, sh, m_ShownScale, 0xff000000u);
     m_OsdState.invalidate(); // 画面の隅の数字も消えた (閉じたあとに描き直す)
     m_BarsState.invalidate(); // 右下の使用率のバーも同じ
