@@ -909,7 +909,12 @@ bool saveFile(const char* path, const uint8_t* buf, size_t size) {
     if (fd < 0) return false;
     bool ok = true;
     for (size_t done = 0; ok && done < size;) {
-        ssize_t n = write(fd, buf + done, size - done);
+        // 1 回の write() に渡す量を抑える。Darwin の write() は INT_MAX バイトを超える count を
+        // 部分書きでなく EINVAL で弾くため、2GB 以上のイメージをそのまま渡すと最初の 1 回で失敗する
+        // (Linux は上限まで書いて残りを返すので起きない)
+        size_t chunk = size - done;
+        if (chunk > 0x7ffff000) chunk = 0x7ffff000;
+        ssize_t n = write(fd, buf + done, chunk);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) ok = false;
         else done += (size_t)n;
