@@ -47,7 +47,7 @@ public:
         pcap_set_immediate_mode(rx_, 1);
         if (pcap_activate(rx_) < 0) return fail(err, errSize, pcap_geterr(rx_));
         if (pcap_datalink(rx_) != DLT_EN10MB) return fail(err, errSize, "not an Ethernet interface");
-        pcap_setdirection(rx_, PCAP_D_IN); // 自分が送ったフレームは受け取らない (できない環境もある)
+        pcap_setdirection(rx_, PCAP_D_INOUT); // ホスト自身が送ったフレームもゲストへ届ける (PCAP_D_IN ではホスト発の ARP 要求などがゲストに届かない)
         char filter[128];
         snprintf(filter, sizeof filter, "ether dst %02x:%02x:%02x:%02x:%02x:%02x or ether broadcast or ether multicast",
                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
