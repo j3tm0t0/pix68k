@@ -71,6 +71,7 @@
 namespace x68k {
 
 class StateIO;
+class Windrv;
 
 // Machine が、画面を合成する相手 (render.h の Renderer など) に、合成するタイミングを伝えるためのインタフェース。
 // Machine::setLineListener() で渡す。呼び出しは Machine を動かしているスレッドから来る
@@ -463,6 +464,10 @@ public:
         return spcEx_.cd() == cdDrive_ ? spcEx_.changeCd(image, toc) : spc_.changeCd(image, toc);
     }
     Spc& spcEx() { return spcEx_; }
+    // WindrvXM 互換の口 (x68k/windrv.h。ホストのフォルダを Human68k のドライブにする)。つなぐと $E9F000 と $E9F001 が
+    // 見える (つながなければ、今までどおりバスエラー)。w は環境が持つ。nullptr で外す
+    void setWindrv(Windrv* w) { windrv_ = w; }
+    Windrv* windrv() { return windrv_; }
     // 数値演算プロセッサボード (CZ-6BP1 相当、x68k/fpu_board.h)。つなぐと $E9E000-$E9E01F に MC68881 の CIR が見える。
     // setFpuBoards(2) なら 2 枚目も $E9E080-$E9E09F につなぐ (2 枚目だけはつながない)。count は 0 から 2。
     // 確保できなければ false。setFpuBoard(on) は setFpuBoards(on ? 1 : 0) と同じ
@@ -589,6 +594,15 @@ public:
 
     // バスエラーを起こさずに読む (デバッガ、テスト用)。読めない場所は ok = false
     uint8_t peek8(uint32_t addr, bool& ok);
+    // 動いている CPU のレジスタを 1 本読み書きする (n = 0..7 が D0-D7、8..15 が A0-A7)。命令の途中
+    // (バスの読み書きの中) から呼んでよい
+    uint32_t cpuReg(int n) const;
+    void setCpuReg(int n, uint32_t v);
+    // CPU が見るアドレスのメモリ (本体のメモリ、VRAM、X68030 のハイメモリ、060turbo のローカルメモリ) を、ウェイトや
+    // バスエラーなしに読み書きする (x68k/windrv.h がドライバの要求ヘッダとバッファを読み書きする)。
+    // I/O の範囲 ($E80000-$EFFFFF) と、メモリのない場所は false
+    bool guestRead8(uint32_t addr, uint8_t& v);
+    bool guestWrite8(uint32_t addr, uint8_t v);
 
 private:
     // 読み書きの結果。BUS_ERROR ならバスエラー
@@ -811,6 +825,7 @@ private:
     Ts6bga* ts6bga_ = nullptr;
     Neptune* neptune_ = nullptr; // ネットワークボード (つないだときだけ。上と同じ理由で最後に置く)
     Ym3802* midi_ = nullptr;      // MIDI ボード (つないだときだけ。上と同じ理由で最後に置く)
+    Windrv* windrv_ = nullptr;    // WindrvXM 互換の口 (環境が持つ。上と同じ理由で最後に置く)
     MidiOut* midiOut_ = nullptr;  // MIDI の音源
     bool midiResync_ = false;     // 音源に設定を送り直す (setMidiOut() の resync。ほかのコアが立てる)
 

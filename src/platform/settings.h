@@ -45,6 +45,8 @@ struct Settings {
     char sc[7][PATH_SIZE] = {}; // sc0= から sc6= (SCSI のハードディスクのイメージ)
     char cd[PATH_SIZE] = {};    // cd= (CD-ROM のイメージ)
     int cdId = 6;               // cd_id= (CD-ROM をつなぐ SCSI ID)
+    char windrv[PATH_SIZE] = {}; // windrv= (WindrvXM 互換の口で Human68k に見せるホストのフォルダ。空なら使わない。ホスト版だけ)
+    int windrvReadOnly = 0;      // windrv_readonly= (そのドライブを読み出しだけにする)
     int fpuBoard = 0;           // fpu_board= (数値演算プロセッサボードの枚数 0..2。on は 1 枚、2 は 2 枚。cpu= に関係なくつなぐ)
     int mercury = 0;            // mercury= (まーきゅりーゆにっと)
     char mercuryRhythm[PATH_SIZE] = {}; // mercury_rhythm= (まーきゅりーゆにっとの YMF288 のリズムの WAV を置いたディレクトリ)
@@ -225,6 +227,8 @@ static const SettingKey kSettingKeys[] = {
     {"cd",           SettingKey::PATH,   PIX68K_OFF(cd),              0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"cd_id",        SettingKey::INT,    PIX68K_OFF(cdId),            0, 6,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"fpu030",       SettingKey::ONOFF,  PIX68K_OFF(fpu030),          0, 1,   nullptr, nullptr, nullptr, true, true},
+    {"windrv",       SettingKey::PATH,   PIX68K_OFF(windrv),          0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"windrv_readonly", SettingKey::ONOFF, PIX68K_OFF(windrvReadOnly), 0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"fpu_board",    SettingKey::CHOICE, PIX68K_OFF(fpuBoard),        0, 0,   nullptr, settings_detail::kFpuBoardChoices, settings_detail::kFpuBoardValues,       true,  true},
     {"mercury",      SettingKey::ONOFF,  PIX68K_OFF(mercury),         0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"mercury_rhythm", SettingKey::PATH, PIX68K_OFF(mercuryRhythm),   0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},

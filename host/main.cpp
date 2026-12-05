@@ -82,6 +82,9 @@
 //                    SCSI の CD-ROM 装置としてつなぐ (読み出しだけ)。つなぐ先は --sc と同じ。ID は --cd-id (既定 6)。
 //                    CUE シートのオーディオのトラックは、PLAY AUDIO のコマンドで再生できる (音は、X68000 の出力のフィルタを通さずに OPM / ADPCM の音に足す)。
 //                    メニューの CD-ROM で、動かしたまま媒体を入れ替えられる (x68k/cd_drive.h)
+//   --windrv DIR     ホストのフォルダ DIR を、WindrvXM 互換の口 ($E9F000) で Human68k のドライブとして見せる (読み書きできる。
+//                    CONFIG.SYS に DEVICE=WindrvXM.SYS を書く。x68k/windrv.h、docs/windrv.md)
+//   --windrv-readonly  --windrv のドライブを読み出しだけにする (--no-windrv-readonly で戻す)
 //   --max-speed      CPU (68000 / 68030 / 68060) の命令を、実時間に間に合う範囲で一番速く動かす (x68k/max_speed.h。周辺機器と
 //                    画面は実時間のまま)。終わるときに、そのときの速さ (既定のクロックの何 % か。060turbo では
 //                    選んだクロック (--clock) の実機の 68060 の何 % か) を出す
@@ -170,6 +173,7 @@ static inline char* realpath(const char* p, char* out) {
 #include <vector>
 
 #include "host_ether.h"
+#include "host_fs.h"
 #include "fuk_read.h"
 #include "host_fuk.h"
 #include "host_serial.h"
@@ -202,6 +206,7 @@ static inline char* realpath(const char* p, char* out) {
 #include "x68k/sram_file.h"
 #include "x68k/state.h"
 #include "x68k/textscreen.h"
+#include "x68k/windrv.h"
 
 namespace {
 
@@ -1080,6 +1085,8 @@ struct Options {
     char sc[8][1024] = {};        // SCSI ID ごとのハードディスクのイメージ
     char cd[1024] = {0};          // CD-ROM のイメージ
     int cdId = 6;
+    char windrv[1024] = {0};      // WindrvXM 互換の口で見せるフォルダ (空なら使わない)
+    bool windrvReadOnly = false;  // そのドライブを読み出しだけにする
 };
 
 // ---------------------------------------------------------------- 音
@@ -1325,6 +1332,8 @@ void applySettings(const platform::Settings& s, Options& opt) {
     configPath(opt.config, s.cd, opt.cd, sizeof opt.cd);
     opt.cdId = s.cdId;
     opt.fpu030 = s.fpu030 != 0;
+    configPath(opt.config, s.windrv, opt.windrv, sizeof opt.windrv);
+    opt.windrvReadOnly = s.windrvReadOnly != 0;
     opt.fpuBoard = s.fpuBoard;
     opt.mercury = s.mercury != 0;
     configPath(opt.config, s.mercuryRhythm, opt.mercuryRhythm, sizeof opt.mercuryRhythm);
@@ -1449,6 +1458,7 @@ platform::Settings settingsForFile(const Options& opt, const platform::Settings&
     cfgValue(opt, s.scsiExRom, b.scsiExRom, f.scsiExRom, sizeof f.scsiExRom);
     for (int id = 0; id < 7; id++) cfgValue(opt, s.sc[id], b.sc[id], f.sc[id], sizeof f.sc[id]);
     cfgValue(opt, s.cd, b.cd, f.cd, sizeof f.cd);
+    cfgValue(opt, s.windrv, b.windrv, f.windrv, sizeof f.windrv);
     return f;
 }
 
@@ -1464,6 +1474,7 @@ void applyRestartSettings(const platform::Settings& s, Options& opt) {
     keep(s.scsiExRom, before.scsiExRom, opt.scsiExRom, sizeof opt.scsiExRom);
     for (int id = 0; id < 7; id++) keep(s.sc[id], before.sc[id], opt.sc[id], sizeof opt.sc[id]);
     keep(s.cd, before.cd, opt.cd, sizeof opt.cd);
+    keep(s.windrv, before.windrv, opt.windrv, sizeof opt.windrv);
 }
 
 // いま動いている設定 (メニューに渡す)。ホスト版で使わない項目 (render_core など) は設定ファイルの値のまま
@@ -1492,6 +1503,8 @@ platform::Settings runningSettings(const Options& opt) {
     platform::copyString(s.cd, sizeof s.cd, opt.cd);
     s.cdId = opt.cdId;
     s.fpu030 = opt.fpu030;
+    platform::copyString(s.windrv, sizeof s.windrv, opt.windrv);
+    s.windrvReadOnly = opt.windrvReadOnly;
     s.fpuBoard = opt.fpuBoard;
     s.mercury = opt.mercury;
     platform::copyString(s.mercuryRhythm, sizeof s.mercuryRhythm, opt.mercuryRhythm);
@@ -1587,6 +1600,7 @@ bool readConfigFile(Options& opt) {
     platform::copyString(s.scsiExRom, sizeof s.scsiExRom, opt.scsiExRom);
     for (int id = 0; id < 7; id++) platform::copyString(s.sc[id], sizeof s.sc[id], opt.sc[id]);
     platform::copyString(s.cd, sizeof s.cd, opt.cd);
+    platform::copyString(s.windrv, sizeof s.windrv, opt.windrv);
     opt.fileSettings = s;
     return true;
 }
@@ -2265,6 +2279,8 @@ int runMachine(Options& opt) {
     std::unique_ptr<x68k::SerialLink> serialLink; // RS-232C の相手 (同じく Machine を消したあとに閉じる)
     std::unique_ptr<x68k::FukLink> fukLink;       // FUK のシリアルポート (同じく)
     std::unique_ptr<x68k::Fuk> fuk;               // FUK (fukLink より先に消す)
+    std::unique_ptr<x68k::HostFs> hostFs;         // windrv= のフォルダ (Machine を消したあとに閉じる)
+    std::unique_ptr<x68k::Windrv> windrv;         // WindrvXM 互換の口 (hostFs より先に消す)
     std::unique_ptr<x68k::MidiOut> midiSynth; // MIDI ボードの音源 (Machine を消したあとに消す)
     std::unique_ptr<x68k::MidiOut> midiTee;   // --midi-dump で音源に渡すバイトを書くとき (midiSynth より先に消す)
     static uint8_t ipl[x68k::Machine::IPL_SIZE], cg[x68k::Machine::CG_SIZE];
@@ -2403,6 +2419,18 @@ int runMachine(Options& opt) {
                 fukLink.reset();
             }
         }
+    }
+    if (opt.windrv[0]) {
+        char err[256] = {0};
+        hostFs.reset(openHostFs(opt.windrv, err, sizeof err));
+        if (!hostFs) {
+            fprintf(stderr, "windrv: %s\n", err);
+            delete m;
+            return 1;
+        }
+        windrv.reset(new x68k::Windrv(*m, hostFs.get(), opt.windrvReadOnly));
+        m->setWindrv(windrv.get());
+        printf("WindrvXM at $E9F000: %s%s\n", opt.windrv, opt.windrvReadOnly ? " (read only)" : "");
     }
     // SCSI の装置: 外付け SCSI ボードがあればそちら、なければ内蔵 SCSI (X68030 と 060turbo)
     static ScsiUnit units[8];
@@ -2881,7 +2909,7 @@ void usage(const char* argv0) {
             "          [--sram-memsize fix|keep] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--windrv dir] [--windrv-readonly] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|none] [--vol name=dB]...\n"
@@ -2929,7 +2957,7 @@ int main(int argc, char** argv) {
     static const char* const kTakesValue[] = {
         "--frames", "-r", "-0", "-1", "-h", "--sram", "--screenshot", "--type", "--type-after", "--wav", "--time",
         "--sram-memsize", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
-        "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
+        "--cd", "--cd-id", "--windrv", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--speed060",
         "--max-speed-limit", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
     for (int i = 1; i < argc; i++) {
@@ -3090,6 +3118,10 @@ int main(int argc, char** argv) {
             i += 2;
         } else if (!strcmp(a, "--cd") && hasArg) {
             snprintf(opt.cd, sizeof opt.cd, "%s", argv[++i]);
+        } else if (!strcmp(a, "--windrv") && hasArg) {
+            snprintf(opt.windrv, sizeof opt.windrv, "%s", argv[++i]);
+        } else if (!strcmp(a, "--windrv-readonly") || !strcmp(a, "--no-windrv-readonly")) {
+            opt.windrvReadOnly = a[2] == 'w';
         } else if (!strcmp(a, "--cd-id") && hasArg) {
             if (!parseRange(argv[++i], 0, 6, opt.cdId)) {
                 fprintf(stderr, "--cd-id: must be 0..6: %s\n", argv[i]);

@@ -22,6 +22,7 @@
 #include "m68k/fpu.h"
 #endif
 #include "x68k/machine.h"
+#include "x68k/windrv.h"
 
 namespace x68k {
 
@@ -1382,6 +1383,9 @@ void Machine::state(StateIO& s) {
     }
     // CPU が直接読み書きするページを、読んだ状態 (エリアセットなど) で決め直す。68030 / 68060 の TLB も空になる
     if (s.applying()) updateFastPages();
+    // WindrvXM 互換の口はステートに入れない (要求はポートへの書き込みの中で終わるので、途中の状態はない)。
+    // 開いていたホストのファイルと FILES の続きは、読んだステートの中の FCB と合わないので捨てる
+    if (s.applying() && windrv_) windrv_->reset();
     // コントラストは SysPort だけに書く。Video には読んだ値を入れる
     if (s.applying()) video_->setContrast(sysPort_.contrast());
 #ifndef PIX68K_NO_CPU020
