@@ -31,11 +31,19 @@
 #include "platform/frame_handoff.h"
 #include "platform/core_work.h"
 #include "platform/interval_handoff.h"
+#include "platform/vsync_lock.h"
 #include "x68k/machine.h"
 #include "x68k/render.h"
 #include "x68k/textscreen.h"
 #include "x68k/sound_replay.h"
 #include "x68k/video_replay.h"
+
+// HVS の「今合成している行」のレジスタ (Pi 2〜4 は SCALER_DISPSTATx、Pi 5 は DISPx_STATUS) の行の番号のビット (#494、#503)
+#if RASPPI >= 5
+static constexpr uint32_t kHvsLineMask = 0x1fff;
+#else
+static constexpr uint32_t kHvsLineMask = 0xfff;
+#endif
 
 namespace platform {
 class DiskChannel;
@@ -147,7 +155,29 @@ public:
     bool keyEvent(uint8_t usage, bool down) { return discard() || input_.push(EV_KEY | usage | (down ? 0x100u : 0u)); }
     // マウス: 移動量は ±2047 まで (platform::MouseTracker で切り分ける)、buttons は InputSink::MOUSE_*
     bool mouseEvent(int dx, int dy, uint8_t buttons) {
-        return discard() || input_.push(EV_MOUSE | (uint32_t)(buttons & 7) << 24 | ((uint32_t)dy & 0xfff) << 12 | ((uint32_t)dx & 0xfff));
+        if (discard()) return true;
+        if (!input_.push(EV_MOUSE | (uint32_t)(buttons & 7) << 24 | ((uint32_t)dy & 0xfff) << 12 | ((uint32_t)dx & 0xfff)))
+            return false;
+        __atomic_store_n(&mouseQueued_, (uint16_t)(mouseQueued_ + 1), __ATOMIC_RELAXED);
+        return true;
+    }
+    // マウスの様子 (VNC のサーバが 1 パケットずつ送るため。#501)。queued はコア 0 が送ったマウスのイベントの数、
+    // dispatched はコア 1 が受け取った数 (どちらも下位 16 ビット)。sent は最後にイベントを受け取ったあとのパケットを
+    // X68000 のマウスが送り終えたか。iocsX、iocsY は IOCS のマウスカーソルの座標 (IOCS のワーク $0ACE、$0AD0)。
+    // dispatched 以降はコア 1 がフレームの終わりに書く
+    void mouseFeedback(uint16_t& queued, uint16_t& dispatched, bool& sent, int16_t& iocsX, int16_t& iocsY) const {
+        queued = __atomic_load_n(&mouseQueued_, __ATOMIC_RELAXED);
+        const uint64_t v = __atomic_load_n(&mouseFeedback_, __ATOMIC_ACQUIRE);
+        dispatched = (uint16_t)(v >> 48);
+        sent = (v >> 33 & 1) != 0;
+        iocsX = (int16_t)(uint16_t)(v >> 16);
+        iocsY = (int16_t)(uint16_t)v;
+    }
+    // X68000 の画面の大きさ (VNC で送る画面と同じ。合成するコアがフレームごとに書く。まだなければ 0)
+    void screenSize(int& width, int& height) const {
+        const uint32_t v = __atomic_load_n(&screenSize_, __ATOMIC_ACQUIRE);
+        width = (int)(v >> 16);
+        height = (int)(v & 0xffff);
     }
     // ジョイスティック (port は 0 か 1、bits は InputSink::JOY_*)
     bool joystickEvent(int port, uint8_t bits) { return discard() || input_.push(EV_JOY | (uint32_t)(port & 1) << 8 | bits); }
@@ -218,6 +248,12 @@ public:
     const char (*textDump())[x68k::TEXT_COLS + 1];
     void textDumpDone();
     bool canDumpText() const { return cg_ != nullptr; }
+    // 画面の写し (VNC のサーバ。#499)。コア 0 で頼み、合成するコアが次に合成し終えたフレームを dst に写す
+    // (1 行 width 画素に詰める。capacity 画素に入らなければ大きさ 0 を返す)。写し終えたら takeCapture() が大きさを返す。
+    // 写し終えるまでは頼み直しても何もしない (dst と capacity は変えないこと。写している途中かもしれない)。
+    // X68000 が止まっている間は合成しないので、写さない
+    void requestCapture(uint32_t* dst, unsigned capacity);
+    bool takeCapture(int& width, int& height);
     // CGROM の写し (CG_SIZE バイト。画面の左上のメッセージの字にも使う)。CGROM を読めていなければ nullptr
     const uint8_t* cgRom() const { return cg_; }
     // 一時停止を頼む / やめる。コア 1 が止まったら paused() が true になる (それまでは Machine を触らない)。
@@ -311,6 +347,60 @@ public:
         dropped = handoff_.dropped();
     }
 
+    // ---- HDMI の vsync に合わせる (vsync_lock=on。platform/vsync_lock.h、#494) ----
+    // コア 0 で、コア 1 を動かす前に呼ぶ。測った HDMI の周期 (ns。0 なら合わせない)、行の番号を読む HVS のレジスタ、
+    // 行の番号の最大、1 行の時間 (ns)
+    void setVsyncLock(uint32_t hdmiPeriodNs, uintptr_t hvsReg, unsigned maxLine, uint32_t lineNs) {
+        vsyncLock_.setHdmiPeriod(hdmiPeriodNs);
+        vsyncReg_ = hvsReg;
+        vsyncMaxLine_ = maxLine;
+        vsyncLineNs_ = lineNs;
+        __atomic_store_n(&vsyncHdmiNs_, hdmiPeriodNs, __ATOMIC_RELAXED);
+    }
+    // 合わせる先の HDMI の周期 (ns。0 なら合わせない)。コア 0 がログに使う (コア 1 が applyVsyncChange() で入れ替える)
+    uint32_t vsyncHdmiPeriodNs() const { return __atomic_load_n(&vsyncHdmiNs_, __ATOMIC_RELAXED); }
+    // コア 1 を動かしたあとに、コア 0 が HDMI の周期などを変える (hdmi_rate=auto で HDMI の周期を切り替えたとき。#504)。
+    // コア 1 が次のフレームの終わりで受け取り、合わせるのをやめて平均を取り直す (hdmiPeriodNs が 0 なら合わせない)。
+    // 受け取るまで次を頼まないこと (vsyncChangeDone() で確かめる)
+    void requestVsyncChange(uint32_t hdmiPeriodNs, uintptr_t hvsReg, unsigned maxLine, uint32_t lineNs) {
+        vsyncNew_.periodNs = hdmiPeriodNs;
+        vsyncNew_.reg = hvsReg;
+        vsyncNew_.maxLine = maxLine;
+        vsyncNew_.lineNs = lineNs;
+        __atomic_store_n(&vsyncNewSeq_, vsyncNewSeq_ + 1, __ATOMIC_RELEASE);
+    }
+    // vsync_lock を再起動までやめさせる (コア 0 が呼ぶ。Pi 5 でファームウェアが HDMI の PLL を設定し直したとき。#503)。
+    // requestVsyncChange() と違って、コア 1 が前の頼みを受け取るのを待たなくてよい。コア 1 は次のフレームから合わせず、
+    // 写すコアはすぐに窓を待たなくなる (CKernel::WaitVsyncWindow())。あとから届いた requestVsyncChange() も合わせない
+    void stopVsyncLock() { __atomic_store_n(&vsyncStopped_, 1u, __ATOMIC_RELEASE); }
+    bool vsyncStopped() const { return __atomic_load_n(&vsyncStopped_, __ATOMIC_ACQUIRE) != 0; }
+    bool vsyncChangeDone() const {
+        return __atomic_load_n(&vsyncNewAck_, __ATOMIC_ACQUIRE) == __atomic_load_n(&vsyncNewSeq_, __ATOMIC_RELAXED);
+    }
+    // X68000 の今の画面モードの 1 フレームの時間 (ns。Machine::framePeriodNs()。コア 1 がフレームごとに書く。まだなら 0)
+    uint32_t x68kFramePeriodNs() const { return __atomic_load_n(&x68kFramePeriodNs_, __ATOMIC_RELAXED); }
+    // コア 1 を止めている間にコア 0 が呼ぶ: 画面モードの周期を「まだ分からない」に戻す (X68000 をリセットするとき。
+    // 動かし始めて最初のフレームを終えるまで、リセットの前の周期を見せない)
+    void forgetX68kFramePeriod() { __atomic_store_n(&x68kFramePeriodNs_, 0u, __ATOMIC_RELAXED); }
+    // 合わせているか (コア 1 がフレームごとに決める)。写すコアが、写す前に窓を待つかを決めるのに使う
+    bool vsyncLocked() const { return __atomic_load_n(&vsyncEngaged_, __ATOMIC_ACQUIRE) != 0; }
+    // 合わせている間の番号 (合わせ始めるたびに変わる。0 なら合わせていない)
+    unsigned vsyncLockSerial() const { return __atomic_load_n(&vsyncEngaged_, __ATOMIC_ACQUIRE); }
+    // 写すコア (コア 0 か合成するコア。同時には写さない) が、窓を待った時間を返す (早く着いて待ったら正、遅れたら負。ns)
+    void reportVsyncWait(int32_t ns) {
+        const uint64_t v = (uint64_t)(uint32_t)ns | (uint64_t)(++vsyncReportSeq_) << 32;
+        __atomic_store_n(&vsyncReport_, v, __ATOMIC_RELEASE);
+    }
+    // ログ用。起動してからの、合わせたフレームの数、ずらした量の合計 (ns、正なら遅らせた)、X68000 の 1 フレームの時間の
+    // 平均 (ns。コア 1 が最後に見た値)
+    // lead は、X68000 のフレームを終えてから窓までの時間 (ns。platform::VsyncPhaseLock::lead())
+    void vsyncStats(uint32_t& lockedFrames, int64_t& shiftNs, uint32_t& frameNs, int32_t& leadNs) const {
+        lockedFrames = __atomic_load_n(&vsyncLockedFrames_, __ATOMIC_RELAXED);
+        shiftNs = __atomic_load_n(&vsyncShiftNs_, __ATOMIC_RELAXED);
+        frameNs = __atomic_load_n(&vsyncFrameNs_, __ATOMIC_RELAXED);
+        leadNs = __atomic_load_n(&vsyncLeadNs_, __ATOMIC_RELAXED);
+    }
+
 private:
     x68k::Ts6bga* tsFrames_ = nullptr;
     platform::FrameHandoff tsHandoff_;
@@ -340,6 +430,7 @@ private:
     void pauseHere();
     void dispatchInput(uint32_t v);
     void serviceRequests();
+    void publishMouseFeedback(); // フレームの終わりにマウスの様子を出す (コア 1)
     void publishStats(uint64_t cycles, uint64_t micros, uint64_t frames);
     void addFrameTiming(uint32_t cycles, uint32_t busyUs, int32_t spareUs, uint32_t sleptUs, uint32_t wakeUs,
                         uint32_t lateUs, uint32_t waitUs, bool presenting);
@@ -405,6 +496,11 @@ private:
     InputRing input_;
     uint8_t leds_ = 0xff;
     uint32_t mousePackets_ = 0;
+    uint16_t mouseQueued_ = 0;     // コア 0 (USB の割り込みか、割り込みを止めたコア 0) が書く
+    uint16_t mouseDispatched_ = 0; // コア 1 が書く
+    uint32_t mousePacketsAtDispatch_ = 0; // 最後にマウスのイベントを受け取ったときの、X68000 のマウスのパケットの数 (コア 1)
+    uint32_t screenSize_ = 0;      // screenSize() の値 (幅 << 16 | 高さ)
+    uint64_t mouseFeedback_ = 0;   // mouseFeedback() の値をまとめたもの (コア 1 がフレームの終わりに書く)
     int32_t mouseDx_ = 0, mouseDy_ = 0;
 
     // 3 枚のバッファ: 書き手 (合成するコア) の 1 枚、読み手 (コア 0) の 1 枚、受け渡し中の 1 枚。番号は handoff_ が持つ
@@ -419,6 +515,12 @@ private:
 
     enum { DUMP_IDLE, DUMP_REQUESTED, DUMP_READY };
     unsigned dumpState_ = DUMP_IDLE;
+    // 画面の写し (requestCapture())。dst と capacity はコア 0 が頼む前に書き、合成するコアは頼みを見てから読む
+    enum { CAPTURE_IDLE, CAPTURE_REQUESTED, CAPTURE_READY };
+    unsigned captureState_ = CAPTURE_IDLE;
+    uint32_t* captureDst_ = nullptr;
+    unsigned captureCapacity_ = 0;
+    int captureWidth_ = 0, captureHeight_ = 0;
     char (*dump_)[x68k::TEXT_COLS + 1] = nullptr;
 
     // 速さの統計。3 つを 1 組で読めるよう、statSeq_ を書く前後で 1 ずつ増やす (奇数の間は書いている途中)
@@ -437,4 +539,35 @@ private:
     // フレームの時間の統計。コア 1 が足し、コア 0 に頼まれたらフレームの終わりで区切って渡す
     // (区切るのはコア 1 なので、コア 0 が読んでから区切るまでに終わったフレームも落とさない)
     platform::IntervalHandoff<FrameTiming> timing_;
+    // vsync に合わせる (コア 1 だけが vsyncLock_ を使う。setVsyncLock() はコア 1 を動かす前。動かしたあとに周期を
+    // 変えるときは、コア 0 が requestVsyncChange() で頼み、コア 1 が applyVsyncChange() で入れ替える)
+    platform::VsyncPhaseLock vsyncLock_;
+    unsigned vsyncEngaged_ = 0;      // コア 1 が書く (合わせている間の番号。0 なら合わせていない)
+    unsigned vsyncEngageSerial_ = 0; // コア 1 だけが使う
+    uint32_t vsyncReportSeq_ = 0;    // 写すコアだけが書く
+    uint64_t vsyncReport_ = 0;       // 上位 32 ビットが番号、下位が待ち時間 (ns)。写すコアが書き、コア 1 が読む
+    uint32_t vsyncLockedFrames_ = 0; // ログ用。コア 1 が書く
+    int64_t vsyncShiftNs_ = 0;
+    uint32_t vsyncFrameNs_ = 0;
+    int32_t vsyncLeadNs_ = 0;
+    uint32_t vsyncSeenSeq_ = 0;          // コア 1 だけが使う
+    platform::NsAccumulator vsyncAcc_;   // 同じ
+    uintptr_t vsyncReg_ = 0;             // setVsyncLock() で決める
+    unsigned vsyncMaxLine_ = 0;
+    uint32_t vsyncLineNs_ = 0;
+    // requestVsyncChange() の頼み (コア 0 が中身を書いてから番号を進め、コア 1 が受け取って vsyncNewAck_ に番号を書く)
+    struct VsyncChange {
+        uint32_t periodNs = 0, lineNs = 0;
+        unsigned maxLine = 0;
+        uintptr_t reg = 0;
+    } vsyncNew_;
+    uint32_t vsyncNewSeq_ = 0; // コア 0 が書く
+    uint32_t vsyncStopped_ = 0; // コア 0 が書く (stopVsyncLock()。1 にしたら戻さない)
+    uint32_t vsyncNewAck_ = 0; // コア 1 が書く
+    void applyVsyncChange();   // コア 1
+    uint32_t x68kFramePeriodNs_ = 0; // コア 1 が書く
+    uint32_t vsyncHdmiNs_ = 0;       // vsyncLock_ の HDMI の周期の写し (コア 0 が読む)
+    // コア 1 がフレームごとに呼ぶ。合わせるなら、基準の時刻 (baseTicks) をずらす量 (us) を返す。untilWindowNs は
+    // フレームを終えたときの、次の窓までの時間
+    int64_t vsyncStep(uint64_t frameCycles, uint64_t hz, int32_t untilWindowNs);
 };

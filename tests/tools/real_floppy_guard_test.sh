@@ -37,9 +37,9 @@ check 'ホスト版: 実物のドライブから読んだディスクは書き�
 check 'ホスト版: デバイスは読み取り専用で開く' "$ROOT/host/real_floppy_dev.cpp" 'bool BlockDeviceFloppy::open(const char* path) {' \
   'fd_ = ::open(path, O_RDONLY | O_CLOEXEC);'
 RUN=$ROOT/baremetal/machine_run.cpp
-check 'ベアメタル版: 読んだイメージは書き込み禁止で入れる' "$RUN" 'bool CKernel::LoadRealFloppy(int drive, int unit) {' \
+check 'ベアメタル版: 読んだイメージは書き込み禁止で入れる' "$RUN" 'bool CKernel::LoadRealFloppy(int drive, int unit, bool user) {' \
   'image->load(data, Reader::IMAGE_BYTES, true)'
-if body "$RUN" 'bool CKernel::LoadRealFloppy(int drive, int unit) {' | grep -qE 'addFloppy|->Write *\('; then
+if body "$RUN" 'bool CKernel::LoadRealFloppy(int drive, int unit, bool user) {' | grep -qE 'addFloppy|->Write *\('; then
   ng 'ベアメタル版: LoadRealFloppy() が書き戻しの対象に入れているか、ドライブに書いている'
 else
   ok 'ベアメタル版: LoadRealFloppy() は書き戻しの対象に入れず、ドライブに書かない'

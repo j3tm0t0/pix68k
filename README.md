@@ -273,7 +273,7 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
 
 ## 操作
 
-- 設定メニュー: Scroll Lock、Application (メニューのキー)、Menu のどれかで開く / 閉じる。Raspberry Pi 400 はラズベリーのキー + M、ホスト版は F12 でも開く。
+- 設定メニュー: 左 Windows (Command) + M か、Scroll Lock、Application (メニューのキー)、Menu のどれかで開く / 閉じる。Raspberry Pi 400 はラズベリーのキー + M、ホスト版は F12 でも開く (ホスト版では左 Windows + M は使えない)。
   ゲームパッドでは Home か、Select を押しながら上で開く / 閉じる (ベアメタル版では、Circle が配置を知っているゲームパッドか、pix68k の表か `pads.txt` にあるゲームパッド)。中では十字キーで選び、A で決め、B で戻る / 閉じる。
   FD の入れ替え、CD-ROM の入れ替え、機種と拡張ボードの選択、ステートの保存と読み込み、リセット、設定の保存ができる。
   開いている間は X68000 を止める ([settings-menu.md](docs/settings-menu.md))
@@ -439,6 +439,8 @@ RetroPie 用の独立モジュールと導入手順は [retropie/README.md](retr
 | [ts6bga.md](docs/ts6bga.md) | TS-6BGA 互換のフレームバッファ (Pi 3 / 4 / 5 のベアメタル版) |
 | [compat.md](docs/compat.md) | ゲームとソフトの動作の記録 |
 | [perf-060-astra.md](docs/perf-060-astra.md) | 68060 のコアのホストでの計測の記録 |
+| [tools/keycheck/README.md](tools/keycheck/README.md) | X68000 の上で動くキー入力の確認プログラム (KEYCHK.R) |
+| [tools/ratecheck/README.md](tools/ratecheck/README.md) | 画面の周期と音の高さを目と耳で確かめるプログラム (RATECHK.R、hdmi_rate=auto と vsync_lock の確認用) |
 | [tools/pico_kbd/README.md](tools/pico_kbd/README.md) | 実機の試験に使う Pico のファームウェア (USB キーボード、UART の中継) |
 
 ### ゲームとソフトの動作の記録

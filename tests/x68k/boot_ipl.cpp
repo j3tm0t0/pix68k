@@ -44,7 +44,7 @@
 //   --check-no-disk: ディスクがないときの「ディスクから起動できません」がテキスト画面に出ているかを調べ、
 //                    出ていれば 0、出ていなければ 1 で終わる。ROM がなければ 77 (ctest の SKIP_RETURN_CODE)
 //   --type 文字列: -f のフレーム数だけ動かしたあと、キーボードからこの文字列を打つ (\n は改行、\p は 5 秒待つ、\w は 2 秒待つ、
-//                  \d は ↓、\u は ↑、\e は ESC)。
+//                  \d は ↓、\u は ↑、\e は ESC、\+HH と \-HH は USB の usage が 16 進 HH のキーを押す / 離して 10 フレーム待つ、\z は 30 フレーム待つ)。
 //                  打ち終えてから --after のフレーム数 (既定 300) だけ動かす
 //   --expect 文字列: 終わったときのテキスト画面 (CGROM の 8x16 の字形で読んだもの) に、この文字列が
 //                    あるかを調べる (何回でも指定できる)。すべてあれば 0、なければ 1。
@@ -77,6 +77,7 @@
 //     1700000000 はどこでも 2023-11-14 22:13:20)。既定はホストの今の時刻を UTC のまま入れたもの (地方時に直さない)。
 //             固定すると、同じ入力で同じ画面と音になる (実行ごとに比べられる)
 //   --type の文字列の \a は CTRL+G (Human68k のベル)、\n は改行
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -239,6 +240,19 @@ static void unescape(const char* in, char* out, size_t size) {
             in++;
         } else if (in[0] == '\\' && in[1] == 'w') {
             out[n++] = '\x05'; // 少し待つ
+            in++;
+        } else if (in[0] == '\\' && (in[1] == '+' || in[1] == '-') && isxdigit((unsigned char)in[2]) &&
+                   isxdigit((unsigned char)in[3]) && n + 2 < size) {
+            // \+HH / \-HH: USB の usage HH のキーを押す / 離す (押したままにして試すため。#491 の KEYCHK.R の試験)
+            const char hex[3] = {in[2], in[3], 0};
+            const unsigned v = (unsigned)strtoul(hex, nullptr, 16);
+            const bool down = in[1] == '+';
+            in += 3;
+            if (v == 0) continue; // usage 0 はキーでないので何もしない (エスケープごと読み飛ばす)
+            out[n++] = down ? '\x0e' : '\x0f';
+            out[n++] = (char)v;
+        } else if (in[0] == '\\' && in[1] == 'z') {
+            out[n++] = '\x10'; // 30 フレーム待つ
             in++;
         } else if (in[0] == '\\' && (in[1] == 'd' || in[1] == 'u' || in[1] == 'e')) {
             out[n++] = in[1] == 'd' ? '\x02' : in[1] == 'u' ? '\x03' : '\x04'; // ↓、↑、ESC
@@ -826,6 +840,19 @@ int main(int argc, char** argv) {
                     m.keyboard().onKey(0x0a, false);
                     m.keyboard().onKey(0xe0, false);
                     p++;
+                    break;
+                } else if (*p == '\x10') {
+                    // \z: キューが空になってから 30 フレーム (約 0.54 秒) 待つ (キーを押している長さを決めるとき)
+                    if (m.keyboard().queued() > 0) break;
+                    for (int i = 0; i < 30; i++) runFrame();
+                    p++;
+                    break;
+                } else if ((*p == '\x0e' || *p == '\x0f') && p[1]) {
+                    // \+HH / \-HH: キューが空になってから押す / 離し、10 フレーム待つ
+                    if (m.keyboard().queued() > 0) break;
+                    m.keyboard().onKey((uint8_t)p[1], *p == '\x0e');
+                    for (int i = 0; i < 10; i++) runFrame();
+                    p += 2;
                     break;
                 } else if (*p >= '\x02' && *p <= '\x04') {
                     // \d、\u、\e: ↓、↑、ESC (USB HID の $51、$52、$29)。メニューを選ぶとき (FORMAT.X など)。

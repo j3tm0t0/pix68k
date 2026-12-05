@@ -173,6 +173,18 @@ void testBusErrorSsw(bool fast) {
         CHECK_EQ(e.cpu.pc_, handler(2));
         CHECK_EQ(f.ssw & 0xf1c0, 0x8000 | 0x2000);
         CHECK_EQ(f.pc, 0xc00000);
+        CHECK_EQ(e.bus.r32(e.cpu.a_[7] + 0x24) - 2, 0xc00000u); // ステージ C = ステージ B - 2 が読めなかった語
+    }
+    { // pc0 + 4 より後ろの拡張語が読めない: ステージ B - 2 がその語を指す (前のページを指さない)
+        Env e(fast);
+        e.bus.put(0xbffffa, {0x23fc, 0x1234}); // MOVE.L #$1234xxxx,$xxxxxxxx の途中で $C00000 から先が読めない
+        e.cpu.pc_ = 0xbffffa;
+        e.steps(1);
+        Fault f = faultFrame(e);
+        CHECK_EQ(e.cpu.pc_, handler(2));
+        CHECK_EQ(f.ssw & 0xf1c0, 0x8000 | 0x2000);
+        CHECK_EQ(f.pc, 0xbffffau);
+        CHECK_EQ(e.bus.r32(e.cpu.a_[7] + 0x24) - 2, 0xc00000u);
     }
     { // 奇数番地への分岐はアドレスエラー (ベクタ 3): RB と RC だけ
         Env e(fast);

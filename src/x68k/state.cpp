@@ -912,8 +912,20 @@ void Fdc::state(StateIO& s) {
     }
     s.loc(index);
     s.loc(imageSize);
+    // ディスクの出し入れの割り込みと、入れ替えの途中で隠しているラスタ数 (版 25 から。前の版では、どちらもない)
+    if (s.version() >= STATE_DISK_SWAP) {
+        s.io(fddIrq_);
+        for (int d = 0; d < DRIVES; d++) s.range(swapLines_[d], (uint16_t)0, SWAP_LINES);
+    } else if (s.applying()) {
+        fddIrq_ = false;
+        for (int d = 0; d < DRIVES; d++) swapLines_[d] = 0;
+    }
     if (!s.applying()) return;
-    // ドライブのイメージは今のものを使う (inserted_ も今のまま)
+    // ドライブのイメージは今のものを使う。入っているように見せるかは、隠しているラスタ数で決め直す
+    for (int d = 0; d < DRIVES; d++) {
+        if (!drive_[d] || !drive_[d]->loaded()) swapLines_[d] = 0;
+        inserted_[d] = drive_[d] && drive_[d]->loaded() && swapLines_[d] == 0;
+    }
     sector_ = nullptr;
     const FloppyImage* img = drive_[us()];
     if (index >= 0 && img && img->loaded() && img->size() == imageSize) sector_ = img->sectorAt(index);

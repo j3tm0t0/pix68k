@@ -1199,7 +1199,7 @@ void unloadDisk(x68k::Machine& m, int drive, Disk& d, bool writeBack) {
         else if (saveFile(d.path, d.data, d.size)) printf("disk saved: %s\n", d.path);
         else perror(d.path);
     }
-    m.ejectDisk(drive);
+    m.ejectDisk(drive, true); // 入っていれば FDD の割り込みを立てる (実機で取り出したとき)
     d.image.unload();
     free(d.data);
     d.data = nullptr;
@@ -1816,7 +1816,7 @@ public:
                 msg.add("cannot load ").add(name);
                 return false;
             }
-            m_.insertDisk(drive, &disks_[drive].image);
+            m_.insertDisk(drive, &disks_[drive].image, true); // 設定メニュー: 少しあとに入れ、割り込みを立てる (#515)
             snprintf(opt_.diskPath[drive], sizeof opt_.diskPath[drive], "%s", path);
         }
         printf("menu: fd%d: %s\n", drive, name[0] ? path : "ejected");

@@ -229,7 +229,7 @@ struct Session : x68k::LineListener {
         }
         if ((pendingEject[0] || pendingEject[1]) && (requested || flushFrames == 0) && flushMedia()) {
             for (unsigned d = 0; d < 2; d++) if (pendingEject[d]) {
-                machine->ejectDisk((int)d);
+                machine->ejectDisk((int)d, true); // ソフトウェアが指示した取り出し: FDD の割り込みを立てる
                 ejected[d] = true;
                 pendingEject[d] = false;
             }
@@ -358,14 +358,14 @@ bool RETRO_CALLCONV setEjected(bool eject) {
     if (session->ejected[drive] == eject) return true;
     if (eject) {
         if (!session->flushMedia()) return false;
-        session->machine->ejectDisk((int)drive);
+        session->machine->ejectDisk((int)drive, true); // 使う人の操作: FDD の割り込みを立てる
     } else {
         unsigned index = session->selected[drive];
         auto& disks = session->media.floppies;
         if (index < disks.size()) {
             if (!disks[index]) return false;
             if (!session->ejected[drive ^ 1] && session->selected[drive ^ 1] == index) return false;
-            session->machine->insertDisk((int)drive, &disks[index]->floppy);
+            session->machine->insertDisk((int)drive, &disks[index]->floppy, true); // 少しあとに入れ、割り込みを立てる
         }
     }
     session->ejected[drive] = eject;

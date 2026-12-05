@@ -1514,8 +1514,8 @@ void testBoardState() {
     CHECK_EQ(x68k::saveState(c, buf, sizeof buf, n16), true);
     CHECK_EQ(buf[8], x68k::STATE_VERSION);
     // 版 16 で増えたのは 2 枚目の数値演算プロセッサボードだけ (なければ同じ並び)。版 20 で、音を出力の周波数に直す
-    // フィルタの履歴 (256 バイト) が増えた
-    CHECK_EQ(n16, n15 + 2 * 4 * x68k::Sound::RESAMPLE_TAPS);
+    // フィルタの履歴 (256 バイト) が増えた。版 25 で、FDC のディスクの入れ替えの状態 (9 バイト) が増えた
+    CHECK_EQ(n16, n15 + 2 * 4 * x68k::Sound::RESAMPLE_TAPS + x68k::STATE_DISK_SWAP_BYTES);
     CHECK_EQ(x68k::loadState(c, buf, n16, err), true);
 }
 
@@ -1583,7 +1583,7 @@ void testSecondBoardState() {
     // 1 枚の版 15 と版 16 は同じ並び
     size_t m16 = 0;
     CHECK_EQ(x68k::saveState(c, buf, sizeof buf, m16), true);
-    CHECK_EQ(m16, m15 + 2 * 4 * x68k::Sound::RESAMPLE_TAPS); // 版 20 の、音のフィルタの履歴の分
+    CHECK_EQ(m16, m15 + 2 * 4 * x68k::Sound::RESAMPLE_TAPS + x68k::STATE_DISK_SWAP_BYTES); // 版 20 の音のフィルタの履歴と、版 25 の FDC の分
 
     // 2 枚のステートは、ボードのない Machine にも読まない
     x68k::Machine d;
@@ -1619,8 +1619,15 @@ void testSpriteRamState() {
     CHECK_EQ(plain[60] & 128, 0);
     size_t old = 0;
     CHECK_EQ(x68k::saveState(off, buf, sizeof buf, old, 22), true);
-    CHECK_EQ(old, plainSize);
-    CHECK_EQ(memcmp(buf + x68k::STATE_HEADER_SIZE, plain + x68k::STATE_HEADER_SIZE, old - x68k::STATE_HEADER_SIZE), 0);
+    CHECK_EQ(old + x68k::STATE_DISK_SWAP_BYTES, plainSize); // 版 25 で FDC の分が増えた
+    {
+        // 版 24 (FDC の分がない) の並びと比べる
+        static uint8_t v24[1 << 24];
+        size_t n24 = 0;
+        CHECK_EQ(x68k::saveState(off, v24, sizeof v24, n24, 24), true);
+        CHECK_EQ(old, n24);
+        CHECK_EQ(memcmp(buf + x68k::STATE_HEADER_SIZE, v24 + x68k::STATE_HEADER_SIZE, old - x68k::STATE_HEADER_SIZE), 0);
+    }
     // 版 22 のステートは、増設していない Machine に読める
     x68k::Machine off2;
     runRom(off2, rom2);

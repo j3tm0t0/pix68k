@@ -458,6 +458,213 @@ void CKernel::LogOverscan() {
                    tag.top, tag.bottom, tag.left, tag.right);
 }
 
+// #494: HDMI の実際の周期を測る。frames 枚分ほど (55.5Hz なら frames x 18ms) 起動が止まる。
+// cmdline の pix68k_vsync_measure=<フレーム数> (1〜3000) で長く測ってログに詳しく出す (Run())。vsync_lock=on なら、
+// X68000 を動かす前に短く (kVsyncLockFrames) 測る (SetupVsyncLock())。
+// Pi 2〜4 は HVS (画面を合成するハードウェア、ARM_IO_BASE + 0x400000) の SCALER_DISPSTAT0〜2 (0x48、0x58、0x68) を読み続け、
+// 行の番号 (bit 11:0) が減ったところをフレームの境目として数える。HDMI0 は DISPSTAT1 だった (Pi 4)。行の番号が動いている
+// チャンネル (境目の間隔が 8〜50ms) が 1 つだけなら、それを vsync_lock=on に使う (m_Vsync)。行の番号の最大と、
+// 最大のまま止まっている時間 (帰線) も測る (写し始めてよい区間を決める。platform::vsyncWindowFor())。
+// verbose なら、フレームの数 (bit 17:12) などほかのビットの変わる間隔も出す (HVS の世代でビットの意味が違うため)。
+// Pi 5 (BCM2712、#503) は HVS が 0x107c580000 にあり、チャンネルごとの DISPx_STATUS の bit 12:0 が行の番号 (Linux の vc4 の
+// SCALER6_DISPX_STATUS)。番地は SoC の版で違う (HVS + 0 の下位 8 ビットが 0x54 以上なら D0 で 0x118、0x158、0x198。
+// C0 は 0x44、0x64、0x84)。値の動き方は Pi 4 と同じ (最後の行で 120us 止まる)。HDMI0 はチャンネル 0、HDMI1 はチャンネル 1。
+// Pi 5 のファームウェアは何もつないでいない HDMI も 640x480 で動かしているので、動いているチャンネルの数では決めず、
+// 画面を出している口 (s_Display) のチャンネルを使う。
+// Pi Zero / Pi 1 は、メールボックスの「Wait for vsync」(Circle の PROPTAG_WAIT_FOR_VSYNC、0x0004800e) で測るだけ
+// (vsync_lock=on には使わない。Pi 5 のファームウェアはこのタグに待たずに応えるので使えない)。
+// 周期は最初と最後の境目の間を数で割ったもの (時刻は CTimer の 1us の刻み。HDMI のクロックと同じ水晶から作られる)
+namespace {
+struct VsyncCounter {
+    u64 first = 0, last = 0, minUs = ~(u64)0, maxUs = 0;
+    unsigned events = 0;
+    void hit(u64 now) {
+        if (events != 0) {
+            const u64 d = now - last;
+            if (d < minUs) minUs = d;
+            if (d > maxUs) maxUs = d;
+        } else {
+            first = now;
+        }
+        last = now;
+        events++;
+    }
+    // 周期 (ns)。2 回以上なければ 0
+    u32 periodNs() const {
+        if (events < 2) return 0;
+        const unsigned n = events - 1;
+        return (u32)(((last - first) * 1000 + n / 2) / n);
+    }
+};
+} // namespace
+
+void CKernel::MeasureVsync(unsigned frames, bool verbose) {
+    if (frames > 3000) frames = 3000;
+    auto report = [this](const char* what, const VsyncCounter& c) {
+        if (c.events < 2) return;
+        const unsigned n = c.events - 1;
+        const u64 total = c.last - c.first;
+        const u64 hz1e4 = total == 0 ? 0 : ((u64)n * 10000000000ull + total / 2) / total;
+        const u32 periodNs = c.periodNs();
+        m_Logger.Write(FromKernel, LogNotice,
+                       "vsync: %s: %u frames in %u us: %u.%04u Hz (period %u.%03u us; interval %u..%u us)", what, n,
+                       (unsigned)total, (unsigned)(hz1e4 / 10000), (unsigned)(hz1e4 % 10000), periodNs / 1000,
+                       periodNs % 1000, (unsigned)c.minUs, (unsigned)c.maxUs);
+    };
+#if RASPPI >= 2
+#if RASPPI >= 5
+    constexpr uintptr hvs = 0x107c580000UL;
+    static const unsigned kStatC0[3] = {0x44, 0x64, 0x84}, kStatD0[3] = {0x118, 0x158, 0x198};
+    const u32 hvsVersion = read32(hvs) & 0xff;
+    const unsigned* const kStat = hvsVersion >= 0x54 ? kStatD0 : kStatC0;
+    static const unsigned kShift[4] = {0, 16, 13, 22};
+    static const u32 kMask[4] = {kHvsLineMask, 0x3f, 0x3, 0x1};
+    static const char* const kField[4] = {"line 12:0 wrap", "bits 21:16", "bits 14:13", "bit 22"};
+    static const char kStatName[] = "DISP%u_STATUS";
+#else
+    constexpr uintptr hvs = ARM_IO_BASE + 0x400000;
+    static const unsigned kStat[3] = {0x48, 0x58, 0x68};
+    static const unsigned kShift[4] = {0, 12, 18, 24};
+    static const u32 kMask[4] = {kHvsLineMask, 0x3f, 0x3f, 0x3f};
+    static const char* const kField[4] = {"line 11:0 wrap", "bits 17:12", "bits 23:18", "bits 29:24"};
+    static const char kStatName[] = "DISPSTAT%u";
+#endif
+    VsyncCounter c[3][4];
+    u32 prev[3][4];
+    u32 maxLine[3] = {0, 0, 0};
+    u64 idleUs[3] = {0, 0, 0}; // 最初の境目のあと、行の番号が最大のまま止まっていた時間
+    for (unsigned ch = 0; ch < 3; ch++) {
+        const u32 raw = read32(hvs + kStat[ch]);
+        for (unsigned f = 0; f < 4; f++) prev[ch][f] = (raw >> kShift[f]) & kMask[f];
+    }
+    if (verbose)
+#if RASPPI >= 5
+        m_Logger.Write(FromKernel, LogNotice, "vsync: HVS version %02X, DISP0..2_STATUS %08X %08X %08X", hvsVersion,
+#else
+        m_Logger.Write(FromKernel, LogNotice, "vsync: HVS DISPCTRL %08X, DISPSTAT0..2 %08X %08X %08X", read32(hvs),
+#endif
+                       read32(hvs + kStat[0]), read32(hvs + kStat[1]), read32(hvs + kStat[2]));
+    // 速く変わるビットで早く終わらないよう、時間で区切る (55.5Hz なら約 frames 枚分の frames x 18ms)
+    const u64 start = CTimer::GetClockTicks64();
+    const u64 limit = start + (u64)frames * 18000;
+    u64 lastKeep = start, prevNow = start;
+    for (;;) {
+        const u64 now = CTimer::GetClockTicks64();
+        if (now >= limit) break;
+        for (unsigned ch = 0; ch < 3; ch++) {
+            const u32 raw = read32(hvs + kStat[ch]);
+            const u32 line = raw & kHvsLineMask;
+            if (c[ch][0].events != 0 && line == maxLine[ch] && prev[ch][0] == line) idleUs[ch] += now - prevNow;
+            if (line > maxLine[ch]) maxLine[ch] = line;
+            for (unsigned f = 0; f < 4; f++) {
+                const u32 v = (raw >> kShift[f]) & kMask[f];
+                const bool edge = f == 0 ? v < prev[ch][f] : v != prev[ch][f];
+                prev[ch][f] = v;
+                if (edge) c[ch][f].hit(now);
+            }
+        }
+        prevNow = now;
+        if (now - lastKeep > 500000) {
+            KeepAlive();
+            lastKeep = now;
+        }
+    }
+    // 行の番号が戻る間隔が 8〜50ms で、そろっている (最大と最小の差が周期の 1/8 未満) チャンネルを探す
+    int found = -1, active = 0;
+    for (unsigned ch = 0; ch < 3; ch++) {
+        const VsyncCounter& v = c[ch][0];
+        const u32 p = v.periodNs();
+        if (v.events < 3 || p < 8000000 || p > 50000000 || (v.maxUs - v.minUs) * 1000 * 8 >= p) continue;
+        active++;
+        found = (int)ch;
+    }
+#if RASPPI >= 5
+    // Pi 5: ファームウェアは何もつないでいない HDMI も 640x480 で動かしているので、動いているチャンネルの数では決めない。
+    // 画面を出している口 (ChooseDisplay() が選んだ画面の口の ID。2 が HDMI0 でチャンネル 0、7 が HDMI1 でチャンネル 1) の
+    // チャンネルを使う。画面が 2 つあるとき、口が分からないか HDMI でないとき、そのチャンネルの周期がそろっていない
+    // ときは使わない
+    const char* pi5Why = nullptr;
+    {
+        const DisplayChoice& dc = s_Display;
+        const platform::DisplayInfo* di = dc.index < platform::MAX_DISPLAYS ? &dc.info[dc.index] : nullptr;
+        int want = -1;
+        if (dc.n > 1) pi5Why = "more than one display";
+        else if (di == nullptr || !di->idKnown) pi5Why = "the display port is not known";
+        else if (di->id == 2) want = 0;
+        else if (di->id == 7) want = 1;
+        else pi5Why = "the display is not HDMI";
+        if (want >= 0) {
+            const VsyncCounter& v = c[want][0];
+            const u32 p = v.periodNs();
+            if (v.events < 3 || p < 8000000 || p > 50000000 || (v.maxUs - v.minUs) * 1000 * 8 >= p)
+                pi5Why = "the HVS channel of the display has no steady frame rate";
+        }
+        active = pi5Why == nullptr ? 1 : 0;
+        found = want;
+    }
+#endif
+    if (active == 1) {
+        const VsyncCounter& v = c[found][0];
+        m_Vsync.reg = hvs + kStat[found];
+        m_Vsync.channel = (unsigned)found;
+        m_Vsync.periodNs = v.periodNs();
+        m_Vsync.maxLine = maxLine[found];
+        m_Vsync.idleNs = (u32)(idleUs[found] * 1000 / (v.events - 1));
+        m_Vsync.window = platform::vsyncWindowFor(m_Vsync.maxLine, m_Vsync.idleNs);
+        const u32 activeNs = m_Vsync.periodNs > m_Vsync.idleNs ? m_Vsync.periodNs - m_Vsync.idleNs : m_Vsync.periodNs;
+        m_Vsync.lineNs = activeNs / (m_Vsync.maxLine + 1);
+        const u64 hz1e4 = ((u64)10000000000000ull + m_Vsync.periodNs / 2) / m_Vsync.periodNs;
+        CString statName;
+        statName.Format(kStatName, (unsigned)found);
+        m_Logger.Write(FromKernel, LogNotice,
+                       "vsync: HDMI %u.%04u Hz (period %u.%03u us, %u frames; HVS %s, lines 0..%u, at line %u for %u us "
+                       "per frame; copying from line %u)",
+                       (unsigned)(hz1e4 / 10000), (unsigned)(hz1e4 % 10000), m_Vsync.periodNs / 1000,
+                       m_Vsync.periodNs % 1000, v.events - 1, (const char*)statName, m_Vsync.maxLine, m_Vsync.maxLine,
+                       m_Vsync.idleNs / 1000, m_Vsync.window.endLine);
+    } else {
+#if RASPPI >= 5
+        m_Logger.Write(FromKernel, LogWarning, "vsync: %s", pi5Why);
+#else
+        m_Logger.Write(FromKernel, LogWarning, "vsync: %s", active == 0 ? "no HVS channel with a steady frame rate"
+                                                                         : "more than one HVS channel active");
+#endif
+    }
+    if (verbose) {
+        for (unsigned ch = 0; ch < 3; ch++) {
+            for (unsigned f = 0; f < 4; f++) {
+                if (c[ch][f].events < 2) continue;
+                CString name, what;
+                name.Format(kStatName, ch);
+                what.Format("HVS %s %s", (const char*)name, kField[f]);
+                report(what, c[ch][f]);
+            }
+#if RASPPI >= 5
+            if (c[ch][0].events >= 2)
+                m_Logger.Write(FromKernel, LogNotice, "vsync: HVS channel %u: lines 0..%u, at the last line for %u us per frame", ch,
+                               maxLine[ch], (unsigned)(idleUs[ch] / (c[ch][0].events - 1)));
+#endif
+        }
+    }
+#else
+    CBcmPropertyTags tags;
+    TPropertyTagSimple dummy;
+    if (!tags.GetTag(PROPTAG_WAIT_FOR_VSYNC, &dummy, sizeof dummy)) {
+        m_Logger.Write(FromKernel, LogNotice, "vsync: mailbox wait for vsync unsupported");
+        return;
+    }
+    VsyncCounter c;
+    c.hit(CTimer::GetClockTicks64());
+    for (unsigned i = 0; i < frames; i++) {
+        if (!tags.GetTag(PROPTAG_WAIT_FOR_VSYNC, &dummy, sizeof dummy)) break;
+        c.hit(CTimer::GetClockTicks64());
+        if ((i & 63) == 0) KeepAlive();
+    }
+    (void)verbose;
+    report("mailbox", c);
+#endif
+}
+
 // deploy のときと、tryboot で更新を試しているときは、初期化の途中でもウォッチドッグを延長する (初期化全体が 15 秒を超えても
 // リセットされないように)
 void CKernel::KeepAlive() {
@@ -1220,6 +1427,11 @@ TShutdownMode CKernel::Run() {
     LogDisplay();
     LogOverscan();
     LogGpuScale();
+    {
+        // #494: pix68k_vsync_measure=<フレーム数> で HDMI の周期を測ってログに出す (試験用)
+        const unsigned n = m_Options.GetAppOptionDecimal("pix68k_vsync_measure", 0);
+        if (n != 0 && n != (unsigned)-1) MeasureVsync(n, true);
+    }
 
     LogBootTime(BootKernel, "kernel started");
     LogBootTime(BootDevices, "screen, serial and timer ready");

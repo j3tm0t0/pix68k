@@ -1,0 +1,206 @@
+// HDMI の vsync に X68000 のフレームを合わせる (pix68k.cfg の vsync_lock=on。ベアメタル版、#494)。
+// ハードウェアを読む部分 (HVS のレジスタ) は baremetal/kernel.cpp と machine_run.cpp にあり、ここは計算だけ (ホストで試験する)。
+//
+// 合わせ方:
+//   - 起動時に HDMI の周期を測る (HVS の行の番号が 0 に戻る間隔。CKernel::MeasureVsync())。
+//   - コア 1 はフレームごとに X68000 の 1 フレームの時間を渡す (VsyncPhaseLock::updateGate())。平均が HDMI の周期に
+//     kEngagePpm 以内なら合わせ始め、kReleasePpm を超えたらやめる (60Hz の HDMI と 55.46Hz の画面モードなどは合わせない)。
+//   - 合わせている間、画面を写すコア (コア 0 か合成するコア) は、フレームバッファに写す前に HVS が画面を読んでいない区間
+//     (VsyncWindow) まで待ち、待った時間をコア 1 に返す。早く着いたら正、窓に入ってから着いたら負 (遅れた分)。
+//   - コア 1 は、X68000 の 1 フレームを終えたときに HVS の行の番号を読み、次の窓までの時間が lead になるよう、次のフレームの
+//     時刻を少しずつずらす (VsyncPhaseLock::correction())。lead は、写すコアの待ち時間が kTargetWaitNs になるよう
+//     ゆっくり変える (adaptLead())。待ち時間だけでずらすと、写すコアが窓を待つ間に次のフレームの合成が遅れ、写せる時刻が
+//     前の窓に引きずられて、コア 1 をずらしても待ち時間が変わらない状態に入る (Pi 4 で起きた) ので、コア 1 の位相は
+//     HVS から直接測る。1 フレームにずらす量は周期の kMaxStepPpm まで。ずらした分だけ X68000 の速さが実時間からずれ、音を作る量もずれる。
+//     音は Sound のリングバッファのたまり具合で刻みを 0.5% まで変えて合わせるが (x68k/sound.cpp)、遅い向きは
+//     たまり具合が目標の 3/4 を切ると音の高さを下げる処理 (stretchIfLow()) が働くので、0.5% より狭くしてある。
+//     HDMI の周期を hdmi_timings で X68000 に合わせておけば (docs/baremetal.md)、差は数 ppm で、ずらす量もその程度になる。
+// ベアメタルでも使えるよう、例外、RTTI、STL は使わない (ヘッダだけ)。
+#pragma once
+
+#include <stdint.h>
+
+namespace platform {
+
+// HVS の行の番号 (SCALER_DISPSTATx の bit 11:0) から、フレームバッファに写し始めてよいかを決める。
+// endLine 以上 (画面の終わりの近くと、そのあとの帰線の間) か、topLines 未満 (次のフレームの読み始め。ふつうは 0) なら開いている。
+// 写すのは上の行からで、HVS が読むより速いので (1080 行を 3〜9ms。HVS は 16ms ほど)、帰線の間に写し始めれば追い越されない
+struct VsyncWindow {
+    unsigned endLine = 0;
+    unsigned topLines = 0;
+    bool open(unsigned line) const { return line >= endLine || line < topLines; }
+};
+
+// 測った HVS の行の番号の最大 (maxLine) と、最大のまま止まっている時間 (idleNs、1 フレームあたり) から窓を決める。
+// 最大で止まる区間 (HVS がすべての行を読み終えて次のフレームを待つ間) が 50us 以上あれば、その区間だけ (endLine = maxLine)。
+// そこで写し始めれば、HVS がまだ読んでいない前のフレームの行を書き換えることはなく、上の行は HVS より速く写すので
+// 追い越されない。Pi 4 の 1080p 55.46Hz (docs/baremetal.md の hdmi_timings) では行の番号は 0〜1080 で、1080 のまま 126us 止まっていた。
+// 止まる区間が短すぎて待つ間に見落としそうなら、最後の 1/16 から (下の行を HVS が読む前に書き換えることがあるので、
+// SetupVsyncLock() はこのときは合わせない)
+inline VsyncWindow vsyncWindowFor(unsigned maxLine, uint32_t idleNs) {
+    VsyncWindow w;
+    w.endLine = idleNs >= 50000 ? maxLine : maxLine - maxLine / 16;
+    w.topLines = 0;
+    return w;
+}
+
+class VsyncPhaseLock {
+public:
+    // 合わせ始める差と、やめる差。ずらす量の上限 (kMaxStepPpm) より小さくして、周期の差をずらして埋められるときだけ合わせる。
+    // 1 フレームの時間の平均 (1/16 ずつ寄せる) は、hdmi_timings で合わせた Pi 4 で ±80ppm ほど揺れた
+    static constexpr uint32_t kEngagePpm = 400;  // 0.04%
+    static constexpr uint32_t kReleasePpm = 500; // 0.05%
+    // 1 フレームにずらす量の上限 (周期に対して)。音のたまり具合の調整 (比例で最大 0.5%) がこのずれを吸収すると、たまり具合が
+    // 目標から 0.06/0.5 = 12% 下がる。stretchIfLow() が働く 25% 下がりまで余裕を残す
+    static constexpr uint32_t kMaxStepPpm = 600;
+    static constexpr int32_t kTargetWaitNs = 1000000; // 写すコアが窓を待つ時間の目標 (1ms)
+    static constexpr int32_t kInitialLeadNs = 6000000; // フレームを終えてから窓までの時間の初め (6ms)
+    static constexpr int32_t kMinLeadNs = 500000;      // その下限 (0.5ms)。上限は maxLead()
+    static constexpr unsigned kWarmupFrames = 32; // 合わせ始める前に平均を取るフレーム数
+    static constexpr int kGainShift = 3;      // 位相の差の 1/8 ずつずらす
+    static constexpr int kLeadGainShift = 4;  // 待ち時間の差の 1/16 ずつ lead を変える
+    static constexpr int32_t kLeadStepNs = 5000;      // 1 回に lead を変える量の上限 (5us)
+    static constexpr int32_t kLeadLateStepNs = 20000; // 遅れたとき (待ち時間が負) に延ばす量の上限 (20us)
+    static constexpr unsigned kPullFrames = 8; // 上限までずらすフレームがこれだけ続いたら、位相を寄せている途中とみる
+
+    // HDMI の周期 (ns)。0 なら合わせない
+    void setHdmiPeriod(uint32_t ns) {
+        hdmiNs_ = ns;
+        engaged_ = false;
+        avgNs16_ = 0;
+        samples_ = 0;
+        lead_ = kInitialLeadNs;
+        resetPull();
+        if (ns != 0 && lead_ > maxLead()) lead_ = maxLead();
+    }
+    uint32_t hdmiPeriodNs() const { return hdmiNs_; }
+
+    // コア 1 がフレームごとに呼ぶ。frameNs はこのフレームの X68000 の時間 (進めたサイクル数を時間にしたもの)。
+    // 1 フレームの時間は命令の区切りでばらつくので、平均 (1/16 ずつ寄せる) で比べる。合わせるなら true
+    bool updateGate(uint32_t frameNs) {
+        if (hdmiNs_ == 0 || frameNs == 0) {
+            resetPull();
+            return engaged_ = false;
+        }
+        if (avgNs16_ == 0)
+            avgNs16_ = (uint64_t)frameNs << 4;
+        else
+            avgNs16_ += (int64_t)frameNs - (int64_t)(avgNs16_ >> 4);
+        // 平均がそろうまで (kWarmupFrames フレーム) は合わせない (電源を入れた直後のフレームは長さがまちまち)
+        if (samples_ < kWarmupFrames) {
+            samples_++;
+            resetPull();
+            return engaged_ = false;
+        }
+        const uint64_t avg = avgNs16_ >> 4;
+        const uint64_t diff = avg > hdmiNs_ ? avg - hdmiNs_ : hdmiNs_ - avg;
+        const uint64_t limit = (uint64_t)hdmiNs_ * (engaged_ ? kReleasePpm : kEngagePpm) / 1000000;
+        engaged_ = diff <= limit;
+        if (!engaged_) resetPull(); // 合わせ直したら、寄せている途中かを数え直す
+        return engaged_;
+    }
+    bool engaged() const { return engaged_; }
+    uint32_t averageFrameNs() const { return (uint32_t)(avgNs16_ >> 4); }
+
+    // コア 1 が X68000 の 1 フレームを終えたときの、次の窓までの時間 (ns。HVS の行の番号から見積もる) から、次のフレームの
+    // 時刻をずらす量 (ns。正なら遅らせる) を返す。窓の lead() 前にフレームを終えるよう合わせる。位相は周期でひと回り
+    // するので、差は ±半周期に直す
+    // 同じ向きに上限までずらすフレームが kPullFrames 続いている間 (位相を寄せている途中) は、adaptLead() は lead を変えない
+    // (1 フレームだけの上限は、X68000 の処理時間の揺れでも起きる)
+    int32_t correction(int32_t untilWindowNs) {
+        if (hdmiNs_ == 0) return 0;
+        const int64_t period = hdmiNs_;
+        int64_t step = wrap((int64_t)untilWindowNs - lead_) / (1 << kGainShift);
+        const int64_t most = period * kMaxStepPpm / 1000000;
+        const int dir = step > most ? 1 : step < -most ? -1 : 0;
+        if (dir != 0 && dir == saturatedDir_) {
+            if (saturated_ < kPullFrames) saturated_++;
+        } else {
+            saturated_ = dir != 0 ? 1 : 0; // 同じ向きに続いた数だけ数える (処理時間の揺れでは向きが変わる)
+        }
+        saturatedDir_ = dir;
+        pulling_ = saturated_ >= kPullFrames;
+        if (step > most) step = most;
+        if (step < -most) step = -most;
+        return (int32_t)step;
+    }
+    bool pulling() const { return pulling_; }
+
+    // 写すコアが返した待ち時間 (ns。早く着いて待ったら正、窓を過ぎてから着いたら負で遅れた分) から、lead (フレームを終えて
+    // から窓までの時間) を変える。待ち時間が目標より長ければ lead を短く (窓の近くで終える)、遅れたら長くする。フレームを
+    // 終えてから写せるまで (合成の残り) にかかる時間に lead を合わせる。
+    // 写すコアは半周期より長くは待たない (vsyncShouldWait())ので、待ち時間は ±半周期に収まり、早いか遅いかを取り違えない。
+    // 待ち時間がどのフレームのものかは分からなくてよい (届くのが数フレーム遅れても、lead をゆっくり変えるので同じ向きに寄る)。
+    // lead を速く動かすと、位相を合わせる側 (1 フレームに周期の kMaxStepPpm まで) が追いつかないので、1 回に kLeadStepNs まで。
+    // 遅れたときは、合成が急に重くなった (画面モードやフィルタの切り替え、コア 0 の主ループが止まった) とみて kLeadLateStepNs まで
+    // 位相を寄せている途中 (pulling()) は変えない: 寄せる間に窓をまたいで遅れたフレームで lead を延ばすと、寄せ終えたあとに
+    // 長すぎる lead を少しずつ縮めることになり、合わせ終えるのが遅れる (Pi 4 で lead が 8.5ms まで延びた)
+    void adaptLead(int32_t waitNs) {
+        if (hdmiNs_ == 0 || pulling_) return;
+        // 待ち時間は ±半周期に収まっていて、正なら早い、負なら遅いと決まっているので、折り返さずに目標との差を使う
+        int64_t d = ((int64_t)waitNs - kTargetWaitNs) / (1 << kLeadGainShift);
+        if (d > kLeadStepNs) d = kLeadStepNs;
+        const int32_t up = waitNs < 0 ? kLeadLateStepNs : kLeadStepNs; // 遅れたら速く延ばす
+        if (d < -up) d = -up;
+        int64_t lead = (int64_t)lead_ - d;
+        const int64_t hi = maxLead();
+        if (lead > hi) lead = hi;
+        if (lead < kMinLeadNs) lead = kMinLeadNs;
+        lead_ = (int32_t)lead;
+    }
+    int32_t lead() const { return lead_; }
+    // lead の上限 (半周期)。lead が長すぎると、写すコアが前のフレームを写し終える前に次のフレームの合成が終わるはずの
+    // 時刻が来て、合成が写し終えるのを待ち、どのフレームも 1 つ後の窓で写す状態に落ち着く (待ち時間は写し終えてから
+    // 窓までになり、lead を変えても動かない)。lead が合成の残り + 目標の待ち時間ほどなら、写す時間が周期より短い限り
+    // その状態にならないので、半周期で止める
+    int32_t maxLead() const { return (int32_t)(hdmiNs_ / 2); }
+
+private:
+    int64_t wrap(int64_t e) const {
+        const int64_t period = hdmiNs_;
+        while (e > period / 2) e -= period;
+        while (e < -period / 2) e += period;
+        return e;
+    }
+    uint32_t hdmiNs_ = 0;
+    uint64_t avgNs16_ = 0; // 1 フレームの時間の平均の 16 倍
+    unsigned samples_ = 0;
+    int32_t lead_ = kInitialLeadNs;
+    bool engaged_ = false;
+    void resetPull() {
+        pulling_ = false;
+        saturated_ = 0;
+        saturatedDir_ = 0;
+    }
+    bool pulling_ = false;   // 位相を寄せている途中 (correction())
+    unsigned saturated_ = 0; // 同じ向きに上限までずらしたフレームが続いた数 (kPullFrames まで)
+    int saturatedDir_ = 0;   // 最後に上限までずらした向き (0 なら上限でなかった)
+};
+
+// HVS の行の番号 (line、0〜maxLine) から、次の窓 (行の番号が maxLine になるとき) までの時間を見積もる。lineNs は 1 行の時間。
+// すでに maxLine (窓の中) なら 0
+inline int32_t vsyncUntilWindowNs(unsigned line, unsigned maxLine, uint32_t lineNs) {
+    return line >= maxLine ? 0 : (int32_t)((maxLine - line) * lineNs);
+}
+
+// 写すコアが、窓までの時間 (untilWindowNs) を見て、窓を待つか。半周期より長いなら、窓を過ぎたばかり (遅れた) とみて
+// 待たずに写す (ティアリングが出うる)。待つと、窓を待つ間に次のフレームの合成が遅れ、どのフレームも 1 つ後の窓で写す状態に
+// 落ち着いて、そこから抜けない (Pi 4 で起きた)。位相が合っていれば、写すコアは窓の kTargetWaitNs 前に着く
+inline bool vsyncShouldWait(int32_t untilWindowNs, uint32_t periodNs) { return untilWindowNs <= (int32_t)(periodNs / 2); }
+
+// ns の端数を持ち越して、us の刻みに直す (コア 1 が baseTicks をずらすのに使う)
+class NsAccumulator {
+public:
+    // ns を足し、us の整数分を返す (残りは持ち越す)
+    int64_t addNs(int64_t ns) {
+        acc_ += ns;
+        const int64_t us = acc_ / 1000;
+        acc_ -= us * 1000;
+        return us;
+    }
+
+private:
+    int64_t acc_ = 0;
+};
+
+} // namespace platform

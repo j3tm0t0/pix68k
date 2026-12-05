@@ -25,6 +25,9 @@
 //              POST /message?sec=N       本体の文字列を画面の左上に N 秒 (既定 10、0 なら消すまで) 重ねて出す。
 //                                        本体が空なら消す (platform/osd_message.h)
 //   syslog   syslog= の送り先に、UART と同じログを 1 行ずつ UDP で送る (CLogRing から読む。RFC 5424 の形)
+//   VNC      vnc=on のとき 5900 番 (RFB 3.8、1 台まで)。画面を Raw で送り、キーとマウスを受ける (CVncTask、platform/vnc.h)。
+//            net_token= があれば VNC の認証 (先頭 8 文字) を求め、通ればキーとマウスを受ける。なければ認証なしで、
+//            キーとマウスは有線で net_allow= の送り元からだけ受ける (ほかは見るだけ)
 //   RS-232C  rs232c=tcp:PORT のポートで待ち受け、X68000 の RS-232C (SCC のチャネル A) とバイトをやり取りする
 //            (CSerialTask。つないでいる間は DCD と CTS を出す。net_allow= は見るが、トークンは見ない)
 // 書く操作 (PUT、POST、DELETE) は、net_allow= の送り元か net_token= のトークン (X-Pix68k-Token か
@@ -127,6 +130,21 @@ public:
     // profile.sel に書く。nullptr なら前に頼まれたものを取り消す
     virtual platform::ProfileRequest netBootProfile(const char* name) = 0;
     virtual bool netKeyReport(u8 modifiers, const u8 keys[6]) = 0; // USB キーボードのレポートと同じ経路で送る
+    // VNC のサーバ (vnc=on。#499)。キーは /key と別の枠 (仮想キーボード) で送る。マウスは移動量と
+    // ボタン (bit0 左、bit1 右、bit2 中)。X68000 が動いていない、設定メニューを開いているなら false
+    virtual bool netVncKeys(u8 modifiers, const u8 keys[6]) = 0;
+    virtual bool netVncMouse(int dx, int dy, u8 buttons) = 0;
+    // X68000 のマウスの様子 (Emulator::mouseFeedback()。VNC のマウスを 1 パケットずつ送るため。#501)。
+    // X68000 が動いていなければ false
+    virtual bool netMouseFeedback(u16& queued, u16& dispatched, bool& sent, bool& pending, s16& iocsX, s16& iocsY) = 0;
+    // VNC のマウスを今 X68000 に送れるか (設定メニューを開いている間と FUK の読み出しの間は送らない。#501)
+    virtual bool netVncMouseAccepts() = 0;
+    // X68000 の画面の大きさ (Emulator::screenSize())。VNC のマウスの端の判定に使う (#501)
+    virtual bool netScreenSize(int& width, int& height) = 0;
+    // 次に合成し終えた X68000 の画面を dst (capacity 画素、XRGB8888、1 行 width 画素) に写すよう頼む
+    // (Emulator::requestCapture())。写し終えたら netCaptureTake() が大きさを返す (入らなければ 0 × 0)
+    virtual bool netCaptureRequest(uint32_t* dst, unsigned capacity) = 0;
+    virtual bool netCaptureTake(int& width, int& height) = 0;
     virtual unsigned netLog(char* out) = 0;                 // CLogRing::Snapshot()
     virtual unsigned netLogRead(u64& pos, char* out, unsigned max, u64& lost) = 0; // CLogRing::ReadFrom()
     virtual void netThermal(CString& out) = 0;              // 温度、クロック、ファン (名前=値 を 1 行ずつ)
@@ -152,6 +170,7 @@ class CHttpTask;
 class CSysLogTask;
 class CSerialTask;
 class CMdnsTask;
+class CVncTask;
 
 class CHostNet {
 public:
@@ -224,4 +243,6 @@ private:
     u16 m_SysLogPort = 514;
     bool m_bMdns = false;          // mdns=on (#421)
     CMdnsTask* m_pMdns = nullptr;
+    bool m_bVnc = false;           // vnc=on (#499)
+    CVncTask* m_pVnc = nullptr;
 };

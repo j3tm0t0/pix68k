@@ -747,6 +747,10 @@ void Machine::computeLine() {
 
 void Machine::startLine() {
     lineStart_ = nextLine_;
+    if (fdc_.swapping()) { // 入れ替えの途中のディスクを、決めたラスタ数のあとに見せる
+        fdc_.swapLine();
+        updateIrq();
+    }
     // ネットワークボードが受け取ったフレームを 1 ラスタに 1 つまで取り込む (割り込みは advanceDevices() の最後で伝える)
     if (neptune_) neptune_->poll((uint32_t)((uint64_t)lineCycles_ * 1000000000u / config_.cpuHz)); // 終わったラスタの長さ (ns)
     // MIDI ボードのタイマと送信をラスタごとに進める (レジスタを読み書きしたときも進める)
@@ -1088,9 +1092,15 @@ void Machine::setFuk(Fuk* fuk) {
     updateIrq();
 }
 
-void Machine::insertDisk(int drive, FloppyImage* image) { fdc_.insert(drive, image); }
+void Machine::insertDisk(int drive, FloppyImage* image, bool user) {
+    fdc_.insert(drive, image, user);
+    updateIrq(); // FDD の割り込みと、入れ替えで打ち切った転送の FDC の割り込み
+}
 
-void Machine::ejectDisk(int drive) { fdc_.eject(drive); }
+void Machine::ejectDisk(int drive, bool user) {
+    fdc_.eject(drive, user);
+    updateIrq();
+}
 
 // SASI のディスクをつなぐ / 外す。範囲の外の unit と、転送の途中のつなぎ直しは Sasi::attach() が扱う
 void Machine::attachSasi(int unit, HardDiskImage* image) {
@@ -1286,6 +1296,7 @@ void Machine::updateIrq() {
         ioc_.setRequest(Ioc::SRC_FDD, fuk_->fddIrq());
     } else {
         ioc_.setRequest(Ioc::SRC_FDC, fdc_.irq());
+        ioc_.setRequest(Ioc::SRC_FDD, fdc_.fddIrq());
     }
     const bool sasiWants = sasi_.irq(); // SASI の割り込みは、IOC のハードディスクの要因として入る
     ioc_.setRequest(Ioc::SRC_HDD, sasiWants);

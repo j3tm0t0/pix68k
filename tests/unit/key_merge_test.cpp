@@ -625,7 +625,111 @@ void testMixerPi400() {
     CHECK_EQ(p.sink.held(), 0);
 }
 
+// 普通の USB キーボードでも、左 Windows + M で設定メニュー、Shift + 左 Windows + M でミキサー、
+// Ctrl + 左 Windows + M で画面の切り替えになる (#511)
+void testWinMStandard() {
+    printf("standard keyboard: left Win + M opens the menu\n");
+    {
+        Pipeline p;
+        p.report(0, LGUI);
+        CHECK_EQ(p.x(0xe3), 1); // 左 Windows 単体は OPT.1
+        p.report(0, LGUI, 0x10);
+        CHECK_EQ(p.menuOpens, 1);
+        CHECK_EQ(p.mixerOpens, 0);
+        CHECK_EQ(p.sink.held(), 0); // OPT.1 も離したことにする
+        p.report(0, LGUI);
+        p.report(0, 0);
+        // 開いている間の左 Windows + M は Menu としてメニューに渡す (閉じる)
+        p.report(0, LGUI, 0x10);
+        CHECK_EQ(p.nMenuEvents, 1);
+        CHECK_EQ(p.menuEvents[0], 0x76);
+        p.closeMenu();
+        p.report(0, 0);
+        CHECK_EQ(p.sink.held(), 0);
+        // 閉じたあとの M は M
+        p.report(0, 0, 0x10);
+        CHECK_EQ(p.x(0x10), 1);
+        p.report(0, 0);
+    }
+    {
+        Pipeline p;
+        p.report(0, LSHIFT | LGUI, 0x10);
+        CHECK_EQ(p.mixerOpens, 1);
+        CHECK_EQ(p.menuOpens, 0);
+        CHECK_EQ(p.sink.held(), 0);
+        p.report(0, 0);
+        // 開いている間の左 Windows + M はミキサーに渡す (Menu で閉じる)
+        p.report(0, LGUI, 0x10);
+        CHECK_EQ(p.nMenuEvents, 1);
+        CHECK_EQ(p.menuEvents[0], 0x76);
+    }
+    {
+        // 閉じたあと、左 Windows を先に離して M を押したままでも、M も OPT.1 も X68000 に送らない
+        Pipeline p;
+        p.report(0, LGUI, 0x10);
+        CHECK_EQ(p.menuOpens, 1);
+        p.report(0, 0);
+        p.report(0, LGUI, 0x10); // 閉じる
+        p.closeMenu();
+        p.report(0, LGUI, 0x10);
+        CHECK_EQ(p.sink.held(), 0);
+        p.report(0, 0, 0x10);
+        CHECK_EQ(p.sink.held(), 0);
+        p.report(0, 0);
+        CHECK_EQ(p.sink.held(), 0);
+        p.report(0, LGUI);
+        CHECK_EQ(p.x(0xe3), 1); // 離して押し直した左 Windows は OPT.1
+        p.report(0, 0);
+    }
+    {
+        // キーボードをまたいだ左 Windows + M は置き換えない (OPT.1 + M)
+        Pipeline p;
+        p.report(0, LGUI);
+        p.report(1, 0, 0x10);
+        CHECK_EQ(p.menuOpens, 0);
+        CHECK_EQ(p.x(0xe3), 1);
+        CHECK_EQ(p.x(0x10), 1);
+    }
+    {
+        // Ctrl + 左 Windows + M: TS-6BGA と画面を共有していないので、メニューを開く (Pipeline は SWITCH_SCREEN を OPEN と同じに扱う)
+        Pipeline p;
+        p.report(0, LCTRL | LGUI, 0x10);
+        CHECK_EQ(p.menuOpens, 1);
+    }
+    {
+        // SWITCH_SCREEN では、左 Windows を先に離しても M は X68000 に届かない
+        platform::KeyRemap r;
+        platform::MenuKeyFilter f;
+        uint8_t m, out[6], down[32] = {}, outMods = 0, outDown[32], ev[6];
+        int n = 0;
+        const uint8_t k[6] = {0x10, 0, 0, 0, 0, 0};
+        auto toBits = [&](const uint8_t keys[6]) {
+            memset(down, 0, sizeof down);
+            for (int i = 0; i < 6; i++)
+                if (keys[i]) down[keys[i] >> 3] |= (uint8_t)(1u << (keys[i] & 7));
+        };
+        r.apply(LCTRL | LGUI, k, m, out);
+        toBits(out);
+        CHECK_EQ((int)f.filterBits(m, down, false, outMods, outDown, ev, n), (int)platform::MenuKeyFilter::SWITCH_SCREEN);
+        CHECK_EQ((outDown[0x10 >> 3] >> (0x10 & 7)) & 1, 0);
+        r.apply(LCTRL, k, m, out);
+        toBits(out);
+        CHECK_EQ((int)f.filterBits(m, down, false, outMods, outDown, ev, n), (int)platform::MenuKeyFilter::PASS);
+        CHECK_EQ(outMods, LCTRL);
+        CHECK_EQ((outDown[0x10 >> 3] >> (0x10 & 7)) & 1, 0);
+    }
+    {
+        // 左 Windows + ほかのキーは前と同じ (OPT.1 + K)
+        Pipeline p;
+        p.report(0, LGUI, 0x0e);
+        CHECK_EQ(p.x(0xe3), 1);
+        CHECK_EQ(p.x(0x0e), 1);
+        CHECK_EQ(p.menuOpens, 0);
+    }
+}
+
 int main() {
+    testWinMStandard();
     testMixerWithKeysHeld();
     testMixerPi400();
     testMergeSameKey();

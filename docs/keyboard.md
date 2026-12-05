@@ -46,6 +46,9 @@ USB キーボードの Ctrl + Alt + Delete で Raspberry Pi を再起動する (
 - 実機 (Raspberry Pi 3 Model B+) で、USB キーボードとして動かした Raspberry Pi Pico から Ctrl + Alt + Delete を送り、書き戻し、再起動、
   キーボードの見つけ直しまで動くことを確かめた
 
+X68000 にキーが届いているか (スキャンコードと文字コード) は、X68000 の上で動かす確認プログラム `KEYCHK.R` で見られる
+([tools/keycheck/README.md](../tools/keycheck/README.md))。
+
 ## Pi 400 のキーボード
 
 Pi 400 の本体のキーボードは、Pi の中では USB の HID キーボードとして見える (VID:PID は `04d9:0007`。US 版と日本語版で同じ)。
@@ -56,9 +59,9 @@ X68000 にしかないキーを置ける余りのキーがないので、ラズ�
 
 | X68000 のキー | 普通の USB キーボード | Pi 400 (英語 (US) 版、日本語版) |
 | --- | --- | --- |
-| 設定メニュー | Scroll Lock、Application、Menu | ラズベリー + M |
-| 音を鳴らしたまま変えるミキサー (X68000 のキーではない) | Shift + Scroll Lock、Application、Menu | Shift + ラズベリー + M |
-| X68000 の画面と TS-6BGA の切り替え (X68000 のキーではない。TS-6BGA と画面を共有しているときだけ。[ts6bga.md](ts6bga.md)) | Ctrl + Scroll Lock、Application、Menu | Ctrl + ラズベリー + M |
+| 設定メニュー | 左 Windows (Command) + M、Scroll Lock、Application、Menu | ラズベリー + M |
+| 音を鳴らしたまま変えるミキサー (X68000 のキーではない) | Shift + 左 Windows + M、Shift + Scroll Lock、Application、Menu | Shift + ラズベリー + M |
+| X68000 の画面と TS-6BGA の切り替え (X68000 のキーではない。TS-6BGA と画面を共有しているときだけ。[ts6bga.md](ts6bga.md)) | Ctrl + 左 Windows + M、Ctrl + Scroll Lock、Application、Menu | Ctrl + ラズベリー + M |
 | XF1 | 左 Alt、F11、F20 | 左 Alt、F11、ラズベリー + 1 |
 | XF2 | F12、無変換、F21 | F12、ラズベリー + 2 (日本語版は 無変換 も) |
 | XF3 | 変換、F22 | ラズベリー + 3 (日本語版は 変換 も) |
@@ -100,12 +103,37 @@ X68000 にしかないキーを置ける余りのキーがないので、ラズ�
   `bCountryCode` (国のコード) も 0 だった。そこで、ファームウェアが device tree の `/chosen/rpi-country-code` に入れる配列の番号が 7 (日本) のとき、
   または `bCountryCode` が 15 (日本) のときに日本語版とする (#359)。Raspberry Pi OS の初回設定 (piwiz) も `rpi-country-code` で配列を決めていて、
   その表では 1 が英国、4 が米国、7 が日本 (0 は不明)。日本語版で処理が変わるのは、半角/全角 のキーを ¥ ではなく 全角 にすることだけ。
-  自動で見分けられなければ、`pix68k.cfg` に `keyboard=pi400jp` と書いて選ぶ。`keyboard=usb` と書くと置き換えをしない
-- 外付けの USB キーボードもいっしょに使える。置き換えをするのは、Pi 400 の本体のキーボード (`04d9:0007`) だけ (`keyboard=auto` のとき。上の「USB キーボードと Ctrl + Alt + Delete」を参照)
+  自動で見分けられなければ、`pix68k.cfg` に `keyboard=pi400jp` と書いて選ぶ。`keyboard=usb` と書くと、ラズベリーのキーの置き換えをしない
+  (普通の USB キーボードと同じく、ラズベリー + M だけは Menu キーにする。下の「左 Windows + M で設定メニューを開く」)
+- 外付けの USB キーボードもいっしょに使える。ラズベリーのキーの置き換えをするのは、Pi 400 の本体のキーボード (`04d9:0007`) だけ (`keyboard=auto` のとき。上の「USB キーボードと Ctrl + Alt + Delete」を参照)
 - 接続したときのログに `keyboard attached (04d9:0007, country 0, rpi-country 4, layout pi400us, auto, ukbd1, keyboard 1)` のように、VID:PID、`bCountryCode`、`rpi-country-code` (読まなかったときとなかったときは 0。読むのは Pi 400 で `keyboard=auto` のときだけ)、選んだキーボードの種類を出す
 - Ctrl + Alt + Delete は Raspberry Pi の再起動になる。X68000 のリセット (ホットリスタート、CTRL + OPT.1 + DEL) は Ctrl + ラズベリー + O + Delete で打つ (ラズベリー + O を押してから Delete。ラズベリーを押していても、OPT.1 を押している間は Delete を INS に置き換えない)
 
-ほかの機種で、Scroll Lock、Application、Menu のどれもないキーボードを使うときは、`pix68k.cfg` に `keyboard=pi400us` (日本語配列は `keyboard=pi400jp`) と書いて起動し直すと、左 Windows (Command) キーがラズベリーのキーの代わりになる。左 Windows + M で設定メニュー、Shift + 左 Windows + M でミキサーを開く (Pi 5 と、Scroll Lock などのないキーボードで `pi400us` を確かめた)。
+### 左 Windows + M で設定メニューを開く
+
+普通の USB キーボードでも、左 Windows (Mac のキーボードは左 Command) + M で設定メニュー、Shift + 左 Windows + M でミキサー、Ctrl + 左 Windows + M で
+X68000 の画面と TS-6BGA の切り替え (TS-6BGA と画面を共有していないときは設定メニュー) になる (#511)。`keyboard=` の設定によらない。Scroll Lock も Menu もない US のコンパクトキーボードなどで、
+設定を書かずにメニューを開けるようにするため。
+
+- 左 Windows + M の M を Menu キーに置き換えている (`src/platform/key_remap.h`)。普通の USB キーボードでは、左 Windows は X68000 の
+  OPT.1 のまま送るので、左 Windows 単体や、M 以外のキーとの組み合わせ (左 Windows + K は OPT.1 + K など) は前と同じ。
+  `keyboard=pi400us` / `pi400jp` では、左 Windows はラズベリーのキーの代わりで、X68000 には送らない (前と同じ)
+- 普通の USB キーボードでは、左 Windows を M より先に押すと、その時点で X68000 に OPT.1 (Shift や Ctrl もいっしょなら SHIFT、CTRL も) が届き、
+  メニューやミキサーを開くときに離したことにする。OPT.1 の押下に反応するソフトでは、1 回押したことになる
+  (キーボードが左 Windows と M を同じレポートで送ったときは、OPT.1 は届かない)
+- その代わり、X68000 の OPT.1 + M は、左 Windows を先に押すと打てない。M を先に押してから左 Windows を押すと M は置き換えないが、
+  その前に M 単体の押下が X68000 に届くので、OPT.1 を押しながら M を押したことにはならない。この設定を切る項目はない
+- 左 Windows と M は同じキーボードで押す。キーボードを 2 台つないで、片方の左 Windows ともう片方の M を押しても置き換えない
+  (左 Windows の側が普通の USB キーボードなら OPT.1 + M、`keyboard=pi400us` / `pi400jp` なら M だけが X68000 に届く)
+- 置き換えるかは M を押した時点で決め、離すまで変えない。左 Windows を先に離しても、M を離すまで Menu キーのまま (X68000 に M は届かない)
+- 右 Windows (OPT.2) + M は置き換えない
+- VNC (#499) と `POST /key` から送るキーは置き換えない。メニューを開くには Scroll Lock (`down=47`) を送る
+- ホスト版は前と同じ (F12、Scroll Lock、Application で開く。macOS では Command + M がウィンドウをしまうキーなので使わない)
+
+### Pi 400 の配列をほかのキーボードで使う
+
+ほかの機種でも、`pix68k.cfg` に `keyboard=pi400us` (日本語配列は `keyboard=pi400jp`) と書いて起動し直すと、左 Windows (Command) キーがラズベリーのキーの代わりになり、
+上の表の Pi 400 の列のキーで X68000 にしかないキーを打てる (Pi 5 と、Scroll Lock などのないキーボードで `pi400us` を確かめた)。設定メニューを開くだけなら、この設定は要らない。
 
 - つないだすべてのキーボードがこの扱いになる
 - 左 Windows キー単体と Num Lock は X68000 に届かない。OPT.1 は左 Windows + O、CLR は左 Windows + L で打つ (ほかのキーも上の表の Pi 400 の列と同じ)

@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "platform/vnc.h"
 #include "x68k/machine.h"
 
 static uint8_t* loadWhole(const char* path, size_t& size) {
@@ -204,6 +205,34 @@ int main(int argc, char** argv) {
     int x2 = (int)(pos2 >> 16), y2 = (int)(pos2 & 0xffff);
     printf("cursor -> (%d,%d)\n", x2, y2);
     check(x2 < x1 && y2 < y1, "moving left/up decreases X/Y", pos2);
+
+    // IOCS の加速 (#501。platform::vnc::iocsMouseAccel() が ROM と同じか): 左上に寄せてから、1 パケットに c だけ
+    // 動かしてカーソルの移動量を測り、-c で戻す (加速は符号に対して対称)。X と Y は別々に加速される
+    auto onePacket = [&](int dx, int dy) {
+        const uint32_t p0 = m.mouse().packets();
+        m.input().onMouse(dx, dy, 0);
+        while (m.mouse().packets() < p0 + 2) m.run(1000);
+        frames(2);
+    };
+    for (int i = 0; i < 10; i++) onePacket(-100, -100);
+    int accelBad = 0;
+    for (int c = 1; c <= platform::vnc::PointerPacer::MAX_CHUNK; c++) {
+        const uint32_t a = peek32(kCurgt);
+        onePacket(c, c > 40 ? 0 : c); // Y は画面の高さに収まる範囲だけ
+        const uint32_t b = peek32(kCurgt);
+        const int dx = (int)(b >> 16) - (int)(a >> 16), dy = (int)(b & 0xffff) - (int)(a & 0xffff);
+        if (dx != platform::vnc::iocsMouseAccel(c) || (c <= 40 && dy != platform::vnc::iocsMouseAccel(c))) {
+            printf("accel %d: cursor moved (%d,%d), expected %d\n", c, dx, dy, platform::vnc::iocsMouseAccel(c));
+            accelBad++;
+        }
+        onePacket(-c, c > 40 ? 0 : -c);
+        const uint32_t back = peek32(kCurgt);
+        if (back != a) {
+            printf("accel %d: did not come back (%08x -> %08x)\n", c, a, back);
+            accelBad++;
+        }
+    }
+    check(accelBad == 0, "IOCS acceleration matches iocsMouseAccel()", (uint32_t)accelBad);
 
     printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;

@@ -2727,6 +2727,154 @@ void testBlockRead() {
     }
 }
 
+// 使う人がディスクを入れ替えたとき (設定メニュー) は、実機と同じく、取り出しと挿入のたびに FDD の割り込みを立て、
+// 少しの間は空のドライブに見せる。すぐに入れ替えると、Human68k は替わったことに気づかず、前のディスクの FAT や
+// セクタを使い続ける (#515: RATECHK.R を替えたディスクから起動し直すと、前の版と混ざった中身が動き、CRTC に
+// おかしな値を書いて V-DISP が来なくなった)。起動時やステートの読み込み (user が false) は、割り込みを立てずにすぐ入れる
+void testUserDiskSwap() {
+    printf("user disk swap raises the FDD interrupt and leaves the drive empty for a while\n");
+    static x68k::Machine m;
+    static uint8_t ipl[x68k::Machine::IPL_SIZE];
+    memset(ipl, 0xff, sizeof ipl);
+    uint8_t* r = ipl + 0x10000;
+    const uint8_t vec[] = {0x00, 0x00, 0x20, 0x00, 0x00, 0xff, 0x00, 0x10, 0x60, 0xfe}; // SSP、PC、bra.s *
+    memcpy(r, vec, 8);
+    memcpy(r + 0x10, vec + 8, 2);
+    CHECK_EQ(m.setIplRom(ipl, sizeof ipl), true);
+    m.powerOn();
+    static x68k::FloppyImage a, b, c;
+    CHECK_EQ(a.load(g_xdf, sizeof g_xdf, false, "a.xdf"), true);
+    CHECK_EQ(b.load(g_xdf, sizeof g_xdf, false, "b.xdf"), true);
+    CHECK_EQ(c.load(g_xdf, sizeof g_xdf, false, "c.xdf"), true);
+    const int fc = m68k::FC_SUPER_DATA;
+    auto fddIrq = [&]() { return (m.read8(0xe9c001, fc) >> 6) & 1; };
+    auto diskIn = [&]() { // ドライブ 1 を選んで状態を読む ($E94005 に書くと、FDD の割り込みは消える)
+        m.write8(0xe94005, 0x02, fc);
+        return (m.read8(0xe94005, fc) >> 7) & 1;
+    };
+    // 1 ラスタずつ進め、ドライブ 1 が入ったように見えるまでのラスタ数を返す (状態を読むと割り込みが消えるので、
+    // ここでは Fdc の swapping() で見る)
+    auto linesUntilInserted = [&]() {
+        uint32_t lines = 0;
+        while (m.fdc().swapping() && lines < 100000) {
+            const int line = m.rasterLine();
+            while (m.rasterLine() == line) m.run(8);
+            lines++;
+        }
+        return lines;
+    };
+    m.insertDisk(1, &a); // 起動時: 割り込みなし
+    CHECK_EQ(fddIrq(), 0);
+    CHECK_EQ(diskIn(), 1);
+
+    m.insertDisk(1, &b, true); // 入れ替え: 取り出した割り込み
+    CHECK_EQ(fddIrq(), 1);
+    CHECK_EQ(m.fdc().image(1) == &b, true);
+    CHECK_EQ(diskIn(), 0); // しばらくは空に見える
+    CHECK_EQ(fddIrq(), 0);
+    const uint32_t lines = linesUntilInserted();
+    CHECK_EQ(lines >= x68k::Fdc::SWAP_LINES - 1 && lines <= x68k::Fdc::SWAP_LINES + 1, true);
+    CHECK_EQ(fddIrq(), 1); // 入れたときも割り込み
+    CHECK_EQ(diskIn(), 1);
+    CHECK_EQ(fddIrq(), 0);
+
+    // $E94007 に書いても割り込みは消える
+    m.ejectDisk(1, true);
+    CHECK_EQ(fddIrq(), 1);
+    m.write8(0xe94007, 0x00, fc);
+    CHECK_EQ(fddIrq(), 0);
+    CHECK_EQ(diskIn(), 0);
+
+    // 空のドライブに入れたときは、取り出しの割り込みはなく、少しあとに入る
+    m.insertDisk(1, &c, true);
+    CHECK_EQ(fddIrq(), 0);
+    CHECK_EQ(diskIn(), 0);
+    // 入れる前に取り出したら、あとで入らない
+    m.ejectDisk(1, true);
+    CHECK_EQ(fddIrq(), 0); // 入っていなかったディスクを取り出しても割り込みはない
+    CHECK_EQ(m.fdc().swapping(), false);
+    CHECK_EQ(m.fdc().image(1) == nullptr, true);
+
+    // 入れ替えの途中で保存したステートは、残りのラスタ数と割り込みを戻す (libretro の Run Ahead は毎フレーム
+    // 保存と読み込みを繰り返す)
+    m.insertDisk(1, &a);
+    m.insertDisk(1, &b, true);
+    for (int i = 0; i < 1000; i++) {
+        const int line = m.rasterLine();
+        while (m.rasterLine() == line) m.run(8);
+    }
+    CHECK_EQ(m.fdc().swapping(), true);
+    static uint8_t buf[16 << 20];
+    size_t written = 0;
+    CHECK_EQ(x68k::saveState(m, buf, sizeof buf, written), true);
+    static x68k::Machine m2;
+    CHECK_EQ(m2.setIplRom(ipl, sizeof ipl), true);
+    m2.insertDisk(1, &b); // 環境が入れてから読む (libretro の mount())
+    m2.powerOn();
+    const char* why = nullptr;
+    CHECK_EQ(x68k::loadState(m2, buf, written, why), true);
+    CHECK_EQ(m2.fdc().swapping(), true);
+    CHECK_EQ((m2.read8(0xe9c001, fc) >> 6) & 1, 1);
+    m2.write8(0xe94005, 0x02, fc);
+    CHECK_EQ((m2.read8(0xe94005, fc) >> 7) & 1, 0);
+    uint32_t rest = 0;
+    while (m2.fdc().swapping() && rest < 100000) {
+        const int line = m2.rasterLine();
+        while (m2.rasterLine() == line) m2.run(8);
+        rest++;
+    }
+    CHECK_EQ(rest >= x68k::Fdc::SWAP_LINES - 1001 && rest <= x68k::Fdc::SWAP_LINES - 999, true);
+    CHECK_EQ((m2.read8(0xe94005, fc) >> 7) & 1, 1);
+
+    // 入れ替えの途中で電源を入れ直す (リセット) と、すぐ入ったことにする
+    m.insertDisk(1, &c, true);
+    m.powerOn();
+    CHECK_EQ(m.fdc().swapping(), false);
+    CHECK_EQ(fddIrq(), 0);
+    CHECK_EQ(diskIn(), 1);
+}
+
+// WRITE ID の途中でディスクを入れ替えたら、転送を打ち切る (残りの ID を新しいディスクに書かない)
+void testSwapAbortsWriteId() {
+    printf("disk swap aborts a write id in progress\n");
+    static x68k::FloppyImage a, b;
+    static uint8_t xdf2[sizeof g_xdf];
+    memcpy(xdf2, g_xdf, sizeof g_xdf);
+    CHECK_EQ(a.load(g_xdf, sizeof g_xdf, false, "a.xdf"), true);
+    CHECK_EQ(b.load(xdf2, sizeof xdf2, false, "b.xdf"), true);
+    x68k::Fdc fdc;
+    fdc.reset();
+    fdc.insert(0, &a);
+    fdcCommand(fdc, {0x4d, 0x00, 3, 8, 0x74, 0xe5}); // WRITE ID (MFM)、ドライブ 0、ヘッド 0
+    const uint8_t id[4] = {0, 0, 1, 3}; // シリンダ 0、ヘッド 0 の、あるセクタ (書けば dirty になる)
+    for (int i = 0; i < 4; i++) fdc.write(3, id[i]); // ID を途中まで渡す (1 セクタ分)
+    fdc.insert(0, &b, true);
+    CHECK_EQ(fdc.irq(), true);
+    for (int s = 2; s <= 8; s++) { // 残りの ID を渡しても書かれない (結果のフェーズなので受け取らない)
+        const uint8_t rest[4] = {0, 0, (uint8_t)s, 3};
+        for (int i = 0; i < 4; i++) fdc.write(3, rest[i]);
+    }
+    uint8_t r[7];
+    fdcResult(fdc, r, 7);
+    CHECK_EQ(r[0] & 0xc8, 0x48); // 異常終了、ノットレディ
+    CHECK_EQ(b.dirty(), false);
+    CHECK_EQ(a.dirty(), false);
+
+    // 入れ替えの途中は、強制レディでも新しいディスクを読ませない (READ ID は ID を見つけられずに終わる)
+    fdc.setForceReady(true);
+    fdcCommand(fdc, {0x4a, 0x00});
+    fdcResult(fdc, r, 7);
+    CHECK_EQ(r[0] & 0xc0, 0x40);
+    for (uint32_t i = 0; i < x68k::Fdc::SWAP_LINES; i++) fdc.swapLine();
+    CHECK_EQ(fdc.swapping(), false);
+    CHECK_EQ(fdc.fddIrq(), true);
+    fdcCommand(fdc, {0x4a, 0x00});
+    fdcResult(fdc, r, 7);
+    CHECK_EQ(r[0] & 0xc0, 0x00);
+    CHECK_EQ(r[5], 1); // R
+    fdc.setForceReady(false);
+}
+
 int main() {
     makeXdf();
     testXdfImage();
@@ -2765,6 +2913,8 @@ int main() {
     testChainStateVersion();
     testChainStateVersionCases();
     testBlockRead();
+    testUserDiskSwap();
+    testSwapAbortsWriteId();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

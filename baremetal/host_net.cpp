@@ -5,6 +5,7 @@
 #include <wlan/bcm4343.h>
 #include <wlan/hostap/wpa_supplicant/wpasupplicant.h>
 #endif
+#include <circle/bcmrandom.h>
 #include <circle/net/error.h>
 #include <circle/net/in.h>
 #include <circle/net/ipaddress.h>
@@ -47,6 +48,7 @@
 #include "platform/serial_ring.h"
 #include "platform/sha256.h"
 #include "platform/mdns.h"
+#include "platform/vnc.h"
 #include "mdns_task.h"
 #ifdef PIX68K_OTA
 #include "ota_net.h"
@@ -55,6 +57,7 @@
 static const char FromNet[] = "net";
 static const char FromHttp[] = "httpd";
 static const char FromRs232c[] = "rs232c";
+static const char FromVnc[] = "vnc";
 
 // ---- ログのリング ----
 
@@ -292,6 +295,402 @@ void CSerialTask::Serve(CSocket* c) {
     }
     if (dropped) m_Logger.Write(FromRs232c, LogWarning, "dropped %u received bytes (the X68000 was not reading)", dropped);
     m_pLink->setCarrier(false);
+}
+
+// ---- VNC (#499) ----
+// vnc=on のとき 5900 番で待ち受け、1 台の VNC のクライアントに X68000 の画面を送り、キーとマウスを受ける
+// (RFB 3.8。手順、認証と画面の差分は platform/vnc.h)。画面は合成するコアに写してもらい
+// (Emulator::requestCapture())、前に送った画面と比べて変わった矩形だけを Raw で送る。送るのは相手が頼んだとき
+// (FramebufferUpdateRequest) だけで、画面を写す間隔は kVncFrameMs 以上空ける (X68000 の描画は飛ばさない。送るのを間引くだけ)。
+// 送るのは Circle の送信待ちが上限より少ないときだけ (MSG_DONTWAIT の Send() は上限を見ずに積むので)。送り終えるまで
+// 次の画面は写さないので、遅い相手には間隔が延びる。送る間も受信は読み続ける (キーが遅れないように)。
+// net_token= があれば VNC の認証 (パスワードはトークンの先頭 8 文字) を求め、通ればキーとマウスを受ける。
+// net_token= がなければ認証なしで画面を見せ、キーとマウスは有線でつないでいて送り元が net_allow= の中にあるときだけ受ける
+// (Wi-Fi ではアドレスだけで入力を許さない)。net_allow= があれば、ほかの送り元からはつながない。
+// 相手を切るまで次の接続は受けない。認証に失敗したら、次の接続を受けるまで kAuthFailDelayMs 待つ
+
+class CVncTask : public CTask {
+public:
+    CVncTask(CNetSubSystem* net, CLogger& logger, CHostNetEnv& env, const char* allow, const char* token,
+             const char* name, const bool& wifi)
+        : m_pNet(net), m_Logger(logger), m_Env(env), m_Allow(allow), m_Token(token), m_Name(name), m_rWifi(wifi) {
+        SetName(FromVnc);
+    }
+    void Run() override;
+
+    // platform::vnc::Server の Sink
+    void onPixelFormat(const platform::vnc::PixelFormat& f) {
+        m_NewFormat = f;
+        m_bNewFormat = true;
+        m_nFormats++;
+    }
+    void onEncodings(bool desktopSize) { m_bDesktopSize = desktopSize; }
+    void onUpdateRequest(bool incremental, u16 x, u16 y, u16 w, u16 h) {
+        m_bRequested = true;
+        m_nRequests++;
+        m_Region.add(x, y, w, h);
+        if (!incremental) m_bFull = true;
+    }
+    void onKey(bool down, u32 keysym);
+    void onPointer(u8 mask, u16 x, u16 y);
+
+private:
+    static constexpr unsigned kMaxPixels = 1024u * 1024u; // x68k::Renderer::MAX_WIDTH × MAX_HEIGHT
+    static constexpr unsigned kMaxRects = 2048;
+    static constexpr unsigned kVncFrameMs = 50;           // 送る間隔の下限 (20fps)
+    static constexpr unsigned kHeartbeatMs = 5000;        // 頼まれたままこの間隔で何も送っていなければ送る (相手が消えたのを知る)
+    static constexpr unsigned kAuthFailDelayMs = 3000;    // 認証に失敗したあと、次の接続を受けるまで待つ
+    static constexpr unsigned kHandshakeMs = 10000;       // つないでから手順を終えるまでの上限
+    static constexpr unsigned kIdleMs = 60000;            // 画面を頼まず何も送ってこない相手を切るまで
+    bool Allocate();
+    // 切れたら戻る。認証に失敗したら false
+    bool Serve(CSocket* c, bool addressInput);
+    void ReleaseInput();
+    void PumpPointer(); // ためたポインタのイベントを、X68000 のマウスに 1 パケットずつ送る (#501)
+    void SyncPointerSize(); // X68000 の画面の大きさをポインタに知らせる
+
+    CNetSubSystem* m_pNet;
+    CLogger& m_Logger;
+    CHostNetEnv& m_Env;
+    const char* m_Allow;
+    const char* m_Token;
+    const char* m_Name;
+    const bool& m_rWifi; // Wi-Fi を使っている (CHostNet::m_bWifiActive)
+    u8 m_Rx[FRAME_BUFFER_SIZE];
+    u8 m_Tx[16384];
+    uint32_t* m_pFrame = nullptr;  // 写した X68000 の画面 (kMaxPixels。初めてつながったときに確保し、使い回す)
+    uint32_t* m_pShadow = nullptr; // 相手が持っている画面 (kMaxPixels)
+    platform::vnc::Rect m_Rects[kMaxRects];
+    platform::vnc::PixelConverter m_Conv;
+    platform::vnc::UpdateWriter m_Writer;
+    platform::vnc::KeyState m_Keys;
+    platform::vnc::PointerPacer m_Pointer;
+    int m_Width = 768, m_Height = 512; // 相手の画面の大きさ (ポインタの座標の範囲)
+    int m_ScreenW = 0, m_ScreenH = 0;  // X68000 の画面の大きさ (分からなければ 0)
+    platform::vnc::PixelFormat m_NewFormat;
+    bool m_bNewFormat = false, m_bDesktopSize = false, m_bRequested = false, m_bFull = false;
+    platform::vnc::Region m_Region; // まだ送っていない頼み (FramebufferUpdateRequest) の範囲を合わせたもの
+    bool m_bInput = false;
+    unsigned m_nRequests = 0, m_nFormats = 0; // 10 秒ごとのログ用 (受けた FramebufferUpdateRequest と SetPixelFormat)
+};
+
+bool CVncTask::Allocate() {
+    if (m_pFrame != nullptr) return true;
+    const unsigned bytes = kMaxPixels * 4;
+    // Circle の new は足りないと全体を止めるので、空きを確かめてから取る (2 つ分)
+    if (!m_Env.netCanAllocate(bytes * 2 + bytes / 2)) return false;
+    m_pFrame = new uint32_t[kMaxPixels];
+    m_pShadow = new uint32_t[kMaxPixels];
+    return m_pFrame != nullptr && m_pShadow != nullptr;
+}
+
+void CVncTask::Run() {
+    CSocket listener(m_pNet, IPPROTO_TCP);
+    if (listener.Bind(platform::vnc::PORT) < 0 || listener.Listen(1) < 0) {
+        m_Logger.Write(FromVnc, LogError, "cannot listen on port %u", platform::vnc::PORT);
+        return;
+    }
+    m_Logger.Write(FromVnc, LogNotice, "listening on port %u (%s)", platform::vnc::PORT,
+                   m_Token[0] != 0  ? "VNC password: the first 8 characters of net_token="
+                   : m_Allow[0] != 0 ? "no password; keys and mouse only from net_allow= over the Ethernet"
+                                     : "no password, view only: set net_token= for keys and mouse");
+    for (;;) {
+        CIPAddress from;
+        u16 port = 0;
+        CSocket* c = listener.Accept(&from, &port);
+        if (c == nullptr) {
+            CScheduler::Get()->MsSleep(100);
+            continue;
+        }
+        u8 ip[4];
+        from.CopyTo(ip);
+        if (m_Allow[0] != 0 && !platform::allowListHas(m_Allow, ip)) {
+            m_Logger.Write(FromVnc, LogWarning, "refused %u.%u.%u.%u (not in net_allow=)", ip[0], ip[1], ip[2], ip[3]);
+            delete c;
+            continue;
+        }
+        if (!Allocate()) {
+            m_Logger.Write(FromVnc, LogWarning, "not enough memory for the screen buffers; refused %u.%u.%u.%u", ip[0],
+                           ip[1], ip[2], ip[3]);
+            delete c;
+            continue;
+        }
+        m_Logger.Write(FromVnc, LogNotice, "connected from %u.%u.%u.%u:%u", ip[0], ip[1], ip[2], ip[3], port);
+        const bool ok = Serve(c, m_Allow[0] != 0);
+        delete c;
+        ReleaseInput();
+        if (!ok) {
+            m_Logger.Write(FromVnc, LogWarning, "authentication failed from %u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+            CScheduler::Get()->MsSleep(kAuthFailDelayMs);
+        }
+    }
+}
+
+void CVncTask::onKey(bool down, u32 keysym) {
+    if (!m_bInput || !m_Keys.event(down, keysym)) return;
+    u8 mods = 0, keys[6];
+    m_Keys.report(mods, keys);
+    m_Env.netVncKeys(mods, keys);
+}
+
+void CVncTask::onPointer(u8 mask, u16 x, u16 y) {
+    if (!m_bInput) return;
+    SyncPointerSize();
+    // X68000 が入力を受けない間は、最後のイベントだけを覚えておく (その間のクリックは捨てる)
+    if (!m_Env.netVncMouseAccepts()) {
+        m_Pointer.hold(mask, x, y, m_Width, m_Height);
+        m_Pointer.releasedByHost(); // カーネルがボタンを離している (OpenMenu()、PauseForFukRead())
+        return;
+    }
+    // 座標は相手の画面の大きさに収める (X68000 の画面の大きさは SyncPointerSize() で知らせてある)
+    m_Pointer.event(mask, x, y, m_Width, m_Height);
+    PumpPointer();
+}
+
+// X68000 の画面の大きさが変わったら、すぐにポインタに知らせる (相手に画面を送るのを待たない。送るまでの間に
+// 送ったマウスの移動も、新しい画面で数えるように)
+void CVncTask::SyncPointerSize() {
+    int w = 0, h = 0;
+    if (!m_Env.netScreenSize(w, h) || (w == m_ScreenW && h == m_ScreenH)) return;
+    m_ScreenW = w;
+    m_ScreenH = h;
+    m_Pointer.resize(w, h);
+}
+
+void CVncTask::PumpPointer() {
+    if (!m_bInput) return;
+    SyncPointerSize();
+    // X68000 が入力を受けない間は送らない。その間はカーネルがボタンを離している (OpenMenu()、PauseForFukRead())
+    if (!m_Env.netVncMouseAccepts()) {
+        m_Pointer.releasedByHost();
+        return;
+    }
+    m_Pointer.resume();
+    platform::vnc::MouseFeedback fb;
+    if (!m_Env.netMouseFeedback(fb.queued, fb.dispatched, fb.sent, fb.pending, fb.iocsX, fb.iocsY)) return;
+    int dx = 0, dy = 0;
+    u8 buttons = 0;
+    if (!m_Pointer.next(fb, dx, dy, buttons)) return;
+    // 送れなかった (設定メニューを開いている) ものは、次にまた送る
+    if (!m_Env.netVncMouse(dx, dy, buttons)) return;
+    m_Env.netMouseFeedback(fb.queued, fb.dispatched, fb.sent, fb.pending, fb.iocsX, fb.iocsY);
+    m_Pointer.sent(fb);
+}
+
+// 押したままのキーとボタンを離す
+void CVncTask::ReleaseInput() {
+    m_Keys.releaseAll();
+    const u8 none[6] = {};
+    m_Env.netVncKeys(0, none); // FUK の読み出しの間も、VNC の枠は空にする (machine_run.cpp)
+    // VNC から押したボタンが残っているときだけ離す (USB マウスと同じ m_Mouse なので、USB マウスのボタンを離さないように)
+    if (m_bInput && m_Pointer.buttons() != 0) m_Env.netVncMouse(0, 0, 0);
+    m_Pointer.reset();
+    m_ScreenW = m_ScreenH = 0; // 次の PointerPacer にも X68000 の画面の大きさを知らせる
+    m_bInput = false;
+}
+
+bool CVncTask::Serve(CSocket* c, bool addressInput) {
+    using namespace platform::vnc;
+    m_bInput = false; // 手順を終えてから決める
+    m_Keys.releaseAll();
+    m_Pointer.reset();
+    m_ScreenW = m_ScreenH = 0; // 新しい PointerPacer に X68000 の画面の大きさを知らせ直す
+    m_Conv.setup(PixelFormat());
+    m_bNewFormat = m_bDesktopSize = m_bRequested = false;
+    m_bFull = true;
+    m_Region = Region();
+    // ServerInit で送る大きさを決めるため、まず 1 枚写す (X68000 が止まっていれば 0.5 秒であきらめて 768 × 512)。
+    // 前の接続が頼んだまま写し終えた古いフレームがあれば捨てる
+    int fw = 0, fh = 0;
+    m_Env.netCaptureTake(fw, fh);
+    fw = fh = 0;
+    bool asked = m_Env.netCaptureRequest(m_pFrame, kMaxPixels);
+    for (int i = 0; asked && i < 50; i++) {
+        if (m_Env.netCaptureTake(fw, fh)) {
+            asked = false;
+            break;
+        }
+        CScheduler::Get()->MsSleep(10);
+    }
+    int cw = fw > 0 ? fw : 768, ch = fh > 0 ? fh : 512;
+    m_Width = cw;
+    m_Height = ch;
+    Canvas canvas{m_pFrame, fw, fh, cw, ch};
+    memset(m_pShadow, 0, (size_t)cw * ch * 4); // 前の接続の画面を残さない (相手はまだ真っ黒な画面を持つことにする)
+    Canvas shadow{m_pShadow, cw, ch, cw, ch};    // 相手が持っている画面 (写しが来ないときに全体の頼みに答える)
+    const Canvas* sending = &canvas;
+    // net_token= があれば VNC の認証。チャレンジは乱数の回路から取る
+    u8 challenge[16] = {};
+    if (m_Token[0] != 0) {
+        CBcmRandomNumberGenerator rng;
+        for (int i = 0; i < 16; i += 4) {
+            const u32 r = rng.GetNumber() ^ (u32)CTimer::GetClockTicks64();
+            memcpy(challenge + i, &r, 4);
+        }
+    }
+    Server proto;
+    proto.start((u16)cw, (u16)ch, m_Name, m_Token[0] != 0 ? m_Token : nullptr, challenge);
+    bool decided = false;
+    const u64 ms = CLOCKHZ / 1000;
+    const u64 frameTicks = (u64)kVncFrameMs * ms;
+    const u64 start = CTimer::GetClockTicks64();
+    u64 nextFrame = 0, askedAt = 0, lastSent = start, lastRx = start, lastTx = start, statAt = start;
+    unsigned updates = 0, rects = 0;
+    u64 bytes = 0;
+    unsigned nRects = 0;
+    bool resized = false;
+    // 送る矩形を決めて送り始める (相手の頼みを使う)
+    auto beginUpdate = [&](const Canvas* from, u64 now) {
+        sending = from;
+        lastTx = now; // 受け取らない相手の期限は、送り始めてから数える
+        m_Writer.begin(m_Rects, nRects, from, &m_Conv, false);
+        m_bRequested = false;
+        m_bFull = false;
+        m_Region = Region();
+        updates++;
+        rects += nRects;
+        lastSent = now;
+    };
+    for (;;) {
+        bool busy = false;
+        const u64 now = CTimer::GetClockTicks64();
+        // 手順は 10 秒で終える (つないだまま黙っている相手に、1 台きりの枠を取らせない)。届いたものを読む前に見る
+        if (!proto.ready() && now - start >= (u64)kHandshakeMs * ms) {
+            m_Logger.Write(FromVnc, LogWarning, "closing: the handshake did not finish in %u s", kHandshakeMs / 1000);
+            break;
+        }
+        const int n = c->Receive(m_Rx, sizeof m_Rx, MSG_DONTWAIT);
+        if (n < 0) break;
+        if (n > 0) {
+            busy = true;
+            lastRx = now;
+            if (!proto.feed(m_Rx, (unsigned)n, *this)) {
+                m_Logger.Write(FromVnc, LogWarning, "closing: %s", proto.reason() ? proto.reason() : "?");
+                if (proto.outLen() != 0) c->Send(proto.out(), proto.outLen(), MSG_DONTWAIT);
+                break;
+            }
+        }
+        if (proto.outLen() != 0) {
+            const int w = c->Send(proto.out(), proto.outLen(), MSG_DONTWAIT);
+            if (w < 0) break;
+            proto.consumed((unsigned)w);
+        }
+        const CSocket::TStatus st = c->GetStatus();
+        if (!st.bConnected) break;
+        if (proto.ready() && !decided) {
+            // キーとマウスを受けるか: 認証を通ったか、トークンがなく有線で net_allow= の中から
+            decided = true;
+            lastSent = now; // 手順にかかった時間で、最初の頼みにすぐ知らせを送らない
+            m_bInput = proto.authenticated() || (m_Token[0] == 0 && addressInput && !m_rWifi);
+            if (!m_bInput) m_Logger.Write(FromVnc, LogNotice, "view only (keys and mouse are ignored)");
+        }
+        // 画面を頼まず、何も送ってこない相手は切る (頼んでいれば、下の 5 秒ごとの送信で TCP が相手を確かめる)。
+        // 遅い相手は、送り終えた画面を受け取ってから次を頼むので、最後に送ってからも数える (#501)
+        if (!m_bRequested && !m_Writer.active() && now - lastRx >= (u64)kIdleMs * ms &&
+            now - lastTx >= (u64)kIdleMs * ms) {
+            m_Logger.Write(FromVnc, LogWarning, "closing: nothing from the client in %u s", kIdleMs / 1000);
+            break;
+        }
+        // 送っている途中で相手が受け取らなくなった (TCP の窓が閉じたまま) なら切る
+        if (m_Writer.active() && !st.bTxReady && now - lastTx >= (u64)kIdleMs * ms) {
+            m_Logger.Write(FromVnc, LogWarning, "closing: the client has not taken the screen in %u s", kIdleMs / 1000);
+            break;
+        }
+        if (decided) PumpPointer();
+        if (now - statAt >= 10 * (u64)CLOCKHZ) {
+            // 送らなかった 10 秒も出す (画面が届かなくなったときに、頼まれていないのか、送れないのかを見分けるため。#501)
+            if (updates != 0 || m_nRequests != 0 || m_bRequested || m_Writer.active())
+                m_Logger.Write(FromVnc, LogNotice,
+                               "%u updates, %u rectangles, %u KB in 10 s (%u requests, %u pixel formats; %s%s%s)",
+                               updates, rects, (unsigned)(bytes / 1024), m_nRequests, m_nFormats,
+                               m_Writer.active() ? "sending" : m_bRequested ? "requested" : "not requested",
+                               m_Writer.active() && !st.bTxReady ? ", tx full" : "", asked ? ", capturing" : "");
+            updates = rects = 0;
+            bytes = 0;
+            m_nRequests = m_nFormats = 0;
+            statAt = now;
+        }
+        if (proto.ready() && m_Writer.active()) {
+            // 送っている途中: 送信待ちが上限より少ない間だけ積む
+            if (st.bTxReady) {
+                const unsigned k = m_Writer.fill(m_Tx, sizeof m_Tx);
+                if (k != 0 && c->Send(m_Tx, k, MSG_DONTWAIT) < 0) break;
+                bytes += k;
+                // Send() は TCP のセグメントごとにほかのタスクに譲るので、時刻は送ったあとに読む
+                lastTx = CTimer::GetClockTicks64();
+                if (!m_Writer.active()) {
+                    if (!resized && sending == &canvas) applyRects(m_pShadow, canvas, m_Rects, nRects);
+                    // 知らせの間隔は送り終えてから数える (遅い相手に、大きな画面を送り終えたとたん知らせを送らない。#501)
+                    lastSent = lastTx;
+                }
+                busy = true;
+            }
+        } else if (proto.ready()) {
+            if (m_bNewFormat) { // 送っている途中には替えない
+                m_Conv.setup(m_NewFormat);
+                m_bNewFormat = false;
+                // 相手は前の形の画面を持っているので、全体を送り直す。一部だけを頼まれても残りを忘れないよう、
+                // 相手が持っている画面 (shadow) を、どの画素とも合わない値にしておく (#501)
+                invalidateShadow(m_pShadow, (size_t)cw * ch);
+            }
+            if (m_bRequested && now >= nextFrame) {
+                if (!asked) {
+                    asked = m_Env.netCaptureRequest(m_pFrame, kMaxPixels);
+                    askedAt = now;
+                }
+                int w = 0, h = 0;
+                if (asked && m_Env.netCaptureTake(w, h)) {
+                    asked = false;
+                    // 間隔は頼んだ時刻から数える (写すまでのフレームの待ちを間隔に足さない)
+                    nextFrame = askedAt + frameTicks;
+                    resized = false;
+                    if (w > 0 && (w != cw || h != ch) && m_bDesktopSize) {
+                        // 大きさが変わった: 知らせるだけの更新を送り、次の頼み (全体) で画面を送る
+                        cw = w;
+                        ch = h;
+                        m_Width = cw;
+                        m_Height = ch;
+                        canvas = Canvas{m_pFrame, w, h, cw, ch};
+                        shadow = Canvas{m_pShadow, cw, ch, cw, ch};
+                        memset(m_pShadow, 0, (size_t)cw * ch * 4);
+                        sending = &canvas;
+                        lastTx = now;
+                        m_Writer.begin(m_Rects, 0, &canvas, &m_Conv, true);
+                        m_bRequested = false;
+                        m_bFull = true;
+                        m_Region = Region();
+                        resized = true;
+                        updates++;
+                        lastSent = now;
+                    } else {
+                        canvas = Canvas{m_pFrame, w, h, cw, ch};
+                        nRects = dirtyRects(m_pShadow, canvas, m_Rects, kMaxRects, m_bFull);
+                        // 相手が頼んだ範囲の中だけを送る (範囲の外の変化は、その範囲を頼まれたときに送る)
+                        nRects = clipRects(m_Rects, nRects, m_Region);
+                        if (nRects != 0) beginUpdate(&canvas, now);
+                    }
+                    busy = true;
+                }
+            }
+            // 頼まれたまま kHeartbeatMs 何も送っていなければ (画面が変わらない、X68000 が止まっていて写しが来ない)、
+            // 送る (相手が黙って消えていれば、TCP の再送が失敗して切れる)。相手が持っている画面 (shadow) から、
+            // 全体を頼まれていれば頼まれた範囲を、そうでなければ頼まれた範囲の左上の 1 画素を送る (矩形が 0 個の
+            // 更新のあとに次を頼まないクライアントでも、画面が止まらないように。#501)
+            if (!m_Writer.active() && m_bRequested && now - lastSent >= (u64)kHeartbeatMs * ms) {
+                nRects = heartbeatRects(m_Region, cw, ch, m_bFull, m_Rects);
+                if (nRects == 0) { // 頼まれた範囲が画面の外: それでも矩形を 0 個にしない (頼まれた外を送っても仕様に反しない)
+                    m_Rects[0] = Rect{0, 0, 1, 1};
+                    nRects = 1;
+                }
+                beginUpdate(&shadow, now);
+            }
+        }
+        if (busy) CScheduler::Get()->Yield();
+        else CScheduler::Get()->MsSleep(2);
+    }
+    m_Logger.Write(FromVnc, LogNotice, "disconnected");
+    m_Writer = UpdateWriter();
+    return !proto.authFailed();
 }
 
 // ---- HTTP ----
@@ -1774,6 +2173,9 @@ bool CHostNet::Configure(const platform::Settings& s, CKernelOptions& options) {
     const char* md = get("pix68k_mdns", s.mdns ? "on" : "off");
     m_bMdns = strcmp(md, "on") == 0;
     if (!m_bMdns && strcmp(md, "off") != 0) m_Logger.Write(FromNet, LogWarning, "pix68k_mdns=%s: use on or off", md);
+    const char* vnc = get("pix68k_vnc", s.vnc ? "on" : "off");
+    m_bVnc = strcmp(vnc, "on") == 0;
+    if (!m_bVnc && strcmp(vnc, "off") != 0) m_Logger.Write(FromNet, LogWarning, "pix68k_vnc=%s: use on or off", vnc);
     if (m_bMdns && !platform::mdns::validLabel(m_Name)) {
         m_Logger.Write(FromNet, LogWarning, "net_name=%s: cannot be used as a .local name (letters, digits and -); mDNS is off",
                        m_Name);
@@ -1966,6 +2368,7 @@ void CHostNet::CheckRunning() {
     else m_Logger.Write(FromNet, LogNotice, "mDNS is off (mdns= in pix68k.cfg or pix68k_mdns= in cmdline.txt)");
     m_pHttp = new CHttpTask(m_pNet, m_Logger, m_Env, m_Allow, m_Token, m_Name, m_pSysLog, m_pMdns);
     if (m_pSerialLink != nullptr) m_pSerial = new CSerialTask(m_pNet, m_Logger, m_pSerialLink, m_SerialPort, m_Allow);
+    if (m_bVnc) m_pVnc = new CVncTask(m_pNet, m_Logger, m_Env, m_Allow, m_Token, m_Name, m_bWifiActive);
 }
 
 u32 CHostNet::IPv4() const {

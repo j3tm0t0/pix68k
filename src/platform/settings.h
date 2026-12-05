@@ -83,6 +83,7 @@ struct Settings {
     char netToken[PATH_SIZE] = {}; // net_token= (書く操作に要るトークン)
     char syslog[PATH_SIZE] = {}; // syslog= (ログを送る先。「192.168.1.2」か「192.168.1.2:514」)
     int mdns = 1;               // mdns= (net=on のとき、mDNS で <net_name>.local に答え、HTTP の口を DNS-SD で出す。#421)
+    int vnc = 0;                // vnc= (net=on のとき、5900 番で VNC のサーバを動かす。platform/vnc.h、#499)
     // 画面の出し方 (platform/crt_preset.h、platform/crt_effect.h)。公開版 v0.1.0 の scale= と scanline= は、
     // 読み終えてから resolveLegacySettings() がこの 2 つに読み替える
     // video_filter= (ブラウン管のように見せる効果。CRT_SCANLINE、CRT_CURVE、CRT_MASK を重ねた数。既定は効果なし)
@@ -105,6 +106,13 @@ struct Settings {
     // osd_bars= (ベアメタル版だけ。osd= が off でないとき、画面の右下に各コアとメモリの使用率のバーも出すか。
     // platform/osd_bars.h)。0 off (既定。右上の数字だけ出す)、1 on
     int osdBars = 0;
+    // vsync_lock= (ベアメタル版だけ。#494)。1 on なら、HDMI の周期が X68000 の画面モードのフレームの周期とほぼ同じとき
+    // (VsyncPhaseLock::kEngagePpm 以内)、X68000 のフレームを HDMI の vsync に合わせ、フレームバッファに写すのを HVS が画面を読んでいない間にする
+    // (platform/vsync_lock.h)。0 off (既定)
+    int vsyncLock = 0;
+    // hdmi_rate= (ベアメタル版の Pi 2〜5。#504、#503)。1 auto なら、動いている最中に HDMI の周期を X68000 の画面モードの
+    // 周期 (31kHz は 55.46Hz、15kHz は 61.46Hz) に切り替える (platform/hdmi_rate.h)。0 off (既定)
+    int hdmiRate = 0;
     // 起動の組み合わせ (platform/boot_profile.h)
     char autotype[PATH_SIZE] = {}; // autotype= (X68000 を動かし始めて autotype_wait= 秒たったら打つ文字列。/type と同じエスケープ)
     int autotypeWait = 10;      // autotype_wait= (秒)
@@ -163,6 +171,8 @@ static const char* const kVideoScaleChoices[] = {"off", "integer", "aspect", "fu
 static const int kVideoScaleValues[] = {VIDEO_SCALE_OFF, VIDEO_SCALE_INTEGER, VIDEO_SCALE_ASPECT, VIDEO_SCALE_FULL};
 static const char* const kOsdChoices[] = {"off", "on", "fps", nullptr};
 static const int kOsdValues[] = {0, 2, 1};
+static const char* const kHdmiRateChoices[] = {"off", "auto", nullptr};
+static const int kHdmiRateValues[] = {0, 1};
 // fpu_board= は on / off のほか、2 で 2 枚目のボード ($E9E080) もつなぐ。1 と 0 も受け付ける (書くときは on / off)
 static const char* const kFpuBoardChoices[] = {"off", "on", "2", "0", "1", nullptr};
 static const int kFpuBoardValues[] = {0, 1, 2, 0, 1};
@@ -255,10 +265,13 @@ static const SettingKey kSettingKeys[] = {
     {"net_token",    SettingKey::PATH,   PIX68K_OFF(netToken),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"syslog",       SettingKey::PATH,   PIX68K_OFF(syslog),          0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"mdns",         SettingKey::ONOFF,  PIX68K_OFF(mdns),            0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
+    {"vnc",          SettingKey::ONOFF,  PIX68K_OFF(vnc),             0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"video_filter", SettingKey::FLAGS,  PIX68K_OFF(videoFilter),     0, 0,   nullptr, kVideoFilterNames, kVideoFilterBits, false, true, kVideoFilterExclusive},
     {"video_scale",  SettingKey::CHOICE, PIX68K_OFF(videoScale),      0, 0,   nullptr, settings_detail::kVideoScaleChoices, settings_detail::kVideoScaleValues,   false, true},
     {"osd",          SettingKey::CHOICE, PIX68K_OFF(osd),             0, 0,   nullptr, settings_detail::kOsdChoices,   settings_detail::kOsdValues,               false, true},
     {"osd_bars",     SettingKey::ONOFF,  PIX68K_OFF(osdBars),         0, 1,   nullptr, nullptr, nullptr,                                                          false, false},
+    {"vsync_lock",   SettingKey::ONOFF,  PIX68K_OFF(vsyncLock),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
+    {"hdmi_rate",    SettingKey::CHOICE, PIX68K_OFF(hdmiRate),        0, 0,   nullptr, settings_detail::kHdmiRateChoices, settings_detail::kHdmiRateValues,       true,  false},
     {"autotype",     SettingKey::PATH,   PIX68K_OFF(autotype),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"autotype_wait", SettingKey::INT,   PIX68K_OFF(autotypeWait),    0, 600, nullptr, nullptr, nullptr,                                                          true,  true},
     {"profile_wait", SettingKey::INT,    PIX68K_OFF(profileWait),     0, 60,  nullptr, nullptr, nullptr,                                                          true,  false},

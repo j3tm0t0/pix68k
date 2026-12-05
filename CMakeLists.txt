@@ -380,6 +380,15 @@ target_include_directories(core_work_test PRIVATE src)
 target_link_libraries(core_work_test Threads::Threads)
 target_compile_options(core_work_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME core_work_test COMMAND core_work_test)
+add_executable(vsync_lock_test tests/unit/vsync_lock_test.cpp)
+target_include_directories(vsync_lock_test PRIVATE src)
+target_compile_options(vsync_lock_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME vsync_lock_test COMMAND vsync_lock_test)
+# HDMI の周期の切り替え (hdmi_rate=auto、#504): timings の計算と、切り替えるかの判定
+add_executable(hdmi_rate_test tests/unit/hdmi_rate_test.cpp)
+target_include_directories(hdmi_rate_test PRIVATE src)
+target_compile_options(hdmi_rate_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME hdmi_rate_test COMMAND hdmi_rate_test)
 add_executable(frame_handoff_test tests/unit/frame_handoff_test.cpp)
 target_include_directories(frame_handoff_test PRIVATE src)
 target_link_libraries(frame_handoff_test Threads::Threads)
@@ -510,7 +519,7 @@ add_test(NAME host_real_floppy_test COMMAND host_real_floppy_test)
 # ベアメタル版のネットワークの口の部品 (platform/net_*.h、key_type.h)、読み書きするドライブの選び方 (platform/boot_drive.h)、
 # 起動の組み合わせ (platform/boot_profile.h)、実物のフロッピーディスクドライブからの読み出し (platform/real_floppy.h)
 foreach(t config_test menu_test file_replace_test net_test boot_drive_test boot_profile_test real_floppy_test display_select_test ts6bga_output_test sha256_test ufi_disk_test ufd_driver_test floppy_restore_test floppy_write_text_test wifi_config_test wifi_menu_test
-          config_kernel_test update_rollback_test floppy_image_save_test mixer_test zip_entry_test ota_release_test ota_apply_test)
+          config_kernel_test update_rollback_test floppy_image_save_test mixer_test zip_entry_test ota_release_test ota_apply_test vnc_test)
   add_executable(${t} tests/unit/${t}.cpp)
   target_link_libraries(${t} x68k)
   target_compile_options(${t} PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
@@ -696,6 +705,20 @@ add_test(NAME x68k_boot_sasi
   COMMAND sh -c
   "test -f '${HUMAN68K_DISK}' || exit 77; python3 -I '${CMAKE_SOURCE_DIR}/tools/make_sasi_hdf.py' '${HUMAN68K_DISK}' '${CMAKE_BINARY_DIR}/human302.hdf' || exit 1; '${CMAKE_BINARY_DIR}/x68k_boot' -f 900 -o '' -h '${CMAKE_BINARY_DIR}/human302.hdf' --expect 'A>'")
 set_property(TEST x68k_boot_sasi PROPERTY SKIP_RETURN_CODE 77) # ディスクがないときは 77
+# キー入力の確認プログラム KEYCHK.R (#491、tools/keycheck)。組み直したものがコミットしてある KEYCHK.R と同じか
+# (m68k の GNU as がなければ飛ばす) と、Human68k の上で動かしてキーを送り、スキャンコードと文字コードが出るか
+add_test(NAME keycheck_build COMMAND sh ${CMAKE_SOURCE_DIR}/tools/keycheck/build.sh ${CMAKE_BINARY_DIR}/keycheck)
+set_tests_properties(keycheck_build PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME x68k_boot_keycheck COMMAND sh ${CMAKE_SOURCE_DIR}/tests/x68k/keycheck.sh $<TARGET_FILE:x68k_boot>
+  ${HUMAN68K_DISK} ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/keycheck-test)
+set_tests_properties(x68k_boot_keycheck PROPERTIES SKIP_RETURN_CODE 77)
+# 画面の周期と音の高さの確認プログラム RATECHK.R (#508、tools/ratecheck)。組み直したものがコミットしてある RATECHK.R と同じか
+# (アセンブラがなければ飛ばす) と、ホスト版で動かして画面に出るもの (ROM と起動ディスクがなければ飛ばす)
+add_test(NAME ratecheck_build COMMAND sh ${CMAKE_SOURCE_DIR}/tools/ratecheck/build.sh ${CMAKE_BINARY_DIR}/ratecheck)
+set_tests_properties(ratecheck_build PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME x68k_boot_ratecheck COMMAND sh ${CMAKE_SOURCE_DIR}/tests/x68k/ratecheck.sh $<TARGET_FILE:x68k_boot>
+  ${HUMAN68K_DISK} ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/ratecheck-test)
+set_tests_properties(x68k_boot_ratecheck PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME state_test_human68k COMMAND state_test -0 ${HUMAN68K_DISK})
 set_tests_properties(state_test_human68k PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME state_test_human68k_x68030 COMMAND state_test -0 ${HUMAN68K_DISK} --cpu 68030 --ipl ${X68030_IPLROM})

@@ -43,6 +43,7 @@
 #include <stdint.h>
 
 #include "m68k/cpu020.h"
+#include "platform/hdmi_rate.h"
 #include "m68k/m68k.h"
 #include "x68k/devices.h"
 #include "x68k/dmac.h"
@@ -417,8 +418,11 @@ public:
     bool sramDirty() const { return sramDirty_; }
     void clearSramDirty() { sramDirty_ = false; }
     // フロッピーディスク: イメージは環境が持ち、ここは指すだけ (drive は 0..3)
-    void insertDisk(int drive, FloppyImage* image);
-    void ejectDisk(int drive);
+    // user: 使う人がディスクを入れ替えた / 取り出した (設定メニューなど)。実機と同じく、取り出しと挿入のたびに
+    // FDD の割り込みを立て、新しいディスクは Fdc::SWAP_LINES ラスタの間、入っていないように見せる (Fdc::insert())。
+    // user が false のとき (起動時、ステートの読み込みの前) は、割り込みを立てずにすぐ入れる
+    void insertDisk(int drive, FloppyImage* image, bool user = false);
+    void ejectDisk(int drive, bool user = false);
     Fdc& fdc() { return fdc_; }
     // FUK (x68k/fuk.h。USB でつなぐ実物の FDC と FDD) を、内蔵の FDC の代わりに使う (#295)。fuk は環境が持つ。
     // 渡している間は、$E94001-$E94007、DMAC のチャネル 0、FDC と FDD の割り込み、強制レディがすべて FUK に向き、
@@ -560,6 +564,12 @@ public:
     // フロントエンドに通知する CRTC の周期。HRL のドットクロックの切替も反映する。
     double frameRate() const {
         return (double)video_->dotClock(sysPort_.hrl()) / video_->horizontalTotalDots() / video_->verticalTotal();
+    }
+    // 今の画面モードの 1 フレームの時間 (ns。CRTC の設定とドットクロックから決まる値で、四捨五入)。ベアメタル版が
+    // HDMI の周期を合わせるのに使う (platform/hdmi_rate.h)
+    uint32_t framePeriodNs() const {
+        return platform::hdmiFramePeriodNs(video_->dotClock(sysPort_.hrl()), video_->horizontalTotalDots(),
+                                           (uint32_t)video_->verticalTotal());
     }
     const Config& config() const { return config_; }
     const uint8_t* iplRom() const { return ipl_; }

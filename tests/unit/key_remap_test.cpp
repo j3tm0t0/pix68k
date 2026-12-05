@@ -322,6 +322,129 @@ void testMenuKey() {
     CHECK_EQ(out[0], 0x10);
 }
 
+// 普通の USB キーボードでも、左 GUI (Windows / Command) + M は Menu (0x76) になる (#511)。左 GUI は OPT.1 のまま送る
+void testStandardWinM() {
+    printf("standard: left GUI + M\n");
+    KeyRemap r;
+    uint8_t out[6], mods = 0;
+    const uint8_t none[6] = {0, 0, 0, 0, 0, 0};
+    const uint8_t m[6] = {0x10, 0, 0, 0, 0, 0};
+    // 左 GUI 単体は OPT.1 のまま
+    r.apply(0x08, none, mods, out);
+    CHECK_EQ(mods, 0x08);
+    for (int i = 0; i < 6; i++) CHECK_EQ(out[i], 0);
+    // 左 GUI + M → Menu。修飾キーのビットは消さない
+    r.apply(0x08, m, mods, out);
+    CHECK_EQ(mods, 0x08);
+    CHECK_EQ(out[0], 0x76);
+    // 左 GUI を先に離しても、押したままの M は Menu のまま
+    r.apply(0, m, mods, out);
+    CHECK_EQ(mods, 0);
+    CHECK_EQ(out[0], 0x76);
+    r.apply(0, none, mods, out);
+    CHECK_EQ(out[0], 0);
+    // 離して押し直した M は M
+    r.apply(0, m, mods, out);
+    CHECK_EQ(out[0], 0x10);
+    // M を先に押してから左 GUI を押しても M のまま (OPT.1 + M)
+    r.apply(0x08, m, mods, out);
+    CHECK_EQ(mods, 0x08);
+    CHECK_EQ(out[0], 0x10);
+    r.apply(0, none, mods, out);
+    // 右 GUI (OPT.2) + M は置き換えない
+    r.apply(0x80, m, mods, out);
+    CHECK_EQ(mods, 0x80);
+    CHECK_EQ(out[0], 0x10);
+    r.apply(0, none, mods, out);
+    // 左 GUI + ほかのキー (K、O、Delete、Num Lock) はそのまま
+    const uint8_t other[6] = {0x0e, 0x12, 0x4c, 0x53, 0, 0};
+    r.apply(0x08, other, mods, out);
+    CHECK_EQ(mods, 0x08);
+    for (int i = 0; i < 6; i++) CHECK_EQ(out[i], other[i]);
+    r.apply(0, none, mods, out);
+    // 左 GUI + K + M は、K はそのまま、M だけ Menu。ほかのキーの位置は変えない
+    const uint8_t km[6] = {0x0e, 0x10, 0, 0, 0, 0};
+    r.apply(0x08 | 0x02, km, mods, out);
+    CHECK_EQ(mods, 0x0a);
+    CHECK_EQ(out[0], 0x0e);
+    CHECK_EQ(out[1], 0x76);
+    // 途中の ErrorRollOver はそのまま渡し、押している M の置き換え先も変えない
+    const uint8_t roll[6] = {1, 1, 1, 1, 1, 1};
+    r.apply(0, roll, mods, out);
+    CHECK_EQ(out[0], 1);
+    r.apply(0, m, mods, out);
+    CHECK_EQ(out[0], 0x76);
+    // reset() で忘れる (キーボードを外したとき)。押したままの M は M として送り直す
+    r.reset();
+    r.apply(0, m, mods, out);
+    CHECK_EQ(out[0], 0x10);
+    r.apply(0, none, mods, out);
+    // in と out が同じでもよい
+    uint8_t io[6] = {0x10, 0, 0, 0, 0, 0};
+    r.apply(0x08, io, mods, io);
+    CHECK_EQ(io[0], 0x76);
+    // 左 GUI をキーの並びの usage 0xE3 で送るキーボードでも Menu
+    r.apply(0, none, mods, out);
+    const uint8_t guiM[6] = {0xe3, 0x10, 0, 0, 0, 0};
+    r.apply(0, guiM, mods, out);
+    CHECK_EQ(out[0], 0xe3);
+    CHECK_EQ(out[1], 0x76);
+    // 配列を替えると忘れる (Menu にした M が、STANDARD に戻したあとも残らない)
+    r.setLayout(KeyLayout::PI400_US);
+    r.setLayout(KeyLayout::STANDARD);
+    r.apply(0, m, mods, out);
+    CHECK_EQ(out[0], 0x10);
+    r.apply(0, none, mods, out);
+    // Pi 400 の配列では前と同じ (ラズベリーは送らず、ラズベリー + M は Menu)
+    r.setLayout(KeyLayout::PI400_US);
+    r.apply(0x08, m, mods, out);
+    CHECK_EQ(mods, 0);
+    CHECK_EQ(out[0], 0x76);
+}
+
+// 左 GUI をキーの並びの usage 0xE3 で送るキーボード (修飾キーのビットは 0)
+void testLeftGuiUsage() {
+    printf("left GUI as usage 0xE3\n");
+    const uint8_t none[6] = {0, 0, 0, 0, 0, 0};
+    const uint8_t gui[6] = {0xe3, 0, 0, 0, 0, 0};
+    const uint8_t guiM[6] = {0xe3, 0x10, 0, 0, 0, 0};
+    const uint8_t mGui[6] = {0x10, 0xe3, 0, 0, 0, 0};
+    const uint8_t m[6] = {0x10, 0, 0, 0, 0, 0};
+    uint8_t out[6], mods = 0;
+    {
+        KeyRemap r;
+        // 0xE3 だけ → 0xE3 + M は Menu。0xE3 は OPT.1 のまま送る
+        r.apply(0, gui, mods, out);
+        CHECK_EQ(out[0], 0xe3);
+        r.apply(0, guiM, mods, out);
+        CHECK_EQ(out[0], 0xe3);
+        CHECK_EQ(out[1], 0x76);
+        r.apply(0, none, mods, out);
+        // M を先に押してから 0xE3 を足しても M のまま
+        r.apply(0, m, mods, out);
+        r.apply(0, mGui, mods, out);
+        CHECK_EQ(out[0], 0x10);
+        CHECK_EQ(out[1], 0xe3);
+    }
+    const KeyLayout pi400[] = {KeyLayout::PI400_US, KeyLayout::PI400_JP};
+    for (KeyLayout l : pi400) {
+        KeyRemap r;
+        r.setLayout(l);
+        // Pi 400 の配列では 0xE3 も送らず、0xE3 + M は Menu、0xE3 + K は かな
+        r.apply(0, gui, mods, out);
+        CHECK_EQ(mods, 0);
+        CHECK_EQ(out[0], 0);
+        r.apply(0, guiM, mods, out);
+        CHECK_EQ(mods, 0);
+        CHECK_EQ(out[0], 0x76);
+        CHECK_EQ(out[1], 0);
+        r.apply(0, none, mods, out);
+        const uint8_t guiK[6] = {0xe3, 0x0e, 0, 0, 0, 0};
+        r.apply(0, guiK, mods, out);
+        CHECK_EQ(out[0], 0x6b);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -332,5 +455,7 @@ int main() {
     testOrder();
     testReachable();
     testMenuKey();
+    testStandardWinM();
+    testLeftGuiUsage();
     return finish();
 }

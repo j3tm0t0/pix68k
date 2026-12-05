@@ -1,5 +1,6 @@
 #include "emulator.h"
 
+#include <circle/memio.h>
 #include <circle/timer.h>
 #include <circle/util.h>
 
@@ -333,6 +334,12 @@ void Emulator::run() {
         uint32_t ev;
         while (input_.pop(ev)) dispatchInput(ev);
         m.runFrame(); // 表示期間の終わりで publishFrame() が呼ばれる
+        // hdmi_rate=auto (#504): 画面モードの周期をコア 0 に見せ、コア 0 が HDMI の周期を切り替えていたら受け取る
+        __atomic_store_n(&x68kFramePeriodNs_, m.framePeriodNs(), __ATOMIC_RELAXED);
+        applyVsyncChange();
+        // vsync_lock=on: フレームを終えたときの、次の窓 (HVS がすべての行を読み終えるとき) までの時間
+        const int32_t untilWindowNs =
+            vsyncReg_ != 0 ? platform::vsyncUntilWindowNs(read32(vsyncReg_) & kHvsLineMask, vsyncMaxLine_, vsyncLineNs_) : 0;
         // コアが 1 つの機種 (#432): 表示期間のない画面 (CRTC の R06 = R07 など) ではラスタごとの pollYield() が呼ばれないので、
         // フレームの終わりでも時刻を見て、主ループに戻る (ほかの機種では何もしない)
         single_core::pollYield();
@@ -344,6 +351,7 @@ void Emulator::run() {
         }
         __atomic_store_n(&leds_, m.keyboard().leds(), __ATOMIC_RELAXED);
         __atomic_store_n(&mousePackets_, m.mouse().packets(), __ATOMIC_RELAXED);
+        publishMouseFeedback();
         serviceRequests();
 
         uint64_t now = CTimer::GetClockTicks64();
@@ -358,6 +366,11 @@ void Emulator::run() {
             maxSpeed.update(m, (uint64_t)frameUs, now - frameStart);
             __atomic_store_n(&cpuSpeed_, m.cpuSpeed(), __ATOMIC_RELAXED);
         }
+        // vsync_lock=on: フレームを終えた時刻が窓の lead 前になるよう、基準の時刻をずらす (遅らせるなら正)
+        // コア 2 が合成しないとき (render_core=off など) は合わせない: コア 1 が runFrame() の中で写すことがあり、
+        // 測った位相に写した時間が混ざる
+        if (vsyncLock_.hdmiPeriodNs() != 0)
+            baseTicks += (uint64_t)vsyncStep(cyc, renderCoreActive() && !vsyncStopped() ? hz : 0, untilWindowNs);
         uint64_t emuUs = (m.totalCycles() - baseCycles) * CLOCKHZ / hz;
         uint64_t wallUs = now - baseTicks;
         if (emuUs > wallUs) {
@@ -392,6 +405,47 @@ void Emulator::run() {
         publishStats(m.totalCycles() - startCycles, CTimer::GetClockTicks64() - startTicks,
                      (uint64_t)((int64_t)m.frameCount() - frameBase));
     }
+}
+
+// コア 1 がフレームごとに呼ぶ。コア 0 が requestVsyncChange() で頼んでいたら、HDMI の周期などを入れ替える。
+// 合わせるのはいったんやめ (写すコアは窓を待たなくなる)、平均を取り直してから合わせ直す (VsyncPhaseLock::setHdmiPeriod())
+void Emulator::applyVsyncChange() {
+    const uint32_t seq = __atomic_load_n(&vsyncNewSeq_, __ATOMIC_ACQUIRE);
+    if (seq == vsyncNewAck_) return;
+    vsyncLock_.setHdmiPeriod(vsyncNew_.periodNs);
+    __atomic_store_n(&vsyncHdmiNs_, vsyncNew_.periodNs, __ATOMIC_RELAXED);
+    vsyncReg_ = vsyncNew_.reg;
+    vsyncMaxLine_ = vsyncNew_.maxLine;
+    vsyncLineNs_ = vsyncNew_.lineNs;
+    if (vsyncEngaged_ != 0) __atomic_store_n(&vsyncEngaged_, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&vsyncNewAck_, seq, __ATOMIC_RELEASE);
+}
+
+// コア 1 がフレームごとに呼ぶ (vsync_lock=on のとき)。このフレームの X68000 の時間で合わせるかを決め、合わせるなら、
+// 写すコアが新しく返した待ち時間で lead を変え、フレームを終えたときの窓までの時間からずらす量を決める。
+// 返すのは基準の時刻 (baseTicks) に足す us (端数は持ち越す)。hz が 0 なら合わせない
+int64_t Emulator::vsyncStep(uint64_t frameCycles, uint64_t hz, int32_t untilWindowNs) {
+    const uint32_t frameNs = hz == 0 ? 0 : (uint32_t)(frameCycles * 1000000000ull / hz);
+    const bool on = vsyncLock_.updateGate(frameNs);
+    __atomic_store_n(&vsyncFrameNs_, vsyncLock_.averageFrameNs(), __ATOMIC_RELAXED);
+    // 合わせ始めるたびに番号を変える (0 は合わせていない)。写すコアは番号が変わったら待ち時間の統計を取り直す
+    if ((vsyncEngaged_ != 0) != on) {
+        if (on && ++vsyncEngageSerial_ == 0) vsyncEngageSerial_ = 1;
+        __atomic_store_n(&vsyncEngaged_, on ? vsyncEngageSerial_ : 0u, __ATOMIC_RELEASE);
+    }
+    const uint64_t report = __atomic_load_n(&vsyncReport_, __ATOMIC_ACQUIRE);
+    const uint32_t seq = (uint32_t)(report >> 32);
+    const bool fresh = seq != vsyncSeenSeq_;
+    vsyncSeenSeq_ = seq;
+    if (!on) return 0;
+    if (fresh) {
+        vsyncLock_.adaptLead((int32_t)(uint32_t)report);
+        __atomic_store_n(&vsyncLeadNs_, vsyncLock_.lead(), __ATOMIC_RELAXED);
+    }
+    const int32_t ns = vsyncLock_.correction(untilWindowNs);
+    __atomic_store_n(&vsyncLockedFrames_, vsyncLockedFrames_ + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&vsyncShiftNs_, vsyncShiftNs_ + ns, __ATOMIC_RELAXED);
+    return vsyncAcc_.addNs(ns);
 }
 
 // フレームの切れ目で止まる (コア 1)。コア 2 / 3 が記録を処理し終えるのを待ってから止まったことを知らせ、
@@ -454,6 +508,8 @@ void Emulator::dispatchInput(uint32_t v) {
         in.onKey((uint8_t)v, (v & 0x100) != 0);
         break;
     case EV_MOUSE: {
+        mouseDispatched_++;
+        mousePacketsAtDispatch_ = machine_->mouse().packets();
         int dx = signExtend12(v), dy = signExtend12(v >> 12);
         in.onMouse(dx, dy, (uint8_t)((v >> 24) & 7));
         // ログ用の合計は、符号付きであふれないよう符号なしで足す (あふれたら一周する)
@@ -467,6 +523,21 @@ void Emulator::dispatchInput(uint32_t v) {
     default:
         break;
     }
+}
+
+// マウスの様子を出す (mouseFeedback())。IOCS のワークはメインメモリの $0ACE (X) と $0AD0 (Y) にある 16 ビットの値
+void Emulator::publishMouseFeedback() {
+    x68k::Machine& m = *machine_;
+    const x68k::Mouse& mouse = m.mouse();
+    // 最後にイベントを受け取ったあとのパケットを送り終えたか。パケットは重ならないので、そのあとに 2 つ目を送り始めて
+    // いれば 1 つ目は送り終えている (フレームの終わりに、次のパケットを送っている途中のことがあるので、busy() だけでは見ない)。
+    // ボタンだけの変化は移動量を残さないので、移動量ではなくパケットの数で見る
+    const uint32_t since = mouse.packets() - mousePacketsAtDispatch_;
+    const bool sent = since >= 2 || (since == 1 && !mouse.busy());
+    const uint8_t* ram = m.mainRam();
+    const uint16_t x = (uint16_t)(ram[0xace] << 8 | ram[0xacf]), y = (uint16_t)(ram[0xad0] << 8 | ram[0xad1]);
+    const uint64_t v = (uint64_t)mouseDispatched_ << 48 | (uint64_t)(sent ? 1 : 0) << 33 | (uint64_t)x << 16 | y;
+    __atomic_store_n(&mouseFeedback_, v, __ATOMIC_RELEASE);
 }
 
 void Emulator::publishStats(uint64_t cycles, uint64_t micros, uint64_t frames) {
@@ -521,6 +592,17 @@ void Emulator::publishFrame() {
     Frame& f = frames_[handoff_.writer()];
     f.width = renderer_->width();
     f.height = renderer_->height();
+    if (f.width > 0 && f.height > 0 && f.width < 0x10000 && f.height < 0x10000)
+        __atomic_store_n(&screenSize_, (uint32_t)f.width << 16 | (uint32_t)f.height, __ATOMIC_RELEASE);
+    // VNC のサーバに頼まれていれば写す (コア 0 が読むのは CAPTURE_READY を見てから)
+    if (__atomic_load_n(&captureState_, __ATOMIC_ACQUIRE) == CAPTURE_REQUESTED) {
+        int w = f.width, h = f.height;
+        if (w <= 0 || h <= 0 || (unsigned)w * (unsigned)h > captureCapacity_) w = h = 0;
+        for (int y = 0; y < h; y++) memcpy(captureDst_ + (size_t)y * w, f.pixels + (size_t)y * PITCH, (size_t)w * 4);
+        captureWidth_ = w;
+        captureHeight_ = h;
+        __atomic_store_n(&captureState_, (unsigned)CAPTURE_READY, __ATOMIC_RELEASE);
+    }
     // コア 0 が USB の転送で止まっている間は、自分でフレームバッファに写す (platform/frame_handoff.h)
     const unsigned next = handoff_.publish([this](unsigned i) { presentFn_(presentCtx_, frames_[i]); });
     renderer_->setTarget(frames_[next].pixels, PITCH, PITCH, x68k::Renderer::MAX_HEIGHT);
@@ -560,6 +642,21 @@ void Emulator::requestTextDump() {
 
 const char (*Emulator::textDump())[x68k::TEXT_COLS + 1] {
     return __atomic_load_n(&dumpState_, __ATOMIC_ACQUIRE) == DUMP_READY ? dump_ : nullptr;
+}
+
+void Emulator::requestCapture(uint32_t* dst, unsigned capacity) {
+    if (__atomic_load_n(&captureState_, __ATOMIC_ACQUIRE) != CAPTURE_IDLE) return;
+    captureDst_ = dst;
+    captureCapacity_ = capacity;
+    __atomic_store_n(&captureState_, (unsigned)CAPTURE_REQUESTED, __ATOMIC_RELEASE);
+}
+
+bool Emulator::takeCapture(int& width, int& height) {
+    if (__atomic_load_n(&captureState_, __ATOMIC_ACQUIRE) != CAPTURE_READY) return false;
+    width = captureWidth_;
+    height = captureHeight_;
+    __atomic_store_n(&captureState_, (unsigned)CAPTURE_IDLE, __ATOMIC_RELEASE);
+    return true;
 }
 
 void Emulator::textDumpDone() { __atomic_store_n(&dumpState_, (unsigned)DUMP_IDLE, __ATOMIC_RELEASE); }

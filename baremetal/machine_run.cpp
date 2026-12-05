@@ -31,6 +31,10 @@
 //                                           1.6 マイクロ秒ごとの区切りにそろえる (測っていない仮定の値。x68k/machine.h の setBusSync())
 //                         cut_fc2_pin=off   on なら FC2 ピンをカットした本体にする。CPU のユーザモードのアクセスにも本体の
 //                                           スーパーバイザ保護が働かない (DMAC の転送には働く。x68k/machine.h の Machine::busFc())
+//                         vsync_lock=off    on なら、HDMI の周期が X68000 の画面モードとほぼ同じとき、X68000 のフレームを
+//                                           HDMI の vsync に合わせて写す (platform/vsync_lock.h、SetupVsyncLock()。#494)
+//                         hdmi_rate=off     auto なら、動いている最中に HDMI の周期を X68000 の画面モードの周期に切り替える
+//                                           (platform/hdmi_rate.h、hdmi_rate.cpp。Pi 2〜5、#504、#503)
 //                         render_core=on    画面の合成をコア 2 で行う (既定)。off ならコア 1 が X68000 と合成の両方をする
 //                         sound_core=on     音 (OPM と ADPCM) の合成をコア 3 で行う (既定)。off ならコア 1 が行う
 //                         hat=auto          ゲームパッドのハットの値の範囲: auto (レポート記述子か値から決める、既定)、
@@ -131,11 +135,13 @@
 //                       延ばして、その間に再起動すると前の版に戻ることを確かめる
 //   pix68k_update_trial_hang=秒  試験用。tryboot で試している新しい版が、起動から この秒数のあとに固まる (ウォッチドッグを延ばさずに
 //                       止まる)。ウォッチドッグで再起動して前の版に戻ることを確かめる。本採用にしたあとは何もしない
+//   pix68k_vsync_measure=N 試験用。起動の途中で HDMI の周期を N フレーム (3000 まで) 測ってログに出す (CKernel::MeasureVsync())
 //   pix68k_wfe=0        試験用。待つ間 (コア 0 の主ループ、コア 1 が次のフレームの時刻を待つ間) を wfe で眠らせず、空回りで待つ
 //                       (event_wait.h。温度や速さを比べるため)
 #include <circle/bcmframebuffer.h>
 #include <circle/bcmpropertytags.h>
 #include <circle/heapallocator.h>
+#include <circle/memio.h>
 #include <circle/machineinfo.h>
 #include <circle/string.h>
 #include <circle/synchronize.h>
@@ -877,7 +883,7 @@ bool CKernel::DiskReadOnly(int disk, const char* path, const char*& why) {
 
 // フロッピーディスクのイメージを読んでドライブに入れる。name が空なら /pix68k/fd<N>.{xdf,dim,d88} を探す。
 // 書き戻すときは <名前>.new に書いてから置き換えるので、置き換えの途中で止まって <名前> がなければ <名前>.new を読む
-bool CKernel::LoadDisk(int drive, const char* name) {
+bool CKernel::LoadDisk(int drive, const char* name, bool user) {
     // 入っているディスクは、新しいイメージを読む前に書き戻す (同じファイルを入れ直すとき、書き戻す前の古い内容を
     // 読まないように。X68000 は止まっているので、このあと取り出すまでに書き込みは増えない)。
     // もう一方のドライブに同じファイルが入っていることもあるので、両方のドライブを書く
@@ -887,7 +893,7 @@ bool CKernel::LoadDisk(int drive, const char* name) {
             return false;
         }
     }
-    if (const int unit = platform::realFloppyUnit(name); unit >= 0) return LoadRealFloppy(drive, unit);
+    if (const int unit = platform::realFloppyUnit(name); unit >= 0) return LoadRealFloppy(drive, unit, user);
     CString path, tmp;
     unsigned size = 0;
     u8* data = nullptr;
@@ -947,7 +953,7 @@ bool CKernel::LoadDisk(int drive, const char* name) {
     m_pDisks[drive] = image;
     m_pDiskData[drive] = data;
     m_InUsePath[drive] = path;
-    m_pEmulator->machine().insertDisk(drive, image);
+    m_pEmulator->machine().insertDisk(drive, image, user);
     const char* mode = "written back to the file";
     if (image->writeProtected()) {
         mode = why ? why : "write-protected in the D88 header";
@@ -1304,7 +1310,7 @@ void CKernel::ReportFuk() {
     }
 }
 
-bool CKernel::LoadRealFloppy(int drive, int unit) {
+bool CKernel::LoadRealFloppy(int drive, int unit, bool user) {
     typedef platform::RealFloppyReader Reader;
     // このドライブに、前に USB-FDD から読んだディスクが入っていれば、先に取り出す (同じバッファに読み直すため。
     // 書き込み禁止なので、書き戻すものはない)。このあと読めなければ、ドライブは空になる
@@ -1398,7 +1404,7 @@ bool CKernel::LoadRealFloppy(int drive, int unit) {
     m_pDisks[drive] = image;
     m_pDiskData[drive] = data;
     m_RealFloppy[drive] = true;
-    m_pEmulator->machine().insertDisk(drive, image);
+    m_pEmulator->machine().insertDisk(drive, image, user);
     // CRC-32 は、同じディスクをほかの方法で読んだイメージと比べるため (zlib の crc32() と同じ値)
     m_Logger.Write(FromMachine, LogNotice,
                    "fd%d: USB floppy drive %d (%u bytes, CRC-32 %08x; write-protected, the real disk is never written)", drive,
@@ -1582,7 +1588,7 @@ bool CKernel::EjectDisk(int drive, bool discard) {
     m_DiskPath[drive] = "";
     m_InUsePath[drive] = "";
     m_RealFloppy[drive] = false;
-    m_pEmulator->machine().ejectDisk(drive);
+    m_pEmulator->machine().ejectDisk(drive, true); // 入っていれば FDD の割り込みを立てる (実機で取り出したとき)
     delete m_pDisks[drive];
     // USB-FDD から読んだイメージの置き場 (m_pRealFloppyBuf) は使い回すので、解放しない
     if (m_pDiskData[drive] != m_pRealFloppyBuf[drive]) delete[] m_pDiskData[drive];
@@ -2465,6 +2471,8 @@ TShutdownMode CKernel::RunMachine() {
         m_Logger.Write(FromMachine, LogWarning, "pix68k_fail_core=%u: cores %u-%u are treated as not started",
                        failFrom, failFrom, CORES - 1);
     }
+    SetupHdmiRate(); // HDMI の周期を測る (SetupVsyncLock() の前)
+    SetupVsyncLock(); // コア 1 を起動する前
     // コア 0 が USB の転送で止まる間は、合成するコアが画面を写す (WithComposerPresenting())
     m_pEmulator->setPresenter(PresentFromComposer, this);
     bool allStarted = m_Cores.Initialize();
@@ -2624,7 +2632,11 @@ TShutdownMode CKernel::RunMachine() {
             m_SoundWindow.tick();
         }
         ControlFan();
+        PollHdmiRate(now, soundPaused); // hdmi_rate=auto: 画面モードの周期が変わっていたら HDMI を切り替える
         if (m_FrameTimingPending) WhileComposerPresents([this] { ReportFrameTiming(); });
+        // vsync_lock=on の待ち時間のログ: 区切られたかは外で見て (TS-6BGA を出している間などは区切られない)、
+        // 区切られていたら、写す役を任せてからログに書く
+        if (m_VsyncLogPending && TakeVsyncStats()) WhileComposerPresents([this] { LogVsync(); });
         if (m_CoreWorkPending[0] || m_CoreWorkPending[1]) WhileComposerPresents([this] { ReportCoreWork(); });
         if (m_pLastDump != nullptr) {
             if (now - lastDump >= (u64)m_TextDumpSeconds * CLOCKHZ) {
@@ -2820,6 +2832,8 @@ void CKernel::netEndHeavy() {
 
 // コア0専用。表示とスクショは同じ、読み手が所有するスナップショットを使う。
 void CKernel::ShowTsFrame() {
+    // hdmi_rate=auto でフレームバッファを戻せなかった: X68000 の画面と同じフレームバッファなら、前の番地に書かない
+    if (m_TsDisplay == m_Screen.GetFrameBuffer() && ScreenLost()) return;
     if (!m_TsDisplay) return;
     if (m_TsShared) {
         ShowTsShared(true);
@@ -2889,6 +2903,7 @@ void CKernel::RestoreMainScreen() {
 // TS-6BGA から X68000 の画面に戻して、次のフレームが来ないとき: 最後のフレームを写す。
 // 描けるフレームを 1 枚も受け取っていなければ (幅や高さが 0 のフレームだけのときも) 黒にする
 void CKernel::ShowLastMainFrame() {
+    if (ScreenLost()) return; // hdmi_rate=auto でフレームバッファを戻せなかった: 前の番地に書かない
     m_TsMainWait.stop();
     if (m_Menu.isOpen()) return; // メニューが描く
     const Emulator::Frame* last = PausedMainFrame();
@@ -2912,6 +2927,7 @@ void CKernel::ShowLastMainFrame() {
 // (TS-6BGA の VRAM とスクリーンショットの元の画像は変えない)。POST /message の字と左下のミキサーは、TS-6BGA を
 // 出している間は出ない
 void CKernel::ShowTsShared(bool fromLoop) {
+    if (ScreenLost()) return; // hdmi_rate=auto でフレームバッファを戻せなかった: 前の番地に書かない
     if (const auto* frame = m_pEmulator->takeTs6bga()) {
         m_TsFrame = frame;
         m_TsChanged = true;
@@ -2958,6 +2974,8 @@ void CKernel::ShowTsShared(bool fromLoop) {
         m_TsSwitchCount++;
         break;
     case platform::TsShareSwitch::SHOW_MAIN:
+        // vsync_lock=on の待ち時間の統計を取り直させる (写すコアは m_TsOwnsScreen を acquire で読んでから番号を読む)
+        __atomic_store_n(&m_VsyncScreenEpoch, m_VsyncScreenEpoch + 1, __ATOMIC_RELAXED);
         __atomic_store_n(&m_TsOwnsScreen, false, __ATOMIC_RELEASE);
         m_ShownWidth = -1; // 枠の外、数字、メッセージを含めて、すべて描き直す (ShowFrame())
         m_TsSwitchCount++;
@@ -3203,6 +3221,65 @@ bool CKernel::netKeyReport(u8 modifiers, const u8 keys[6]) {
     if (ok) DispatchKeys();
     LeaveCritical();
     return ok;
+}
+
+// VNC のサーバからのキー (#499)。/key と同じく KeyMerger の枠 (VncKeyboard) に入れて合わせる
+// FUK の読み出しの間 (X68000 を止めている) は、枠だけを書き換えて送らない (離したキーが枠に残り、読み出しのあとで
+// ほかのキーボードのレポートと合わさって押したままにならないように)
+bool CKernel::netVncKeys(u8 modifiers, const u8 keys[6]) {
+    if (m_pEmulator == nullptr) return false;
+    EnterCritical();
+    const bool ok = m_KeyMerge.set(VncKeyboard, modifiers, keys);
+    if (ok && !m_FukReading) DispatchKeys();
+    LeaveCritical();
+    return ok && !m_FukReading;
+}
+
+// VNC のサーバからのマウス (#499)。USB マウスと同じ m_Mouse で送る (キューの書き手を 1 つにするため、USB の割り込みを
+// 止める)。ボタンの状態は USB マウスと分けていないので、両方を同時に使うと押したままの状態が混ざる
+bool CKernel::netVncMouse(int dx, int dy, u8 buttons) {
+    if (m_pEmulator == nullptr || m_FukReading) return false;
+    Emulator* emu = m_pEmulator;
+    EnterCritical();
+    const bool toMenu = InputToMenu();
+    if (!toMenu) m_Mouse.report(dx, dy, buttons & 7, [emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
+    LeaveCritical();
+    return !toMenu;
+}
+
+bool CKernel::netMouseFeedback(u16& queued, u16& dispatched, bool& sent, bool& pending, s16& iocsX, s16& iocsY) {
+    if (m_pEmulator == nullptr) return false;
+    // m_Mouse に残っている (コア 1 へのキューが一杯で送れていない) かを先に見てから、送った数を読む
+    // (残りが送られたあとの数を読むように)
+    EnterCritical();
+    pending = m_Mouse.pending();
+    LeaveCritical();
+    m_pEmulator->mouseFeedback(queued, dispatched, sent, iocsX, iocsY);
+    return true;
+}
+
+bool CKernel::netVncMouseAccepts() {
+    if (m_pEmulator == nullptr || m_FukReading) return false;
+    EnterCritical();
+    const bool toMenu = InputToMenu();
+    LeaveCritical();
+    return !toMenu;
+}
+
+bool CKernel::netScreenSize(int& width, int& height) {
+    if (m_pEmulator == nullptr) return false;
+    m_pEmulator->screenSize(width, height);
+    return width > 0 && height > 0;
+}
+
+bool CKernel::netCaptureRequest(uint32_t* dst, unsigned capacity) {
+    if (m_pEmulator == nullptr) return false;
+    m_pEmulator->requestCapture(dst, capacity);
+    return true;
+}
+
+bool CKernel::netCaptureTake(int& width, int& height) {
+    return m_pEmulator != nullptr && m_pEmulator->takeCapture(width, height);
 }
 
 // メニューの下書き (m_pMenuCanvas)。はじめて呼んだときに、フレームバッファと同じ大きさを取る。
@@ -3478,6 +3555,21 @@ const platform::BezelImage* CKernel::LoadBezel(int filter) {
 void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
     if (fb == nullptr || fb->GetDepth() != 32 || frame.width <= 0 || frame.height <= 0) return;
+    // hdmi_rate=auto (#504): コア 0 が HDMI の周期を切り替える間 (m_ScreenHold) は、フレームバッファに書かず、m_Vsync も
+    // 読まない (そのフレームは出さない。モニタが同期を取り直していて、どのみち映らない間)。書いている間は m_ScreenBusy を
+    // 立てておき、コア 0 はそれが下りるのを待ってから切り替える (HoldScreen())。立ててから m_ScreenHold を見る
+    // (コア 0 は m_ScreenHold を立ててから m_ScreenBusy を見る。どちらも seq_cst なので、両方が相手を見落とすことはない)。
+    // この関数を同時に 2 つのコアが呼ぶことはないので、m_ScreenBusy は 1 つで足りる
+    struct Busy {
+        bool* flag;
+        explicit Busy(bool* f) : flag(f) {
+            if (flag != nullptr) __atomic_store_n(flag, true, __ATOMIC_SEQ_CST);
+        }
+        ~Busy() {
+            if (flag != nullptr) __atomic_store_n(flag, false, __ATOMIC_SEQ_CST);
+        }
+    } busy(dest == nullptr ? &m_ScreenBusy : nullptr);
+    if (dest == nullptr && __atomic_load_n(&m_ScreenHold, __ATOMIC_SEQ_CST)) return;
     if (dest == nullptr) __atomic_fetch_add(&m_MainPainted, 1u, __ATOMIC_RELEASE); // コア 0 か合成するコア
     u8* base = dest != nullptr ? dest : (u8*)(uintptr)fb->GetBuffer();
     const unsigned pitch = fb->GetPitch();
@@ -3564,6 +3656,10 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     // ログ用 (コア 0 が読む)。表で写したか、掛けた効果 (スキャンラインだけのときは、暗くする行を入れたときだけ)
     __atomic_store_n(&m_CrtShown, useMap ? shownKey : scanline && scale.ky >= 2 ? (int)platform::CRT_SCANLINE : 0,
                      __ATOMIC_RELAXED);
+    // vsync_lock=on: HVS が画面を読んでいない区間まで待ってから写す (#494)。時間のかかる表の作り進めを済ませてから、
+    // フレームバッファに書く (枠の外を塗る、右上の数字などを消す、行を写す) 前に待つ。このあと行を写し始めるまでに、
+    // 右上の数字などの準備 (フレームバッファには書かない、数 us) をはさむ。止まっているとき (メニュー) は待たない
+    if (dest == nullptr && !stopped) WaitVsyncWindow();
     if (modeChanged) {
         // 大きさか倍率が変わったら (最初の 1 回はログの文字を消すため)、写す範囲の外を不透明の黒にする
         // (アルファが 0 の黒は、HDMI で濃い灰色に見えることがあった)
@@ -4077,6 +4173,7 @@ void CKernel::StartSound() {
         return;
     }
     m_pSound = dev;
+    m_SoundIsHdmi = strcmp(mode, "hdmi") == 0;
     m_Logger.Write(FromMachine, LogNotice, "sound: %s, %u Hz", mode, pix68k_sound::RATE);
     if (strcmp(mode, "i2s") == 0) {
         // DAC を I2C で見つけて設定したかどうか (見つからなければ、設定の要らない DAC として送っている)
@@ -4914,6 +5011,15 @@ void CKernel::ReportSpeed() {
         m_Logger.Write(FromMachine, LogNotice, "core 3: woke %u times, %u of them with nothing to do (in total)", wakes,
                        empty);
     }
+    // コア 0 が待たずに仕事をしていた割合 (画面の右下のバーと同じ数え方。VNC のサーバの負荷を測るため。#499)
+    const u64 now = CTimer::GetClockTicks64();
+    if (m_ReportCore0At != 0 && now > m_ReportCore0At) {
+        const u64 dt = now - m_ReportCore0At, idle = m_Core0IdleTicks - m_ReportCore0Idle;
+        const unsigned busy = idle >= dt ? 0 : (unsigned)((dt - idle) * 1000 / dt);
+        m_Logger.Write(FromMachine, LogNotice, "core 0: busy %u.%u%% in the last interval", busy / 10, busy % 10);
+    }
+    m_ReportCore0At = now;
+    m_ReportCore0Idle = m_Core0IdleTicks;
 }
 
 // 前に出してからの音の大きさ (x68k::Sound::takeLevels()): MIDI の音源を足す前の音の最大、MIDI の音源が足した量の最大
@@ -5033,6 +5139,220 @@ void CKernel::ReportFrameTiming() {
     else
         m_Logger.Write(FromMachine, LogNotice, "core 1: waiting by spinning, up to %u us after the frame time",
                        t.worstLateUs);
+    ReportVsync();
+}
+
+// vsync_lock=on (#494): X68000 を動かす前に HDMI の周期を測り、測れたら Emulator に渡す (コア 1 を起動する前に呼ぶ)
+static constexpr unsigned kVsyncLockFrames = 32; // 測るフレーム数 (55Hz で 0.6 秒ほど起動が止まる)
+void CKernel::SetupVsyncLock() {
+    if (m_Settings.vsyncLock == 0) return;
+#if RASPPI >= 5
+    // SetupHdmiRate() が測っている間に、ファームウェアが HDMI の PLL を設定し直した: 測った周期は使わず、合わせない
+    if (m_HdmiRate.pllLost) {
+        m_Logger.Write(FromMachine, LogWarning, "vsync_lock: the HDMI PLL changed while measuring; not locking to the vsync");
+        return;
+    }
+#endif
+#if RASPPI >= 2
+    if (m_Vsync.reg == 0) MeasureVsync(kVsyncLockFrames, false); // pix68k_vsync_measure= で測ってあれば、それを使う
+    if (m_Vsync.reg == 0) {
+        m_Logger.Write(FromMachine, LogWarning, "vsync_lock: HDMI frame rate not measured; not locking to the vsync");
+        return;
+    }
+    // HVS が最後の行で止まる区間が短い (窓が最後の 1/16 の行からになる) と、HVS がまだ読んでいない行を書き換えて
+    // ティアリングが出るので合わせない
+    if (m_Vsync.window.endLine != m_Vsync.maxLine) {
+        m_Logger.Write(FromMachine, LogWarning,
+                       "vsync_lock: the HVS stays at the last line for only %u us per frame; not locking to the vsync",
+                       m_Vsync.idleNs / 1000);
+        return;
+    }
+    m_pEmulator->setVsyncLock(m_Vsync.periodNs, m_Vsync.reg, m_Vsync.maxLine, m_Vsync.lineNs);
+    m_Logger.Write(FromMachine, LogNotice,
+                   "vsync_lock: on; locks when the X68000 frame rate is within %u ppm of the HDMI frame rate",
+                   platform::VsyncPhaseLock::kEngagePpm);
+#else
+    m_Logger.Write(FromMachine, LogWarning, "vsync_lock: only on Raspberry Pi 2 and later; ignored");
+#endif
+}
+
+// 画面を写すコア (コア 0 か合成するコア) が、フレームバッファに写す前に呼ぶ (vsync_lock=on で合わせているときだけ待つ)。
+// HVS がすべての行を読み終えて次のフレームを待つ区間 (m_Vsync.window。platform::vsyncWindowFor()) まで待ち、待った時間を
+// コア 1 に返す。写すのは上の行からで HVS が読むより速いので、窓のうちに写し始めれば、HVS に追い越されない (ティアリングが
+// 出ない)。窓の中で着いたら待たずに写し、0 を返す。窓を過ぎたばかり (次の窓まで半周期より長い) なら、待たずに写して
+// (ティアリングが出うる)、遅れを負で返す (platform::vsyncShouldWait())。待つ間に割り込みなどで窓を見落とした (行の番号が
+// 減った) ときも、待つのをやめて写し、遅れとして返す。
+// コア 1 が写すとき (render_core=off など。コア 1 は X68000 を進める合間に写す) は待たない。待つとその間 X68000 も音を作る
+// のも止まり、コア 1 が測る位相に待った時間が混ざる
+// m_Vsync を読むのは、ShowFrame() が m_ScreenBusy を立てている間だけ (hdmi_rate=auto で、コア 0 が m_Vsync を書き換える
+// 間は呼ばれない。HoldScreen())
+void CKernel::WaitVsyncWindow() {
+    if (m_pEmulator == nullptr) return;
+    if (m_pEmulator->vsyncLockSerial() == 0 || m_pEmulator->vsyncStopped()) return;
+    if (m_Vsync.reg == 0) return;
+    const u64 serial = VsyncEpoch();
+    if (CMultiCoreSupport::ThisCore() == 1) return;
+    const platform::VsyncWindow w = m_Vsync.window;
+    const u64 t0 = CTimer::GetClockTicks64();
+    u32 line = read32(m_Vsync.reg) & kHvsLineMask;
+    s32 waitNs = 0;
+    if (!w.open(line)) {
+        const s32 until = platform::vsyncUntilWindowNs(line, w.endLine, m_Vsync.lineNs);
+        if (!platform::vsyncShouldWait(until, m_Vsync.periodNs)) {
+            waitNs = -(s32)(m_Vsync.periodNs - (u32)until);
+            __atomic_store_n(&m_VsyncLate, m_VsyncLate + 1, __ATOMIC_RELAXED);
+        } else {
+            // 待つのは、待ち始めに見積もった窓までの時間と 1ms まで。それを過ぎても窓に入らないか、行の番号が減った
+            // (割り込みなどで窓を見落とした) ら、待つのをやめて写し、遅れとして返す。行の番号が動いていなければ
+            // (画面が止まった) 待ち時間は返さない
+            const u64 limit = t0 + (u32)until / 1000 + 1000;
+            const u32 first = line;
+            u32 prev = line;
+            bool missed = false;
+            while (!w.open(line = read32(m_Vsync.reg) & kHvsLineMask)) {
+                if (m_pEmulator->vsyncStopped()) return; // 待っている間に vsync_lock をやめた (#503): すぐ写す
+                if (line < prev) {
+                    missed = true;
+                    break;
+                }
+                prev = line;
+                if (CTimer::GetClockTicks64() >= limit) {
+                    if (line == first) {
+                        __atomic_store_n(&m_VsyncTimeouts, m_VsyncTimeouts + 1, __ATOMIC_RELAXED);
+                        // 待ち時間は足さないが、ログの区切りには応える (合わせ直していたら前の区間の分は捨てる)
+                        VsyncWaitStats& st = m_VsyncWaitStats.current();
+                        if (st.serial != serial) {
+                            st = VsyncWaitStats();
+                            st.serial = serial;
+                        }
+                        m_VsyncWaitStats.endSample();
+                        return;
+                    }
+                    missed = true;
+                    break;
+                }
+            }
+            const u64 t1 = CTimer::GetClockTicks64();
+            // 割り込みなどで期限を過ぎてから戻り、次の窓に入っていたときも見落とした
+            if (t1 >= limit) missed = true;
+            const s64 waitedNs = (s64)(t1 - t0) * 1000;
+            if (missed) {
+                // 遅れ = 待った時間 - 窓までの時間 (窓を過ぎてからの時間)。少なくとも 1ns の遅れにする
+                s64 lateNs = waitedNs - until;
+                if (lateNs < 1) lateNs = 1;
+                waitNs = -(s32)lateNs;
+                __atomic_store_n(&m_VsyncLate, m_VsyncLate + 1, __ATOMIC_RELAXED);
+            } else {
+                waitNs = (s32)waitedNs;
+            }
+        }
+    }
+    m_pEmulator->reportVsyncWait(waitNs);
+    VsyncWaitStats& st = m_VsyncWaitStats.current();
+    if (st.serial != serial) { // 合わせ直した: 合わせていなかった前の区間の分は捨てる
+        st = VsyncWaitStats();
+        st.serial = serial;
+    }
+    if (st.n == 0 || waitNs < st.mn) st.mn = waitNs;
+    if (st.n == 0 || waitNs > st.mx) st.mx = waitNs;
+    st.total += waitNs;
+    st.n++;
+    m_VsyncWaitStats.endSample();
+}
+
+static constexpr u64 kVsyncMinIntervalUs = 5000000; // 捨てた区間から次に頼むまでの最短 (5 秒)
+
+// 10 秒ごとのログ (vsync_lock=on のとき)。ReportFrameTiming() から呼ぶ。合わせていなければすぐ出し、合わせていれば
+// 待ち時間の区切りを頼む (m_VsyncLogPending)。区切られたら主ループが TakeVsyncStats() で受け取り、LogVsync() で出す
+// (待ち時間の区間は写すコアが区切る)
+void CKernel::ReportVsync() {
+    if (m_Settings.vsyncLock == 0 || m_pEmulator == nullptr || m_pEmulator->vsyncHdmiPeriodNs() == 0) return;
+    if (m_pEmulator->vsyncStopped()) return; // 再起動までやめた (#503。やめたときに hdmi_rate がログに出している)
+    if (!MainOwnsScreen()) { // TS-6BGA が画面を持っている間は出さない
+        CancelVsyncLog();
+        return;
+    }
+    if (!m_pEmulator->vsyncLocked()) {
+        CancelVsyncLog();
+        uint32_t locked, frameNs;
+        int64_t shiftNs;
+        int32_t leadNs;
+        m_pEmulator->vsyncStats(locked, shiftNs, frameNs, leadNs);
+        const u32 hdmi = m_pEmulator->vsyncHdmiPeriodNs();
+        if (frameNs == 0) // Emulator::vsyncStep() に周期を渡していない
+            m_Logger.Write(FromMachine, LogNotice, "vsync_lock: not locked (core 2 is not composing frames)");
+        else
+            m_Logger.Write(FromMachine, LogNotice, "vsync_lock: not locked (X68000 frame %u.%03u us, HDMI %u.%03u us)",
+                           frameNs / 1000, frameNs % 1000, hdmi / 1000, hdmi % 1000);
+        return;
+    }
+    // 区間を捨ててからすぐ (メニューで止めていた分の報告が遅れて来たときなど) は頼まない (区間が数フレームになる)
+    if (m_VsyncDropTicks != 0 && CTimer::GetClockTicks64() - m_VsyncDropTicks < kVsyncMinIntervalUs * (CLOCKHZ / 1000000))
+        return;
+    m_VsyncLogPending = true;
+}
+
+// 主ループが m_VsyncLogPending の間に呼ぶ。写すコアが区切った待ち時間の区間を受け取れたら true (m_VsyncTaken に置く)。
+// 受け取った区間が今の合わせている間のものでなければ (区切りを頼んだあとに合わせ直した) 捨てて、次の区切りを待つ。
+// 合わせるのをやめていたら、出さずにやめる (次の 10 秒のログで not locked を出す)
+bool CKernel::TakeVsyncStats() {
+    // TS-6BGA が画面を持っている間は X68000 の画面を写さず、写すコアは区切らないので、出すのをやめる
+    // (CancelVsyncLog()。X68000 の画面に戻ると番号 (VsyncEpoch()) が変わり、戻る前の区間は捨てる)
+    if (m_pEmulator->vsyncLockSerial() == 0 || m_pEmulator->vsyncStopped() || !MainOwnsScreen()) {
+        CancelVsyncLog();
+        return false;
+    }
+    const u64 serial = VsyncEpoch();
+    VsyncWaitStats st;
+    if (!m_VsyncWaitStats.take(st)) {
+        m_VsyncRequested = true;
+        return false;
+    }
+    m_VsyncRequested = false;
+    // 前の区間か、やめる前に頼んだ区切りに応えた区間 (合わせ直したか X68000 の画面に戻った最初のフレームで区切られ、
+    // 1 フレームしか入っていない): 捨てる。すぐ頼み直すと、次の区間も 1 フレームほどになるので、この 10 秒のログは
+    // 出さず、捨ててから 5 秒 (kVsyncMinIntervalUs) 以上たった 10 秒ごとのログで頼む (その区間は 20〜30 秒になる)
+    if (st.serial != serial || m_VsyncDropNext) {
+        m_VsyncDropNext = false;
+        m_VsyncLogPending = false;
+        m_VsyncDropTicks = CTimer::GetClockTicks64();
+        return false;
+    }
+    m_VsyncTaken = st;
+    m_VsyncLogPending = false;
+    return true;
+}
+
+// 待ち時間のログを出すのをやめる。区切りを頼んだまま (IntervalHandoff には頼みが残る) なら、次に受け取る区間は、
+// 合わせ直したか X68000 の画面に戻った最初のフレームで区切られたもの (1 フレームだけ) なので、1 回捨てる
+void CKernel::CancelVsyncLog() {
+    m_VsyncLogPending = false;
+    if (m_VsyncRequested) m_VsyncDropNext = true;
+}
+
+// TakeVsyncStats() で受け取った区間を出す。合わせたフレームの数、写すコアが窓を待った時間 (区間の平均、最小、最大)、
+// 窓に間に合わなかった数、ずらした量の合計 (起動してから。正なら遅らせた)
+void CKernel::LogVsync() {
+    uint32_t locked, frameNs;
+    int64_t shiftNs;
+    int32_t leadNs;
+    m_pEmulator->vsyncStats(locked, shiftNs, frameNs, leadNs);
+    // 受け取ってから (写す役を任せる間に) 合わせ直したか、TS-6BGA に切り替えていたら出さない
+    if (m_pEmulator->vsyncLockSerial() == 0 || !MainOwnsScreen() || VsyncEpoch() != m_VsyncTaken.serial) {
+        m_VsyncDropTicks = CTimer::GetClockTicks64(); // 捨てた: 5 秒は次を頼まない (ReportVsync())
+        return;
+    }
+    const u32 hdmi = m_pEmulator->vsyncHdmiPeriodNs();
+    const VsyncWaitStats& st = m_VsyncTaken;
+    const u32 late = __atomic_load_n(&m_VsyncLate, __ATOMIC_RELAXED);
+    const u32 timeouts = __atomic_load_n(&m_VsyncTimeouts, __ATOMIC_RELAXED);
+    const s64 avg = st.n == 0 ? 0 : st.total / (s64)st.n;
+    m_Logger.Write(FromMachine, LogNotice,
+                   "vsync_lock: locked (X68000 frame %u.%03u us, HDMI %u.%03u us); %u frames locked; waited for the vblank "
+                   "%d us on average (%d..%d us) in %u frames, %u late (missed the vblank) and %u timeouts in total; frame ends %d us before the vblank; "
+                   "shifted %d us in total",
+                   frameNs / 1000, frameNs % 1000, hdmi / 1000,
+                   hdmi % 1000, locked, (int)(avg / 1000), st.mn / 1000, st.mx / 1000, st.n, late, timeouts, leadNs / 1000, (int)(shiftNs / 1000));
 }
 
 // キーボード slot の USB のレポート (修飾キーと 6 つのキー。USB の割り込み)。キーボードの種類に合わせて書き換え

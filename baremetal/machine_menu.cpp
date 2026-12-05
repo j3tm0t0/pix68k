@@ -239,6 +239,10 @@ void CKernel::DrawMenu() {
     // 下書きは、最後の X68000 の画面があるときだけ使う (ないときは描き直す下の画面がないので、フレームバッファに重ねる)
     const Emulator::Frame* const main = PausedMainFrame(); // 画面を共有するときは、最後に合成したフレーム (#476)
     u8* const canvas = main != nullptr ? MenuCanvas() : nullptr;
+    // hdmi_rate=auto でフレームバッファを戻せなかった: 前の番地に書かない。下書きがあれば下書きにだけ描く
+    // (画面には出ないが、ネットワークの口の /screen.ppm では見える)
+    const bool lost = ScreenLost();
+    if (lost && canvas == nullptr) return;
     u8* const base = canvas != nullptr ? canvas : shown;
     // 下書きには前のメニューが残っているので、X68000 の画面はすべての行を写す
     if (canvas != nullptr) m_RowCache.valid = false;
@@ -257,7 +261,7 @@ void CKernel::DrawMenu() {
     // 日本語のファイル名は CGROM の字で描く
     const uint8_t* cg = m_pEmulator != nullptr ? m_pEmulator->cgRom() : nullptr;
     m_Menu.draw((uint32_t*)base, (int)(pitch / 4), sw, sh, 0xff000000u, cg, cg != nullptr ? x68k::Machine::CG_SIZE : 0);
-    if (canvas != nullptr) platform::copyFrame(shown, pitch, canvas, pitch, sw, sh);
+    if (canvas != nullptr && !lost) platform::copyFrame(shown, pitch, canvas, pitch, sw, sh);
     // X68000 の画面の上にメニューを描いたので、次に写すときはすべての行を写す
     m_RowCache.valid = false;
 }
@@ -533,7 +537,7 @@ bool CKernel::insertDisk(int drive, const char* name, platform::MenuText& msg) {
     // 読めなければ、入っているディスクはそのまま (LoadDisk() は読めてから入れ替える)。
     // ただし、USB-FDD から読んだディスクが入っているドライブに USB-FDD を読み直すときは、先に取り出すので
     // (LoadRealFloppy()。同じバッファに読むため)、読めなければドライブは空になる
-    if (!LoadDisk(drive, name)) {
+    if (!LoadDisk(drive, name, true)) {
         // 読めないか、入っているディスクを書き戻せなかった (どちらかはログに出る)
         msg.add("cannot change to ").add(name);
         return false;
@@ -546,6 +550,10 @@ void CKernel::resetMachine() {
     // リセットしてもイメージはメモリに残るので、書けなくても続ける (あとで書き直す)
     FlushDisks();
     m_pEmulator->machine().powerOn();
+    // hdmi_rate=auto: 動かし始めて最初のフレームを終えるまで、リセットの前の画面モードの周期を見せない。主ループの
+    // 1 周の中で止めて動かし始める経路 (ゲームパッドからのリセット) でも、落ち着いた時間を数え直させる
+    m_pEmulator->forgetX68kFramePeriod();
+    m_HdmiRate.wasPaused = true;
     m_Logger.Write(FromMenu, LogNotice, "reset");
 }
 

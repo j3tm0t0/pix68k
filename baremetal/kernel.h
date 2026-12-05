@@ -36,6 +36,9 @@
 #include "platform/ts6bga_output.h"
 #include "platform/boot_profile.h"
 #include "platform/frame_scale.h"
+#include "platform/interval_handoff.h"
+#include "platform/hdmi_rate.h"
+#include "platform/vsync_lock.h"
 #include "platform/snapshot_wait.h"
 #include "platform/input_map.h"
 #include "platform/pad_map.h"
@@ -268,6 +271,7 @@ private:
     static void ShowSnapshotFrame(void* ctx, const Emulator::Frame* frame);
     void LogShownScreen();
     void LogOverscan();
+    void MeasureVsync(unsigned frames, bool verbose);
     // 画面を出す口 (#329、platform/display_select.h)。ChooseDisplay() は m_Screen を作る前に呼ぶので static
     struct DisplayChoice {
         const char* optText = nullptr;                              // cmdline.txt の pix68k_display
@@ -386,7 +390,8 @@ private:
     static FRESULT WriteFileReplacing(const char* path, const char* tmp, const void* data, unsigned size);
     static platform::ReadFrom<FRESULT> ReadWithFallback(const char* path, const char* tmp, u8*& data, unsigned& size);
     u8* ReadRom(const char* name, unsigned size);
-    bool LoadDisk(int drive, const char* name);
+    // user: 設定メニューで入れ替えた (実機のように FDD の割り込みを立て、少しあとに入れる。x68k::Machine::insertDisk())
+    bool LoadDisk(int drive, const char* name, bool user = false);
     void StartFuk(Emulator* emu); // fuk=on: FUK を探し、見つかれば内蔵の FDC の代わりに使う (#295)
     void ServiceFuk();            // 主ループから: 抜き差しを見て、ログに出す
     void ServiceFukRead();        // 主ループから: FUK のディスクの読み出し (#381)。読む間は X68000 を止める
@@ -403,7 +408,7 @@ public:
     bool ufdProgress(int phase, unsigned done, unsigned total);
 private:
 #endif
-    bool LoadRealFloppy(int drive, int unit); // fd<N>=usb-fdd:<unit> (unit は 0 から。USB-FDD の実物のディスクを読む。#286)
+    bool LoadRealFloppy(int drive, int unit, bool user = false); // fd<N>=usb-fdd:<unit> (unit は 0 から。USB-FDD の実物のディスクを読む。#286)
     bool m_RealFloppy[2] = {false, false};    // m_pDisks[drive] は USB-FDD から読んだディスク (書き出せる。#287)
     u8* m_pRealFloppyBuf[2] = {nullptr, nullptr}; // USB-FDD から読んだイメージの置き場 (ドライブごと。一度確保したら使い回す)
     static void RealFloppyWaitHook();             // USB-FDD への転送を待つ間に呼ばれる (ウォッチドッグを延ばす。ScanUsb() が登録)
@@ -546,6 +551,13 @@ private:
     void netUpdateWritten(bool tryboot) override { m_TrybootWanted = tryboot; }
     platform::ProfileRequest netBootProfile(const char* name) override;
     bool netKeyReport(u8 modifiers, const u8 keys[6]) override;
+    bool netVncKeys(u8 modifiers, const u8 keys[6]) override;
+    bool netVncMouse(int dx, int dy, u8 buttons) override;
+    bool netMouseFeedback(u16& queued, u16& dispatched, bool& sent, bool& pending, s16& iocsX, s16& iocsY) override;
+    bool netScreenSize(int& width, int& height) override;
+    bool netVncMouseAccepts() override;
+    bool netCaptureRequest(uint32_t* dst, unsigned capacity) override;
+    bool netCaptureTake(int& width, int& height) override;
     unsigned netLog(char* out) override { return m_LogRing.Snapshot(out); }
     void netThermal(CString& out) override;
     void netVersion(CString& out) override;
@@ -684,6 +696,88 @@ private:
     platform::BootDriveOption m_DriveOption = platform::BootDriveOption::AUTO; // cmdline.txt の pix68k_drive
     unsigned m_WantId = 0;             // cmdline.txt の pix68k_id (deploy のとき。なければ 0)
     bool m_UsbDevicesPending = false;  // FinishBootDrive() が処理した USB の装置を、UpdateUsbDevices() がまだ登録していない
+    // HDMI の vsync (#494。MeasureVsync() が測る。reg が 0 なら使えない)
+    struct VsyncInfo {
+        uintptr reg = 0;     // 行の番号を読む HVS の SCALER_DISPSTATx (Pi 5 は DISPx_STATUS)
+        unsigned channel = 0; // HVS のチャンネル (Pi 5 は 0 が HDMI0、1 が HDMI1)
+        u32 periodNs = 0;    // HDMI の周期
+        u32 maxLine = 0;     // 行の番号の最大
+        u32 idleNs = 0;      // 1 フレームのうち、行の番号が最大のまま止まっている時間
+        u32 lineNs = 0;      // 1 行の時間 (おおよそ。遅れを見積もるのに使う)
+        platform::VsyncWindow window;
+    } m_Vsync;
+    // 写すコアが窓を待った統計 (ログ用。書くのは写すコア (コア 0 か合成するコア。同時には写さない)、読むのはコア 0)。
+    // 10 秒ごとの区間は、写すコアが待ち時間を足したところで区切る (platform::IntervalHandoff)
+    struct VsyncWaitStats {
+        u32 n = 0;      // 待ち時間を返したフレームの数
+        s64 total = 0;  // 待ち時間の合計 (ns)
+        s32 mn = 0, mx = 0;
+        u64 serial = 0; // 区間の番号 (VsyncEpoch())。変わったら取り直す
+    };
+    platform::IntervalHandoff<VsyncWaitStats> m_VsyncWaitStats;
+    bool m_VsyncLogPending = false; // ReportVsync() が区切りを頼んで待っている (コア 0 だけが使う)
+    bool m_VsyncRequested = false;  // 区切りを頼んで、まだ受け取っていない (コア 0 だけが使う)
+    bool m_VsyncDropNext = false;   // 次に受け取る区間を捨てる (CancelVsyncLog()。コア 0 だけが使う)
+    u64 m_VsyncDropTicks = 0;       // 最後に区間を捨てた時刻 (TakeVsyncStats()。コア 0 だけが使う)
+    u32 m_VsyncScreenEpoch = 0;     // TS-6BGA から X68000 の画面に戻るたびに増やす (コア 0 が書く)
+    // 待ち時間の統計の区間の番号: 合わせ直すか、TS-6BGA から X68000 の画面に戻ると変わる
+    u64 VsyncEpoch() const {
+        return (u64)m_pEmulator->vsyncLockSerial() << 32 | __atomic_load_n(&m_VsyncScreenEpoch, __ATOMIC_RELAXED);
+    }
+    VsyncWaitStats m_VsyncTaken;    // TakeVsyncStats() が受け取った区間 (コア 0 だけが使う)
+    u32 m_VsyncLate = 0, m_VsyncTimeouts = 0; // 起動してからの数
+    // HDMI の周期の切り替え (hdmi_rate=auto、#504。hdmi_rate.cpp、platform/hdmi_rate.h)。コア 0 だけが使う
+    struct HdmiRate {
+        bool setup = false;             // SetupHdmiRate() を済ませた
+        bool on = false;                // 切り替えられる
+        bool relock = false;            // コア 1 が頼みを受け取ったら、vsync_lock を合わせ直させる
+        bool wasPaused = false;         // 前に PollHdmiRate() を呼んだとき、X68000 を止めていた
+        u64 lastPoll = 0;               // 前に PollHdmiRate() を呼んだ時刻
+        unsigned width = 0, height = 0; // HDMI に出している大きさ
+        u8 display = 2;                 // 口の ID (HDMI0 は 2、HDMI1 は 7)
+        uintptr rmReg = 0;              // Pi 5: HDMI の PLL の RM_OFFSET の番地
+        uintptr hdmiBase = 0;           // Pi 5: HDMI のレジスタ (音の CTS など) の番地
+        u32 periodNs = 0;               // Pi 5: 今の RM_OFFSET の周期 (計算の値)
+        u32 rmWritten = 0;              // Pi 5: RM_OFFSET にあるはずの値 (違えば、ファームウェアが PLL を設定し直した)
+        bool pllLost = false;           // Pi 5: ファームウェアが PLL を設定し直した。PLL にはもう書かない (再起動まで)
+        u32 ctsWritten = 0;             // Pi 5: 最後に書いた CTS (同じ値は書き直さない)
+        u32 totalPixels = 0;            // Pi 5: 1 フレームの画素の数 (帰線を含む。ピクセルバルブの設定から。0 なら CTS は書かない)
+        u32 baseOffset = 0;             // Pi 5: 起動時の RM_OFFSET (bit 30:0)
+        u32 basePeriodNs = 0;           // Pi 5: 起動時の HDMI の周期
+        unsigned switches = 0, failures = 0;
+        platform::HdmiRateDecider decider;
+    } m_HdmiRate;
+    bool m_SoundIsHdmi = false; // 音を HDMI に出している (StartSound())
+    // HDMI の周期を切り替える間、写すコアにフレームバッファを書かせず、m_Vsync も読ませない (ShowFrame())。
+    // m_ScreenHold はコア 0、m_ScreenBusy は写すコア (コア 0 か合成するコア。同時には写さないので 1 つで足りる) が書く。
+    // フレームバッファを戻せなかったら、m_ScreenHold は立てたままにする (前の番地に書かせない)
+    bool m_ScreenHold = false;
+    bool m_ScreenBusy = false;
+    // フレームバッファを戻せず、画面に書くのをやめている (コア 0 がフレームバッファに直接書く前に見る: 設定メニュー、
+    // 画面を共有する TS-6BGA。切り替えの間はコア 0 自身が切り替えているので、コア 0 から見て立っているのはこのときだけ)
+    bool ScreenLost() const { return __atomic_load_n(&m_ScreenHold, __ATOMIC_SEQ_CST); }
+    void HoldScreen();
+    void ReleaseScreen();
+    void SetupHdmiRate();
+    void PollHdmiRate(u64 now, bool paused);
+    enum class HdmiSwitch { OK, FAILED, RETRY }; // RETRY: 切り替えずにやめた (あとでもう 1 度試す)
+    HdmiSwitch SwitchHdmiRate(const platform::HdmiTimings& t, u32 frameNs);
+    bool ApplyHdmiTimings(const platform::HdmiTimings& t, bool& screenOk);
+    void RelockVsync();
+#if RASPPI >= 5
+    bool ApplyHdmiPeriodPi5(u32 periodNs);
+    void SyncHdmiCtsPi5();
+    bool HdmiPllChangedPi5();
+    void StopHdmiRatePi5(u32 rm);
+    u32 ReadPvTotalPixelsPi5(unsigned port) const;
+#endif
+    u32 ReadPixelClockHz(); // Pi 2 / Pi 3 だけ
+    void SetupVsyncLock();
+    void WaitVsyncWindow();
+    bool TakeVsyncStats();
+    void CancelVsyncLog();
+    void LogVsync();
+    void ReportVsync();
     int m_PixelOrderResult = -1;       // 画素の並びの設定の結果 (0 BGR、1 RGB、-1 失敗)
     // pix68k_gpu_scale (InitScreen())。GPU がフレームバッファを表示に拡大する横と縦の倍率 (使わなければ 1)
     int m_GpuScaleX = 1, m_GpuScaleY = 1;
@@ -833,6 +927,7 @@ private:
     void IdleUntil(u64 deadline);      // 時刻 deadline まで待つ (event_wait.h。届かなければ空回り)
     void SpinUs(unsigned us);          // us マイクロ秒、空回りで待つ (待った時間を m_Core0IdleTicks に足す)
     void AddCore0Idle(u64 t0, u64 irq0); // t0 (時刻) から今までを、その間の割り込みの時間を除いて m_Core0IdleTicks に足す
+    u64 m_ReportCore0At = 0, m_ReportCore0Idle = 0; // ReportSpeed() が前にコア 0 の使用率を出した時刻と、そのときの m_Core0IdleTicks
     u64 m_Core0IdleTicks = 0;          // コア 0 が IdleUntil() で待った時間の合計 (CTimer::GetClockTicks64() の単位。割り込みの
                                        // 処理時間は除く。画面の右下の使用率のバー。コア 0 だけが触る)
     void StartEventStream();
@@ -1001,9 +1096,11 @@ private:
     u64 m_OsdPublishedTicks = 0;       // その数が変わった時刻
     platform::KeyLogFilter m_KeyLog[MaxKeyboards]; // キーボードごとの、ログに出した最後のキーの状態 (#360)
     platform::KeyRemap m_KeyRemap[MaxKeyboards]; // キーボードごとの、種類に合わせたレポートの書き換え (Pi 400 の切り替えのキーなど)
-    // キーボードごとの押しているキー (書き換えたあと) を合わせる。最後の枠 (VirtualKeyboard) はネットワークからのキー入力
+    // キーボードごとの押しているキー (書き換えたあと) を合わせる。最後の 2 つの枠はネットワークからのキー入力
+    // (VirtualKeyboard は POST /type と /key、VncKeyboard は VNC のサーバ)
     static constexpr int VirtualKeyboard = MaxKeyboards;
-    platform::KeyMerger<MaxKeyboards + 1> m_KeyMerge;
+    static constexpr int VncKeyboard = MaxKeyboards + 1;
+    platform::KeyMerger<MaxKeyboards + 2> m_KeyMerge;
     platform::RebootKeyFilter m_RebootKeys; // Ctrl + Alt + Delete (Raspberry Pi の再起動) を見つけ、X68000 に送らない
     // Ctrl + Alt + Delete を押したこと (USB の割り込みから主ループへ) と、書けずに断ったあと 60 秒以内の 2 回目の扱い
     platform::RebootRequest m_RebootRequest{60 * (uint64_t)CLOCKHZ};

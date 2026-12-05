@@ -10,6 +10,11 @@
 // 置き換え先は、物理キーを押した時点の状態 (ラズベリーのキー、OPT.1 / OPT.2 を押しているか) で決め、離すまで変えない。
 // ラズベリーのキーや O / P を先に離しても、押したままのキーの出力は変わらない (かななどのロックキーを、離す順で
 // 意図せず押したことにしないため)。
+//
+// 普通の USB キーボード (STANDARD) は、左 GUI (Windows / Command) + M だけを Menu (0x76) に置き換え、ほかはそのまま渡す (#511)。
+// Scroll Lock も Menu もないキーボードでも、設定を書かずに設定メニューを開けるようにするため。左 GUI は X68000 の OPT.1
+// なので、修飾キーのビットは消さない (左 GUI 単体や、M 以外のキーとの組み合わせは前と同じ)。代わりに X68000 の OPT.1 + M は
+// 左 GUI では打てない。置き換えるかは M を押した時点で決め、離すまで変えない (左 GUI を先に離しても M にならない)。
 // ベアメタルでも使えるよう、例外、RTTI、STL は使わない (ヘッダだけ)。
 #pragma once
 
@@ -19,7 +24,7 @@
 namespace platform {
 
 enum class KeyLayout : uint8_t {
-    STANDARD, // 普通の USB キーボード (書き換えない)
+    STANDARD, // 普通の USB キーボード (左 GUI + M を Menu にするだけ)
     PI400_US, // Pi 400 の英語版
     PI400_JP, // Pi 400 の日本語版
 };
@@ -109,6 +114,7 @@ public:
         memset(pressed_, 0, sizeof pressed_);
         memset(out_, 0, sizeof out_);
         numLock_ = false;
+        mHeld_ = mMenu_ = false;
     }
     KeyLayout layout() const { return layout_; }
 
@@ -117,10 +123,6 @@ public:
         uint8_t keys[6];
         memcpy(keys, inKeys, 6);
         outMods = inMods;
-        if (layout_ == KeyLayout::STANDARD) {
-            memcpy(outKeys, keys, 6);
-            return;
-        }
         // ErrorRollOver などはそのまま渡す (KeyTracker が無視する。押しているキーの状態も変えない)
         for (int i = 0; i < 6; i++) {
             if (keys[i] >= 1 && keys[i] <= 3) {
@@ -128,13 +130,19 @@ public:
                 return;
             }
         }
+        if (layout_ == KeyLayout::STANDARD) {
+            applyStandard(inMods, keys, outKeys);
+            return;
+        }
         // 離したキーを忘れる
         uint8_t down[256 / 8] = {};
         for (int i = 0; i < 6; i++)
             if (keys[i] != 0) down[keys[i] >> 3] |= (uint8_t)(1u << (keys[i] & 7));
         for (int u = 0; u < 256; u++)
             if (isPressed(u) && !((down[u >> 3] >> (u & 7)) & 1)) setPressed(u, false);
-        const bool layer = (inMods & PI400_LAYER_MODIFIER) != 0;
+        // ラズベリーのキーは、修飾キーのビットのほか、キーの並びの usage 0xE3 でも受ける (KeyMerger と同じ。platform/key_merge.h)
+        bool layer = (inMods & PI400_LAYER_MODIFIER) != 0;
+        for (int i = 0; i < 6; i++) layer = layer || keys[i] == kLeftGuiUsage;
         // 新しく押したキーの置き換え先を決める。O / P を先に決める (同じレポートのラズベリー + O + C を OPT.1 + C にする)
         for (int pass = 0; pass < 2; pass++) {
             for (int i = 0; i < 6; i++) {
@@ -171,6 +179,22 @@ public:
     bool numLock() const { return numLock_; }
 
 private:
+    // 普通の USB キーボード: 左 GUI を押しながら押した M を Menu にする。修飾キーのビットとほかのキーはそのまま
+    // 左 GUI は、修飾キーのビットのほか、キーの並びの usage 0xE3 でも受ける (KeyMerger と同じ。platform/key_merge.h)
+    static constexpr uint8_t kLeftGuiBit = 0x08, kLeftGuiUsage = 0xe3, kUsageM = 0x10, kUsageMenu = 0x76;
+    void applyStandard(uint8_t inMods, const uint8_t keys[6], uint8_t outKeys[6]) {
+        bool mDown = false, gui = (inMods & kLeftGuiBit) != 0;
+        for (int i = 0; i < 6; i++) {
+            mDown = mDown || keys[i] == kUsageM;
+            gui = gui || keys[i] == kLeftGuiUsage;
+        }
+        if (!mDown) mHeld_ = mMenu_ = false;
+        else if (!mHeld_) {
+            mHeld_ = true;
+            mMenu_ = gui;
+        }
+        for (int i = 0; i < 6; i++) outKeys[i] = keys[i] == kUsageM && mMenu_ ? kUsageMenu : keys[i];
+    }
     // 新しく押したキー u の置き換え先 (0 なら送らない)
     uint8_t decide(uint8_t u, bool layer) {
         if (u == 0x53) {
@@ -181,6 +205,7 @@ private:
         }
         // 日本語版の 半角/全角 → 全角 (F19)。¥ は専用のキー (International3) がある。ラズベリーを押していても同じ
         if (layout_ == KeyLayout::PI400_JP && u == 0x35) return 0x6e;
+        if (u == kLeftGuiUsage) return 0; // キーの並びで来たラズベリーのキーも送らない
         if (!layer) return u;
         if (u == 0x12) return 0xe3; // O → OPT.1
         if (u == 0x13) return 0xe7; // P → OPT.2
@@ -207,6 +232,8 @@ private:
     uint8_t pressed_[32] = {}; // 押している物理キー (usage ごとに 1 ビット)
     uint8_t out_[256] = {};    // 押している物理キーの置き換え先 (押した時点で決める。0 は送らない)
     bool numLock_ = false;     // Pi 400: Num Lock のキーで切り替えた状態
+    bool mHeld_ = false;       // STANDARD: M を押している
+    bool mMenu_ = false;       // STANDARD: 押している M を Menu にした (押した時点で左 GUI を押していた)
 };
 
 } // namespace platform

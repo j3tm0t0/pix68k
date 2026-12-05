@@ -30,6 +30,12 @@ enum : uint8_t {
 };
 
 void Fdc::reset() {
+    fddIrq_ = false;
+    // 入れ替えの途中のディスクは、入ったことにする (割り込みは立てない)
+    for (int d = 0; d < DRIVES; d++) {
+        if (swapLines_[d]) inserted_[d] = drive_[d] && drive_[d]->loaded();
+        swapLines_[d] = 0;
+    }
     phase_ = COMMAND;
     cmdLen_ = cmdNeed_ = 0;
     resultLen_ = resultPos_ = 0;
@@ -50,20 +56,54 @@ void Fdc::reset() {
     sectorDone_ = false;
 }
 
-void Fdc::insert(int drive, FloppyImage* image) {
+void Fdc::insert(int drive, FloppyImage* image, bool notify) {
     if (drive < 0 || drive >= DRIVES) return;
-    // 転送の途中のセクタは前のイメージを指しているので、書き込みを前のイメージ (解放されているかもしれない) に戻さない
-    if (drive_[drive] != image && drive == us()) sector_ = nullptr;
+    if ((drive_[drive] != image || notify) && drive == us()) {
+        // 転送の途中のセクタは前のイメージを指しているので、書き込みを前のイメージ (解放されているかもしれない) に戻さない。
+        // 転送そのものも打ち切る (残りを新しいディスクに書かない。同じイメージを差し直したときも)
+        sector_ = nullptr;
+        abortForMediaChange();
+    }
+    if (notify && inserted_[drive]) fddIrq_ = true; // 前のディスクを取り出した
     drive_[drive] = image;
-    inserted_[drive] = image && image->loaded();
+    const bool loaded = image && image->loaded();
+    swapLines_[drive] = (notify && loaded) ? SWAP_LINES : 0;
+    inserted_[drive] = loaded && swapLines_[drive] == 0;
     ejectReq_ &= (uint8_t)~(1 << drive); // 前のディスクへの排出の指示は、新しいディスクには効かない
 }
 
-void Fdc::eject(int drive) {
+void Fdc::eject(int drive, bool notify) {
     if (drive < 0 || drive >= DRIVES) return;
-    if (drive == us()) sector_ = nullptr; // 取り出したイメージは解放されることがある
+    if (drive == us()) {
+        sector_ = nullptr; // 取り出したイメージは解放されることがある
+        if (drive_[drive]) abortForMediaChange();
+    }
+    if (notify && inserted_[drive]) fddIrq_ = true;
     drive_[drive] = nullptr;
     inserted_[drive] = false;
+    swapLines_[drive] = 0;
+}
+
+unsigned Fdc::swapMask() const {
+    unsigned m = 0;
+    for (int d = 0; d < DRIVES; d++)
+        if (swapLines_[d]) m |= 1u << d;
+    return m;
+}
+
+void Fdc::swapLine() {
+    for (int d = 0; d < DRIVES; d++) {
+        if (!swapLines_[d] || --swapLines_[d]) continue;
+        inserted_[d] = drive_[d] && drive_[d]->loaded();
+        fddIrq_ = true; // 新しいディスクが入った
+    }
+}
+
+// 転送の途中で、そのドライブのディスクが替わった: ノットレディで打ち切る
+void Fdc::abortForMediaChange() {
+    if (phase_ != EXEC_READ && phase_ != EXEC_WRITE && phase_ != EXEC_WRITE_ID) return;
+    st0_ = (uint8_t)((st0_ & ~0xc0) | ST0_ABNORMAL | ST0_NOT_READY);
+    endRw(false);
 }
 
 bool Fdc::takeEjectRequest(int drive) {
@@ -168,11 +208,13 @@ void Fdc::write(uint32_t offset, uint8_t v) {
             }
         }
         driveCtrl_ = v;
+        fddIrq_ = false;
         break;
     }
     case 0x7:
         // アクセスするドライブ: bit7 モーター、bit1-0 ドライブ
         access_ = (v & 0x80) ? (v & 3) : -1;
+        fddIrq_ = false;
         break;
     }
 }
@@ -201,7 +243,7 @@ void Fdc::execute() {
         st3 |= 0x08; // 両面
         if (cylinder_[u] == 0) st3 |= 0x10;
         if (ready(u)) st3 |= 0x20;
-        if (drive_[u] && drive_[u]->writeProtected()) st3 |= 0x40;
+        if (media(u) && media(u)->writeProtected()) st3 |= 0x40;
         result_[0] = st3;
         setResult(1, false);
         break;
@@ -241,7 +283,7 @@ void Fdc::execute() {
     }
     case 10: { // READ ID
         int t = track();
-        const FloppyImage* img = drive_[u];
+        const FloppyImage* img = media(u);
         bool ok = false;
         if (!ready(u)) {
             st0_ |= ST0_ABNORMAL | ST0_NOT_READY;
@@ -300,12 +342,12 @@ void Fdc::startReadWrite() {
     sectorDone_ = false;
     lastSector_ = false;
     bufPos_ = bufLen_ = 0;
-    if (!ready(u) || !drive_[u]) {
+    if (!ready(u) || !media(u)) {
         st0_ |= ST0_ABNORMAL | ST0_NOT_READY;
         endRw(false);
         return;
     }
-    if ((c == 5 || c == 9 || c == 13) && drive_[u]->writeProtected()) {
+    if ((c == 5 || c == 9 || c == 13) && media(u)->writeProtected()) {
         st0_ |= ST0_ABNORMAL;
         st1_ |= ST1_NW;
         endRw(false);
@@ -353,7 +395,7 @@ bool Fdc::stepSector() {
 bool Fdc::loadSector() {
     int c = cmd_[0] & 0x1f;
     int u = us();
-    FloppyImage* img = drive_[u];
+    FloppyImage* img = media(u);
     if (!img) {
         st0_ |= ST0_ABNORMAL | ST0_NOT_READY;
         endRw(false);
@@ -428,7 +470,7 @@ bool Fdc::loadSector() {
 
 void Fdc::commitWrite() {
     int u = us();
-    FloppyImage* img = drive_[u];
+    FloppyImage* img = media(u);
     if (!img) return;
     if (phase_ == EXEC_WRITE_ID) {
         // フォーマット: 受け取った ID のセクタがイメージにあれば D の値で埋める (配置は変えられない)
