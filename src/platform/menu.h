@@ -13,7 +13,7 @@
 // (SettingKey::restart) は、動いている値と違えば「*」を付け、「Restart」で反映する。
 // 拡張ボードと画面の出し方は別のページにある (主のページの「Boards」「Display」で Enter。Esc か「Back」で戻る)。主のページの行を増やすと
 // 768x512 に入りきらず、下の状態の行が出なくなるため。FPU board、Mercury Unit、Neptune-X、MIDI board は on / off を
-// 切り替える。Sprite RAM (スプライトのメモリの増設。sprite_ram=) も、本体の改造だがこのページに置く。MIDI の行き先 (MIDI out) は、MIDI ボードをつないだときだけ出し、この環境で選べないもの (MenuHost::hasMidiOut()) は飛ばす。
+// 切り替える。Sprite RAM (スプライトのメモリの増設。sprite_ram=) も、本体の改造だがこのページに置く。ジョイスティックのページ (主のページの「Joystick」) には、Joystick 1 / 2 (ジョイスティックのポートにつなぐもの。joy1= / joy2=。digital か Cyber Stick)、Cyber Stick: swap sticks と Cyber Stick: invert Y (サイバースティックにしたポートの、スティックの入れ替えと上下の反転。cyber_swap= / cyber_invert_y=。すぐに反映する)、Gamepad setup を置く。MIDI の行き先 (MIDI out) は、MIDI ボードをつないだときだけ出し、この環境で選べないもの (MenuHost::hasMidiOut()) は飛ばす。
 // 音源の ROM や SoundFont のファイル名はメニューでは変えない (pix68k.cfg に書く)。
 // ディスクの入れ替えと取り出し、リセット、ステートの保存と読み込みは、選んだときに MenuHost に頼む。
 // 画面の出し方は別のページにある (主のページの「Display」で Enter。値は「aspect + scanline,curve」のようにまとめて出す)。
@@ -216,6 +216,7 @@ private:
 } // namespace platform
 
 #include "platform/menu_wifi.h"
+#include "platform/menu_bt.h"
 
 namespace platform {
 
@@ -466,6 +467,9 @@ public:
     virtual bool saveSettings(const Settings& s, MenuText& msg) = 0;
     // 電源を入れ直して設定を反映する。戻ったら (ホスト版はメニューを閉じたあとに作り直す) true
     virtual bool restart(const Settings& s, MenuText& msg) = 0;
+    // restart() が、設定を保存してから電源を入れ直すか (ベアメタル版は pix68k.cfg に書く。ホスト版は書かずに作り直す)。
+    // メニューの「Restart」を「Save and restart」と出すかを決める
+    virtual bool restartSaves() const { return false; }
     // この環境の CPU (68030 / 68060 が使えるか)
     virtual bool has020() const { return x68k::Config::has020(); }
     // 画面の出し方 (video_scale=、video_filter=) をメニューで変えられるか
@@ -517,12 +521,20 @@ public:
     virtual bool hasOsdBars() const { return false; }
     // メニューで osd_bars= を変えた (すぐに反映する。呼ぶ時機は videoChanged() と同じ)
     virtual void osdBarsChanged(int on) { (void)on; }
+    // メニューで cyber_swap= / cyber_invert_y= (サイバースティックにしたポートの、スティックの入れ替えと上下の反転) を変えた
+    // (すぐに反映する)
+    virtual void cyberOptionsChanged(int swap, int invertY) {
+        (void)swap;
+        (void)invertY;
+    }
     // ゲームパッドのボタンの並びを決める画面 (platform/pad_setup.h) をメニューに出すか (ベアメタル版だけ)
     virtual bool hasPadSetup() const { return false; }
     // メニューで選んだ。メニューは閉じるので、閉じたあとに画面を開く
     virtual void startPadSetup() {}
     // Wi-Fi のページ (#449。platform/menu_wifi.h)。Wi-Fi を入れたカーネルだけが返す (nullptr なら項目を出さない)
     virtual WifiHost* wifiHost() { return nullptr; }
+    // Bluetooth のページ (#525。platform/menu_bt.h)。内蔵の Bluetooth を使える機種のカーネルだけが返す (nullptr なら項目を出さない)
+    virtual BtMenuHost* btMenuHost() { return nullptr; }
     // ドライブに入っているのが、実物のフロッピーディスクドライブ (USB-FDD) から読んだディスクか (platform/real_floppy.h)。
     // そうなら、メニューに「Save FD<N> image」を出す
     virtual bool hasRealFloppy(int drive) const {
@@ -624,9 +636,17 @@ public:
         pending_.videoFilter = running.videoFilter;
         pending_.osd = running.osd;
         pending_.osdBars = running.osdBars;
+        pending_.cyberSwap = running.cyberSwap;
+        pending_.cyberInvertY = running.cyberInvertY;
         // 音量もすぐに反映する (保存しないで閉じたあとに開き直したら、いま鳴っている音量を出す)
         for (int i = 0; i < Settings::VOLUMES; i++) pending_.volume[i] = running.volume[i];
         open_ = true;
+        prompt_ = false;
+        // 保存してある値は saved から (すぐ反映される設定は、上で pending_ をいまの値に替えてあるので)
+        for (int i = 0; i < kSettingKeyCount; i++) {
+            openHash_[i] = keyHash(pending_, kSettingKeys[i]);
+            savedHash_[i] = keyHash(saved, kSettingKeys[i]);
+        }
         page_ = MAIN;
         cursor_ = 0;
         status_.clear();
@@ -635,6 +655,7 @@ public:
         updateCheckPending_ = false;
         midiHint_ = nullptr;
         if (WifiHost* w = host_.wifiHost()) wifi_.refresh(*w);
+        if (BtMenuHost* b = host_.btMenuHost()) bt_.refresh(*b);
     }
     void close() {
         cancelWrite();
@@ -643,6 +664,15 @@ public:
     }
     // 開いている間、環境が 0.5 秒ごとに呼ぶ。描き直すなら true (Wi-Fi のページは様子と走査の結果を読み直す)
     bool tick() {
+        // 保存と再起動の確かめを出している間は読み直さない (状態の行に出した、再起動できない理由を書き換えないように)
+        if (prompt_) return false;
+        if (open_ && page_ == BLUETOOTH) {
+            if (BtMenuHost* b = host_.btMenuHost()) {
+                bt_.refresh(*b);
+                bt_.settle(status_);
+            }
+            return true;
+        }
         if (!open_ || page_ != WIFI) return false;
         if (WifiHost* w = host_.wifiHost()) {
             wifi_.refresh(*w);
@@ -680,9 +710,19 @@ public:
     // キーを押した (USB HID の usage。mods は修飾キーのビット。Shift は Wi-Fi のパスワードの入力だけが見る)。閉じたら false
     bool key(uint8_t u, uint8_t mods = 0) {
         if (!open_) return false;
+        // 閉じる前の確かめを出している間は、どのページの上でも、キーはそちらが受ける (#536)
+        if (prompt_) {
+            promptKey(u);
+            if (!open_) leaveWifi();
+            return open_;
+        }
         if (page_ == WIFI) {
             wifiKey(u, (mods & 0x22) != 0);
             if (!open_) leaveWifi();
+            return open_;
+        }
+        if (page_ == BLUETOOTH) {
+            btKey(u);
             return open_;
         }
         if (page_ == FILES) {
@@ -696,6 +736,7 @@ public:
         // 拡張ボードと画面の出し方のページでは、Esc (か BS) は主のページに戻る
         if (page_ != MAIN && (u == menu_key::ESC || u == menu_key::BACKSPACE)) {
             leavePage();
+            restartHint(); // このページで「*」の項目を変えたら、主のページの案内も合わせる
             return open_;
         }
         const int n = itemCount();
@@ -716,20 +757,31 @@ public:
             break;
         case menu_key::LEFT:
             change(item(cursor_), -1);
+            restartHint();
             break;
         case menu_key::RIGHT:
             change(item(cursor_), 1);
+            restartHint();
             break;
         case menu_key::ENTER:
-        case menu_key::KP_ENTER:
-            activate(item(cursor_));
+        case menu_key::KP_ENTER: {
+            const Item it = item(cursor_);
+            if (it == I_CLOSE) {
+                // Esc と同じ (activate() は状態の行を先に消す。出ていた知らせを、確かめの下にも出せるように)
+                host_.beginAction(MENU_ACTION_OTHER);
+                requestClose();
+                break;
+            }
+            activate(it);
+            if (open_ && !prompt_ && it != I_SAVE_SETTINGS) restartHint(); // Save settings の結果の文は残す
             break;
+        }
         case menu_key::ESC:
         case menu_key::BACKSPACE:
-            open_ = false;
+            requestClose();
             break;
         default:
-            if (isMenuKey(u, true)) open_ = false;
+            if (isMenuKey(u, true)) requestClose();
             break;
         }
         return open_;
@@ -797,6 +849,18 @@ public:
         }
     }
 
+    // draw() と同じ。half が 0 でなければ (stereo=sbs で左右に並べた絵を出しているとき。osd.h の osdStereoHalf())、
+    // 左端から幅 half と、half 画素右から幅 half を 1 つずつの画面とみなして、左右の目の両方に同じメニューを描く
+    void drawHalves(uint32_t* pixels, int pitch, int width, int height, int half, uint32_t opaque = 0,
+                    const uint8_t* cgrom = nullptr, size_t cgromSize = 0) const {
+        if (half <= 0 || half * 2 > width) {
+            draw(pixels, pitch, width, height, opaque, cgrom, cgromSize);
+            return;
+        }
+        draw(pixels, pitch, half, height, opaque, cgrom, cgromSize);
+        draw(pixels + half, pitch, half, height, opaque, cgrom, cgromSize);
+    }
+
     // UTF-8 の文字列 s を maxChars 桁 (全角は 2 桁) まで描く。入りきらなければ最後を「…」にする (layoutLine())。
     // x の右端と y の下端 (xmax、ymax) を超える分は描かない
     static void drawText(uint32_t* pixels, int pitch, int xmax, int ymax, int x, int y, const char* s, int maxChars,
@@ -809,9 +873,11 @@ public:
 
     // テスト用: 選んでいる項目の名前
     const char* currentLabel() const {
+        if (prompt_) return promptLabel(promptCursor_);
         if (page_ == FILES) return "files";
         if (page_ == WRITE) return writeYes_ ? "Yes" : "No";
         if (page_ == WIFI) return wifi_.currentLabel(labelBuf_, sizeof labelBuf_);
+        if (page_ == BLUETOOTH) return bt_.currentLabel(labelBuf_, sizeof labelBuf_);
         return label(item(cursor_));
     }
     // テスト用: 選んでいる項目の値の文字 (メニューの行の、名前の右に出すもの)。buf に入れて返す
@@ -822,19 +888,24 @@ public:
     }
     bool inFileList() const { return page_ == FILES; }
     bool inWifi() const { return page_ == WIFI; }
+    bool inBluetooth() const { return page_ == BLUETOOTH; }
+    // 閉じる前の確かめ (保存していない変更、再起動しないと反映されない変更があるとき) を出しているか
+    bool inLeavePrompt() const { return prompt_; }
     const MenuWifi& wifiForTest() const { return wifi_; }
     // いまのページの行 (試験用。MAX_ROWS 行まで)。hl はカーソルの行
     int linesForTest(char (*lines)[LINE_BYTES], int& hl) const { return buildLines(lines, hl); }
     int stateSlot() const { return slot_; }
 
 private:
-    enum Page { MAIN, FILES, BOARDS, DISPLAY, MIXER, WRITE, ROLLBACK, UPDATE, WIFI };
+    enum Page { MAIN, FILES, BOARDS, DISPLAY, MIXER, WRITE, ROLLBACK, UPDATE, WIFI, BLUETOOTH, JOYSTICK };
     enum Item {
         I_FD0, I_FD1, I_FD0_DUMP, I_FD1_DUMP, I_UFD_WRITE, I_HD0, I_CD, I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED,
-        I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_BOARDS, I_DISPLAY, I_MIXER, I_OSD, I_OSD_BARS, I_PAD_SETUP,
-        I_WIFI, I_SLOT, I_SAVE_STATE, I_LOAD_STATE, I_RESET, I_SAVE_SETTINGS, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_CLOSE,
+        I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_JOYSTICK, I_BOARDS, I_DISPLAY, I_MIXER, I_OSD, I_OSD_BARS,
+        I_WIFI, I_BLUETOOTH, I_SLOT, I_SAVE_STATE, I_LOAD_STATE, I_RESET, I_SAVE_SETTINGS, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_CLOSE,
         // ここから拡張ボードのページの項目
         I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_MIDI, I_MIDI_OUT, I_SPRITE_RAM, I_BACK,
+        // ここからジョイスティックのページの項目
+        I_JOY1, I_JOY2, I_CYBER_SWAP, I_CYBER_INVERT_Y, I_PAD_SETUP, I_JOY_BACK,
         // ここから画面の出し方のページの項目
         I_SCALE, I_SCANLINE, I_CURVE, I_MASK, I_BEZEL, I_DISPLAY_BACK,
         // ここから音のミキサーのページの項目 (I_VOL_OPM からの並びは Settings::volume と同じ)
@@ -882,12 +953,13 @@ private:
         case I_UPDATE_APPLY: return host_.hasUpdateCheck() && host_.updateVersion() != nullptr;
         case I_PAD_SETUP: return host_.hasPadSetup();
         case I_WIFI: return host_.wifiHost() != nullptr;
+        case I_BLUETOOTH: return host_.btMenuHost() != nullptr;
         default: return true;
         }
     }
     // 項目を出すページ
     static Page pageOf(Item it) {
-        return it >= I_UPDATE_NO ? UPDATE : it >= I_ROLLBACK_NO ? ROLLBACK : it >= I_VOL_OPM ? MIXER : it >= I_SCALE ? DISPLAY : it >= I_FPU_BOARD ? BOARDS : MAIN;
+        return it >= I_UPDATE_NO ? UPDATE : it >= I_ROLLBACK_NO ? ROLLBACK : it >= I_VOL_OPM ? MIXER : it >= I_SCALE ? DISPLAY : it >= I_JOY1 ? JOYSTICK : it >= I_FPU_BOARD ? BOARDS : MAIN;
     }
     // いま開いているページに出す項目か
     bool shown(Item it) const { return usable(it) && pageOf(it) == page_; }
@@ -901,14 +973,15 @@ private:
             if (!shown((Item)i)) continue;
             if (index-- == 0) return (Item)i;
         }
-        return page_ == BOARDS ? I_BACK : page_ == DISPLAY ? I_DISPLAY_BACK : page_ == MIXER ? I_MIXER_BACK : page_ == ROLLBACK ? I_ROLLBACK_NO : page_ == UPDATE ? I_UPDATE_NO : I_CLOSE;
+        return page_ == BOARDS ? I_BACK : page_ == JOYSTICK ? I_JOY_BACK : page_ == DISPLAY ? I_DISPLAY_BACK : page_ == MIXER ? I_MIXER_BACK : page_ == ROLLBACK ? I_ROLLBACK_NO : page_ == UPDATE ? I_UPDATE_NO : I_CLOSE;
     }
     const char* label(Item it) const {
         static const char* const kLabels[I_COUNT] = {
             "FD0", "FD1", "Save FD0 image", "Save FD1 image", "Write XDF", "HD0 (SASI)", "CD-ROM", "CPU", "Clock", "RAM", "High memory", "Local memory", "Max speed",
-            "SCSI board", "SC0", "SC1", "SC2", "SC3", "SC4", "SC5", "SC6", "Boards", "Display", "Sound mixer", "OSD", "OSD bars", "Gamepad setup",
-            "Wi-Fi", "State slot", "Save state", "Load state", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Restart", "Close",
+            "SCSI board", "SC0", "SC1", "SC2", "SC3", "SC4", "SC5", "SC6", "Joystick", "Boards", "Display", "Sound mixer", "OSD", "OSD bars",
+            "Wi-Fi", "Bluetooth", "State slot", "Save state", "Load state", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Restart", "Close",
             "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "Sprite RAM", "Back",
+            "Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Gamepad setup", "Back",
             "Scale", "Scanlines", "Curve", "Mask", "Bezel", "Back",
             "OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back",
             "No", "Yes, roll back and restart",
@@ -941,6 +1014,10 @@ private:
         case I_MIDI: return "midi";
         case I_MIDI_OUT: return "midi_out";
         case I_SPRITE_RAM: return "sprite_ram";
+        case I_JOY1: return "joy1";
+        case I_JOY2: return "joy2";
+        case I_CYBER_SWAP: return "cyber_swap";
+        case I_CYBER_INVERT_Y: return "cyber_invert_y";
         case I_SCALE: return "video_scale";
         case I_SCANLINE:
         case I_CURVE:
@@ -956,6 +1033,7 @@ private:
         case I_VOL_MASTER: return "vol_master";
         case I_OSD_BARS: return "osd_bars";
         case I_WIFI: return "wifi";
+        case I_BLUETOOTH: return "bluetooth";
         default: return nullptr;
         }
     }
@@ -964,6 +1042,12 @@ private:
         if (it == I_BOARDS) {
             // 拡張ボードのページのどれかを変えた
             for (int i = I_FPU_BOARD; i < I_BACK; i++)
+                if (usable((Item)i) && changed((Item)i)) return true;
+            return false;
+        }
+        if (it == I_JOYSTICK) {
+            // ジョイスティックのページのどれかを変えた (Joystick 1 / 2 は電源を入れ直すまで反映されない)
+            for (int i = I_JOY1; i < I_JOY_BACK; i++)
                 if (usable((Item)i) && changed((Item)i)) return true;
             return false;
         }
@@ -1030,6 +1114,9 @@ private:
             t.add(n[0] ? baseName(n) : "(none)");
             break;
         }
+        case I_JOYSTICK: // ポート 1 / 2 につなぐもの
+            t.add(pending_.joy[0] ? "Cyber Stick" : "digital").add(" / ").add(pending_.joy[1] ? "Cyber Stick" : "digital");
+            break;
         case I_BOARDS: {
             // つなぐボードの名前を並べる
             const int before = (int)strlen(t.str());
@@ -1056,6 +1143,16 @@ private:
             break;
         case I_SPRITE_RAM: // スプライトのメモリの量。64KB は増設した本体 (PCG 512 個)
             t.add(pending_.spriteRam ? "64KB" : "32KB");
+            break;
+        case I_JOY1: // ジョイスティックのポートにつなぐもの。Cyber Stick はサイバースティックのアナログモード
+        case I_JOY2:
+            t.add(pending_.joy[it - I_JOY1] ? "Cyber Stick" : "digital");
+            break;
+        case I_CYBER_SWAP: // on なら左スティックがスティック、右スティックの上下がスロットル。すぐに反映する
+            t.add(pending_.cyberSwap ? "on" : "off");
+            break;
+        case I_CYBER_INVERT_Y: // on ならスティックの上下を反転する。すぐに反映する
+            t.add(pending_.cyberInvertY ? "on" : "off");
             break;
         case I_MIDI_OUT:
             t.add(midiOutName(pending_.midiOut));
@@ -1131,6 +1228,9 @@ private:
         case I_WIFI:
             wifi_.summary(running_, t);
             break;
+        case I_BLUETOOTH:
+            bt_.summary(running_, t);
+            break;
         default:
             break;
         }
@@ -1143,7 +1243,18 @@ private:
         };
         char buf[LINE_BYTES];
         MenuText t(buf, sizeof buf);
-        if (page_ == WRITE) {
+        if (prompt_) {
+            line(promptKind_ == PROMPT_RESTART ? "Changes marked * need a restart  (Esc: back)" : "Changed settings are not saved  (Esc: back)");
+            line("");
+            for (int i = 0; i < PROMPT_ROWS; i++) {
+                t.clear();
+                t.add(" ").add(promptLabel(i));
+                if (i == promptCursor_) hl = n;
+                line(t.str());
+            }
+            line("");
+            line(status_.str());
+        } else if (page_ == WRITE) {
             line("EXPERIMENTAL: write an XDF to a USB-FDD disk");
             line("");
             const bool ask = askPartial() && !writeBusy_;
@@ -1165,8 +1276,13 @@ private:
         } else if (page_ == WIFI) {
             int rows = 0;
             wifi_.build(pending_, running_, [&](const char* s) { line(s); }, hl, rows, status_.str());
+        } else if (page_ == BLUETOOTH) {
+            int rows = 0;
+            bt_.build(pending_, running_, [&](const char* s) { line(s); }, hl, rows, status_.str());
+
         } else if (page_ != FILES) {
             line(page_ == BOARDS    ? "Expansion boards  (Esc: back)"
+                 : page_ == JOYSTICK ? "Joystick  (Esc: back)"
                  : page_ == DISPLAY ? "Display  (Esc: back)"
                  : page_ == MIXER   ? "Sound mixer  (Left / Right: 1 dB, Esc: back)"
                  : page_ == ROLLBACK ? "Roll back to the previous version?  (Esc: back)"
@@ -1178,12 +1294,17 @@ private:
             for (int i = 0; i < count; i++) {
                 const Item it = item(i);
                 t.clear();
-                t.add(changed(it) ? "*" : " ").add(label(it));
+                // 「*」の付いた変更があるとき、Restart は保存もすることを項目の名前で見せる (保存してから再起動する環境だけ)
+                t.add(changed(it) ? "*" : " ").add(it == I_RESTART && host_.restartSaves() && anyChanged() ? "Save and restart" : label(it));
                 char pad[LINE_BYTES];
                 MenuText v(pad, sizeof pad);
                 value(it, v);
                 if (v.str()[0]) {
-                    while (strlen(t.str()) < 16) t.add(" ");
+                    // 値は決まった桁から書く (ジョイスティックのページは項目の名前が長いので、桁を右に寄せる)。
+                    // 名前がその桁より長くても、値との間は 1 字空ける
+                    const size_t column = page_ == JOYSTICK ? 26 : 16;
+                    do t.add(" ");
+                    while (strlen(t.str()) < column);
                     t.add(v.str());
                 }
                 if (i == cursor_) hl = n;
@@ -1289,6 +1410,16 @@ private:
             break;
         case I_SPRITE_RAM:
             pending_.spriteRam = !pending_.spriteRam;
+            break;
+        case I_JOY1:
+        case I_JOY2:
+            pending_.joy[it - I_JOY1] = !pending_.joy[it - I_JOY1];
+            break;
+        case I_CYBER_SWAP:
+        case I_CYBER_INVERT_Y:
+            if (it == I_CYBER_SWAP) pending_.cyberSwap = !pending_.cyberSwap;
+            else pending_.cyberInvertY = !pending_.cyberInvertY;
+            host_.cyberOptionsChanged(pending_.cyberSwap, pending_.cyberInvertY);
             break;
         case I_MIDI:
             pending_.midi = !pending_.midi;
@@ -1457,7 +1588,8 @@ private:
 
     void activate(Item it) {
         // ページを移るだけなら状態の行は残す (拡張ボードのページで出した案内を、戻ったあとも読めるように)
-        if (it != I_BOARDS && it != I_BACK && it != I_DISPLAY && it != I_DISPLAY_BACK && it != I_MIXER && it != I_MIXER_BACK)
+        if (it != I_BOARDS && it != I_BACK && it != I_DISPLAY && it != I_DISPLAY_BACK && it != I_MIXER && it != I_MIXER_BACK &&
+            it != I_JOYSTICK && it != I_JOY_BACK)
             status_.clear();
         // ファイルの一覧を開くのは操作に数えない (FD の取り出しは一覧の中で選ぶ)。値を変える項目は change() が呼ぶ
         if (it == I_SAVE_STATE || it == I_LOAD_STATE || it == I_RESET || it == I_SAVE_SETTINGS || it == I_CLOSE ||
@@ -1501,6 +1633,9 @@ private:
         case I_BOARDS:
             enterPage(BOARDS);
             break;
+        case I_JOYSTICK:
+            enterPage(JOYSTICK);
+            break;
         case I_DISPLAY:
             enterPage(DISPLAY);
             break;
@@ -1510,11 +1645,20 @@ private:
             break;
         case I_WIFI:
             if (WifiHost* w = host_.wifiHost()) {
+                host_.beginAction(MENU_ACTION_OTHER); // 状態の行が替わるので、断られた Restart の 2 度押しは数え直す
                 enterPage(WIFI);
                 wifi_.enter(*w, status_);
             }
             break;
+        case I_BLUETOOTH:
+            if (BtMenuHost* b = host_.btMenuHost()) {
+                host_.beginAction(MENU_ACTION_OTHER);
+                enterPage(BLUETOOTH);
+                bt_.enter(*b, status_);
+            }
+            break;
         case I_BACK:
+        case I_JOY_BACK:
         case I_DISPLAY_BACK:
         case I_MIXER_BACK:
         case I_ROLLBACK_NO:
@@ -1565,13 +1709,21 @@ private:
             open_ = false;
             break;
         case I_SAVE_SETTINGS:
-            if (host_.saveSettings(pending_, status_) && status_.str()[0] == 0) status_.add("settings saved");
+            if (host_.saveSettings(pending_, status_)) {
+                settingsSaved();
+                savedTextMine_ = status_.str()[0] == 0;
+                if (savedTextMine_) {
+                    // 再起動しても使えない変更 (blockedReason()) があるときは、「再起動で反映」と言わずに理由を添える
+                    if (const char* why = blockedReason()) status_.add("settings saved; ").add(why);
+                    else status_.add(anyChanged() && host_.restartSaves() ? SAVED_NEEDS_RESTART : "settings saved");
+                }
+            }
             break;
         case I_RESTART:
             doRestart();
             break;
         case I_CLOSE:
-            open_ = false;
+            requestClose();
             break;
         default:
             change(it, 1);
@@ -1579,10 +1731,245 @@ private:
         }
     }
 
+    // ---- 保存と再起動の確かめ (#536) ----
+    // 次のときに、いまのページの上に重ねて出す:
+    // - Wi-Fi / Bluetooth のページで on / off を変えた (再起動しないと反映されない)
+    // - メニューを閉じようとしたとき、このメニューを開いてから変えた「*」の変更が残っているか、すぐ反映されるが
+    //   保存していない変更 (画面の出し方、OSD、音量) がある
+    // はじめに選んであるのは「保存して再起動」(か「保存して閉じる」) で、Enter を 1 回押せば済む。
+    // Esc は元のページに戻り、設定メニューのキーは何もせずに閉じる。
+    // (Settings の写し (4KB) は持たない。Menu は CKernel のメンバで、main() のスタックに載る。変えたかどうかは、設定ごとの
+    //  値のハッシュ (keyHash()) で見る)
+    enum PromptKind { PROMPT_RESTART, PROMPT_SAVE };
+    static constexpr int PROMPT_ROWS = 3;
+    static constexpr const char* SAVED_NEEDS_RESTART = "settings saved; * applied after a restart";
+
+    // 設定の 1 つの値のハッシュ (64 ビットの FNV-1a)。開いたときと保存したときの値を、これで覚えておく
+    static uint64_t keyHash(const Settings& s, const SettingKey& sk) {
+        uint64_t h = 14695981039346656037ull;
+        auto byte = [&h](uint8_t b) { h = (h ^ b) * 1099511628211ull; };
+        if (sk.kind == SettingKey::PATH) {
+            for (const char* p = settingPath(s, sk); *p; p++) byte((uint8_t)*p);
+        } else {
+            // クロックとローカルメモリは、「*」(changed()) と同じく、書いていないときの既定値も含めた実際の値で比べる
+            // (clock=16 のまま 68060 にしたときの 50MHz と、メニューで選んだ 50MHz を別の値にしない)
+            uint32_t v = (uint32_t)*settingInt(s, sk);
+            if (strcmp(sk.key, "clock") == 0) v = (uint32_t)s.effectiveClockMHz();
+            else if (strcmp(sk.key, "local_mem") == 0) v = (uint32_t)localMem(s);
+            for (int i = 0; i < 4; i++) byte((uint8_t)(v >> (i * 8)));
+        }
+        return h;
+    }
+    // このメニューを開いてから変えた (か、保存していない)「*」の変更が残っているか (開く前から保存してあって再起動を
+    // 待っている分は数えない。開くたびに尋ねないように)。入れ替えてすぐ反映された CD は、running_ も同じ値になっているので数えない
+    bool restartEdited() const {
+        // 「*」の付く項目 (changed()) のうち、開いてから変えたか、保存してある値と違うものがあるか
+        for (int i = 0; i < I_COUNT; i++) {
+            const Item it = (Item)i;
+            const char* k = cfgKey(it);
+            if (k == nullptr || !usable(it) || !changed(it)) continue;
+            const SettingKey* sk = findSettingKey(k);
+            if (sk == nullptr) continue;
+            const uint64_t h = keyHash(pending_, *sk);
+            if (h != openHash_[sk - kSettingKeys] || h != savedHash_[sk - kSettingKeys]) return true;
+        }
+        return false;
+    }
+    // メニューで変えられる設定に、保存していない変更があるか。
+    // - 再起動で反映する設定: 保存してある値と違う
+    // - すぐ反映される設定 (画面の出し方、OSD、音量): このメニューを開いてから変えて、保存してある値と違う
+    //   (前に保存せずに閉じた分は、開くたびに尋ねない)
+    // ディスクのイメージの入れ替え (FD、すぐ反映された CD。cdSwapped()) は数えない (入れ替えるたびに尋ねない)
+    bool unsaved() const {
+        static const char* const kLive[] = {"osd", "osd_bars", "video_scale", "video_filter", "vol_opm", "vol_adpcm",
+                                            "vol_mercury", "vol_ymf288", "vol_midi", "vol_cd", "vol_master",
+                                            "cyber_swap", "cyber_invert_y"};
+        for (int i = 0; i < kSettingKeyCount; i++) {
+            const SettingKey& sk = kSettingKeys[i];
+            const uint64_t h = keyHash(pending_, sk);
+            if (h == savedHash_[i]) continue;
+            if (sk.restart) return true;
+            if (h == openHash_[i]) continue;
+            for (const char* k : kLive)
+                if (strcmp(sk.key, k) == 0) return true;
+        }
+        return false;
+    }
+    // CD-ROM 装置の媒体をすぐ入れ替えた (running_ も同じ値にしてある): 保存するかは尋ねない
+    void cdSwapped() {
+        for (int i = 0; i < kSettingKeyCount; i++)
+            if (strcmp(kSettingKeys[i].key, "cd") == 0) savedHash_[i] = keyHash(pending_, kSettingKeys[i]);
+    }
+    void settingsSaved() {
+        for (int i = 0; i < kSettingKeyCount; i++) {
+            savedHash_[i] = keyHash(pending_, kSettingKeys[i]);
+            // すぐ反映される設定は、保存したあとで変えたら (開いたときの値に戻しても) 尋ねる
+            if (!kSettingKeys[i].restart) openHash_[i] = savedHash_[i];
+        }
+    }
+    // Wi-Fi を on にしたが、再起動しても動かない (net=off、net_token= がない。理由は wifi_.reason())
+    bool wifiWontStart() const { return host_.wifiHost() != nullptr && pending_.wifi && !running_.wifi && !wifi_.restartHelps(); }
+    // 「*」の変更のうち、再起動しても使えないものがあれば、その理由 (なければ nullptr)
+    const char* blockedReason() const {
+        if (wifiWontStart()) return wifi_.reason();
+        // 68000 で外付け SCSI ボードがなければ、CD-ROM 装置はつながらない (選んだときの知らせと同じ条件)
+        if (changed(I_CD) && pending_.cd[0] && pending_.cpu == 68000 && !pending_.scsiEx) return "CD-ROM needs scsi_ex=on or 68030";
+        return nullptr;
+    }
+    // 状態の行が、Save settings が自分で出した「settings saved...」か (環境が返した「settings saved; disks not written」は別)
+    bool savedText() const { return savedTextMine_ && strncmp(status_.str(), "settings saved", 14) == 0; }
+    const char* promptLabel(int row) const {
+        if (row == 2) return "Back";
+        if (promptKind_ == PROMPT_RESTART) {
+            if (row == 0) return host_.restartSaves() ? "Save and restart" : "Restart";
+            // 「*」の変更をもう保存してあれば、閉じても次の再起動で反映される
+            // (すぐ反映される設定に保存していない変更が混ざっていれば、そうは言わない)
+            if (!host_.restartSaves() || unsaved()) return "Close without saving";
+            return blockedReason() != nullptr ? "Close (saved)" : "Close (applied after the next restart)";
+        }
+        return row == 0 ? "Save settings and close" : "Close without saving";
+    }
+    void openPrompt(PromptKind kind) {
+        // 前に断られた Restart の「もう一度選ぶと書き戻さずに進む」は、ここで忘れてもらう (その断りの文はもう出ていない。
+        // 確かめの中で断られたときだけ、続けての Enter で進む)
+        host_.beginAction(MENU_ACTION_OTHER);
+        promptKind_ = kind;
+        promptCursor_ = 0;
+        promptActed_ = false;
+        prompt_ = true;
+    }
+    // メニューを閉じる。尋ねることがあれば、確かめを出す
+    void requestClose() {
+        // ホスト版 (Restart が設定を保存しない) では、再起動は勧めない: ホスト版の Restart は書き戻していないディスクの
+        // 中身を確かめずに捨てるので、Esc → Enter でそこへ行けないようにする。保存していない変更があることだけ尋ねる
+        const bool restart = host_.restartSaves() && restartEdited();
+        if (!restart && !unsaved()) {
+            open_ = false;
+            return;
+        }
+        // 状態の行の知らせ (「CD-ROM needs scsi_ex=on or X68030」など) は、確かめの下にもそのまま出す。操作の説明と、
+        // 主のページの案内は消す
+        // (保存できたことの文も消す)
+        if (strcmp(status_.str(), HELP) == 0 || strcmp(status_.str(), restartHintText()) == 0 || savedText()) status_.clear();
+        // Wi-Fi を on にしたが、再起動しても動かない (net=off など): その理由を出す
+        const char* why = blockedReason();
+        if (why != nullptr && (status_.str()[0] == 0 || savedText())) {
+            status_.clear();
+            status_.add(why);
+        }
+        openPrompt(restart ? PROMPT_RESTART : PROMPT_SAVE);
+        // 再起動しても使えない変更があるときは、再起動を勧めない (はじめに Back を選んでおく。理由は下の行)
+        if (restart && why != nullptr) promptCursor_ = 2;
+    }
+    void promptKey(uint8_t u) {
+        switch (u) {
+        case menu_key::UP:
+            promptCursor_ = (promptCursor_ + PROMPT_ROWS - 1) % PROMPT_ROWS;
+            break;
+        case menu_key::DOWN:
+            promptCursor_ = (promptCursor_ + 1) % PROMPT_ROWS;
+            break;
+        case menu_key::ESC:
+        case menu_key::BACKSPACE:
+            closePrompt();
+            break;
+        case menu_key::ENTER:
+        case menu_key::KP_ENTER:
+            if (promptCursor_ == 1) {
+                status_.clear();
+                open_ = false;
+            } else if (promptCursor_ == 2) {
+                closePrompt();
+            } else if (promptKind_ == PROMPT_RESTART) {
+                // 再起動できなければ、理由を状態の行に出して確かめに残る (ディスクを書き戻せないときは、もう一度 Enter で進む)
+                status_.clear();
+                promptActed_ = true;
+                host_.beginAction(MENU_ACTION_RESTART);
+                doRestart();
+            } else {
+                status_.clear();
+                promptActed_ = true;
+                host_.beginAction(MENU_ACTION_OTHER);
+                if (host_.saveSettings(pending_, status_)) {
+                    settingsSaved();
+                    savedTextMine_ = false;
+                    // 保存はできたが知らせがある (ディスクを書き戻せなかった) ときは、閉じずに読んでもらう。
+                    // Wi-Fi / Bluetooth のページは 0.5 秒ごとに状態の行を書き換えるので、主のページに戻って出す。
+                    // (ホスト版は、保存できたら「settings saved」とだけ返す)
+                    if (status_.str()[0] == 0 || strcmp(status_.str(), "settings saved") == 0) {
+                        open_ = false;
+                    } else {
+                        prompt_ = false;
+                        if (page_ == WIFI) leaveWifi();
+                        else if (page_ == BLUETOOTH) leavePage();
+                    }
+                }
+            }
+            break;
+        default:
+            if (isMenuKey(u, true)) open_ = false; // 設定メニューのキーをもう一度: 何もせずに閉じる
+            break;
+        }
+    }
+    // 確かめをやめて元のページに戻る
+    void closePrompt() {
+        host_.beginAction(MENU_ACTION_OTHER); // 確かめの中で断られた Restart の 2 度押しも、ここで忘れてもらう
+        prompt_ = false;
+        // 確かめの中で出した文 (再起動や保存ができない理由) は消す。何もせずに戻っただけなら、前から出ていた知らせ
+        // (「CD-ROM needs scsi_ex=on or X68030」など) は残す
+        if (promptActed_) status_.clear();
+    }
+    // 主のページで「*」の付く変更があれば、状態の行で次にすることを知らせる (ほかの知らせが出ていれば、そのまま)。
+    // ほかのページの状態の行は、Esc で戻ることの案内や、その項目の案内に使っている
+    const char* restartHintText() const { return host_.restartSaves() ? "* changed: choose Save and restart to apply" : "* changed: choose Restart to apply"; }
+    void restartHint() {
+        if (page_ != MAIN) return;
+        const char* cur = status_.str();
+        // 「settings saved...」も書き換える (保存のあとでまた変えたら、その変更は保存していない)
+        // (「settings saved; disks not written」のような知らせと、保存してから何も変えていないときの文は残す)
+        const bool mine = strcmp(cur, restartHintText()) == 0 || (savedText() && unsaved());
+        if (!anyChanged()) {
+            if (mine) status_.clear(); // 元の値に戻した
+            return;
+        }
+        if (cur[0] != 0 && strcmp(cur, HELP) != 0 && !mine) return;
+        status_.clear();
+        status_.add(restartHintText());
+    }
+
     void doRestart() {
         if (host_.restart(pending_, status_)) {
             restartPending_ = true;
             open_ = false;
+        }
+    }
+    // Bluetooth のページのキー
+    void btKey(uint8_t u) {
+        BtMenuHost* b = host_.btMenuHost();
+        if (b == nullptr) {
+            leavePage();
+            return;
+        }
+        const int was = pending_.bluetooth;
+        switch (bt_.key(*b, pending_, u, status_)) {
+        case MenuBt::LEAVE:
+            page_ = MAIN;
+            cursor_ = mainCursor_;
+            break;
+        case MenuBt::CLOSE:
+            status_.clear(); // このページの文 (消す確かめの「press Enter again...」など。確かめは取り消してある) は持ち越さない
+            requestClose();
+            break;
+        case MenuBt::RESTART:
+            host_.beginAction(MENU_ACTION_RESTART);
+            page_ = MAIN;
+            cursor_ = mainCursor_;
+            doRestart();
+            break;
+        case MenuBt::STAY:
+            // on / off を変えたら、その場で保存と再起動を尋ねる (#536)
+            if (pending_.bluetooth != was && pending_.bluetooth != running_.bluetooth) openPrompt(PROMPT_RESTART);
+            break;
         }
     }
     // Wi-Fi のページのキー
@@ -1593,12 +1980,14 @@ private:
             return;
         }
         // beginAction() は Restart のときだけ呼ぶ (ほかのキーで呼ぶと、書き戻せずに断った Restart の 2 度押しが数えられない)
+        const int was = pending_.wifi;
         switch (wifi_.key(*w, pending_, running_, u, shift, status_)) {
         case MenuWifi::LEAVE:
             leaveWifi();
             break;
         case MenuWifi::CLOSE:
-            open_ = false;
+            status_.clear(); // このページの文 (Delete の「press Enter again...」など。確かめは取り消してある) は持ち越さない
+            requestClose();  // 閉じたら、key() が leaveWifi() を呼ぶ
             break;
         case MenuWifi::RESTART:
             host_.beginAction(MENU_ACTION_RESTART);
@@ -1606,6 +1995,10 @@ private:
             doRestart();
             break;
         case MenuWifi::STAY:
+            // on / off を変えたら (ネットワークを保存して on になったときも)、その場で保存と再起動を尋ねる (#536)。
+            // on にしても再起動で動かないとき (net=off など。理由はページの 2 行目に出ている) は、理由を隠さないように出さない
+            if (pending_.wifi != was && pending_.wifi != running_.wifi && (!pending_.wifi || wifi_.restartHelps()))
+                openPrompt(PROMPT_RESTART);
             break;
         }
     }
@@ -1812,15 +2205,15 @@ private:
                 leaveFolder();
                 break;
             }
-            page_ = MAIN;
-            status_.clear();
-            break;
+            [[fallthrough]];
         case menu_key::ESC:
+            // 状態の行を消すので、断られた Restart や取り出しの「もう一度選ぶと進む」も忘れてもらう
+            host_.beginAction(MENU_ACTION_OTHER);
             page_ = MAIN;
             status_.clear();
             break;
         default:
-            if (isMenuKey(u, true)) open_ = false;
+            if (isMenuKey(u, true)) requestClose();
             break;
         }
     }
@@ -1858,7 +2251,11 @@ private:
             cancelWrite();
             break;
         default:
-            if (isMenuKey(u, true)) close();
+            // 書き込みをやめて主のページに戻り、設定の変更が残っていれば尋ねてから閉じる
+            if (isMenuKey(u, true)) {
+                cancelWrite();
+                requestClose();
+            }
             break;
         }
     }
@@ -1916,11 +2313,13 @@ private:
             if (r > 0) {
                 copyString(pending_.cd, Settings::PATH_SIZE, name);
                 copyString(running_.cd, Settings::PATH_SIZE, name);
+                cdSwapped();
                 if (status_.str()[0] == 0) status_.add(name[0] ? "CD-ROM: inserted" : "CD-ROM: ejected");
             } else if (r == -2) {
                 // 装置は空になった: 設定も、媒体なしにする
                 pending_.cd[0] = 0;
                 running_.cd[0] = 0;
+                cdSwapped();
             } else if (r == 0) {
                 copyString(pending_.cd, Settings::PATH_SIZE, name);
                 // CD-ROM は SCSI につなぐ (68000 の機種は外付け SCSI ボードが要る)
@@ -1954,6 +2353,14 @@ private:
     const char* midiHint_ = nullptr;   // 状態の行に出した midiHint() の案内 (出していなければ nullptr)
     int slot_ = 0;
     Settings running_, pending_;
+    // 保存と再起動の確かめ (#536)
+    bool prompt_ = false;
+    bool savedTextMine_ = false; // 状態の行の「settings saved...」は、Save settings の項目が自分で出した
+    bool promptActed_ = false; // 確かめの 1 行目を選んだ (状態の行に、その結果を書いた)
+    PromptKind promptKind_ = PROMPT_RESTART;
+    int promptCursor_ = 0;
+    uint64_t openHash_[kSettingKeyCount] = {};  // 開いたときの pending_ の、設定ごとの keyHash()
+    uint64_t savedHash_[kSettingKeyCount] = {}; // 保存してある設定の、設定ごとの keyHash()
     MenuFileList files_;
     MenuFileKind fileKind_ = MenuFileKind::FLOPPY;
     char dir_[LIST_PATH] = {};        // 一覧のフォルダ (一覧の根からの相対パス。"" か / で終わる)
@@ -1968,6 +2375,7 @@ private:
     char statusBuf_[LINE_BYTES];
     MenuText status_;
     MenuWifi wifi_;
+    MenuBt bt_;
     mutable char labelBuf_[LINE_BYTES] = {};
 };
 

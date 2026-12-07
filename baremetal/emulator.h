@@ -29,8 +29,10 @@
 
 #include "single_core.h"
 #include "platform/frame_handoff.h"
+#include "platform/input_map.h"
 #include "platform/core_work.h"
 #include "platform/interval_handoff.h"
+#include "platform/stereo_sbs.h"
 #include "platform/vsync_lock.h"
 #include "x68k/machine.h"
 #include "x68k/render.h"
@@ -67,10 +69,16 @@ private:
 class Emulator {
 public:
     struct Frame {
-        uint32_t* pixels = nullptr; // XRGB8888、1 行 PITCH 画素
+        uint32_t* pixels = nullptr; // XRGB8888、1 行 framePitch() 画素
         int width = 0, height = 0;
+        // 左右の目の絵を並べたフレームか (stereo=sbs。platform/stereo_sbs.h)。width は並べた幅。写す側は、表示の幅
+        // いっぱいの枠に写す
+        bool stereo = false;
     };
     static constexpr int PITCH = x68k::Renderer::MAX_WIDTH;
+    // stereo=sbs のときの 1 行の画素数。並べた絵は、余白を入れて片目の幅の 8/3 倍 (1920x1080 の表示。512 ドットで 1366。
+    // 768 ドットは 2048 になり表示の幅を超えるので、横を半分にして 1024)
+    static constexpr int STEREO_PITCH = 2048;
 
     Emulator() {}
     ~Emulator();
@@ -85,6 +93,21 @@ public:
     bool init(const uint8_t* ipl, const uint8_t* cg, int64_t localSeconds, const x68k::Config& config = x68k::Config(),
               bool renderCore = true, bool soundCore = true, const uint8_t* scsiRom = nullptr);
     x68k::Machine& machine() { return *machine_; }
+    // フレームの 1 行の画素数 (ふだんは PITCH、enableStereo() のあとは STEREO_PITCH)
+    int framePitch() const { return framePitch_; }
+    // stereo=sbs: 立体視端子を使うソフトの左右の目の絵を、1 枚のフレームに左右に並べて渡す (platform/stereo_sbs.h、#541)。
+    // init() の前に呼ぶ (フレームのバッファを広く取る)。メモリが足りなければ false (並べない)
+    // swap なら左右の目を入れ替える (stereo_swap=on)
+    bool enableStereo(bool swap = false);
+    // 左右に並べる用意ができているか。enableStereo() が true を返しても、init() で広いバッファが取れなければ false になる
+    // (そのときは、ふつうの幅のバッファで動く)
+    bool stereoEnabled() const { return stereo_ != nullptr; }
+    // 並べた絵を出す表示の大きさと、余白の付け方 (fill なら余白なし。video_scale=full)。コア 0 が呼ぶ (起動のときと、
+    // 設定メニューで video_scale= を変えたとき)。呼ぶまでと、sw か sh が 0 のときは並べない
+    void setStereoDisplay(int sw, int sh, bool fill) {
+        const uint32_t v = sw > 0 && sh > 0 && sw < 0x8000 && sh < 0x8000 ? (uint32_t)sw << 16 | (uint32_t)sh << 1 | (fill ? 1u : 0u) : 0u;
+        __atomic_store_n(&stereoDisplay_, v, __ATOMIC_RELEASE);
+    }
     // retainMain: 合成するコアが写した X68000 のフレームもコア 0 に渡す (FrameHandoff::retainSelfFrames())。第2 HDMI に
     // X68000 の画面を写す 2 画面のときだけ要る。画面を共有するとき (#476) は false (渡すとコア 0 が同じフレームを
     // もう一度フレームバッファに写し、写した fps も 2 倍に数える)
@@ -180,7 +203,29 @@ public:
         height = (int)(v & 0xffff);
     }
     // ジョイスティック (port は 0 か 1、bits は InputSink::JOY_*)
-    bool joystickEvent(int port, uint8_t bits) { return discard() || input_.push(EV_JOY | (uint32_t)(port & 1) << 8 | bits); }
+    // turbo は、bits のうち連射にするトリガ (JOY_A / JOY_B)。フレームごとに押す / 離すを繰り返す (dispatchAnalog())
+    bool joystickEvent(int port, uint8_t bits, uint8_t turbo = 0) {
+        return discard() || input_.push(EV_JOY | (uint32_t)(turbo & 0x3f) << 16 | (uint32_t)(port & 1) << 8 | bits);
+    }
+    // サイバースティックにしたポートの、今の軸とボタン (USB の割り込みから。値が細かく揺れるのでリングには積まず、
+    // 最新の値だけを置く。コア 1 がフレームの切れ目で Machine に渡す。軸とボタンは別々の 32 ビットで、片方だけ新しい
+    // ことがあってもよい)
+    // turbo は連射にするボタン (押している間。platform::cyberStickFromPad() の turbo)。コア 1 が 2 フレームごとに押す / 離す
+    // 押したボタン (連射のボタンも) は、コア 1 が次のフレームの切れ目で見るまで覚えておく (analogPressed_)。フレームの
+    // 間に押して離しても、1 フレームは押したことになる。forget が true なら、覚えていた分を捨てる (設定メニューを開く
+    // ときなど、離したことにするとき)
+    void setAnalogStick(int port, const platform::InputSink::AnalogStick& st, uint16_t turbo = 0, bool forget = false) {
+        const uint32_t axes = (uint32_t)st.ch[0] | (uint32_t)st.ch[1] << 8 | (uint32_t)st.ch[2] << 16 | (uint32_t)st.ch[3] << 24;
+        const uint32_t buttons = (uint32_t)st.buttons | (uint32_t)turbo << 16;
+        __atomic_store_n(&analogAxes_[port & 1], axes, __ATOMIC_RELAXED);
+        __atomic_store_n(&analogButtons_[port & 1], buttons, __ATOMIC_RELAXED);
+        // 覚えるのは、押し始めたボタンだけ (押し続けたボタンを離したときに、1 フレーム余計に押したことにしない)
+        const uint32_t rise = buttons & ~analogStored_[port & 1];
+        analogStored_[port & 1] = buttons;
+        if (forget) __atomic_store_n(&analogPressed_[port & 1], 0u, __ATOMIC_RELAXED);
+        else if (rise) __atomic_fetch_or(&analogPressed_[port & 1], rise, __ATOMIC_RELAXED);
+    }
+    bool discardingInput() const { return __atomic_load_n(&discardInput_, __ATOMIC_ACQUIRE) != 0; }
     void setDiscardInput(bool on) { __atomic_store_n(&discardInput_, on ? 1u : 0u, __ATOMIC_RELEASE); }
     // X68000 のキーボードの LED (Keyboard::leds() の値)
     uint8_t leds() const { return __atomic_load_n(&leds_, __ATOMIC_RELAXED); }
@@ -429,6 +474,7 @@ private:
     void chooseCores();
     void pauseHere();
     void dispatchInput(uint32_t v);
+    void dispatchAnalog(bool frame = true); // setAnalogStick() の値が変わっていたら Machine に渡す (frame: フレームの切れ目から)
     void serviceRequests();
     void publishMouseFeedback(); // フレームの終わりにマウスの様子を出す (コア 1)
     void publishStats(uint64_t cycles, uint64_t micros, uint64_t frames);
@@ -494,6 +540,16 @@ private:
     // 入力のリングバッファの値: bit31-28 が種類
     static constexpr uint32_t EV_KEY = 0u << 28, EV_MOUSE = 1u << 28, EV_JOY = 2u << 28;
     InputRing input_;
+    uint8_t joyBits_[2] = {0, 0}, joyTurbo_[2] = {0, 0}, joySent_[2] = {0, 0}; // ジョイスティックの連射 (コア 1 だけが使う)
+    platform::TurboPhase joyPhase_[2], analogPhase_[2]; // 連射の押す / 離す (ふつうのジョイスティックと、サイバースティック)
+    unsigned long analogFrame_ = 0; // dispatchAnalog() を呼んだ回数 (連射の押す / 離すを決める)
+    static constexpr uint32_t ANALOG_CENTER = 0x80808080u;
+    uint32_t analogAxes_[2] = {ANALOG_CENTER, ANALOG_CENTER}, analogButtons_[2] = {0, 0};          // USB の割り込みが書く
+    uint32_t analogStored_[2] = {0, 0};  // setAnalogStick() が最後に置いたボタン (呼ぶ側のコア 0 だけが使う)
+    uint32_t analogPressed_[2] = {0, 0}; // 前のフレームの切れ目のあとに押されたボタン (USB の割り込みが足し、コア 1 が取る)
+    uint8_t joyTurboSeen_[2] = {0, 0};
+    uint8_t joyTurboPressed_[2] = {0, 0}; // 同じく、ふつうのジョイスティックの連射のトリガ (コア 1 だけが使う)
+    uint32_t analogAxesSent_[2] = {ANALOG_CENTER, ANALOG_CENTER}, analogButtonsSent_[2] = {0, 0}; // コア 1 が Machine に渡した値
     uint8_t leds_ = 0xff;
     uint32_t mousePackets_ = 0;
     uint16_t mouseQueued_ = 0;     // コア 0 (USB の割り込みか、割り込みを止めたコア 0) が書く
@@ -503,6 +559,11 @@ private:
     uint64_t mouseFeedback_ = 0;   // mouseFeedback() の値をまとめたもの (コア 1 がフレームの終わりに書く)
     int32_t mouseDx_ = 0, mouseDy_ = 0;
 
+    int framePitch_ = PITCH;
+    platform::StereoSbs* stereo_ = nullptr; // enableStereo()。合成するコアが使う
+    uint32_t* stereoEyes_[2] = {nullptr, nullptr}; // stereo_ に渡した、左目と右目の絵のメモリ
+    uint32_t stereoDisplay_ = 0;            // setStereoDisplay() (幅 << 16 | 高さ << 1 | fill)
+    uint32_t stereoReset_ = 0;              // ステートを読んだ (resyncAfterLoad())。次のフレームで、持っている目の絵を捨てる
     // 3 枚のバッファ: 書き手 (合成するコア) の 1 枚、読み手 (コア 0) の 1 枚、受け渡し中の 1 枚。番号は handoff_ が持つ
     Frame frames_[3];
     platform::FrameHandoff handoff_;

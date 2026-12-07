@@ -177,7 +177,7 @@ bool same(const ConfigText& t, const char* want) {
 void testMerge() {
     ConfigText base, prof;
     load(base, "# 共通\nfd0 = HUMAN302.XDF\nclock = 10\nnet = on\nnet_token = secret\nkeyboard = pi400jp\n"
-               "video_scale = off\nvideo_filter = curve,mask\nautotype = dir\\n\nprofile_wait = 3\nbogus = 1\n");
+               "video_scale = off\nvideo_filter = curve,mask\nautotype = dir\\n\nprofile_wait = 3\nbluetooth = on\nbogus = 1\n");
     load(prof, "# x68060\ncpu = 68060\nsc0 = CBXNEW.HDS\nclock = 75\nvideo_scale = integer\nautotype = cbx68p 0 30\\n\n");
     int warnBase = 0, warnProf = 0;
     auto warn = [&](bool fromProfile, const char*, const char*, SettingResult) { (fromProfile ? warnProf : warnBase)++; };
@@ -210,6 +210,7 @@ void testMerge() {
     CHECK_EQ(s.videoScale, (int)VIDEO_SCALE_INTEGER); // 組み合わせに書けば、そちらが勝つ
     CHECK_EQ(s.videoFilter, (int)(CRT_CURVE | CRT_MASK)); // video_filter= も画面の出し方なので共通の項目
     CHECK_EQ(s.profileWait, 3);
+    CHECK_EQ(s.bluetooth, 1); // Bluetooth はその Pi のチップと登録したパッドで決まるので、共通の項目
     CHECK_EQ(strcmp(s.autotype, "cbx68p 0 30\\n"), 0); // autotype は組み合わせのもの
     // 組み合わせに autotype がなければ、pix68k.cfg の autotype は打たない
     ConfigText prof2;

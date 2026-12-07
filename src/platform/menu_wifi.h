@@ -47,6 +47,10 @@ public:
 class MenuWifi {
 public:
     enum Result { STAY, LEAVE, CLOSE, RESTART };
+    // wifi=on にして再起動すれば Wi-Fi が動く見込みか (動いていない理由が net=off などなら false。ページの 2 行目に理由が出ている)
+    bool restartHelps() const { return state_.restartHelps; }
+    // 動いていない理由 (ページの 2 行目に出す文。「Wi-Fi needs net=on in pix68k.cfg」など)
+    const char* reason() const { return state_.reason; }
     static constexpr int MAX_SCAN = 32, MAX_SAVED = 24;
     static constexpr size_t PASSWORD_MAX = 64;
 
@@ -137,7 +141,9 @@ public:
     Result key(WifiHost& h, Settings& pending, const Settings& running, uint8_t u, bool shift, MenuText& status) {
         if (page_ == W_EDIT) return editKey(h, pending, u, shift, status);
         if (isMenuKeyUsage(u)) {
-            wipe();
+            // 打ったパスワードは、Menu が実際に閉じるときに消す (leaveWifi()。閉じる前の確かめから戻れるように。#536)。
+            // 消す確かめ (Delete の 2 度押し) は取り消す (確かめから戻ったあとの Enter で消さないように)
+            deleteArmed_ = false;
             return CLOSE;
         }
         if (u == 0x29 /* Esc */ || u == 0x2a /* BS */) {
@@ -206,7 +212,8 @@ public:
                 const MainRow r = mainRow(i);
                 t.add(r == R_ONOFF && pending.wifi != running.wifi ? "*" : " ");
                 static const char* const kLabels[] = {"Wi-Fi", "Find networks", "Add by name", "Saved networks", "Reconnect", "Restart", "Back"};
-                t.add(kLabels[r]);
+                // on / off を変えてあれば、Restart は保存もすることを名前で見せる
+                t.add(r == R_RESTART && pending.wifi != running.wifi ? "Save and restart" : kLabels[r]);
                 if (r == R_ONOFF) pad(t, 17).add(pending.wifi ? "on" : "off");
                 if (r == R_SAVED) pad(t, 17).add((long)savedCount_);
                 add(t.str(), i == cur);
@@ -665,7 +672,9 @@ private:
         if (cursor_ >= n) cursor_ = n - 1;
         const EditRow r = editRow(cursor_);
         if (isMenuKeyUsage(u)) {
-            wipe();
+            // 打ったパスワードは、Menu が実際に閉じるときに消す (leaveWifi()。閉じる前の確かめから戻れるように。#536)。
+            // 消す確かめ (Delete の 2 度押し) は取り消す (確かめから戻ったあとの Enter で消さないように)
+            deleteArmed_ = false;
             return CLOSE;
         }
         switch (u) {

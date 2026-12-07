@@ -7,6 +7,7 @@
 #include "event_wait.h"
 #include "single_core.h"
 #include "platform/disk_sync.h"
+#include "platform/input_map.h"
 #include "x68k/max_speed.h"
 #include "x68k/state.h"
 
@@ -46,6 +47,9 @@ Emulator::~Emulator() {
     delete[] soundJournalBuf_;
     delete machine_;
     for (Frame& f : frames_) delete[] f.pixels;
+    delete stereo_;
+    delete[] stereoEyes_[0];
+    delete[] stereoEyes_[1];
     delete[] cg_;
     delete[] sramShadow_;
     delete[] dump_;
@@ -63,16 +67,57 @@ bool Emulator::initTs6bga(uint32_t base, bool retainMain) {
     return true;
 }
 
+bool Emulator::enableStereo(bool swap) {
+    if (machine_ != nullptr) return false; // init() の前だけ
+    if (stereo_ != nullptr) return true;
+    // このファイルは -fcheck-new でビルドするので、取れなければ nullptr になる
+    const size_t eyePixels = (size_t)x68k::Renderer::MAX_WIDTH * x68k::Renderer::MAX_HEIGHT;
+    stereo_ = new platform::StereoSbs;
+    stereoEyes_[0] = new uint32_t[eyePixels];
+    stereoEyes_[1] = new uint32_t[eyePixels];
+    if (stereo_ == nullptr ||
+        !stereo_->init(stereoEyes_[0], stereoEyes_[1], x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_HEIGHT)) {
+        delete stereo_;
+        delete[] stereoEyes_[0];
+        delete[] stereoEyes_[1];
+        stereo_ = nullptr;
+        stereoEyes_[0] = stereoEyes_[1] = nullptr;
+        return false;
+    }
+    stereo_->setSwap(swap);
+    framePitch_ = STEREO_PITCH;
+    return true;
+}
+
 bool Emulator::init(const uint8_t* ipl, const uint8_t* cg, int64_t localSeconds, const x68k::Config& config,
                     bool renderCore, bool soundCore, const uint8_t* scsiRom) {
     // Machine は大きいので (メイン RAM、SRAM、FDC のバッファなど) ヒープに置く。
     // このファイルは -fcheck-new でビルドするので、確保に失敗すれば nullptr になる
     machine_ = new x68k::Machine(config);
     if (machine_ == nullptr || !machine_->ok()) return false;
-    for (Frame& f : frames_) {
-        f.pixels = new uint32_t[(size_t)PITCH * x68k::Renderer::MAX_HEIGHT];
-        if (f.pixels == nullptr) return false;
-        memset(f.pixels, 0, (size_t)PITCH * x68k::Renderer::MAX_HEIGHT * 4);
+    for (;;) {
+        bool ok = true;
+        for (Frame& f : frames_) {
+            f.pixels = new uint32_t[(size_t)framePitch_ * x68k::Renderer::MAX_HEIGHT];
+            if (f.pixels == nullptr) {
+                ok = false;
+                break;
+            }
+            memset(f.pixels, 0, (size_t)framePitch_ * x68k::Renderer::MAX_HEIGHT * 4);
+        }
+        if (ok) break;
+        if (stereo_ == nullptr) return false;
+        // stereo=sbs の広いバッファが取れなかった: 並べるのをやめて、ふつうの幅で取り直す (stereoEnabled() が false になる)
+        for (Frame& f : frames_) {
+            delete[] f.pixels;
+            f.pixels = nullptr;
+        }
+        delete stereo_;
+        delete[] stereoEyes_[0];
+        delete[] stereoEyes_[1];
+        stereo_ = nullptr;
+        stereoEyes_[0] = stereoEyes_[1] = nullptr;
+        framePitch_ = PITCH;
     }
     sramShadow_ = new uint8_t[x68k::Machine::SRAM_SIZE];
     liveRenderer_ = new FrameRenderer(machine_->video(), *this);
@@ -150,7 +195,7 @@ void Emulator::chooseCores() {
     }
     if (useCore2) {
         renderer_ = shadowRenderer_;
-        renderer_->setTarget(frames_[handoff_.writer()].pixels, PITCH, PITCH, x68k::Renderer::MAX_HEIGHT);
+        renderer_->setTarget(frames_[handoff_.writer()].pixels, framePitch_, PITCH, x68k::Renderer::MAX_HEIGHT);
         // 写しを今の Video と同じにしてから記録を始める。コア 2 は記録が届くまで写しを読まない
         link_.attach(*machine_, journal_, *shadow_, *replayer_);
         __atomic_store_n(&renderCoreActive_, 1u, __ATOMIC_RELAXED);
@@ -158,7 +203,7 @@ void Emulator::chooseCores() {
         __atomic_store_n(&renderCoreGo_, 1u, __ATOMIC_RELEASE);
     } else {
         renderer_ = liveRenderer_;
-        renderer_->setTarget(frames_[handoff_.writer()].pixels, PITCH, PITCH, x68k::Renderer::MAX_HEIGHT);
+        renderer_->setTarget(frames_[handoff_.writer()].pixels, framePitch_, PITCH, x68k::Renderer::MAX_HEIGHT);
         machine_->setLineListener(renderer_);
         __atomic_store_n(&renderCoreGo_, 2u, __ATOMIC_RELEASE);
     }
@@ -333,6 +378,7 @@ void Emulator::run() {
         const uint32_t presentSeq0 = handoff_.presentSeq();
         uint32_t ev;
         while (input_.pop(ev)) dispatchInput(ev);
+        dispatchAnalog();
         m.runFrame(); // 表示期間の終わりで publishFrame() が呼ばれる
         // hdmi_rate=auto (#504): 画面モードの周期をコア 0 に見せ、コア 0 が HDMI の周期を切り替えていたら受け取る
         __atomic_store_n(&x68kFramePeriodNs_, m.framePeriodNs(), __ATOMIC_RELAXED);
@@ -456,6 +502,12 @@ void Emulator::pauseHere() {
     // ステートに、押したままのキーが残らないように)
     uint32_t ev;
     while (input_.pop(ev)) dispatchInput(ev);
+    dispatchAnalog(false);
+    // 止める前に押して離したボタンは、動かし直したあとに押したことにしない
+    for (int port = 0; port < 2; port++) {
+        joyTurboPressed_[port] = 0;
+        __atomic_store_n(&analogPressed_[port], 0u, __ATOMIC_RELAXED);
+    }
     if (renderCoreActive()) journal_.flush();
     if (soundCoreActive()) soundJournal_.flush();
     __atomic_store_n(&pausedAck_, 1u, __ATOMIC_RELEASE);
@@ -484,6 +536,8 @@ void Emulator::prepareSave() {
 }
 
 void Emulator::resyncAfterLoad() {
+    // stereo=sbs: 読む前の目の絵と、読んだあとの目の絵を並べない
+    __atomic_store_n(&stereoReset_, 1u, __ATOMIC_RELEASE);
     if (renderCoreActive()) {
         journal_.flush();
         x68k::copyVideoState(machine_->video(), *shadow_);
@@ -518,10 +572,55 @@ void Emulator::dispatchInput(uint32_t v) {
         break;
     }
     case EV_JOY:
-        in.onJoystick((int)((v >> 8) & 1), (uint8_t)(v & 0x3f));
+    {
+        const int port = (int)((v >> 8) & 1);
+        joyBits_[port] = (uint8_t)(v & 0x3f);
+        joyTurbo_[port] = (uint8_t)((v >> 16) & joyBits_[port]);
+        // フレームの間に押して離しても、次の切れ目で 1 フレームは押す (押し始めだけ覚える)
+        joyTurboPressed_[port] |= (uint8_t)(joyTurbo_[port] & ~joyTurboSeen_[port]);
+        joyTurboSeen_[port] = joyTurbo_[port];
+        // 連射のトリガは、押したフレームから「押す」で始める
+        joySent_[port] =
+            (uint8_t)((joyBits_[port] & ~joyTurbo_[port]) | joyPhase_[port].on(joyTurbo_[port], analogFrame_));
+        in.onJoystick(port, joySent_[port]);
         break;
+    }
     default:
         break;
+    }
+}
+
+void Emulator::dispatchAnalog(bool frame) {
+    // 連射の押す / 離すは、フレームごとに進める (一時停止の前に渡すときは進めない)
+    const unsigned long turboFrame = analogFrame_;
+    if (frame) analogFrame_++;
+    // ふつうのジョイスティックの連射 (joystickEvent() の turbo): 押す / 離すが切り替わるフレームで渡し直す
+    for (int port = 0; port < 2; port++) {
+        const uint8_t again = frame ? joyTurboPressed_[port] : 0; // 前の切れ目のあとに押し始めたトリガ
+        const uint8_t turbo = (uint8_t)(joyTurbo_[port] | again);
+        if (frame) joyTurboPressed_[port] = 0;
+        if (turbo == 0 && joySent_[port] == joyBits_[port]) continue;
+        const uint8_t bits = (uint8_t)((joyBits_[port] & ~turbo) | joyPhase_[port].on(turbo, turboFrame, again));
+        if (bits == joySent_[port]) continue;
+        joySent_[port] = bits;
+        machine_->input().onJoystick(port, bits);
+    }
+    for (int port = 0; port < 2; port++) {
+        const uint32_t axes = __atomic_load_n(&analogAxes_[port], __ATOMIC_RELAXED);
+        // 前の切れ目のあとに押されたボタンも、このフレームは押したことにする (押して離すのがフレームの間に収まっても届く)
+        const uint32_t pressed = frame ? __atomic_exchange_n(&analogPressed_[port], 0u, __ATOMIC_RELAXED) : 0u;
+        const uint32_t raw = __atomic_load_n(&analogButtons_[port], __ATOMIC_RELAXED) | pressed;
+        // 上位 16 ビットは連射にするボタン: 2 フレーム押して 2 フレーム離す
+        const uint16_t turbo = (uint16_t)(raw >> 16);
+        // (押し直した連射のボタンは、「押す」から始め直す)
+        const uint32_t buttons = (raw & 0xffff) | analogPhase_[port].on(turbo, turboFrame, (uint16_t)(pressed >> 16));
+        if (axes == analogAxesSent_[port] && buttons == analogButtonsSent_[port]) continue;
+        analogAxesSent_[port] = axes;
+        analogButtonsSent_[port] = buttons;
+        platform::InputSink::AnalogStick st;
+        for (int i = 0; i < 4; i++) st.ch[i] = (uint8_t)(axes >> (8 * i));
+        st.buttons = (uint16_t)buttons;
+        machine_->input().onAnalogStick(port, st);
     }
 }
 
@@ -598,14 +697,36 @@ void Emulator::publishFrame() {
     if (__atomic_load_n(&captureState_, __ATOMIC_ACQUIRE) == CAPTURE_REQUESTED) {
         int w = f.width, h = f.height;
         if (w <= 0 || h <= 0 || (unsigned)w * (unsigned)h > captureCapacity_) w = h = 0;
-        for (int y = 0; y < h; y++) memcpy(captureDst_ + (size_t)y * w, f.pixels + (size_t)y * PITCH, (size_t)w * 4);
+        for (int y = 0; y < h; y++) memcpy(captureDst_ + (size_t)y * w, f.pixels + (size_t)y * framePitch_, (size_t)w * 4);
         captureWidth_ = w;
         captureHeight_ = h;
         __atomic_store_n(&captureState_, (unsigned)CAPTURE_READY, __ATOMIC_RELEASE);
     }
+    // stereo=sbs: 左右の目の絵がそろっていれば、このフレームを左右に並べた絵に書き換える (platform/stereo_sbs.h)。
+    // X68000 の画面の大きさ (screenSize()) と VNC に渡す絵 (上) は、並べる前の片目の絵のまま
+    f.stereo = false;
+    if (stereo_ != nullptr) {
+        const uint32_t d = __atomic_load_n(&stereoDisplay_, __ATOMIC_ACQUIRE);
+        const int sw = (int)(d >> 16), sh = (int)(d >> 1 & 0x7fff);
+        // ステートを読んだあとの最初のフレームは使わない (上のほうに、読む前のラインが残っていることがある)
+        if (__atomic_exchange_n(&stereoReset_, 0u, __ATOMIC_ACQ_REL) != 0) stereo_->reset(1);
+        if (d == 0) {
+            stereo_->reset();
+        } else if (stereo_->update(renderer_->frameStereo(), f.pixels, framePitch_, f.width, f.height)) {
+            const int maxH = sh < x68k::Renderer::MAX_HEIGHT ? sh : x68k::Renderer::MAX_HEIGHT;
+            const platform::StereoLayout l = platform::stereoSbsLayout(f.width, f.height, sw, sh, (d & 1) != 0,
+                                                                       framePitch_ < sw ? framePitch_ : sw, maxH);
+            if (l.ok()) {
+                stereo_->compose(f.pixels, framePitch_, l);
+                f.width = l.width();
+                f.height = l.height;
+                f.stereo = true;
+            }
+        }
+    }
     // コア 0 が USB の転送で止まっている間は、自分でフレームバッファに写す (platform/frame_handoff.h)
     const unsigned next = handoff_.publish([this](unsigned i) { presentFn_(presentCtx_, frames_[i]); });
-    renderer_->setTarget(frames_[next].pixels, PITCH, PITCH, x68k::Renderer::MAX_HEIGHT);
+    renderer_->setTarget(frames_[next].pixels, framePitch_, PITCH, x68k::Renderer::MAX_HEIGHT);
 }
 
 const Emulator::Frame* Emulator::takeFrame() {

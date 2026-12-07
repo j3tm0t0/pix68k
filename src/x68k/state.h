@@ -41,7 +41,7 @@ class Machine;
 class Sound;
 class Video;
 
-static constexpr uint32_t STATE_VERSION = 25; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
+static constexpr uint32_t STATE_VERSION = 26; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
                                              // 4: SPC の、TEMP に入れるバイトの読み込みを待っているか (Spc::tempPending_)
                                              // 5: 68000 の速さを変えて動かしたときの時間の端数 (Machine::speedFrac_)
                                              // 6: 68000 のバスのウェイトと DRAM リフレッシュの端数 (Machine の TIME の最後)
@@ -63,6 +63,8 @@ static constexpr uint32_t STATE_VERSION = 25; // 3: 拡張ボード (+60 と、�
                                              //     1/12800 サイクル (Cpu020::SUB) になった。14 までは読むときに 16 倍する
                                              // 16: 2 枚目の数値演算プロセッサボード ($E9E080)。+60 の bit4 と、中身の "FPU2"
                                              //     (1 枚目の "FPUB" の次。2 枚目があるときだけ)。0 枚か 1 枚なら並びは 15 と同じ
+// 26: 8255 (Ppi) のサイバースティックの転送の状態 ("Ppi" の 4 バイトの次。Ppi::state())。25 までを読んだら、
+//     転送していない状態にする (速さは電源を入れた直後の値)
 // 25: FDC のディスクの出し入れの割り込みと、使う人が入れ替えたディスクを入っていないように見せている残りのラスタ数
 //     ("FDC " の最後。Fdc::state())。24 までを読んだら、どちらも 0 にする
 // 24: 68030 の MMU のアドレス変換。ATC の 22 項目 ("03AT"。Cpu020::stateMmu030()) と、+60 の bit8 (68882 のない X68030)。
@@ -83,8 +85,10 @@ static constexpr uint32_t STATE_VERSION = 25; // 3: 拡張ボード (+60 と、�
 static constexpr uint32_t STATE_REWRITTEN_SCSI = 12;
 static constexpr uint32_t STATE_CONTRAST = 22;
 static constexpr uint32_t STATE_SPRITE_RAM = 23;
+static constexpr uint32_t STATE_CYBER_STICK = 26; // Ppi: サイバースティックの転送の状態
 static constexpr uint32_t STATE_DISK_SWAP = 25; // FDC: ディスクの出し入れの割り込みと、入れ替えの途中で隠しているラスタ数
 static constexpr size_t STATE_DISK_SWAP_BYTES = 1 + 4 * 2; // 版 25 で増えた大きさ (Fdc::state())
+static constexpr size_t STATE_CYBER_STICK_BYTES = 2 * (8 + 4 + 2 + 4); // 版 26 で増えた大きさ (Ppi::state())
 static constexpr uint32_t STATE_REWRITTEN_ADPCM = 13;
 static constexpr uint32_t STATE_SCC_RS232C = 14;
 static constexpr uint32_t STATE_CPU020_SUB = 15;

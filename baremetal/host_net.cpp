@@ -1513,7 +1513,7 @@ bool CHttpTask::RefuseSecret(const char* path) {
         m_Env.netEndHeavy();
     }
     if (c == platform::ImageCheck::FREE) return false;
-    if (c == platform::ImageCheck::IN_USE) SendText(403, "the Wi-Fi settings cannot be accessed over the network\n");
+    if (c == platform::ImageCheck::IN_USE) SendText(403, "this file (Wi-Fi settings or Bluetooth keys) cannot be accessed over the network\n");
     else SendText(503, "cannot check this file (SD card read error?)\n");
     return true;
 }
@@ -2426,8 +2426,14 @@ void CHostNet::GetWifiState(platform::WifiState& s) const {
     if (!m_bWifiActive) {
         switch (m_WifiWhy) {
         case WifiWhy::OFF:
-            s.reason = "Wi-Fi is off";
-            s.restartHelps = true;
+            // net_token= がなければ、wifi=on にして再起動しても Wi-Fi は使わない (Init() の NO_TOKEN)。設定メニューが
+            // 「保存して再起動」を勧めないように、先に知らせる (#536)
+            if (m_Token[0] == 0) {
+                s.reason = "Wi-Fi is off; needs net_token=";
+            } else {
+                s.reason = "Wi-Fi is off";
+                s.restartHelps = true;
+            }
             break;
         case WifiWhy::CMDLINE_OFF: s.reason = "pix68k_wifi=off in cmdline.txt"; break;
         case WifiWhy::NO_TOKEN: s.reason = "Wi-Fi needs net_token= in pix68k.cfg"; break;

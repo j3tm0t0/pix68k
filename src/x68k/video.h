@@ -162,6 +162,18 @@ public:
         contrast_ = v;
     }
 
+    // 立体視端子のシャッター (システムポート $E8E003 の bit1-0。bit0 が右目、bit1 が左目)。合成には
+    // 使わない。画面を出す側が、表示期間の終わり (LineListener::onFrameEnd()) に読んで、そのフレームがどちらの目の絵かを
+    // 決める (platform/stereo_sbs.h)。コントラストと同じく、Video のリセットでは変えず、ステートにも書かない
+    // (Machine が SysPort の値を入れる)
+    uint8_t stereo() const { return stereo_; }
+    void setStereo(uint8_t v) {
+        v &= 0x03;
+        if (v == stereo_) return;
+        if (journal_) journal_->push(VideoJournal::make(VideoJournal::OP_CONTROL, VideoJournal::CTL_STEREO, v));
+        stereo_ = v;
+    }
+
     // ---- 表示タイミング ----
     // 1 ラスタの長さは「水平のドット数 (R00 + 1) x 8」/ ドットクロック。1 フレームは R04 + 1 ラスタ
     //
@@ -210,6 +222,7 @@ private:
     uint32_t spriteRowsWrites_ = 0; // Derived renderer cache generation; not serialized.
     uint8_t operation_ = 0;
     uint8_t contrast_ = 14; // SysPort::CONTRAST_POWER_ON
+    uint8_t stereo_ = 0;    // 立体視端子のシャッター (setStereo())
     bool fastClearRequested_ = false; // 高速クリアを要求された (次の垂直表示期間の始まりで消す)
     int fastClearFields_ = 0;         // 消し始めてから終わるまでの、残りの垂直表示期間の数
     uint8_t tvram_[TVRAM_SIZE];

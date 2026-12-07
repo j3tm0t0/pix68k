@@ -241,6 +241,17 @@ inline OsdRect placeMixer(int fbW, int fbH, int picX, int picY, int picW, int pi
 }
 
 // 2 つの場所が重なるか (どちらかを出していなければ false)
+// stereo=sbs で左右の目の両方に出すときの置き方 (half は osd.h の osdStereoHalf()。0 なら placeMixer() と同じ)。
+// 表示の左半分 (幅 half、X68000 の画面も左半分の幅 half とみなす) に置き、右半分の同じ位置にも描く。片目の幅に
+// 入らなければ、左右にまたがって 1 つだけ置く (開いているのに見えず、キーだけ取るのを避ける)
+inline OsdRect placeStereoMixer(int fbW, int fbH, int picX, int picY, int picW, int picH, int half) {
+    if (half > 0) {
+        const OsdRect r = osdMirror(placeMixer(half, fbH, picX, picY, half, picH), half);
+        if (r.w > 0) return r;
+    }
+    return placeMixer(fbW, fbH, picX, picY, picW, picH);
+}
+
 inline bool mixerCovers(const OsdRect& a, const OsdRect& b) {
     return a.w > 0 && b.w > 0 && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 }

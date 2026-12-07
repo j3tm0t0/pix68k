@@ -470,6 +470,30 @@ void testSettings() {
         CHECK_EQ(formatSetting(f, *fk, fv, sizeof fv), 1);
         CHECK_EQ(strcmp(fv, "off"), 0);
     }
+    // 立体視端子の絵の出し方 (#541): stereo= は off (既定) と sbs (左右に並べる)。stereo_swap=on で左右の目を入れ替える
+    {
+        Settings st;
+        CHECK_EQ(st.stereo, 0);
+        CHECK_EQ((int)applySetting(st, "stereo", "sbs"), (int)SettingResult::OK);
+        CHECK_EQ(st.stereo, 1);
+        CHECK_EQ((int)applySetting(st, "stereo", "on"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ((int)applySetting(st, "stereo", "SBS"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ(st.stereo, 1); // 不正な値では変わらない
+        char sv[16];
+        const platform::SettingKey* sk = platform::findSettingKey("stereo");
+        CHECK_EQ(sk != nullptr && sk->restart && sk->host, 1);
+        CHECK_EQ(formatSetting(st, *sk, sv, sizeof sv), 1);
+        CHECK_EQ(strcmp(sv, "sbs"), 0);
+        CHECK_EQ((int)applySetting(st, "stereo", "sbs_swap"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ(st.stereoSwap, 0);
+        CHECK_EQ((int)applySetting(st, "stereo_swap", "on"), (int)SettingResult::OK);
+        CHECK_EQ(st.stereoSwap, 1);
+        CHECK_EQ(st.stereo, 1);
+        const platform::SettingKey* wk = platform::findSettingKey("stereo_swap");
+        CHECK_EQ(wk != nullptr && wk->restart && wk->host, 1);
+        CHECK_EQ((int)applySetting(st, "stereo", "off"), (int)SettingResult::OK);
+        CHECK_EQ(st.stereo, 0);
+    }
     // スプライトのメモリの量 (#456): 32k (既定、改造なし) と 64k (増設した本体)。on / off は受け付けない
     {
         Settings sp;
@@ -487,6 +511,29 @@ void testSettings() {
         CHECK_EQ(strcmp(sv, "64k"), 0);
         CHECK_EQ((int)applySetting(sp, "sprite_ram", "32k"), (int)SettingResult::OK);
         CHECK_EQ(sp.spriteRam, 0);
+        // joy1= / joy2=: ジョイスティックのポートにつなぐもの (#526)。digital (既定) か cyber
+        CHECK_EQ(sp.joy[0], 0);
+        CHECK_EQ(sp.joy[1], 0);
+        CHECK_EQ((int)applySetting(sp, "joy2", "cyber"), (int)SettingResult::OK);
+        CHECK_EQ(sp.joy[0], 0);
+        CHECK_EQ(sp.joy[1], 1);
+        CHECK_EQ((int)applySetting(sp, "joy1", "cyber"), (int)SettingResult::OK);
+        CHECK_EQ((int)applySetting(sp, "joy1", "analog"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ(sp.joy[0], 1);
+        CHECK_EQ((int)applySetting(sp, "joy1", "digital"), (int)SettingResult::OK);
+        CHECK_EQ(sp.joy[0], 0);
+        // cyber_swap= / cyber_invert_y=: サイバースティックにしたポートの、スティックの入れ替えと上下の反転 (on / off)
+        CHECK_EQ(sp.cyberSwap, 0);
+        CHECK_EQ(sp.cyberInvertY, 0);
+        CHECK_EQ((int)applySetting(sp, "cyber_swap", "on"), (int)SettingResult::OK);
+        CHECK_EQ(sp.cyberSwap, 1);
+        CHECK_EQ(sp.cyberInvertY, 0);
+        CHECK_EQ((int)applySetting(sp, "cyber_invert_y", "on"), (int)SettingResult::OK);
+        CHECK_EQ(sp.cyberInvertY, 1);
+        CHECK_EQ((int)applySetting(sp, "cyber_swap", "modern"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ((int)applySetting(sp, "cyber_swap", "off"), (int)SettingResult::OK);
+        CHECK_EQ(sp.cyberSwap, 0);
+        CHECK_EQ((int)applySetting(sp, "cyber_map", "classic"), (int)SettingResult::UNKNOWN_KEY); // やめたキー
         CHECK_EQ(formatSetting(sp, *sk, sv, sizeof sv), 1);
         CHECK_EQ(strcmp(sv, "32k"), 0);
     }

@@ -204,7 +204,7 @@ inline bool isCommonSettingKey(const char* key) {
                                           "net_allow", "net_token", "wifi", "syslog",           "keyboard",   "hat",       "pad_log",
                                           "video_filter", "video_scale", "osd",       "osd_bars",    "vsync_lock",  "hdmi_rate", "render_core", "sound_core",
                                           "midi_uart", "midi_uart_family", "write_back", "boot_warn", "experimental_usb_fdd_write",
-                                          "profile_wait", "mdns", "vnc",
+                                          "profile_wait", "mdns", "bluetooth", "vnc",
                                           // 前の書き方 (v0.1.0 の scale= と scanline= は読み替え、crt= は知らせて無視する)。
                                           // pix68k.cfg に残っていても受け継ぐ
                                           "scale",     "scanline",  "crt"};

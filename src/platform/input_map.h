@@ -87,6 +87,9 @@ struct GamePadInput {
     // known: Circle が配置を知っているゲームパッド (GamePadPropertyIsKnown)。そのときの buttons のビットは
     // Circle の TGamePadButton (usbgamepad.h): Y bit7、B bit8、A bit9、X bit10、上 bit15、右 bit16、下 bit17、左 bit18
     bool known = false;
+    // ソニーのゲームパッド (DualShock など): ○ (B のビット) をトリガ A、× (A のビット) をトリガ B にする。日本のソニーの
+    // ゲーム機では ○ が決定、× が戻るなので、設定メニューの決定 / 戻る (トリガ A / B) もそれに合う。□ と △ (連射) は変えない
+    bool sony = false;
     unsigned buttons = 0;
     int nhats = 0;
     int hat = 8;   // 最初のハット: 0 上、1 右上、2 右 ... 7 左上 (時計回り)。それ以外は離している
@@ -227,6 +230,19 @@ private:
     int base_ = -1;
 };
 
+// ふつうのジョイスティックの連射のボタン (Circle の TGamePadButton のビット): 上のボタン (Y、△) がトリガ A、
+// 左のボタン (X、□) がトリガ B
+constexpr unsigned JOY_TURBO_A_BUTTON = 1u << 7, JOY_TURBO_B_BUTTON = 1u << 10;
+
+// 任天堂の並びのゲームパッド (Switch の Pro コントローラや互換品) は、上のボタンが X、左のボタンが Y。Circle は刻印の
+// とおり X を bit10、Y を bit7 で返すので、ほかのゲームパッド (上が bit7、左が bit10) と位置が合うよう入れ替える。
+// 連射とサイバースティックの C / D は、ボタンの位置で決めているため
+inline unsigned padButtonsByPosition(unsigned buttons, bool nintendo) {
+    if (!nintendo) return buttons;
+    const unsigned x = buttons & (1u << 10), y = buttons & (1u << 7);
+    return (buttons & ~((1u << 10) | (1u << 7))) | (x ? 1u << 7 : 0) | (y ? 1u << 10 : 0);
+}
+
 inline uint8_t joystickBits(const GamePadInput& in) {
     typedef InputSink S;
     uint8_t v = 0;
@@ -235,8 +251,11 @@ inline uint8_t joystickBits(const GamePadInput& in) {
         if (in.buttons & (1u << 16)) v |= S::JOY_RIGHT;
         if (in.buttons & (1u << 17)) v |= S::JOY_DOWN;
         if (in.buttons & (1u << 18)) v |= S::JOY_LEFT;
-        if (in.buttons & ((1u << 9) | (1u << 10))) v |= S::JOY_A; // A、X
-        if (in.buttons & ((1u << 8) | (1u << 7))) v |= S::JOY_B;  // B、Y
+        const unsigned a = in.sony ? 1u << 8 : 1u << 9, b = in.sony ? 1u << 9 : 1u << 8; // ソニーのパッドは ○ が A、× が B
+        // 上のボタン (Y、△) はトリガ A の連射、左のボタン (X、□) はトリガ B の連射。ここでは押したままとして返し、
+        // X68000 に渡すところで押す / 離すを繰り返す (joystickTurboBits()、TurboPhase)
+        if (in.buttons & (a | JOY_TURBO_A_BUTTON)) v |= S::JOY_A;
+        if (in.buttons & (b | JOY_TURBO_B_BUTTON)) v |= S::JOY_B;
     } else {
         // 配置が分からないときは、1 番目のボタンをトリガ A、2 番目を B にする
         if (in.buttons & 1u) v |= S::JOY_A;
@@ -262,6 +281,304 @@ inline uint8_t joystickBits(const GamePadInput& in) {
     }
     return v;
 }
+
+// joystickBits() のトリガのうち、連射にするもの (連射のボタンだけで押しているトリガ。同じトリガのふつうのボタンも
+// 押していれば、押したままにする)
+inline uint8_t joystickTurboBits(const GamePadInput& in) {
+    typedef InputSink S;
+    if (!in.known) return 0;
+    const unsigned a = in.sony ? 1u << 8 : 1u << 9, b = in.sony ? 1u << 9 : 1u << 8;
+    uint8_t v = 0;
+    if ((in.buttons & JOY_TURBO_A_BUTTON) && !(in.buttons & a)) v |= S::JOY_A;
+    if ((in.buttons & JOY_TURBO_B_BUTTON) && !(in.buttons & b)) v |= S::JOY_B;
+    return v;
+}
+
+// 連射の押す / 離す: 連射にしているボタン (ビットごと) を、押したフレームから数えて 2 フレーム押し、2 フレーム離すのを
+// 繰り返す (60Hz で 1 秒に 15 回。押す / 離すが 2 フレームずつ続くので、フレームごとに読むゲームが取りこぼさない。
+// 押したフレームから「押す」で始まるので、短く押しても 1 回は届く)。ボタンごとに数えるので、連射のボタンを足しても、
+// 先に押していたボタンの押す / 離すはずれない。ふつうのジョイスティックとサイバースティックで同じものを使う
+class TurboPhase {
+public:
+    // turbo: いま連射にしているボタン。frame: X68000 のフレームの番号。「押す」の側にあるボタンを返す。
+    // again: 前に呼んだあとで押し直したボタン (呼ぶ間に離して押したもの。ずっと押していたように見えても、「押す」から
+    // 始め直す)
+    uint16_t on(uint16_t turbo, unsigned long frame, uint16_t again = 0) {
+        uint16_t v = 0;
+        for (int i = 0; i < 16; i++) {
+            const uint16_t bit = (uint16_t)(1u << i);
+            if (!(turbo & bit)) continue;
+            if (!(seen_ & bit) || (again & bit)) at_[i] = frame;
+            if (((frame - at_[i]) & 2) == 0) v |= bit;
+        }
+        seen_ = turbo;
+        return v;
+    }
+
+private:
+    unsigned long at_[16] = {};
+    uint16_t seen_ = 0;
+};
+
+// 配置の分かるゲームパッド → サイバースティック (InputSink::AnalogStick。ポートを joy1= / joy2= で cyber にしたとき)。
+// buttons は Circle の TGamePadButton のビット、axes は左スティックの X、Y、右スティックの X、Y、LT (L2)、RT (R2) の順
+// (それぞれ値、最小、最大。X は左、Y は上が小さい。LT / RT は離したときが最小)。
+// 割り当ては cyberStickFromPad() の説明と docs/cyberstick.md。
+// スロットル (ch[2]) は値が大きいほうが速い (アフターバーナーは、値が大きいほど速く飛ぶ)。タッチパッドで動かした位置
+// (throttleBase。CyberTouchThrottle) に、スロットルのスティックの上下のずれを足して $00〜$FF に収める。足し算にしたのは、タッチパッドで
+// 決めた位置を基準にして、スティックで一時的に速さを変え、離せば基準に戻るようにするため。
+// 軸の中央は CyberCenter で補正し、そこから振れ幅の 4% までを中央 ($80) にそろえる (cyberAxis())
+struct CyberPadAxis {
+    static constexpr int NOMINAL = -0x7fffffff; // center を決めていない (最小と最大の真ん中を使う)
+    int value = 0, minimum = 0, maximum = 255;
+    int center = NOMINAL; // 手を離したときの値 (CyberCenter が覚える。スティックごとに少しずれている)
+    int64_t nominalCenter() const { return (int64_t)minimum + ((int64_t)maximum - minimum + 1) / 2; }
+};
+// 軸の値を $00〜$FF にする。center (手を離したときの値) が $80 になり、そこから振れ幅の 4% までは $80 にそろえる
+// (補正したあとに残る揺れを消す)。遊びの外は、端まで倒すと $00 / $FF に届くよう、中央から端までをそれぞれ伸ばす
+inline uint8_t cyberAxis(const CyberPadAxis& a) {
+    const int64_t lo = a.minimum, hi = a.maximum;
+    if (hi <= lo) return 0x80;
+    int64_t v = a.value;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    int64_t center = a.center == CyberPadAxis::NOMINAL ? a.nominalCenter() : a.center;
+    if (center < lo) center = lo;
+    if (center > hi) center = hi;
+    const int64_t dead = (hi - lo) * 4 / 100;
+    if (v >= center - dead && v <= center + dead) return 0x80;
+    if (v < center) {
+        const int64_t span = (center - dead) - lo; // 遊びの端から最小まで
+        if (span <= 0) return 0x00;
+        return (uint8_t)((v - lo) * 0x80 / span > 0x7f ? 0x7f : (v - lo) * 0x80 / span);
+    }
+    const int64_t span = hi - (center + dead);
+    if (span <= 0) return 0xff;
+    const int64_t r = 0x80 + (v - (center + dead)) * 0x7f / span;
+    return (uint8_t)(r > 0xff ? 0xff : r);
+}
+// スティックの中央の補正: 手を離したスティックは、ばねで決まった位置に戻って動かなくなる。軸の値が need 回続けて
+// ほとんど動かず (振れ幅の 1% 以内)、真ん中から振れ幅の 16% 以内なら、その値を中央として覚える。動かしている間や、
+// 戻る途中の値は覚えない (続けて同じ値にならない)。大きく倒したまま止めている値も覚えない (16% より外)。
+// 手で少しだけ (X も Y も 16% 以内に) 倒したまま 1 秒ほど止めていると、その位置を中央として覚えることがあるが、
+// 手を離せば 1 秒ほどで覚え直す。
+// apply() は決まった間隔で呼ぶ (ホスト版はフレームごと、ベアメタル版は主ループから 5 ミリ秒ごと)。need はおよそ 1 秒分の回数。
+// 変わったときしかレポートを送らないゲームパッドがあるので、レポートの数では数えない。
+// 左スティックの X、Y、右スティックの X、Y の 4 本
+class CyberCenter {
+public:
+    static constexpr int AXES = 4;
+    explicit CyberCenter(int need = 55) : need_(need) {}
+    void setNeed(int need) { need_ = need; }
+    void forget() { *this = CyberCenter(need_); } // ゲームパッドを外したとき
+    // いまの値を見て、止まっていれば中央を覚え、axes に center を入れる。
+    // スティック 1 本の X と Y の両方が止まっていて、どちらも真ん中の近くのときだけ、2 軸まとめて覚える (片方の軸を
+    // 大きく倒している間に、もう片方の軸だけを覚えない)。sticks は覚えてよいスティック (bit0 左、bit1 右)。
+    // スロットルに使うスティックは、倒した位置を保つ使い方をするので、覚えさせない (cyberAimSticks())
+    void apply(CyberPadAxis* axes, int naxes, unsigned sticks = 3) {
+        const int n = naxes < AXES ? naxes : AXES;
+        bool ok[AXES] = {false, false, false, false};
+        for (int i = 0; i < n; i++) {
+            const int64_t range = (int64_t)axes[i].maximum - axes[i].minimum;
+            if (range <= 0) continue;
+            const int64_t v = axes[i].value;
+            int64_t tol = range / 100;
+            if (tol < 1) tol = 1;
+            const int64_t d = v - still_[i];
+            if (count_[i] > 0 && d >= -tol && d <= tol) {
+                if (count_[i] < need_) count_[i]++;
+            } else {
+                still_[i] = axes[i].value;
+                count_[i] = 1;
+            }
+            const int64_t off = (int64_t)still_[i] - axes[i].nominalCenter();
+            ok[i] = count_[i] >= need_ && off * 100 >= -range * 16 && off * 100 <= range * 16;
+        }
+        for (int stick = 0; stick < AXES / 2; stick++) {
+            const int x = stick * 2, y = x + 1;
+            if (!(sticks & (1u << stick))) {
+                // 覚えさせないスティック: 前に覚えた中央も捨てる (スティックを入れ替えたあとのスロットルに残さない)
+                center_[x] = CyberPadAxis::NOMINAL;
+                if (y < AXES) center_[y] = CyberPadAxis::NOMINAL;
+                continue;
+            }
+            if (y >= n || !ok[x] || !ok[y]) continue;
+            center_[x] = still_[x];
+            center_[y] = still_[y];
+        }
+        for (int i = 0; i < n; i++) axes[i].center = center_[i];
+    }
+    // 覚えた中央を axes に入れるだけ (数えない。apply() の合間に届いた値に使う)
+    void assign(CyberPadAxis* axes, int naxes) const {
+        const int n = naxes < AXES ? naxes : AXES;
+        for (int i = 0; i < n; i++) axes[i].center = center_[i];
+    }
+    int center(int i) const { return center_[i]; }
+    bool learned() const {
+        for (int c : center_)
+            if (c != CyberPadAxis::NOMINAL) return true;
+        return false;
+    }
+
+private:
+    int need_;
+    int still_[AXES] = {0, 0, 0, 0}; // 止まっているかを見ている値
+    int count_[AXES] = {0, 0, 0, 0}; // その値の近くが続いた回数
+    int center_[AXES] = {CyberPadAxis::NOMINAL, CyberPadAxis::NOMINAL, CyberPadAxis::NOMINAL, CyberPadAxis::NOMINAL};
+};
+// LT / RT の押し込み (離して 0、いっぱいで $80)
+inline int cyberTrigger(const CyberPadAxis& a) {
+    const int64_t lo = a.minimum, hi = a.maximum;
+    if (hi <= lo) return 0;
+    int64_t v = a.value;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    return (int)((v - lo) * 0x80 / (hi - lo));
+}
+// タッチパッドのスロットル: 指を前後に動かした分だけ、スロットルの位置を動かす (本物のレバーのように、指を離すとその位置で
+// 止まる)。触れた瞬間は変えない (触れた場所には飛ばない)。奥 (y が小さいほう) に動かすと速い ($FF の側)。
+// タッチパッドの縦いっぱい (height) を動かすと、スロットルの端から端まで動く。触るまでは中央 ($80)。
+// 指が触れている間は touch()、離れたら release() を呼ぶ (1 本目の指だけを渡す)。タッチパッドを押し込んだら center()
+class CyberTouchThrottle {
+public:
+    void touch(int y, int height) {
+        if (height < 2) return;
+        if (y < 0) y = 0;
+        if (y > height - 1) y = height - 1;
+        if (height != height_) {
+            // 高さが分かった (変わった): いまの値を、その刻みに直す
+            pos_ = (int64_t)value() * (height - 1);
+            height_ = height;
+            touching_ = false;
+        }
+        if (!touching_) {
+            // 触れた瞬間: 場所を覚えるだけ (位置は端数ごとそのまま。指を置き直しても、動かした分が消えない)
+            touching_ = true;
+            lastY_ = y;
+            return;
+        }
+        pos_ += (int64_t)(lastY_ - y) * 0xff;
+        const int64_t max = (int64_t)0xff * (height_ - 1);
+        if (pos_ < 0) pos_ = 0;
+        if (pos_ > max) pos_ = max;
+        lastY_ = y;
+    }
+    void release() { touching_ = false; }
+    // スロットルを中央に戻す (タッチパッドを押し込んだとき)。指を置いたままなら、そこからまた動かした分だけ動く
+    void center() {
+        if (height_ >= 2) pos_ = (int64_t)0x80 * (height_ - 1);
+    }
+    void reset() {
+        touching_ = false;
+        height_ = 0;
+        pos_ = 0;
+    }
+    int value() const { return height_ < 2 ? 0x80 : (int)(pos_ / (height_ - 1)); }
+
+private:
+    bool touching_ = false;
+    int height_ = 0, lastY_ = 0;
+    int64_t pos_ = 0; // 値 x (height_ - 1)。端数を捨てずに持つ
+};
+// スロットルのスティックを離したとみる幅 (CyberStickHold::RELEASED_THROTTLE と同じ値。busy の判定に使う)
+constexpr int CYBER_RELEASED = 0x33;
+// 割り当ての設定 (cyberStickFromPad() の flags)
+enum CyberFlag : unsigned {
+    CYBER_SWAP = 1,     // cyber_swap=on: 左スティックがスティック、右スティックの上下がスロットル (既定はその逆)
+    CYBER_INVERT_Y = 2, // cyber_invert_y=on: スティックの上下を反転する (上に倒すと $FF の側。ゲームでは機体が上がる)
+};
+// スティック (機体を動かすほう) に使うゲームパッドのスティック (CyberCenter::apply() の sticks。bit0 左、bit1 右)
+inline unsigned cyberAimSticks(unsigned flags) { return (flags & CYBER_SWAP) ? 1u : 2u; }
+// 連射 (RB / LB): 押している間、サイバースティックのボタンを 2 フレーム押して 2 フレーム離すのを繰り返す (TurboPhase)
+// 割り当て (本物のサイバースティックは、スティックを右手、スロットルを左手で持つ。それに合わせる):
+//   右スティック → スティック。左スティックの上下 → スロットル (タッチパッドで動かした位置 throttleBase に、ずれを足す。
+//   上が速い)。CYBER_SWAP なら左右のスティックを入れ替える
+//   RT (R2) → B (人さし指のトリガ)、RB (R1) → B の連射、LT (L2) → A、LB (L1) → A の連射、L3 → E1、R3 → E2、
+//   十字キーの上 / 下 → E2 / E1、B (○) / A (×) → A' / B' (パネルの A / B。○ が決定の側)、X (□) → C、Y (△) → D、
+//   Start / Select (+ / -) → START / SELECT。十字キーの左右は使わない
+// turbo には、連射にするサイバースティックのボタン (いま連射のボタンを押しているもの) を返す。
+// busy には、値には出ないが、まだ倒しているものがあるかを返す (スロットルが端に届いていると、スロットルのスティックを
+// 倒していても値に出ない。CyberStickHold が使う)
+inline InputSink::AnalogStick cyberStickFromPad(unsigned buttons, int naxes, const CyberPadAxis* axes, int throttleBase = 0x80,
+                                                unsigned flags = 0, uint16_t* turbo = nullptr, bool* busy = nullptr) {
+    typedef InputSink S;
+    S::AnalogStick st;
+    if (turbo) {
+        *turbo = (buttons & (1u << 6)) ? (uint16_t)S::ANALOG_B : (uint16_t)0;
+        if (buttons & (1u << 5)) *turbo |= S::ANALOG_A;
+    }
+    auto clamp8 = [](int t) { return (uint8_t)(t < 0 ? 0 : t > 0xff ? 0xff : t); };
+    const int aim = (flags & CYBER_SWAP) ? 0 : 2;      // スティックに使う軸 (X。Y はその次)
+    const int thr = (flags & CYBER_SWAP) ? 3 : 1;      // スロットルに使う軸 (もう一方のスティックの Y)
+    if (naxes > aim) st.ch[1] = cyberAxis(axes[aim]);
+    if (naxes > aim + 1) {
+        const int v = cyberAxis(axes[aim + 1]);
+        // 反転: $00 (上) 〜 $80 〜 $FF (下) を、$FF 〜 $80 〜 $00 に
+        st.ch[0] = (flags & CYBER_INVERT_Y) ? (uint8_t)(v < 0x80 ? (0x100 - v > 0xff ? 0xff : 0x100 - v) : 0x80 - (v - 0x80) * 0x80 / 0x7f)
+                                            : (uint8_t)v;
+    }
+    {
+        const int ty = naxes > thr ? (int)cyberAxis(axes[thr]) : 0x80;
+        st.ch[2] = clamp8(throttleBase + 0x80 - ty); // 上 ($00) で +$80、下 ($FF) で -$7F
+        if (busy) *busy = ty < 0x80 - CYBER_RELEASED || ty > 0x80 + CYBER_RELEASED;
+    }
+    // LT / RT は、押し込みの量が分かれば 1/4 を超えたら押したことにする (分からなければボタンのビット)
+    // (押し込みの量をいつも 0 で返すゲームパッドもあるので、量が分かるときも、ボタンのビットが立っていれば押したことにする)
+    const bool lt = (naxes > 5 && cyberTrigger(axes[4]) > 0x20) || (buttons & (1u << 3)) != 0;
+    const bool rt = (naxes > 5 && cyberTrigger(axes[5]) > 0x20) || (buttons & (1u << 4)) != 0;
+    if (rt) st.buttons |= S::ANALOG_B;
+    if (lt) st.buttons |= S::ANALOG_A;
+    static const struct {
+        unsigned pad;
+        uint16_t stick;
+    } kMap[] = {
+        {1u << 12, S::ANALOG_E1}, {1u << 13, S::ANALOG_E2}, {1u << 8, S::ANALOG_A2},  {1u << 9, S::ANALOG_B2},
+        {1u << 10, S::ANALOG_C},  {1u << 7, S::ANALOG_D},   {1u << 15, S::ANALOG_E2}, {1u << 17, S::ANALOG_E1},
+        {1u << 14, S::ANALOG_START}, {1u << 11, S::ANALOG_SELECT},
+        {1u << 19, S::ANALOG_START}, {1u << 20, S::ANALOG_SELECT}, // + / - (Switch の Pro コントローラなど)
+    };
+    for (const auto& m : kMap)
+        if (buttons & m.pad) st.buttons |= m.stick;
+    return st;
+}
+// 設定メニューやミキサーを開いている間と、閉じたあとにスティックとボタンをすべて離すまでは、サイバースティックを
+// 中央で何も押していない状態にする (閉じたときに握っていたトリガや倒していたスティックを、X68000 に渡さない)。
+// 中央の判定は、中央から $10 以内 (RELEASED)。スロットルは、タッチパッドで決めた
+// 位置 (throttleBase。CyberTouchThrottle) を中央とみなし、抑えている間もその位置を出す (レバーは動かない)
+class CyberStickHold {
+public:
+    // menuOpen: 入力をメニューに渡している。st: いまのゲームパッドから作った状態。返すのは X68000 に渡す状態
+    // busy: st には出ないが、まだ倒しているものがある (スロットルが端に届いていると、スロットルのスティックを倒しても
+    // 変わらない。cyberStickFromPad() の busy)
+    InputSink::AnalogStick update(bool menuOpen, const InputSink::AnalogStick& st, int throttleBase = 0x80, bool busy = false) {
+        if (menuOpen) held_ = true;
+        else if (held_ && !busy && neutral(st, throttleBase)) held_ = false;
+        if (!held_) return st;
+        InputSink::AnalogStick rest;
+        rest.ch[2] = (uint8_t)throttleBase;
+        return rest;
+    }
+    void reset() { held_ = false; }
+    bool held() const { return held_; }
+    // 離したとみる幅 (中央から)。スティックは、遊び (cyberAxis()) の中なら $80 ちょうどになるので、中央を覚えていない軸の
+    // ずれを許す分だけ取る。広く取ると、まだ倒している / 握っている入力が、抑えを解いたときに X68000 に届く
+    static constexpr int RELEASED = 0x10;
+    // スロットルは広く取る: スロットルに使うスティックは中央を覚えないので (CyberCenter)、手を離したときの値がずれている
+    // ゲームパッドでは、狭い幅だといつまでも離したことにならず、スティックもボタンも渡らないままになる
+    static constexpr int RELEASED_THROTTLE = 0x33;
+    static bool neutral(const InputSink::AnalogStick& st, int throttleBase = 0x80) {
+        if (st.buttons) return false;
+        for (int i = 0; i < 3; i++) {
+            const int d = (int)st.ch[i] - (i == 2 ? throttleBase : 0x80);
+            const int limit = i == 2 ? RELEASED_THROTTLE : RELEASED;
+            if (d < -limit || d > limit) return false;
+        }
+        return true;
+    }
+
+private:
+    bool held_ = false;
+};
 
 // Circle が配置を知らないゲームパッド (CUSBGamePadStandardDevice が HID のレポートのボタンを順に並べて渡す) のうち、
 // VID:PID でボタンの並びが分かるもの。レポートの i 番目のボタンを、Circle が配置を知っているゲームパッドと同じ
@@ -338,7 +655,7 @@ private:
 // Start を押している間は Select + 上で開かない (上と Start を押したまま Select を足したときは、リセットだけにする)。
 // Start を先に離しても、Select と上を離して押し直すまでは開かない
 // メニューの中は、キーボードのメニューのキーに置き換える: 上下左右 (十字キー、ハット、アナログ軸。joystickBits() の方向) は
-// ↑↓←→、トリガ A (A、X) は Enter、トリガ B (B、Y) は Esc。閉じるのは Scroll Lock (isMenuKey()) として渡す。
+// ↑↓←→、トリガ A (A、上のボタン) は Enter、トリガ B (B、左のボタン) は Esc。閉じるのは Scroll Lock (isMenuKey()) として渡す。
 // 配置の分からないゲームパッドでは開けないが、開いているメニューの中ではボタン 1 / 2 とハット、軸で操作できる。
 // メニューを閉じたときに押していたボタンと方向は、一度離すまで X68000 に送らない (closed())
 class PadMenuInput {

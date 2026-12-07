@@ -284,6 +284,7 @@ inline void darkenLine(uint32_t* line, int n) {
 struct FrameOverlay {
     const uint32_t* pixels = nullptr;
     int x = 0, y = 0, w = 0, h = 0; // フレームバッファの中の位置と大きさ
+    int mirror = 0; // 0 でなければ、x + mirror にも同じ絵を重ねる (stereo=sbs で左右の目の両方に出す。4 の倍数で、w 以上)
 };
 
 namespace frame_scale_detail {
@@ -291,22 +292,29 @@ namespace frame_scale_detail {
 struct OverlaySpan {
     const FrameOverlay* img;
     int x0, x1;
+    int shift; // 絵の左端が img->x からいくつ右か (0 か img->mirror)
 };
 static constexpr int MAX_OVERLAYS = 4; // presentScaled() と presentCrt() に渡せる重ねる絵の数 (右上の数字、左上のメッセージ、右下のバー、左下のミキサー)
-// ovs の n 個 (MAX_OVERLAYS まで。nullptr は飛ばす) のうち、写す範囲に横に重なるものを out に入れ、左にあるものを先に
-// 並べる。入れた数を返す
+static constexpr int MAX_SPANS = MAX_OVERLAYS * 2; // 重ねる範囲の数 (mirror のある絵は 2 つ)
+// ovs の n 個 (MAX_OVERLAYS まで。nullptr は飛ばす) のうち、写す範囲に横に重なるものを out (MAX_SPANS 個) に入れ、
+// 左にあるものを先に並べる。mirror のある絵は、x + mirror の位置のものも入れる。入れた数を返す
 inline int overlaySpans(const FrameOverlay* const* ovs, int n, const FrameScale& s, OverlaySpan* out) {
     int k = 0;
     for (int i = 0; i < n && i < MAX_OVERLAYS; i++) {
         const FrameOverlay* o = ovs[i];
         if (o == nullptr || o->pixels == nullptr || o->w <= 0 || o->h <= 0) continue;
-        int x0 = o->x > s.dstX ? o->x - s.dstX : 0;
-        int x1 = o->x + o->w - s.dstX;
-        if (x1 > s.dstW) x1 = s.dstW;
-        if (x0 >= x1) continue;
-        int j = k++;
-        for (; j > 0 && out[j - 1].x0 > x0; j--) out[j] = out[j - 1];
-        out[j] = OverlaySpan{o, x0, x1};
+        for (int c = 0; c < 2; c++) {
+            const int shift = c == 0 ? 0 : o->mirror;
+            if (c == 1 && shift < o->w) break; // mirror なし (重なる置き方は使わない)
+            const int ox = o->x + shift;
+            int x0 = ox > s.dstX ? ox - s.dstX : 0;
+            int x1 = ox + o->w - s.dstX;
+            if (x1 > s.dstW) x1 = s.dstW;
+            if (x0 >= x1) continue;
+            int j = k++;
+            for (; j > 0 && out[j - 1].x0 > x0; j--) out[j] = out[j - 1];
+            out[j] = OverlaySpan{o, x0, x1, shift};
+        }
     }
     return k;
 }
@@ -443,7 +451,7 @@ inline void presentScaled(const uint32_t* src, int srcPitch, uint8_t* fb, size_t
                           const FrameOverlay* ov3 = nullptr, const FrameOverlay* ov4 = nullptr) {
     // 重ねる絵 (ov、ov2、ov3、ov4) の重なる横の範囲 (s.dstX からの位置)。重ならないものは数えない。左にあるものを先にする
     using Span = frame_scale_detail::OverlaySpan;
-    Span spans[frame_scale_detail::MAX_OVERLAYS];
+    Span spans[frame_scale_detail::MAX_SPANS];
     const FrameOverlay* const ovs[frame_scale_detail::MAX_OVERLAYS] = {ov, ov2, ov3, ov4};
     const int nspans = frame_scale_detail::overlaySpans(ovs, frame_scale_detail::MAX_OVERLAYS, s, spans);
     // 写しが s の写す範囲を収められなければ使わない
@@ -480,7 +488,7 @@ inline void presentScaled(const uint32_t* src, int srcPitch, uint8_t* fb, size_t
                 if (fy < sp.img->y || fy >= sp.img->y + sp.img->h) continue;
                 const int x0 = sp.x0 > x ? sp.x0 : x;
                 if (x0 >= sp.x1) continue;
-                const uint32_t* o = sp.img->pixels + (size_t)(fy - sp.img->y) * sp.img->w + (s.dstX + x0 - sp.img->x);
+                const uint32_t* o = sp.img->pixels + (size_t)(fy - sp.img->y) * sp.img->w + (s.dstX + x0 - sp.img->x - sp.shift);
                 frame_scale_detail::storeRow<Store>(dst + x, line + x, x0 - x);
                 frame_scale_detail::storeRow<Store>(dst + x0, o, sp.x1 - x0);
                 x = sp.x1;

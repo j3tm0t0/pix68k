@@ -343,6 +343,22 @@ if [ $((0x$END)) -gt $LIMIT ]; then
     "$ELF" $((0x$END)) $LIMIT $((LOADADDR)))"
 fi
 printf '_end 0x%x (上限 0x%x、残り %d KB)\n' $((0x$END)) $LIMIT $(((LIMIT - 0x$END) / 1024))
+# main() がスタックに取る大きさを確かめる。CKernel は main() のローカル変数 (baremetal/main.cpp) で、Circle のスタックは
+# KERNEL_STACK_SIZE (128KB)。CKernel のメンバに大きい配列を足してこれを超えると、スタックがカーネルの領域にはみ出す
+# (Pi 4 / Pi 5 では、スタックに置いた USB のバッファが xhciendpoint.cpp の assert に掛かって、起動の途中で止まる。#525)。
+# 大きさは、コンパイラが書く main.su (baremetal/Makefile が main.o に -fstack-usage を付ける) から読む。逆アセンブルの
+# 「sub sp, sp, ...」を数える方法は、コンパイラの版によって命令の形が違い (即値を分ける、レジスタに入れてから引く)、
+# 数え損なう。104KB を超えていたら失敗にする (残りは、main() から呼ばれる関数の分)
+SU=$OUT/app/main.su
+[ -f "$SU" ] || fail "$SU がない (baremetal/Makefile の main.o の -fstack-usage)"
+MAIN_FRAME=$(awk -F'\t' '$1 ~ /[: ]main(\(|$)/ { print $2; exit }' "$SU")
+case $MAIN_FRAME in ''|*[!0-9]*) fail "$SU から main() のスタックの大きさを読めない ('$MAIN_FRAME')" ;; esac
+[ "$MAIN_FRAME" -gt 4096 ] || fail "$SU の main() のスタックの大きさ ($MAIN_FRAME) が小さすぎる。CKernel が main() のローカル変数でなくなったなら、この検査を直すこと"
+MAIN_FRAME_LIMIT=$((104 * 1024))
+if [ "$MAIN_FRAME" -gt $MAIN_FRAME_LIMIT ]; then
+  fail "main() がスタックに $((MAIN_FRAME / 1024)) KB を取っている (上限 $((MAIN_FRAME_LIMIT / 1024)) KB。Circle のスタックは 128KB)。CKernel のメンバの大きい配列をヒープに移すこと"
+fi
+printf 'main() のスタック %d KB (上限 %d KB)\n' $((MAIN_FRAME / 1024)) $((MAIN_FRAME_LIMIT / 1024))
 # 割り込みの入口 (exceptionstub64.S) が、コア 0 の割り込みの時間を数える __wrap_InterruptHandler() (kernel.cpp) を
 # 呼んでいるか (Makefile の --wrap=InterruptHandler が外れると、画面の右下のバーの C0 が割り込みの時間を数えなくなる)
 grep -q 'bl.*<__wrap_InterruptHandler>' "$OUT/app/$KERNEL.lst" ||

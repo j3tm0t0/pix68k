@@ -37,6 +37,9 @@ struct Settings {
     int renderCore = 1;         // render_core= (ベアメタル版だけ)
     int soundCore = 1;          // sound_core= (ベアメタル版だけ)
     int hat = -1;               // hat= (ベアメタル版だけ。-1 auto、0、1)
+    int joy[2] = {0, 0};        // joy1= / joy2= (ジョイスティックのポートにつなぐもの。digital なら 0、cyber なら 1 (サイバースティックのアナログモード))
+    int cyberSwap = 0;          // cyber_swap= (サイバースティックにしたポート: on なら左スティックがスティック、右スティックの上下がスロットル。platform::CYBER_SWAP)
+    int cyberInvertY = 0;       // cyber_invert_y= (サイバースティックにしたポート: on ならスティックの上下を反転する。platform::CYBER_INVERT_Y)
     int padLog = 0;             // pad_log= (ベアメタル版だけ。ゲームパッドのボタンとハットの生の値が変わったらログに出す)
     int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp)
     int fixSramMemsize = 1;     // sram_memsize= (1 fix、0 keep)
@@ -49,6 +52,8 @@ struct Settings {
     int mercury = 0;            // mercury= (まーきゅりーゆにっと)
     char mercuryRhythm[PATH_SIZE] = {}; // mercury_rhythm= (まーきゅりーゆにっとの YMF288 のリズムの WAV を置いたディレクトリ)
     int neptune = 0;            // neptune= (ネットワークボード Neptune-X)
+    int stereo = 0;             // stereo= (0 off、1 sbs。立体視端子を使うソフトの左右の目の絵を、左右に並べて出す。platform/stereo_sbs.h の StereoMode、#541)
+    int stereoSwap = 0;         // stereo_swap= (on なら、stereo= で出すときに左右の目を入れ替える)
     int spriteRam = 0;          // sprite_ram= (32k なら 0、64k なら 1。スプライトのメモリの増設。PCG を 512 個にする改造。x68k::Video::setSpriteRam())
     char neptuneMac[PATH_SIZE] = {};  // neptune_mac= (ボードの MAC アドレス。空なら x68k::Neptune::DEFAULT_MAC)
     char neptuneLink[PATH_SIZE] = {}; // neptune_link= (フレームの送受信の先。空なら環境の既定。parseNeptuneLink())
@@ -75,6 +80,7 @@ struct Settings {
     // ネットワークの口 (ベアメタル版だけ。baremetal/host_net.h、platform/net_config.h)
     int net = 0;                // net= (on なら TCP/IP を動かし、HTTP の口と syslog を使う)
     int wifi = 0;               // wifi= (試作。on なら有線の代わりに Wi-Fi を使う。platform/wifi_config.h、#407)
+    int bluetooth = 0;          // bluetooth= (ベアメタル版だけ。on なら内蔵の Bluetooth でゲームパッドをつなぐ。#525)
     char netIp[PATH_SIZE] = {}; // net_ip= (「192.168.1.50/24」。空なら DHCP)
     char netGw[PATH_SIZE] = {}; // net_gw= (固定の IP のときのゲートウェイ)
     char netDns[PATH_SIZE] = {}; // net_dns= (固定の IP のときの DNS サーバ)
@@ -163,6 +169,8 @@ static const int kClockValues[] = {10, 16, 50, 75, 100, -1}; // 50、75、100 �
 static const int kCpuValues[] = {68000, 68030, 68060, -1};
 static const char* const kHatChoices[] = {"auto", "0", "1", nullptr};
 static const int kHatValues[] = {-1, 0, 1};
+static const char* const kJoyChoices[] = {"digital", "cyber", nullptr};
+static const int kJoyValues[] = {0, 1};
 static const char* const kKeyboardChoices[] = {"auto", "usb", "pi400us", "pi400jp", "pi400", nullptr};
 static const int kKeyboardValues[] = {0, 1, 2, 3, 2};
 static const char* const kSramChoices[] = {"fix", "keep", nullptr};
@@ -185,6 +193,10 @@ static const char* const kVolumeChoices[] = {"off", "-40", "-39", "-38", "-37", 
 static const int kVolumeValues[] = {-128, -40, -39, -38, -37, -36, -35, -34, -33, -32, -31, -30, -29, -28, -27, -26, -25, -24, -23, -22, -21, -20, -19, -18, -17, -16, -15, -14, -13, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 static const char* const kMidiUartFamilyChoices[] = {"gs", "mt32", nullptr};
 static const int kMidiUartFamilyValues[] = {0, 1};
+// stereo= は立体視端子 (3D スコープ) の絵の出し方。off (0) は今までどおり、sbs (1) は左右の目の絵を左右に並べる
+// (platform/stereo_sbs.h の StereoMode)。出し方を足すときは、ここに値を足す
+static const char* const kStereoChoices[] = {"off", "sbs", nullptr};
+static const int kStereoValues[] = {0, 1};
 // sprite_ram= はスプライトのメモリの量。32k が改造なし (0)、64k が増設した本体 (1)
 static const char* const kSpriteRamChoices[] = {"32k", "64k", nullptr};
 static const int kSpriteRamValues[] = {0, 1};
@@ -211,6 +223,10 @@ static const SettingKey kSettingKeys[] = {
     {"sound_core",   SettingKey::ONOFF,  PIX68K_OFF(soundCore),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sram_memsize", SettingKey::CHOICE, PIX68K_OFF(fixSramMemsize),  0, 0,   nullptr, settings_detail::kSramChoices, settings_detail::kSramValues,               true,  true},
     {"hat",          SettingKey::CHOICE, PIX68K_OFF(hat),             0, 0,   nullptr, settings_detail::kHatChoices, settings_detail::kHatValues,                 true,  false},
+    {"joy1",         SettingKey::CHOICE, PIX68K_OFF(joy[0]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
+    {"joy2",         SettingKey::CHOICE, PIX68K_OFF(joy[1]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
+    {"cyber_swap",   SettingKey::ONOFF,  PIX68K_OFF(cyberSwap),       0, 1,   nullptr, nullptr, nullptr,                                                          false, true},
+    {"cyber_invert_y", SettingKey::ONOFF, PIX68K_OFF(cyberInvertY),   0, 1,   nullptr, nullptr, nullptr,                                                          false, true},
     {"pad_log",      SettingKey::ONOFF,  PIX68K_OFF(padLog),          0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"keyboard",     SettingKey::CHOICE, PIX68K_OFF(keyboard),        0, 0,   nullptr, settings_detail::kKeyboardChoices, settings_detail::kKeyboardValues,       true,  false},
     {"scsi_ex",      SettingKey::ONOFF,  PIX68K_OFF(scsiEx),          0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
@@ -231,6 +247,8 @@ static const SettingKey kSettingKeys[] = {
     {"neptune",      SettingKey::ONOFF,  PIX68K_OFF(neptune),         0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"neptune_mac",  SettingKey::PATH,   PIX68K_OFF(neptuneMac),      0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"neptune_link", SettingKey::PATH,   PIX68K_OFF(neptuneLink),     0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"stereo",       SettingKey::CHOICE, PIX68K_OFF(stereo),          0, 0,   nullptr, settings_detail::kStereoChoices, settings_detail::kStereoValues,       true,  true},
+    {"stereo_swap",  SettingKey::ONOFF,  PIX68K_OFF(stereoSwap),      0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"sprite_ram",   SettingKey::CHOICE, PIX68K_OFF(spriteRam),       0, 0,   nullptr, settings_detail::kSpriteRamChoices, settings_detail::kSpriteRamValues, true,  true},
     {"rs232c",       SettingKey::PATH,   PIX68K_OFF(rs232c),          0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"fuk",          SettingKey::PATH,   PIX68K_OFF(fuk),             0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
@@ -257,6 +275,7 @@ static const SettingKey kSettingKeys[] = {
     {"write_protect", SettingKey::PATH,  PIX68K_OFF(writeProtect),    0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"net",          SettingKey::ONOFF,  PIX68K_OFF(net),             0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"wifi",         SettingKey::ONOFF,  PIX68K_OFF(wifi),            0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
+    {"bluetooth",    SettingKey::ONOFF,  PIX68K_OFF(bluetooth),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"net_ip",       SettingKey::PATH,   PIX68K_OFF(netIp),           0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"net_gw",       SettingKey::PATH,   PIX68K_OFF(netGw),           0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"net_dns",      SettingKey::PATH,   PIX68K_OFF(netDns),          0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},

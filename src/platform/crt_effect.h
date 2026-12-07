@@ -673,7 +673,7 @@ inline void presentCrt(const uint32_t* src, int srcPitch, uint8_t* fb, size_t fb
     if (!m.matches(m.preset, s.srcW, s.srcH, s.dstW, s.dstH)) return;
     if (bezel != nullptr && bezel->pixels == nullptr) bezel = nullptr;
     using Span = frame_scale_detail::OverlaySpan;
-    Span spans[frame_scale_detail::MAX_OVERLAYS];
+    Span spans[frame_scale_detail::MAX_SPANS];
     const FrameOverlay* const ovs[frame_scale_detail::MAX_OVERLAYS] = {ov, ov2, ov3, ov4};
     const int nspans = frame_scale_detail::overlaySpans(ovs, frame_scale_detail::MAX_OVERLAYS, s, spans);
     if (cache != nullptr && (cache->pixels == nullptr || s.srcX + s.srcW > cache->pitch || s.srcY + s.srcH > cache->rows))
@@ -731,7 +731,7 @@ inline void presentCrt(const uint32_t* src, int srcPitch, uint8_t* fb, size_t fb
             if (fy < sp.img->y || fy >= sp.img->y + sp.img->h) continue;
             const int x0 = sp.x0 > x ? sp.x0 : x;
             if (x0 >= sp.x1) continue;
-            const uint32_t* o = sp.img->pixels + (size_t)(fy - sp.img->y) * sp.img->w + (s.dstX + x0 - sp.img->x);
+            const uint32_t* o = sp.img->pixels + (size_t)(fy - sp.img->y) * sp.img->w + (s.dstX + x0 - sp.img->x - sp.shift);
             frame_scale_detail::storeRow<Store>(dst + x, line + x, x0 - x);
             frame_scale_detail::storeRow<Store>(dst + x0, o, sp.x1 - x0);
             x = sp.x1;

@@ -10,6 +10,8 @@ namespace x68k {
 Machine::Machine(const Config& config)
     : config_(config), cpu_(this), keyboard_(config.cpuHz), scc_(config.cpuHz), mouse_(config.cpuHz) {
     scc_.setListener(&mouse_);
+    ppi_.setClock(config_.cpuHz);
+    for (int port = 0; port < 2; port++) ppi_.setDevice(port, config_.joyDevice[port] == 1 ? Ppi::CYBER : Ppi::DIGITAL);
     if (config_.ramSize > 0xc00000) config_.ramSize = 0xc00000;
     if (config_.ramSize < 0x100000) config_.ramSize = 0x100000;
     config_.ramSize &= ~0xfffffu;
@@ -598,6 +600,7 @@ bool Machine::setScsiExRom(const uint8_t* data, size_t size) {
 void Machine::resetDevices() {
     mfp_.reset();
     sysPort_.reset();
+    video_->setStereo(sysPort_.stereo()); // 立体視端子のシャッターのビットは、システムポートのリセットで 0 に戻る
     ioc_.reset();
     fdc_.reset();
     if (fuk_) fuk_->reset();
@@ -605,7 +608,7 @@ void Machine::resetDevices() {
     if (sound_.cdOn()) cdDrive_->mixer().reset(); // 記録の読み手は J_RESET で同じことをする
     dmac_.reset();
     scc_.reset();
-    ppi_.reset();
+    ppi_.reset(cycles());
     sasi_.reset(); // SASI はバスフリーに戻り、割り込みの要求も消える
     spc_.reset();  // 内蔵 SCSI の SPC (ROM がなくても状態はそろえておく)
     spcEx_.reset();
@@ -701,6 +704,7 @@ void Machine::powerOn() {
     mouse_.reset();
     sysPort_.powerOn();
     video_->setContrast(sysPort_.contrast());
+    ppi_.powerOn(); // サイバースティックは、電源を入れた直後の速さ (最も遅い) に戻る
     resetDevices();
     // GPIP の固定の入力: アラームなし (1)、EXPWON (1)、電源スイッチ (0)、OPM の割り込みなし (1)、
     // GPIP5 (未接続、1)
@@ -1468,7 +1472,7 @@ int Machine::ioRead(uint32_t addr) {
         updateIrq();
         return v;
     }
-    case 13: return ppi_.read(off);
+    case 13: return ppi_.read(off, cycles());
     case 14: return ioc_.read(off);
     case 16: { // $EA0000-$EA1FFF: 外付け SCSI ボード (ROM を渡したときだけ)
         if (!scsiExRom_) return BUS_ERROR;
@@ -1643,8 +1647,14 @@ bool Machine::ioWrite(uint32_t addr, uint8_t v) {
         // パレット (同期しない) と同じ。パレットはラスタごとに何語も書くソフトがあるので速さのために同期しないが、
         // コントラストは多くても 1 フレームに数回なので、同期しても遅くならない
         if ((off & 0x0f) == 0x1 && (v & 0x0f) != sysPort_.contrast()) syncDevices();
+        // 立体視端子のシャッター ($E8E003 の bit1-0)。画面を出す側が、表示期間の終わりに読む (Video::stereo())。
+        // 値が変わるときは、コントラストと同じく、今の時刻までの周辺機器を先に進める。命令の途中で表示期間の終わりを
+        // 越えていたら、終わったフレームは書く前の値で終える (垂直帰線期間に入ってすぐ書くソフトで、前のフレームが
+        // 反対の目のものにならないように)
+        if ((off & 0x0f) == 0x3 && (v & 0x03) != sysPort_.stereo()) syncDevices();
         sysPort_.write(off, v);
         if ((off & 0x0f) == 0x1) video_->setContrast(sysPort_.contrast());
+        else if ((off & 0x0f) == 0x3) video_->setStereo(sysPort_.stereo());
         return true;
     case 8:
         syncDevices(); // 書く前の時間の分だけ、前の設定で音を作る
@@ -1676,7 +1686,7 @@ bool Machine::ioWrite(uint32_t addr, uint8_t v) {
         return true;
     case 13:
         syncDevices();
-        ppi_.write(off, v);
+        ppi_.write(off, v, cycles());
         updateSoundLines();
         return true;
     case 14:

@@ -20,6 +20,7 @@
 #include <circle/types.h>
 #include <circle/usb/usbhcidevice.h>
 #include <circle/usb/usbgamepad.h>
+#include "bt_pads.h"
 #include <circle/usb/usbkeyboard.h>
 #include <circle/input/mouse.h>
 #include <fatfs/ff.h>
@@ -161,6 +162,19 @@ public:
 class CKernel;
 
 // 設定メニューの Wi-Fi のページ (#449。platform/menu_wifi.h) の環境の側 (wifi_menu.cpp)。Wi-Fi を入れたカーネルだけが使う
+// 設定メニューの Bluetooth のページ (#525。platform/menu_bt.h) の環境の側 (bt_menu.cpp)
+class CBtMenu : public platform::BtMenuHost {
+public:
+    explicit CBtMenu(CKernel& kernel) : m_Kernel(kernel) {}
+    void btMenuState(platform::BtMenuState& s) override;
+    int btMenuPads(platform::BtMenuPad* out, int max) override;
+    bool btMenuSearch(bool start) override;
+    bool btMenuForget(const char* address) override;
+
+private:
+    CKernel& m_Kernel;
+};
+
 class CWifiMenu : public platform::WifiHost {
 public:
     explicit CWifiMenu(CKernel& kernel) : m_Kernel(kernel) {}
@@ -181,6 +195,7 @@ private:
 // (machine_menu.cpp、machine_run.cpp)
 class CKernel : public platform::MenuHost, public platform::MixerControl, public CHostNetEnv {
     friend class CWifiMenu;
+    friend class CBtMenu;
 public:
     CKernel();
     ~CKernel();
@@ -590,6 +605,7 @@ private:
         m_Settings.videoScale = scale;
         m_Settings.videoFilter = filter;
         __atomic_store_n(&m_Video, scale << 16 | filter, __ATOMIC_RELAXED);
+        UpdateStereoDisplay(scale);
     }
     // 画面の隅の数字も同じ。数字は数え直す (前に出していた数字は出さない)
     void osdChanged(int osd) override {
@@ -622,6 +638,15 @@ private:
 #endif
     void startPadSetup() override { m_PadSetupWanted = true; }
     void osdBarsChanged(int on) override { __atomic_store_n(&m_Settings.osdBars, on, __ATOMIC_RELAXED); }
+    void cyberOptionsChanged(int swap, int invertY) override { // USB の割り込みが読む
+        m_Settings.cyberSwap = swap;
+        m_Settings.cyberInvertY = invertY;
+        __atomic_store_n(&m_CyberFlags, CyberFlagsOf(m_Settings), __ATOMIC_RELAXED);
+    }
+    static unsigned CyberFlagsOf(const platform::Settings& s) {
+        return (s.cyberSwap ? platform::CYBER_SWAP : 0u) | (s.cyberInvertY ? platform::CYBER_INVERT_Y : 0u);
+    }
+    unsigned m_CyberFlags = 0; // platform::CyberFlag (cyber_swap= / cyber_invert_y=。設定を読んだときとメニューで変えたときに書く)
     void UpdateOsd();
     static int OsdPiModel();
     void ExpireOsd();
@@ -629,6 +654,10 @@ private:
     void WarnSramBoot();         // 起動装置が SRAM なら知らせる (boot_warn=。platform/boot_warn.h)
     void WarnBootSector(int drive); // FD のブートセクタが書き換えられていれば知らせる
     void SendGamePad(int slot);
+    void ResumeCyberStick(int slot); // メニューや FUK の読み出しのあと、最後に受け取った値から見直す (割り込みを止めて呼ぶ)
+    void ReleaseAnalogStick(int slot);
+    void UpdateCyberStick(int slot, bool learn);
+    void ServiceCyberStick();
     void ResetFromGamePad();
     void ClosedPadMenu();
     void UpdateKeyboardLeds();
@@ -794,14 +823,40 @@ private:
     CMouseDevice* volatile m_pMouse = nullptr;
     // ゲームパッドは 2 台まで (つないだ順にジョイスティック 1、2)
     CUSBGamePadDevice* volatile m_pGamePad[2] = {nullptr, nullptr};
+    CBtPads m_Bt{&m_Interrupt, &m_Logger}; // 内蔵の Bluetooth のゲームパッド (#525。bluetooth=on のとき)
+    void StartBluetooth();
+    CBtMenu m_BtMenu{*this};
+    const char* m_BtOffWhy = "Bluetooth is off (bluetooth=off)"; // Bluetooth を始めなかった理由 (設定メニューに出す)
+    platform::BtMenuHost* btMenuHost() override { return CBtPads::HwAvailable() ? &m_BtMenu : nullptr; }
+    bool restartSaves() const override { return true; } // restart() は pix68k.cfg に書いてから再起動する
+    // Bluetooth のパッド (CBtPads のリンクの番号) と、ジョイスティックのスロットの対応。-1 はつながっていない
+    int m_BtPadSlot[2] = {-1, -1};
+    volatile bool m_BtResendWanted = false; // USB のゲームパッドが外れてスロットが空いた: Bluetooth のパッドを入れ直す
+    bool m_BtSlot[2] = {false, false}; // そのスロットを Bluetooth のパッドが使っている (m_pGamePad は nullptr のまま)
+    bool PadSlotFree(int s) const { return m_pGamePad[s] == nullptr && !m_BtSlot[s]; }
+    static void BtPadHandler(void* context, int link, const platform::Ds4State* state);
+    void HandlePadState(int slot, unsigned index, const TGamePadState* state);
+    void ReleasePadSlot(int slot);
     unsigned m_PadIndex[2] = {0, 0};     // 状態の通知の nDeviceIndex (upadN の N - 1)
     bool m_PadKnown[2] = {false, false}; // Circle が配置を知っているゲームパッドか
+    bool m_PadNintendo[2] = {false, false}; // 任天堂の並び (上が X、左が Y)。platform::padButtonsByPosition()
+    bool m_PadSony[2] = {false, false};  // ソニーのゲームパッド (VID 054C か、Bluetooth の DualShock 4)。○ が決定、× が戻る
     const platform::PadLayout* m_PadLayout[2] = {nullptr, nullptr}; // VID:PID で並びの分かるゲームパッド (platform::findPadLayout())
     platform::PadMapTable m_PadMaps;     // pads.txt (LoadPadMaps()。USB のゲームパッドを探す前に読む。そのあと変えるのは SavePadMap() だけ)
     const platform::PadMap* m_PadMap[2] = {nullptr, nullptr}; // pads.txt にあるゲームパッド (ほかの並びより優先する)
     int m_LastPadHat[2] = {-2, -2};      // pad_log=on: 前にログに出したハットの生の値
     bool m_PadLog = false;               // pix68k.cfg の pad_log=
     unsigned m_LastPadButtons[2] = {0, 0};
+    // サイバースティックにしたポート。m_CyberLive は、最後のレポートを X68000 に渡してよかった (メニューに渡していない)
+    bool m_CyberLive[2] = {false, false};
+    bool m_CyberClick[2] = {false, false}; // タッチパッドを押し込んでいる (最後のレポート)
+    bool m_CyberEligible[2] = {false, false}; // このスロットのゲームパッドは、サイバースティックに使える (最後に X68000 に渡したレポートで決めた)
+    u64 m_CyberServiceTicks = 0;
+    // スティックの中央の補正 (主ループが 5 ミリ秒ごとに見て、200 回続けて動かなければ覚える)
+    platform::CyberCenter m_CyberCenter[2] = {platform::CyberCenter(200), platform::CyberCenter(200)};
+    platform::CyberStickHold m_CyberHold[2]; // サイバースティックにしたポート: メニューを閉じたあと、離すまで渡さない
+    platform::CyberTouchThrottle m_CyberTouch[2]; // タッチパッドのスロットル (Bluetooth の DualShock 4 だけ)
+    u8 m_PadTurbo[2] = {0, 0};           // そのうち連射にするトリガ (platform::joystickTurboBits())
     u8 m_PadWant[2] = {0, 0};            // ゲームパッドのジョイスティックのビット
     int m_PadSent[2] = {0, 0};           // コア 1 に送ったビット (-1 はまだ送っていない)
     platform::HatDecoder m_PadHat[2];    // ハットの値の直し方 (論理範囲が 0-7 か 1-8 か)
@@ -976,6 +1031,7 @@ private:
     int m_ShownWidth = -1, m_ShownHeight = -1;
     // ShowFrame() が使う (コア 0 か、写す役を任された合成するコアのどちらか一方だけが触る。platform/frame_handoff.h)
     platform::FrameScale m_ShownScale;      // 最後に写したときの倍率と位置 (変われば枠の外を塗り直す)
+    int m_ShownStereoHalf = 0;              // 最後に写したとき、隅の表示を左右の目の両方に出したか (出したら表示の半分の幅。stereo=sbs)
     // 最後に写したときの写し方 (表で写したら kCrtShownMap | video_filter、スキャンラインだけなら CRT_SCANLINE、
     // ほかは 0。ShowFrame() が書き、コア 0 がログに使う)
     int m_CrtShown = 0;
@@ -998,6 +1054,9 @@ private:
     uint32_t m_CrtBuildsDone = 0;           // 作り終えた表の数
     uint32_t m_CrtBuildSlicesLogged = 0, m_CrtBuildTotalUsLogged = 0, m_CrtBuildsDoneLogged = 0; // コア 0 だけが触る
     void StartCrt();
+    // stereo=sbs (#541): 左右の目の絵を並べて出すか (StartCrt() が、表示の大きさを見て決める)
+    bool m_StereoSbs = false;
+    void UpdateStereoDisplay(int scale);
     bool VideoAllowed(int scale, int filter) const;
     // モニタの枠 (video_filter= の cz-600de / cz-600db。platform/bezel.h)。絵は初めて使うときに起動したドライブの /pix68k/ から読み、
     // 読めたものは持っておく (2 つで 16MB)。読むのはコア 0 だけ (StartCrt() とメニュー。メニューを開いている間は、

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <vector>
 #include "x68k/keyboard.h"
 
 namespace {
@@ -84,11 +85,22 @@ public:
         msg.add("version mismatch");
         return false;
     }
-    bool saveSettings(const Settings& s, MenuText&) override {
+    bool saveSettings(const Settings& s, MenuText& msg) override {
+        if (cannotSave) {
+            msg.add("cannot write pix68k.cfg");
+            return false;
+        }
         saved = s;
         settingsSaves++;
+        if (saveWarns) msg.add("settings saved; disks not written");
+        else if (saveSaysSaved) msg.add("settings saved");
         return true;
     }
+    bool cannotSave = false;
+    bool saveWarns = false; // 保存はできたが、ディスクを書き戻せなかった
+    bool saveSaysSaved = false; // ホスト版と同じ (保存できたら「settings saved」と返す)
+    bool savesOnRestart = false; // ベアメタル版と同じ (Restart が設定を保存する)
+    bool restartSaves() const override { return savesOnRestart; }
     bool restart(const Settings& s, MenuText& msg) override {
         if (cannotWrite) {
             if (!discard.confirmed()) {
@@ -264,6 +276,18 @@ void testFloppyWrite() {
     m.key(mk::DOWN);
     m.key(mk::ENTER);
     CHECK_EQ(host.accepted, false);
+    // 設定を変えてある: 書き込みの確かめで設定メニューのキーを押すと、書き込みをやめてから、閉じてよいかを尋ねる (#536)
+    moveTo(m, "RAM");
+    m.key(mk::RIGHT);
+    moveTo(m, "Write XDF");
+    const int cancels2 = host.writeCancels;
+    choose();
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(host.writeCancels, cancels2 + 1);
+    CHECK_EQ(m.isOpen(), 1);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(m.isOpen(), 0);
 }
 
 // 新しい版があるかを調べる (#438)。選ぶと「調べている」と出し、環境が takeUpdateCheck() を見て調べる
@@ -494,8 +518,12 @@ void testNavigate() {
     moveTo(m, "RAM");
     for (int i = 0; i < 20; i++) m.key(mk::RIGHT);
     CHECK_EQ(m.pending().ramMB, 12);
-    // Esc で閉じる
+    // Esc で閉じる。「*」の付いた変更があるので尋ねる (#536)。変更を捨てて閉じる
     m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(m.currentLabel(), "Close without saving"), 0);
+    m.key(mk::ENTER);
     CHECK_EQ(m.isOpen(), 0);
     // 68030 / 68060 のないビルド (Pi 3) では CPU は 68000 のまま
     FakeHost h3;
@@ -835,6 +863,50 @@ void testKeyFilter() {
 }
 
 // 画面の大きさごとに描き、枠の外 (番兵) を書き換えないことと、何か描いたことを見る
+// stereo=sbs: 左半分と右半分に同じメニューを描き、半分の外 (と画面の外) には書かない
+void testDrawHalves() {
+    printf("draw in both halves (stereo=sbs)\n");
+    FakeHost host;
+    Menu m(host);
+    Settings s;
+    m.open(s, s);
+    static const int sizes[][3] = {{1920, 1080, 960}, {1280, 720, 640}, {1366, 768, 680}};
+    for (const auto& sz : sizes) {
+        const int w = sz[0], h = sz[1], half = sz[2], pitch = w + 8;
+        std::vector<uint32_t> buf((size_t)pitch * (h + 2), 0x12345678u);
+        uint32_t* px = buf.data() + pitch;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) px[y * pitch + x] = 0;
+        m.drawHalves(px, pitch, w, h, half, 0xff000000u);
+        int bad = 0, diff = 0, drawn = 0;
+        for (int y = -1; y <= h; y++)
+            for (int x = 0; x < pitch; x++) {
+                const uint32_t v = px[y * pitch + x];
+                const bool inside = y >= 0 && y < h && x < half * 2;
+                if (!inside && v != (y >= 0 && y < h && x < w ? 0u : 0x12345678u)) bad++;
+                if (inside && x < half) {
+                    if (v != 0) drawn++;
+                    if (v != px[y * pitch + x + half]) diff++;
+                }
+            }
+        CHECK_EQ(bad, 0);
+        CHECK_EQ(diff, 0);
+        CHECK_EQ(drawn > 0, 1);
+        // 左半分は、幅 half の画面に描いたものと同じ
+        std::vector<uint32_t> one((size_t)half * h, 0);
+        m.draw(one.data(), half, half, h, 0xff000000u);
+        int same = 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < half; x++) same += one[(size_t)y * half + x] == px[y * pitch + x];
+        CHECK_EQ(same, half * h);
+    }
+    // half が 0 なら draw() と同じ
+    std::vector<uint32_t> a((size_t)768 * 512, 0), b((size_t)768 * 512, 0);
+    m.drawHalves(a.data(), 768, 768, 512, 0);
+    m.draw(b.data(), 768, 768, 512);
+    CHECK_EQ(a == b, true);
+}
+
 void testDraw() {
     printf("draw\n");
     FakeHost host;
@@ -1056,6 +1128,11 @@ void testScale() {
         ms.key(mk::ESC);
         CHECK_EQ(strcmp(ms.currentValue(buf, sizeof buf), "aspect + curve,mask"), 0);
         ms.key(mk::ESC);
+        // 保存していないので、閉じる前に尋ねる (#536)。「Close without saving」を選ぶ
+        CHECK_EQ(ms.inLeavePrompt(), true);
+        ms.key(mk::DOWN);
+        CHECK_EQ(strcmp(ms.currentLabel(), "Close without saving"), 0);
+        ms.key(mk::ENTER);
         CHECK_EQ(ms.isOpen(), 0);
         CHECK_EQ(vh.scale, (int)VIDEO_SCALE_ASPECT);
         CHECK_EQ(vh.calls, 12);
@@ -1246,7 +1323,7 @@ void testPadSetup() {
     m.open(s, s);
     // どの行を選んでいても、その行 (青) がすべての高さで見える
     static uint32_t buf[960 * 540];
-    static const char* const kEnds[] = {"FD0", "Gamepad setup", "Close"};
+    static const char* const kEnds[] = {"FD0", "Joystick", "Close"};
     for (const char* label : kEnds) {
         CHECK_EQ(moveTo(m, label), 1);
         for (size_t i = 0; i < sizeof buf / 4; i++) buf[i] = 0;
@@ -1261,6 +1338,9 @@ void testPadSetup() {
         CHECK_EQ(sel > 0, 1);
         CHECK_EQ(rows, 16); // 1 行の全体
     }
+    // Gamepad setup はジョイスティックのページにある (#526)
+    CHECK_EQ(moveTo(m, "Joystick"), 1);
+    m.key(mk::ENTER);
     CHECK_EQ(moveTo(m, "Gamepad setup"), 1);
     m.key(mk::ENTER);
     CHECK_EQ(h.starts, 1);
@@ -1308,6 +1388,8 @@ void testOsdBars() {
     m.key(mk::RIGHT);
     CHECK_EQ(bh.on, 1);
     m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), true); // 保存していないので尋ねる (#536)。設定メニューのキーなら、何もせずに閉じる
+    m.key(mk::SCROLL_LOCK);
     CHECK_EQ(m.isOpen(), 0);
     running.osdBars = bh.on; // ベアメタル版の osdBarsChanged() は、いま動いている設定を書き換える
     m.open(running, saved);
@@ -1707,7 +1789,7 @@ void testBoards() {
     m.key(mk::UP);
     CHECK_EQ(strcmp(m.currentLabel(), "Back"), 0);
     m.key(mk::UP);
-    CHECK_EQ(strcmp(m.currentLabel(), "Sprite RAM"), 0); // スプライトのメモリの増設 (sprite_ram=。#434)。Back の前
+    CHECK_EQ(strcmp(m.currentLabel(), "Sprite RAM"), 0); // スプライトのメモリの増設 (sprite_ram=。#434)
     {
         // 主のページの Boards の行は、全部つないでも枠の幅に入る (項目の名前の欄 16 字 + 値)
         FakeHost host2;
@@ -1916,7 +1998,7 @@ void testBoards() {
     CHECK_EQ(mn.pending().midiOut, 0);
 
     // どのキーも Restart で反映する項目 (動いている値と違えば「*」を付ける) で、ホスト版でも使う
-    static const char* const kKeys[] = {"fpu_board", "mercury", "neptune", "midi", "midi_out", "sprite_ram"};
+    static const char* const kKeys[] = {"fpu_board", "mercury", "neptune", "midi", "midi_out", "sprite_ram", "joy1", "joy2"};
     for (const char* key : kKeys) {
         const SettingKey* k = findSettingKey(key);
         CHECK_EQ(k != nullptr && k->restart && k->host, 1);
@@ -1981,6 +2063,559 @@ struct Cells {
 
 // 日本語のファイル名 (#275): UTF-8 の名前を切らずに行にし、全角と半角カタカナを CGROM の字で描く。桁があふれたら
 // 最後を「…」にする。CGROM がなければ全角は豆腐、半角カタカナは「?」。NAME バイトに入らない名前は一覧に出さない
+bool anyLineHas(Menu& m, const char* text) {
+    char lines[40][Menu::LINE_BYTES];
+    int hl = -1;
+    const int n = m.linesForTest(lines, hl);
+    for (int i = 0; i < n; i++)
+        if (strstr(lines[i], text) != nullptr) return true;
+    return false;
+}
+
+// 保存と再起動の確かめ (#536): 閉じようとしたとき、「*」の変更や保存していない変更が残っていれば尋ねる
+void testLeavePrompt() {
+    printf("leave prompt\n");
+    struct Host : FakeHost {
+        bool hasVideo() const override { return true; }
+        bool hasMixer() const override { return true; }
+    };
+    // 何も変えていなければ、尋ねずに閉じる (Esc、Close、設定メニューのキー)
+    {
+        Host host;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        m.key(mk::ESC);
+        CHECK_EQ(m.isOpen(), 0);
+        m.open(s, s);
+        moveTo(m, "Close");
+        m.key(mk::ENTER);
+        CHECK_EQ(m.isOpen(), 0);
+        m.open(s, s);
+        m.key(mk::SCROLL_LOCK);
+        CHECK_EQ(m.isOpen(), 0);
+    }
+    // ベアメタル版: RAM を変えて Esc → Enter 1 回で保存して再起動する
+    {
+        Host host;
+        host.savesOnRestart = true;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        CHECK_EQ(strcmp(m.status(), "* changed: choose Save and restart to apply"), 0);
+        CHECK_EQ(anyLineHas(m, " Save and restart"), true); // 主のページの Restart の出し方も変わる
+        // 元に戻すと、案内も消える
+        m.key(mk::LEFT);
+        CHECK_EQ(m.status()[0], 0);
+        CHECK_EQ(anyLineHas(m, " Save and restart"), false);
+        m.key(mk::RIGHT);
+        m.key(mk::ESC);
+        CHECK_EQ(m.isOpen(), 1);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        CHECK_EQ(anyLineHas(m, "Changes marked * need a restart"), true);
+        CHECK_EQ(strcmp(m.currentLabel(), "Save and restart"), 0);
+        // Esc と Back は元のページに戻る
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), false);
+        CHECK_EQ(m.isOpen(), 1);
+        CHECK_EQ(strcmp(m.currentLabel(), "RAM"), 0);
+        m.key(mk::ESC);
+        m.key(mk::UP);
+        CHECK_EQ(strcmp(m.currentLabel(), "Back"), 0);
+        m.key(mk::ENTER);
+        CHECK_EQ(m.inLeavePrompt(), false);
+        CHECK_EQ(m.isOpen(), 1);
+        // Close の項目でも尋ねる
+        moveTo(m, "Close");
+        m.key(mk::ENTER);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        m.key(mk::DOWN);
+        CHECK_EQ(strcmp(m.currentLabel(), "Close without saving"), 0);
+        m.key(mk::UP);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 1);
+        CHECK_EQ(host.saved.ramMB, m.pending().ramMB);
+        CHECK_EQ(m.isOpen(), 0);
+        CHECK_EQ(m.restartRequested(), true);
+    }
+    // 保存してから閉じる: 尋ねるが、2 行目は「次の再起動で反映」になる。開き直したあと (何も変えていない) は尋ねない
+    {
+        Host host;
+        host.savesOnRestart = true;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        moveTo(m, "Save settings");
+        m.key(mk::ENTER);
+        CHECK_EQ(strcmp(m.status(), "settings saved; * applied after a restart"), 0);
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        m.key(mk::DOWN);
+        CHECK_EQ(strcmp(m.currentLabel(), "Close (applied after the next restart)"), 0);
+        m.key(mk::ENTER);
+        CHECK_EQ(m.isOpen(), 0);
+        CHECK_EQ(host.restarts, 0);
+        m.open(s, host.saved);
+        CHECK_EQ(anyLineHas(m, "* = applied after Restart"), true);
+        m.key(mk::ESC);
+        CHECK_EQ(m.isOpen(), 0);
+        // 開き直して別の項目を変えたら、また尋ねる
+        m.open(s, host.saved);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        m.key(mk::SCROLL_LOCK); // 設定メニューのキー: 何もせずに閉じる
+        CHECK_EQ(m.isOpen(), 0);
+        CHECK_EQ(host.restarts, 0);
+        CHECK_EQ(host.settingsSaves, 1);
+    }
+    // ホスト版 (Restart は保存しない): 項目の名前は Restart のまま。
+    {
+        Host host;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        CHECK_EQ(strcmp(m.status(), "* changed: choose Restart to apply"), 0);
+        CHECK_EQ(anyLineHas(m, " Save and restart"), false);
+        // 閉じるときは、再起動は勧めず (ホスト版の Restart は書き戻していないディスクを確かめずに捨てる)、保存だけ尋ねる
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        CHECK_EQ(anyLineHas(m, "Changed settings are not saved"), true);
+        CHECK_EQ(strcmp(m.currentLabel(), "Save settings and close"), 0);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 0);
+        CHECK_EQ(host.settingsSaves, 1);
+        CHECK_EQ(m.isOpen(), 0);
+    }
+    // 拡張ボードのページから設定メニューのキーで閉じるときも尋ね、Back でそのページに戻る
+    {
+        Host host;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        openBoards(m);
+        moveTo(m, "MIDI board");
+        m.key(mk::RIGHT);
+        m.key(mk::SCROLL_LOCK);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        m.key(mk::ESC);
+        CHECK_EQ(strcmp(m.currentLabel(), "MIDI board"), 0);
+        // ファイルの一覧からも
+        m.key(mk::ESC);
+        moveTo(m, "FD0");
+        m.key(mk::ENTER);
+        m.key(mk::SCROLL_LOCK);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        m.key(mk::DOWN);
+        m.key(mk::ENTER);
+        CHECK_EQ(m.isOpen(), 0);
+    }
+    // ディスクを書き戻せないとき: 断られたら確かめに残り、もう一度 Enter で進む
+    {
+        Host host;
+        host.cannotWrite = true;
+        host.savesOnRestart = true;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        m.key(mk::ESC);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 0);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        CHECK_EQ(strcmp(m.status(), "cannot write back"), 0);
+        CHECK_EQ(anyLineHas(m, "cannot write back"), true);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 1);
+        CHECK_EQ(host.discarded, 1);
+        CHECK_EQ(m.isOpen(), 0);
+    }
+    // すぐ反映される設定 (音量) を変えて閉じる: 保存するかを尋ねる
+    {
+        Host host;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "Sound mixer");
+        m.key(mk::ENTER);
+        m.key(mk::LEFT);
+        m.key(mk::SCROLL_LOCK);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        CHECK_EQ(anyLineHas(m, "Changed settings are not saved"), true);
+        CHECK_EQ(strcmp(m.currentLabel(), "Save settings and close"), 0);
+        // 保存できなければ、理由を出して残る
+        host.cannotSave = true;
+        m.key(mk::ENTER);
+        CHECK_EQ(m.isOpen(), 1);
+        CHECK_EQ(strcmp(m.status(), "cannot write pix68k.cfg"), 0);
+        host.cannotSave = false;
+        m.key(mk::ENTER);
+        CHECK_EQ(m.isOpen(), 0);
+        CHECK_EQ(host.settingsSaves, 1);
+        CHECK_EQ(host.saved.volume[0], m.pending().volume[0]);
+        CHECK_EQ(host.restarts, 0);
+        // Save settings のあとは尋ねない
+        m.open(s, s);
+        moveTo(m, "Sound mixer");
+        m.key(mk::ENTER);
+        m.key(mk::LEFT);
+        m.key(mk::ESC);
+        moveTo(m, "Save settings");
+        m.key(mk::ENTER);
+        m.key(mk::ESC);
+        CHECK_EQ(m.isOpen(), 0);
+        // 保存したあとで、開いたときの値に戻した: 保存してある値と違うので尋ねる
+        m.open(s, s);
+        moveTo(m, "Sound mixer");
+        m.key(mk::ENTER);
+        m.key(mk::LEFT);
+        m.key(mk::ESC);
+        moveTo(m, "Save settings");
+        m.key(mk::ENTER);
+        moveTo(m, "Sound mixer");
+        m.key(mk::ENTER);
+        m.key(mk::RIGHT);
+        CHECK_EQ(m.pending().volume[0], s.volume[0]);
+        m.key(mk::SCROLL_LOCK);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        m.key(mk::SCROLL_LOCK);
+        // 「settings saved; disks not written」は、値を変えないキーでは消さない
+        host.saveWarns = true;
+        m.open(s, s);
+        moveTo(m, "Save settings");
+        m.key(mk::ENTER);
+        m.key(mk::RIGHT);
+        CHECK_EQ(strcmp(m.status(), "settings saved; disks not written"), 0);
+        m.key(mk::ESC);
+        CHECK_EQ(m.isOpen(), 0);
+    }
+    // 主のページの Restart で断られたあと、Esc で確かめを出す: 断りの文は消えているので、Enter 1 回では書き戻さずに進まない
+    {
+        Host host;
+        host.cannotWrite = true;
+        host.savesOnRestart = true;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        moveTo(m, "Restart");
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 0);
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 0);
+        CHECK_EQ(strcmp(m.status(), "cannot write back"), 0);
+        // 主のページの Restart で断られたあとでファイルの一覧を開き、Esc か ← で戻ったとき (断りの文が消える) も、数え直す
+        m.key(mk::ESC);
+        const uint8_t kBack[2] = {mk::ESC, mk::LEFT};
+        for (const uint8_t back : kBack) {
+            moveTo(m, "Restart");
+            m.key(mk::ENTER);
+            CHECK_EQ(host.restarts, 0);
+            CHECK_EQ(strcmp(m.status(), "cannot write back"), 0);
+            moveTo(m, "FD0");
+            m.key(mk::ENTER);
+            m.key(back);
+            CHECK_EQ(m.status()[0], 0);
+        }
+        moveTo(m, "Restart");
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 0);
+        m.key(mk::ESC);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 0);
+        // 確かめで断られたあと、戻って出し直したときも同じ
+        m.key(mk::ESC);
+        CHECK_EQ(m.status()[0], 0);
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 0);
+        CHECK_EQ(host.discarded, 0);
+        m.key(mk::DOWN); // カーソルを動かすのは数えない
+        m.key(mk::UP);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 1);
+        CHECK_EQ(host.discarded, 1);
+    }
+    // 保存したあとで元の値に戻した: 「*」はないが、保存してある値と違うので、保存するかを尋ねる
+    {
+        Host host;
+        host.savesOnRestart = true;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        moveTo(m, "Save settings");
+        m.key(mk::ENTER);
+        CHECK_EQ(host.saved.ramMB != s.ramMB, true);
+        moveTo(m, "RAM");
+        m.key(mk::LEFT);
+        CHECK_EQ(m.pending().ramMB, s.ramMB);
+        CHECK_EQ(m.status()[0], 0); // 「settings saved...」は残さない
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        CHECK_EQ(anyLineHas(m, "Changed settings are not saved"), true);
+        m.key(mk::ENTER);
+        CHECK_EQ(m.isOpen(), 0);
+        CHECK_EQ(host.saved.ramMB, s.ramMB);
+        CHECK_EQ(host.restarts, 0);
+        // 保存のあとでまた変えたら、「settings saved」の文は残さない
+        m.open(s, s);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        moveTo(m, "Save settings");
+        m.key(mk::ENTER);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        CHECK_EQ(strcmp(m.status(), "* changed: choose Save and restart to apply"), 0);
+    }
+    // 保存してあって再起動を待っている変更がある。CD を入れ替えただけ (すぐ反映される) なら尋ねない
+    {
+        Host host;
+        host.cdResult = 1;
+        Menu m(host);
+        Settings s, saved;
+        saved.ramMB = 8;
+        m.open(s, saved);
+        moveTo(m, "CD-ROM");
+        m.key(mk::ENTER);
+        m.key(mk::DOWN);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.cdChanges, 1);
+        m.key(mk::ESC);
+        CHECK_EQ(m.isOpen(), 0);
+    }
+    // 保存してあって再起動を待っている値 (4MB) がある。別の値にして保存し、開いたときの値に戻した: 動いている値とも
+    // 保存してある値とも違うので、保存と再起動を尋ねる。保存済みの「*」に、保存していない音量の変更が混ざったら、
+    // 2 行目は「Close without saving」
+    {
+        Host host;
+        host.savesOnRestart = true;
+        Menu m(host);
+        Settings running, saved;
+        running.ramMB = 2;
+        saved.ramMB = 4;
+        m.open(running, saved);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        const int other = m.pending().ramMB;
+        CHECK_EQ(other != 4, true);
+        moveTo(m, "Save settings");
+        m.key(mk::ENTER);
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        m.key(mk::DOWN);
+        CHECK_EQ(strcmp(m.currentLabel(), "Close (applied after the next restart)"), 0);
+        m.key(mk::ESC);
+        moveTo(m, "Sound mixer");
+        m.key(mk::ENTER);
+        m.key(mk::LEFT);
+        m.key(mk::SCROLL_LOCK);
+        CHECK_EQ(anyLineHas(m, "Changes marked * need a restart"), true);
+        m.key(mk::DOWN);
+        CHECK_EQ(strcmp(m.currentLabel(), "Close without saving"), 0);
+        m.key(mk::ESC);
+        m.key(mk::RIGHT);
+        m.key(mk::ESC);
+        moveTo(m, "RAM");
+        m.key(mk::LEFT);
+        CHECK_EQ(m.pending().ramMB, 4);
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        CHECK_EQ(anyLineHas(m, "Changes marked * need a restart"), true);
+        CHECK_EQ(strcmp(m.currentLabel(), "Save and restart"), 0);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.restarts, 1);
+        CHECK_EQ(host.saved.ramMB, 4);
+    }
+    // 68060 のローカルメモリ (書いていなければ 128MB) を 128 → 別の値 → 128 と動かした: 実際の値は変わっていないので、
+    // 前から再起動を待っている RAM の変更を巻き込んで再起動を勧めないし、保存も尋ねない
+    {
+        Host host;
+        host.savesOnRestart = true;
+        Menu m(host);
+        Settings running, saved;
+        running.cpu = saved.cpu = 68060;
+        saved.ramMB = running.ramMB == 12 ? 8 : 12;
+        m.open(running, saved);
+        if (moveTo(m, "Local memory")) {
+            m.key(mk::RIGHT);
+            CHECK_EQ(m.pending().localMemMB != 128, true);
+            m.key(mk::LEFT);
+            CHECK_EQ(m.pending().localMemMB, 128);
+            m.key(mk::ESC);
+            CHECK_EQ(m.isOpen(), 0);
+        } else {
+            CHECK_EQ(1, 0);
+        }
+        // クロックも同じ: 68030 で動いていて、68060 にして保存してある (clock は書いていない = 68060 では 50MHz)。
+        // 50 → 別の値 → 50 と動かしても尋ねない。別の値のまま閉じれば、保存と再起動を尋ねる
+        Settings r30, s60;
+        r30.cpu = 68030;
+        s60.cpu = 68060;
+        m.open(r30, s60);
+        if (moveTo(m, "Clock")) {
+            const int mhz = m.pending().effectiveClockMHz();
+            m.key(mk::RIGHT);
+            CHECK_EQ(m.pending().effectiveClockMHz() != mhz, true);
+            m.key(mk::LEFT);
+            CHECK_EQ(m.pending().effectiveClockMHz(), mhz);
+            m.key(mk::ESC);
+            CHECK_EQ(m.isOpen(), 0);
+            m.open(r30, s60);
+            moveTo(m, "Clock");
+            m.key(mk::RIGHT);
+            m.key(mk::ESC);
+            CHECK_EQ(m.inLeavePrompt(), true);
+            CHECK_EQ(strcmp(m.currentLabel(), "Save and restart"), 0);
+            m.key(mk::SCROLL_LOCK);
+        } else {
+            CHECK_EQ(1, 0);
+        }
+    }
+    // 保存したあとで拡張ボードのページの項目を変えて戻ったら、「settings saved...」は残さない
+    {
+        Host host;
+        host.savesOnRestart = true;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "RAM");
+        m.key(mk::RIGHT);
+        moveTo(m, "Save settings");
+        m.key(mk::ENTER);
+        openBoards(m); // 見て戻るだけなら、そのまま
+        m.key(mk::ESC);
+        CHECK_EQ(strcmp(m.status(), "settings saved; * applied after a restart"), 0);
+        openBoards(m);
+        moveTo(m, "FPU board");
+        m.key(mk::RIGHT);
+        m.key(mk::ESC);
+        CHECK_EQ(strcmp(m.status(), "* changed: choose Save and restart to apply"), 0);
+        m.key(mk::SCROLL_LOCK);
+        m.key(mk::SCROLL_LOCK);
+    }
+    // CD-ROM 装置をつないでいないときの CD の設定は「*」の変更。保存したあとで外したら、保存するかを尋ねる
+    {
+        Host host;
+        host.savesOnRestart = true;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "CD-ROM");
+        m.key(mk::ENTER);
+        m.key(mk::DOWN);
+        m.key(mk::ENTER);
+        CHECK_EQ(m.pending().cd[0] != 0, true);
+        // 選んだ直後に閉じようとしたら、出ていた知らせは確かめの下にも出す
+        CHECK_EQ(strcmp(m.status(), "CD-ROM needs scsi_ex=on or X68030"), 0);
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        CHECK_EQ(anyLineHas(m, "CD-ROM needs scsi_ex=on or X68030"), true);
+        m.key(mk::ESC);
+        // 主のページの Close でも同じ (何もせずに確かめから戻っただけなら、知らせは残っている)
+        CHECK_EQ(strcmp(m.status(), "CD-ROM needs scsi_ex=on or X68030"), 0);
+        moveTo(m, "Close");
+        m.key(mk::ENTER);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        CHECK_EQ(anyLineHas(m, "CD-ROM needs scsi_ex=on or X68030"), true);
+        CHECK_EQ(strcmp(m.currentLabel(), "Back"), 0); // 再起動しても使えないので、再起動は勧めない
+        m.key(mk::ESC);
+        moveTo(m, "Save settings");
+        m.key(mk::ENTER);
+        // 保存の結果も「再起動で反映」とは言わない。閉じるときの 2 行目も
+        CHECK_EQ(strcmp(m.status(), "settings saved; CD-ROM needs scsi_ex=on or 68030"), 0);
+        m.key(mk::ESC);
+        CHECK_EQ(anyLineHas(m, "CD-ROM needs scsi_ex=on or 68030"), true);
+        m.key(mk::UP);
+        CHECK_EQ(strcmp(m.currentLabel(), "Close (saved)"), 0);
+        m.key(mk::ESC);
+        moveTo(m, "CD-ROM");
+        m.key(mk::ENTER);
+        m.key(mk::UP);
+        m.key(mk::ENTER);
+        CHECK_EQ(m.pending().cd[0], 0);
+        m.key(mk::ESC);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        CHECK_EQ(anyLineHas(m, "Changed settings are not saved"), true);
+        m.key(mk::SCROLL_LOCK);
+    }
+    // すぐ反映される設定を変えて、保存せずに閉じた。開き直しただけでは尋ねない。保存してある値に戻しても尋ねない
+    {
+        Host host;
+        Menu m(host);
+        Settings saved, running;
+        running.volume[0] = saved.volume[0] - 1; // 前に変えて、保存せずに閉じた
+        m.open(running, saved);
+        m.key(mk::ESC);
+        CHECK_EQ(m.isOpen(), 0);
+        m.open(running, saved);
+        moveTo(m, "Sound mixer");
+        m.key(mk::ENTER);
+        m.key(mk::RIGHT);
+        CHECK_EQ(m.pending().volume[0], saved.volume[0]);
+        m.key(mk::SCROLL_LOCK);
+        CHECK_EQ(m.isOpen(), 0);
+        // さらに変えたら尋ねる
+        running.volume[0] = saved.volume[0];
+        m.open(running, saved);
+        moveTo(m, "Sound mixer");
+        m.key(mk::ENTER);
+        m.key(mk::RIGHT);
+        m.key(mk::SCROLL_LOCK);
+        CHECK_EQ(m.inLeavePrompt(), true);
+        // ホスト版は、保存できたら「settings saved」と返す: そのまま閉じる
+        host.saveSaysSaved = true;
+        m.key(mk::ENTER);
+        CHECK_EQ(host.settingsSaves, 1);
+        CHECK_EQ(m.isOpen(), 0);
+    }
+    // 保存して閉じる: 保存はできたが知らせがあるときは、閉じずに元のページに出す
+    {
+        Host host;
+        host.saveWarns = true;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "Sound mixer");
+        m.key(mk::ENTER);
+        m.key(mk::LEFT);
+        m.key(mk::SCROLL_LOCK);
+        m.key(mk::ENTER);
+        CHECK_EQ(host.settingsSaves, 1);
+        CHECK_EQ(m.isOpen(), 1);
+        CHECK_EQ(m.inLeavePrompt(), false);
+        CHECK_EQ(strcmp(m.status(), "settings saved; disks not written"), 0);
+        m.key(mk::SCROLL_LOCK); // もう保存してあるので、尋ねずに閉じる
+        CHECK_EQ(m.isOpen(), 0);
+    }
+    // FD を入れ替えただけでは尋ねない
+    {
+        Host host;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        moveTo(m, "FD0");
+        m.key(mk::ENTER);
+        m.key(mk::DOWN);
+        m.key(mk::ENTER);
+        m.key(mk::ESC);
+        CHECK_EQ(m.isOpen(), 0);
+    }
+}
+
 void testJapaneseNames() {
     printf("japanese names\n");
     // 「あ」20 字と .XDF (64 バイト。前は 1 行 48 バイトで切れていた。先頭の空白と合わせて 45 桁で入る)、
@@ -2156,7 +2791,7 @@ void testFitPages() {
                 m.key(mk::UP);
                 items++;
             }
-            CHECK_EQ(items, (cpu == 68030 ? 24 : 25) + withScale); // クロックの項目は 68000 と 68060
+            CHECK_EQ(items, (cpu == 68030 ? 25 : 26) + withScale); // クロックの項目は 68000 と 68060。Joystick (#526) で 1 行増えた
             // 拡張ボードのページ: 7 項目。どれを選んでも、見出し、「*」の説明、状態が描かれる
             if (!openBoards(m)) continue;
             int boards = 0;
@@ -2793,7 +3428,106 @@ void testFileListLimits() {
     CHECK_EQ(hasLine(m, "too many files; the first 512 are listed"), 1);
 }
 
+// Cyber Stick: swap sticks / invert Y はすぐ反映するが、保存しないと次の起動で戻るので、閉じるときに尋ねる (#536)
+void testJoystickPageLeavePrompt() {
+    printf("joystick page: leave prompt\n");
+    for (int which = 0; which < 2; which++) {
+        FakeHost host;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        if (!moveTo(m, "Joystick")) return;
+        m.key(mk::ENTER);
+        if (!moveTo(m, which ? "Cyber Stick: invert Y" : "Cyber Stick: swap sticks")) return;
+        m.key(mk::RIGHT);
+        CHECK_EQ(which ? m.pending().cyberInvertY : m.pending().cyberSwap, 1);
+        m.key(mk::ESC); // 主のページへ
+        m.key(mk::ESC); // 閉じようとする
+        CHECK_EQ(m.isOpen(), 1);
+        CHECK_EQ(m.inLeavePrompt(), true);
+    }
+}
+
+// ジョイスティックのページ (#526): 主のページの「Joystick」から入る。Joystick 1 / 2、Cyber Stick: swap sticks、
+// Cyber Stick: invert Y、(ベアメタル版だけ Gamepad setup)、Back
+void testJoystickPage() {
+    printf("joystick page\n");
+    FakeHost host;
+    Menu m(host);
+    Settings s;
+    m.open(s, s);
+    if (!moveTo(m, "Joystick")) return;
+    {
+        char value[Menu::LINE_BYTES];
+        CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "digital / digital"), 0);
+    }
+    m.key(mk::ENTER);
+    CHECK_EQ(strcmp(m.currentLabel(), "Joystick 1"), 0);
+    {
+        char value[32];
+        CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "digital"), 0); // 既定はふつうのジョイスティック
+    }
+    m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().joy[0], 1);
+    CHECK_EQ(m.pending().joy[1], 0);
+    {
+        char value[32];
+        CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "Cyber Stick"), 0);
+    }
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(m.currentLabel(), "Joystick 2"), 0);
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(m.currentLabel(), "Cyber Stick: swap sticks"), 0);
+    CHECK_EQ(m.pending().cyberSwap, 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().cyberSwap, 1);
+    {
+        char value[32];
+        CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "on"), 0);
+    }
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(m.currentLabel(), "Cyber Stick: invert Y"), 0);
+    CHECK_EQ(m.pending().cyberInvertY, 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(m.pending().cyberInvertY, 1);
+    CHECK_EQ(m.pending().cyberSwap, 1);
+    // 値は決まった桁から書く。名前が長くても、値との間が空く
+    {
+        char lines[40][Menu::LINE_BYTES];
+        int hl = 0;
+        const int n = m.linesForTest(lines, hl);
+        bool title = false, swap = false, invert = false, joy1 = false;
+        for (int i = 0; i < n; i++) {
+            title = title || strcmp(lines[i], "Joystick  (Esc: back)") == 0;
+            swap = swap || strcmp(lines[i], " Cyber Stick: swap sticks on") == 0;
+            invert = invert || strcmp(lines[i], " Cyber Stick: invert Y    on") == 0;
+            joy1 = joy1 || strcmp(lines[i], "*Joystick 1               Cyber Stick") == 0; // 動いている値と違うので「*」
+            CHECK_EQ((int)strlen(lines[i]) <= Menu::COLS, 1);
+        }
+        CHECK_EQ(title, 1);
+        CHECK_EQ(swap, 1);
+        CHECK_EQ(invert, 1);
+        CHECK_EQ(joy1, 1);
+    }
+    // Esc で主のページに戻る。主のページの Joystick の行に、つなぐものが出る
+    m.key(mk::ESC);
+    CHECK_EQ(strcmp(m.currentLabel(), "Joystick"), 0);
+    {
+        char value[Menu::LINE_BYTES];
+        CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "Cyber Stick / digital"), 0);
+    }
+    CHECK_EQ(m.isOpen(), 1);
+    // cyber_swap / cyber_invert_y はすぐに反映する項目 (Restart は要らない) で、ホスト版でも使う
+    static const char* const kLive[] = {"cyber_swap", "cyber_invert_y"};
+    for (const char* key : kLive) {
+        const SettingKey* k = findSettingKey(key);
+        CHECK_EQ(k != nullptr && !k->restart && k->host, 1);
+    }
+}
+
 int main() {
+    testJoystickPage();
+    testJoystickPageLeavePrompt();
     testBoards();
     testBoardsMainRow();
     testFit480();
@@ -2809,6 +3543,7 @@ int main() {
     testPadSetup();
     testOsdBars();
     testDiscardConfirm();
+    testLeavePrompt();
     testNavigate();
     testFloppyWrite();
     testUpdateCheck();
@@ -2823,5 +3558,6 @@ int main() {
     testFloppyImage();
     testKeyFilter();
     testDraw();
+    testDrawHalves();
     return finish();
 }

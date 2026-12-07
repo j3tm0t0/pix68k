@@ -12,7 +12,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
 - 操作: ↑↓ で項目を選ぶ、←→ で値を変える、Enter で決める、Esc (か Backspace) で戻る / 閉じる。↑↓←→ は押し続けると繰り返す
 - ゲームパッド: Home (PS ボタン、Xbox のガイドボタン、Switch Pro の Home) か、Select を押しながら上で開く / 閉じる (Home のないゲームパッド向け。
   Switch Pro は - か Capture を押しながら上。Start + Select はリセットなので使わない)。開けるのは、ベアメタル版では Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S と PCEngine PAD。[baremetal.md](baremetal.md)) か、`pads.txt` に Home、または Select を割り当てたゲームパッド ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。
-  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A / X が Enter、B / Y が Esc になる (キーボードのメニューのキーに置き換えて渡す)。
+  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock など) では、○ が Enter、× が Esc になる。
   上下左右は押し続けると繰り返す。Select + 上は Select を先に押す (上を先に押すと、開くまでの間だけ上が X68000 に届く)。配置の分からないゲームパッドでも、キーボードで開いたメニューの中ではハット、軸、ボタン 1 / 2 で操作できる。
   ホスト版は SDL のゲームコントローラの Guide と Back で同じように動く
 - 項目:
@@ -42,6 +42,11 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   - SCSI board (68000 のとき): 外付け SCSI ボード (`scsi_ex`)。次の起動から
   - SC0〜SC6: SCSI のハードディスクのイメージを `.hds` の一覧から選ぶ。次の起動から。CD-ROM と同じ ID ならそう出す (CD-ROM を使う)
   - CPU、Clock (68000 のとき)、RAM、High memory (68030 のとき)、Local memory (68060 のとき)、Max speed: 次の起動から。動いている値と違う項目には「*」を付ける
+  - Joystick: Enter でジョイスティックのページに入る (Esc か Back で戻る)。主のページには、ポート 1 / 2 につなぐものを出す
+    - Joystick 1 / Joystick 2: ジョイスティックのポートにつなぐもの (`joy1` / `joy2`)。digital (ふつうのジョイスティック) か Cyber Stick (サイバースティックのアナログモード)。次の起動から ([cyberstick.md](cyberstick.md))
+    - Cyber Stick: swap sticks: サイバースティックにしたポートで、左スティックをスティック、右スティックの上下をスロットルにする (`cyber_swap`。off なら右スティックがスティック)。すぐに反映する
+    - Cyber Stick: invert Y: サイバースティックにしたポートで、スティックの上下を反転する (`cyber_invert_y`)。すぐに反映する
+    - Gamepad setup: ゲームパッドのボタンの並びを決める画面を開く (ベアメタル版だけ。下の「ゲームパッドのボタンの並びを決める」)
   - Boards: Enter で拡張ボードのページに入る (Esc か Back で戻る)。主のページには、つなぐボードの名前を出す
     - FPU board、Mercury Unit、Neptune-X、MIDI board: 拡張ボード (`fpu_board`、`mercury`、`neptune`、`midi`) の on / off (FPU board は off、on、2)。次の起動から。どの CPU でも出す
     - MIDI out (MIDI board が on のとき): MIDI の行き先 (`midi_out`、SoundFont / UART / none / MT-32 / SC-55)。次の起動から。その環境で使えないもの
@@ -57,7 +62,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     - Bezel: モニタの枠 (`video_filter` の `cz-600de` / `cz-600db`)。off、cz-600de (グレー)、cz-600db (黒) の順に替える。ベアメタル版だけに出す。
       初めて選んだときに起動したドライブの `/pix68k/bezel-cz-600de.bin` などを読み、読めなければ選ばない。枠があるときは、主のページの Display は
       「cz-600de + scanline,curve,mask」のように、拡大の代わりに枠の名前を出す (枠はガラスの部分に写し、Scale を使わない)
-  - Sound mixer: Enter で音のミキサーのページに入る (Esc か Back で戻る。#300)。この項目と Gamepad setup で、主のページは 68000 のベアメタル版で 32 行 (Check for update、Update、Roll back と、書き込みを許したときの Write XDF が出ていれば、1 つにつき 1 行増える) になり、
+  - Sound mixer: Enter で音のミキサーのページに入る (Esc か Back で戻る。#300)。この項目と Joystick で、主のページは 68000 のベアメタル版で 32 行 (Check for update、Update、Roll back と、書き込みを許したときの Write XDF が出ていれば、1 つにつき 1 行増える) になり、
     960x540 (Raspberry Pi 2 の既定。出せるのは 31 行) では 1 行、768x512 では 2 行 (増えた分だけさらに) あふれて、選んでいる行に合わせて動かして出す。主のページには、0 dB から変えた音量の数を出す (「default」か「2 changed」)。
     ページの見出しの下に、いまの設定で使える音源を 1 行で出す (「OPM ADPCM MERC(PCM+OPN3) MIDI:MT-32 CD」。#310。MIDI の音源を用意できなければ「MIDI:MT-32 (no ROM)」、「MIDI:SF2 (no SF2)」、「MIDI:MT-32 (failed)」)
     - OPM、ADPCM、Mercury PCM、YMF288、MIDI、CD、Master: 音源ごとの音量と全体の音量 (`vol_opm`、`vol_adpcm`、`vol_mercury`、`vol_ymf288`、
@@ -70,9 +75,9 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   - OSD: 画面の右上の数字 (`osd`、off / on / fps)。ベアメタル版は余白が足りなければ on でも X68000 の画面に重ねる (ホスト版は fps のときだけ重ねる)。メニューを開いている間は出さず、on か fps にしてメニューを閉じると 1〜2 秒で出る (数え直すため)。保存するには Save settings を選ぶ
   - Wi-Fi (Wi-Fi を入れたカーネル (`PIX68K_WIFI=1` でビルドしたもの。配布の Pi 3 / Zero 2 W、Pi 4 / Pi 400、Pi 5 のカーネルは v0.2.6 から全部。#444) だけに出る。#449): Enter で Wi-Fi のページに入る (Esc か Back で戻る)。主のページには、つないでいる SSID か、「not connected」「not running」「off」を出す。
     ページの見出しの下に、接続の状態を 1 行で出す (「connected: SSID -52 dBm 192.168.1.20」、つなぐ途中なら「connecting: SSID」、Wi-Fi を使っていなければ理由)。開いている間は 0.5 秒ごとに描き直す。
-    理由は「Wi-Fi is off」(`wifi=off`)、「Wi-Fi needs net=on in pix68k.cfg」、「Wi-Fi needs net_token= in pix68k.cfg」、「pix68k_wifi=off in cmdline.txt」、「Wi-Fi chip did not start (firmware?)」(ファームウェアは `/pix68k/wifi/` か `/pix68k/` の直下に置く。HTTP の PUT で置ける。[config-reference.md](config-reference.md) の `wifi`)、
+    理由は「Wi-Fi is off」(`wifi=off`)、「Wi-Fi is off; needs net_token=」(`wifi=off` で `net_token=` もない。on にして再起動しても Wi-Fi は使わない)、「Wi-Fi needs net=on in pix68k.cfg」、「Wi-Fi needs net_token= in pix68k.cfg」、「pix68k_wifi=off in cmdline.txt」、「Wi-Fi chip did not start (firmware?)」(ファームウェアは `/pix68k/wifi/` か `/pix68k/` の直下に置く。HTTP の PUT で置ける。[config-reference.md](config-reference.md) の `wifi`)、
     「using the Ethernet; Restart to try Wi-Fi」(60 秒つながらず有線に切り替えたあと) など。`net=` と `net_token=` はメニューでは変えられない
-    - Wi-Fi: `wifi` の on / off。Restart で反映する
+    - Wi-Fi: `wifi` の on / off。再起動で反映する。変えるとその場で保存と再起動を尋ねる (下の「保存と再起動の確かめ」)
     - Find networks: 周りの網を探して、強い順に並べる (SSID ごとに 1 行。信号の強さ (dBm)、暗号の種類 (open、WPA2、WPA3、PMF、WEP、802.1X)、保存してあれば saved)。Wi-Fi が動いているときだけ使える。
       数秒で結果が増える。[Rescan] で探し直す。保存していない網を選ぶとパスワードの入力へ、保存してある網を選ぶと Connect now / Change password / Delete のページへ進む。
       WPA2 (と WPA) とパスワードなしの網だけを選べる。WPA3 だけの網、PMF が必須の網、WEP、802.1X は「… networks are not supported」と出す
@@ -91,6 +96,14 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     Wi-Fi が動いていれば、保存したらすぐにつなぎ直し (再起動は要らない)、つながったら、前の網で覚えた MAC アドレス (ARP) を捨て、DHCP でアドレスを取り直す (`net_ip=` で固定したときは取り直さない)。
     Wi-Fi が動いていなければ、`wifi` を on にして「saved; Restart to use Wi-Fi」と出し、カーソルを Restart に置く。
     Wi-Fi のページを開いている間は、60 秒つながらなくても有線に切り替えない (閉じてから 60 秒待つ)。`wifi=on` で `wifi.cfg` がないときは、`network={...}` のない `wifi.cfg` (`country=JP` の 1 行) を作って Wi-Fi を始める (ここで網を足せるように)
+  - Bluetooth (内蔵の Bluetooth を使える機種だけに出る。今は Pi 4 / Pi 400 / Pi 5。#525): Enter で Bluetooth のページに入る (Esc か Back で戻る)。主のページには、つながっているゲームパッドの数 (`1 pad`) か、「starting」「not running」「off」を出す。
+    ページの 2 行目に、いまの様子 (`ready, address ...`、`starting...`、使えない理由) を出す。
+    - Bluetooth: `bluetooth=` の on / off (左右か Enter で変える。再起動で反映する。変えるとその場で保存と再起動を尋ねる。下の「保存と再起動の確かめ」)
+    - Find a pad: 周りのゲームパッドを約 60 秒探して登録する (DualShock 4 は PS と SHARE、DualSense は PS と CREATE を、ライトバーが速く点滅するまで押し続けてから選ぶ)。探している間は `Stop searching` になり、選ぶとやめる
+    - 登録済みのゲームパッド (アドレスと、`joystick 1` / `connected` / `paired`): Enter を 2 回押すと登録を消す
+    - Restart、Back
+
+    置くファイルと注意は [bluetooth.md](bluetooth.md)。
   - State slot、Save state、Load state: ステートの保存と読み込み (下を参照)
   - Reset: X68000 をリセットする (電源を入れ直したときと同じ)
   - Save settings: pix68k.cfg に書く。変えた項目の行だけを書き換え (なければ最後に足す)、ほかの行、注釈、知らないキー、改行の形 (CRLF) はそのまま残す。
@@ -148,7 +161,37 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     Pi 400 (英語キーボード、SD カードから起動) で、設定メニューの「No」では何も起きず、「Yes」と、起動の組み合わせのメニューでは前の版に戻ることを確かめた。ほかの機種と、断るときの表示は、まだ確かめていない。書き換えている最中に電源が切れると、config.txt が壊れることがある。起動の組み合わせのメニューが出るときは、その一番下にも出る
     (「Roll back pix68k to v0.2.4」のように出す。Enter のあと、はじめは No。↑↓ で選んで Enter。待ち時間で選ばれることはない。
     戻せなければ理由を出してメニューに戻る。組み合わせがなければ起動のメニューは出ないので、設定メニューから戻す)。画面もキーボードも動かない版からは、この方法では戻せない
-  - Restart: 設定を pix68k.cfg に書いてから再起動する (SRAM も書く)。「*」の付いた項目はこれで反映する
+  - Restart: 設定を pix68k.cfg に書いてから再起動する (SRAM も書く)。「*」の付いた項目はこれで反映する。
+    「*」の付いた変更があるあいだは、項目の名前が「Save and restart」になる (Wi-Fi と Bluetooth のページの Restart は、
+    そのページの on / off を変えてあるあいだ。どのページの Restart も、ほかのページで変えた設定をまとめて保存する)
+  - 保存と再起動の確かめ (#536): 次のときに、いまのページに重ねて 3 行の選択を出す。はじめに 1 行目を選んであるので、Enter を 1 回押せば済む。
+    Esc か「Back」は元のページに戻る。設定メニューのキーは、何もせずにメニューを閉じる。
+    - Wi-Fi か Bluetooth のページで on / off を変えたとき (Wi-Fi のネットワークを保存して `wifi` が on になったときも。
+      Wi-Fi を on にしても再起動で動かないとき (`net=off`、`net_token=` がない。理由はページの 2 行目に出ている) は出さない):
+      「Save and restart」「Close without saving」「Back」。「Close without saving」で捨てるのは pix68k.cfg に書く設定の変更で、
+      `wifi.cfg` に保存したネットワークは残る
+    - メニューを閉じようとしたとき (Esc、Close、設定メニューのキー。Write XDF の確かめでの設定メニューのキーは、書き込みをやめてから)
+      に、このメニューを開いてから変えた「*」の変更が残っている: 上と同じ 3 行。
+      Save settings で全部保存してあれば、2 行目は「Close (applied after the next restart)」になる。
+      前に保存して再起動を待っているだけ (開いてから何も変えていない) なら尋ねない
+    - メニューを閉じようとしたとき、保存してある値と違う設定がある (このメニューを開いてから、すぐ反映される Display のページ、OSD、OSD bars、
+      Sound mixer を変えた。または、保存したあとで「*」の項目を動いている値に戻した): 「Save settings and close」「Close without saving」「Back」。
+      ディスクのイメージを入れ替えただけ (FD、つないである CD-ROM 装置の媒体) なら尋ねない。
+      前に保存せずに閉じた、すぐ反映される設定の変更は、開き直しただけでは尋ねない
+    - 再起動や保存ができなければ (ディスクを書き戻せない、pix68k.cfg に書けない)、理由を下の行に出して確かめに残る。
+      書き戻せないときは、Restart と同じく、続けてもう一度 Enter を押すと書き戻さずに再起動する (確かめを出し直したら、数え直す)。
+      「Save settings and close」で、設定は書けたがディスクを書き戻せなかったときは、閉じずに元のページ (Wi-Fi と Bluetooth の
+      ページからは主のページ) に戻って「settings saved; disks not written」と出す
+    - 確かめを出している間は、Wi-Fi と Bluetooth のページの様子を読み直さない (下の行に出した理由を書き換えないため)
+    - 閉じようとしたときに下の行に出ていた知らせ (「CD-ROM needs scsi_ex=on or X68030」など) は、確かめの下にもそのまま出す
+    - 再起動しても使えない変更があるとき (Wi-Fi を on にしたが `net=off` か `net_token=` がない。68000 で外付け SCSI ボードなしに
+      CD-ROM を選んだ) は、再起動を勧めない: 閉じるときの確かめは、下の行にその理由を出し、はじめに「Back」を選んでおく。
+      Save settings の結果は「settings saved; (理由)」、保存したあとの 2 行目は「Close (saved)」になる
+    - 状態を読み込んだとき (Load state)、リセット、ゲームパッドの割り当てで閉じるときは尋ねない
+    - ホスト版は Restart が設定ファイルに書かず、書き戻していないディスクの中身も確かめずに捨てるので、閉じるときに再起動は勧めない。
+      「*」の変更が残っていても、保存するかだけを尋ねる (「Save settings and close」「Close without saving」「Back」)
+    - キーを押し続けたときの繰り返しは、上下左右だけをメニューに渡す (設定メニューのキーや Enter を押し続けても、確かめをそのまま通り抜けない。
+      ベアメタル版はもとから上下左右だけ。ホスト版は #536 でそろえた)
 - メニューを開いている間は X68000 を止める (CPU も周辺機器も、音も止まる)。閉じると続きから動く。止めていた時間は取り戻さないので、X68000 の時計は止めていた分だけ遅れる。
   止めるのは、ディスクの入れ替えやステートの保存をフレームの途中でしないため
 - 開いている間、キー、マウス、ゲームパッドは X68000 に送らない。開くときに押しているキーは X68000 には離したことにし、閉じるときに押していたキー
@@ -168,7 +211,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   Save の行で Enter を押すと、音量 (`vol_*`) だけを pix68k.cfg に書く (起動の組み合わせで動いていれば、その組み合わせの `pix68k-<名前>.cfg` に書く)。テンキーの Enter でもよい。設定メニューで変えて保存していないほかの項目は書かない。保存しなければ、電源を切ると元の音量に戻る
 - 入力: 開いている間、X68000 と音は動き続けるが、キーボード、マウス、ゲームパッドは X68000 に送らない。開くときに、押しているキー、マウスのボタン、ゲームパッドの方向とボタンを
   すべて離したと X68000 に送り、閉じたときに押したままのものは、一度離すまで送らない (設定メニューを閉じたときも同じ)。
-  ゲームパッドからは開けないが、開いている間は設定メニューと同じ割り当てで操作できる (十字キーで ↑↓←→、A / X で Enter、B / Y で Esc、Home か Select + 上で閉じる)。Start + Select のリセットは受け付けない。
+  ゲームパッドからは開けないが、開いている間は設定メニューと同じ割り当てで操作できる (十字キーで ↑↓←→、A で Enter、B で Esc、Home か Select + 上で閉じる)。Start + Select のリセットは受け付けない。
   `POST /key` と `POST /type` は、設定メニューと同じく USB キーボードと同じ経路なので、X68000 ではなくミキサーに届く。`autotype` は、閉じるまで待つ。ファイルの `PUT` などは、設定メニューと違い X68000 が動いているので断らない
 - 各行の右の棒は、その音源の音の大きさ (その音源の音量を掛けたあと、Master を掛ける前。Master の行は、全部を足して Master を掛けたあと)。左の端が -40 dB、右の端が 16 ビットの上限で、1 段 2 dB。
   0.1 秒ごとの最大を出し、下がるときは 0.1 秒に 1 段ずつ下げる。16 ビットを超えた間は赤くする。つないでいない音源と、音を作らない MIDI の行き先 (UART / none) は「-」。MIDI の音源を用意できなければ、棒の代わりに理由 (no ROM、no SF2、failed。#362) を出す
@@ -227,7 +270,7 @@ MIDI ボード / 外付け SCSI ボードの動作の途中のすべての区切
 
 ## ゲームパッドのボタンの並びを決める (Gamepad setup)
 
-ベアメタル版の設定メニューの「Gamepad setup」で Enter を押すと、メニューが閉じて、画面の左下に設定の画面が出る (#379)。X68000 は動いたままで、キーもマウスもゲームパッドも X68000 には届かない。
+ベアメタル版の設定メニューの Joystick のページの「Gamepad setup」で Enter を押すと、メニューが閉じて、画面の左下に設定の画面が出る (#379)。X68000 は動いたままで、キーもマウスもゲームパッドも X68000 には届かない。
 
 1. 設定するゲームパッドのボタンを 1 つ、1 秒押し続けてから離す (メニューを閉じるときに押していたボタンは、一度離してから)
 2. 画面に出る順 (上、下、左、右、A、B、Start、Select、Home) に、使うボタンか方向を押して離す。前の項目と同じ入力は受け付けない

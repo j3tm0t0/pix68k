@@ -12,7 +12,7 @@
 # LICENSE、NOTICE、同梱のライブラリのライセンス、ソースの場所を書いた SOURCE.txt を入れる。
 # モニタの枠の絵 (video_filter= の cz-600de / cz-600db) は、tools/bezel_cz600d.py で描いて tools/bezel_pack.py で .bin にし、
 # pix68k/ に入れる (絵と .bin はリポジトリに入れない)。
-# IPL ROM、CGROM、ディスクのイメージ、SoundFont、MIDI の音源の ROM、Wi-Fi のファームウェア (brcmfmac*) は入れない。最後に zip の中の一覧を調べ、
+# IPL ROM、CGROM、ディスクのイメージ、SoundFont、MIDI の音源の ROM、Wi-Fi のファームウェア (brcmfmac*)、Bluetooth のファームウェア (*.hcd) は入れない。最後に zip の中の一覧を調べ、
 # 決めた名前 (完全一致) 以外のファイルか、ROM やディスクのイメージに見える名前があれば zip を消して失敗する。
 # 要るもの: tools/build_baremetal.sh が要るもの (aarch64-elf-gcc か PREFIX64 のコンパイラ、Pi 2 版の arm-none-eabi-gcc か
 # PREFIX32 のコンパイラ、rsync。Wi-Fi のための Circle の submodule の hostap)、curl、zip、unzip、
@@ -300,7 +300,7 @@ if [ -n "$TAG" ]; then WHERE="タグ ${TAG} (コミット ${COMMIT})"; else WHER
   echo "$WLAN_PATCHED" | xargs -n 3 echo | sed 's/^/    /'
   echo "  さらに、pix68k のソースの次のファイルを、Circle を写した先に足す (左が pix68k のソース、右が足す先)"
   echo "$WLAN_ADDED" | sed 's/^/    /'
-  echo "  Wi-Fi のファームウェア (brcmfmac*-sdio.*) は入れていない。"
+  echo "  Wi-Fi のファームウェア (brcmfmac*-sdio.*) と Bluetooth のファームウェア (*.hcd) は入れていない。"
   echo
   echo "pix68k/bezel-cz-600de.bin と bezel-cz-600db.bin (モニタの枠の絵) は、ソースの tools/bezel_cz600d.py で描き、"
   echo "tools/bezel_pack.py で作ったもの (カーネルと同じく GPLv3)。numpy と Pillow の版が違うと、作り直したときに"
@@ -346,7 +346,7 @@ for e in $LIST; do
   [ -n "$ok" ] || BAD="$BAD $e"
   lower=$(echo "$e" | tr 'A-Z' 'a-z')
   case $lower in
-    *iplrom*|*cgrom*|*scsiexrom*|*scsiinrom*|*rom30*|*sram*|*.rom|*.sf2|*.sf3|*.xdf|*.dim|*.d88|*.hdm|*.2hd|*.hdf|*.hds|*.iso|*.cue|*.p68|*control*|*pcm*|*.wav|*brcmfmac*|*.clm_blob|*wifi.cfg*|*wpa_supplicant.conf*)
+    *iplrom*|*cgrom*|*scsiexrom*|*scsiinrom*|*rom30*|*sram*|*.rom|*.sf2|*.sf3|*.xdf|*.dim|*.d88|*.hdm|*.2hd|*.hdf|*.hds|*.iso|*.cue|*.p68|*control*|*pcm*|*.wav|*brcmfmac*|*.clm_blob|*wifi.cfg*|*wpa_supplicant.conf*|*.hcd|*bt_keys*)
       BAD="$BAD $e" ;;
     *.dat) case $lower in fixup*.dat) ;; *) BAD="$BAD $e" ;; esac ;;
   esac

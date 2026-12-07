@@ -33,8 +33,16 @@ public:
         OP_RASTER = 6,  // LineListener::onRaster(offset)
         OP_CONTROL = 7, // offset が CTL_*
     };
-    // CTL_VDISP: beginVerticalDisplay()。CTL_CONTRAST: setContrast(値)。CTL_SPRITE_RAM: setSpriteRam(値)
-    enum Control : uint32_t { CTL_RESET = 0, CTL_FRAME_END = 1, CTL_VDISP = 2, CTL_CONTRAST = 3, CTL_SPRITE_RAM = 4 };
+    // CTL_VDISP: beginVerticalDisplay()。CTL_CONTRAST: setContrast(値)。CTL_SPRITE_RAM: setSpriteRam(値)。
+    // CTL_STEREO: setStereo(値)
+    enum Control : uint32_t {
+        CTL_RESET = 0,
+        CTL_FRAME_END = 1,
+        CTL_VDISP = 2,
+        CTL_CONTRAST = 3,
+        CTL_SPRITE_RAM = 4,
+        CTL_STEREO = 5,
+    };
     static constexpr unsigned BATCH = 256; // これだけたまったら、ラスタの区切りを待たずに読み手に見せる
 
     static uint32_t make(uint32_t op, uint32_t offset, uint32_t v) { return op << 29 | (offset & 0x1fffff) << 8 | (v & 0xff); }
