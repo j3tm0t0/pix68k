@@ -54,7 +54,21 @@ public:
     // LineListener。raster は垂直表示期間の最初のラスタを 0 とした番号。そのラスタに当たるラインを描く
     // (256 ラインの 2 度読みでは偶数のラスタで 1 ライン、インタレースでは 1 ラスタで 2 ライン)
     void onRaster(int raster) override;
-    void onFrameEnd() override { frameEnds_ += 1; } // LineListener。描き終えたフレームを数える
+    // LineListener。描き終えたフレームを数え、立体視端子のシャッターのビット (Video::stereo()) を覚える
+    void onFrameEnd() override {
+        frameEnds_ += 1;
+        frameStereo_ = video_.stereo();
+        if (frameEndHook_) frameEndHook_(frameEndCtx_);
+    }
+    // 表示期間の終わり (onFrameEnd()) に呼ぶ関数。描き終えたフレームを、次のフレームを描き始める前に写すのに使う
+    // (ホスト版の stereo=sbs。Machine::runFrame() は、次のフレームの表示期間に入ってから戻ることがある)
+    void setFrameEndHook(void (*fn)(void* ctx), void* ctx) {
+        frameEndHook_ = fn;
+        frameEndCtx_ = ctx;
+    }
+    // 描き終えたフレームの、表示期間の終わりの立体視端子のシャッターのビット ($E8E003 の bit1-0。
+    // platform/stereo_sbs.h が、どちらの目の絵かを決めるのに使う)
+    uint8_t frameStereo() const { return frameStereo_; }
 
 private:
     // バッファの前後の余白。スプライトや BG のパターンを、画面の端からはみ出したまま書けるようにする
@@ -93,6 +107,9 @@ private:
     int height_ = 0;
     int linesPerTwoRasters_ = 2; // 2 ラスタで進むデータのライン数 (2 度読み 1、ふつう 2、インタレース 4)
     uint32_t frameEnds_ = 0; // onFrameEnd() の回数
+    uint8_t frameStereo_ = 0; // frameStereo()
+    void (*frameEndHook_)(void* ctx) = nullptr; // setFrameEndHook()
+    void* frameEndCtx_ = nullptr;
     uint32_t crtcSeen_ = 0;
     bool geometryValid_ = false;
     bool hasSecondPage_ = false; // 半透明、特殊プライオリティ用: 今のラインのグラフィックにセカンドページがあるか

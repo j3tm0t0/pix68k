@@ -26,7 +26,7 @@ HTTP (80 番) のサーバと syslog の送信を行う。既定では動かさ�
 
 `net_token=` を書くと、ファイルを読む (`GET /files/...`) のにもトークンが要る。トークンは `pix68k.cfg` か `cmdline.txt` に書いてあり、
 読めればそのまま書き込みと再起動に使えるため。その写し (`.new`、`.part`、`.old` や手で作った控え) もあるので、名前で選ばずに
-ファイル (`/files`、`/sha256`) と `/fd0.xdf`、`/fd1.xdf`、`/fuk.xdf` はすべてトークンを求める。`/log`、`/version`、`/thermal`、`/screen.ppm`、`/ts6bga.ppm`、`/screen2.ppm` はトークンなしで読める (`net_allow=` の制限は受ける)。`/pix68k/wifi.cfg` で始まる名前 (Wi-Fi の試作のパスワードを書くファイル) は、読むことも書くことも、トークンがあっても断る (403)。消す (`DELETE`) ことだけができる。
+ファイル (`/files`、`/sha256`) と `/fd0.xdf`、`/fd1.xdf`、`/fuk.xdf` はすべてトークンを求める。`/log`、`/version`、`/thermal`、`/screen.ppm`、`/ts6bga.ppm`、`/screen2.ppm` はトークンなしで読める (`net_allow=` の制限は受ける)。`/pix68k/wifi.cfg` で始まる名前 (Wi-Fi の試作のパスワードを書くファイル) と、`/pix68k/bt_keys.` で始まる名前 (Bluetooth のゲームパッドの登録の `bt_keys.txt` と、その書き換えの途中の `bt_keys.new`。[bluetooth.md](bluetooth.md)) は、読むことも書くことも、トークンがあっても断る (403)。消す (`DELETE`) ことだけができる。
 
 HTTP の口:
 
@@ -161,7 +161,7 @@ curl の代わりに、この口を操作するコマンド `pix68kcli` (Go、ma
   `Host:` のない HTTP/1.0 の要求は受ける
 - `Origin:` ヘッダの付いた書き込み (ブラウザのページから送られたもの) は断る (403)。`net_allow=` だけでトークンなしの設定でも、ほかのサイトのページから書き込みや再起動をさせないため。
   `POST /mixer` と `POST /mixer/save` だけは、`net_token=` があり、`Origin:` が `http://` と `Host:` の値のとき (`/mixer.html` から送ったとき) も受ける (トークンが合わなければ断る)
-- PUT / POST の置き先が `/pix68k` の直下で、`/pix68k` がまだなければ、作ってから書く (LAN から起動する機械の SD カードに ROM や `pix68k.cfg` を最初に置くとき。#302)。置き先が `/pix68k/wifi` の直下なら、`/pix68k` と `/pix68k/wifi` のないほうを作ってから書く (有線で動いている機械に Wi-Fi のファームウェアを置くとき。#451)。名前は小文字の `pix68k`、`wifi` だけを見る。ほかのディレクトリは作らず、ないディレクトリへの PUT は 404
+- PUT / POST の置き先が `/pix68k` の直下で、`/pix68k` がまだなければ、作ってから書く (LAN から起動する機械の SD カードに ROM や `pix68k.cfg` を最初に置くとき。#302)。置き先が `/pix68k/wifi` か `/pix68k/bt` (Bluetooth のファームウェア。[bluetooth.md](bluetooth.md)) の直下なら、`/pix68k` とそのディレクトリのないほうを作ってから書く (有線で動いている機械に Wi-Fi のファームウェアを置くとき。#451)。名前は小文字の `pix68k`、`wifi`、`bt` だけを見る。ほかのディレクトリは作らず、ないディレクトリへの PUT は 404
 - PUT / POST の送り先が既存のディレクトリなら断る (400)。`/files/pix68k` のようにファイル名を書き忘れて、ディレクトリを置き換えないように
 - X68000 が使っているディスクのイメージも GET で読めるが、書き戻しと重なると中身が揃わないことがある
 - `pix68k.cfg` の読めない値をログに出すとき、`net_token=` の値は出さない (`/log` はトークンなしで読めるため)。

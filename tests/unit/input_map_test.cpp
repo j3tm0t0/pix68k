@@ -299,8 +299,63 @@ void testGamePad() {
     CHECK_EQ(platform::joystickBits(in), InputSink::JOY_UP | InputSink::JOY_A);
     in.buttons = (1u << 16) | (1u << 17) | (1u << 8);
     CHECK_EQ(platform::joystickBits(in), InputSink::JOY_RIGHT | InputSink::JOY_DOWN | InputSink::JOY_B);
-    in.buttons = (1u << 18) | (1u << 10) | (1u << 7); // 左、X (A)、Y (B)
+    in.buttons = (1u << 18) | (1u << 10) | (1u << 7); // 左、X (B の連射)、Y (A の連射)
     CHECK_EQ(platform::joystickBits(in), InputSink::JOY_LEFT | InputSink::JOY_A | InputSink::JOY_B);
+    CHECK_EQ(platform::joystickTurboBits(in), InputSink::JOY_A | InputSink::JOY_B);
+    // 上のボタン (Y、△) はトリガ A の連射、左のボタン (X、□) はトリガ B の連射
+    in.buttons = 1u << 7;
+    CHECK_EQ(platform::joystickBits(in), InputSink::JOY_A);
+    CHECK_EQ(platform::joystickTurboBits(in), InputSink::JOY_A);
+    in.buttons = 1u << 10;
+    CHECK_EQ(platform::joystickBits(in), InputSink::JOY_B);
+    CHECK_EQ(platform::joystickTurboBits(in), InputSink::JOY_B);
+    // 同じトリガのふつうのボタンも押していれば、連射にしない (ソニーは ○ が A、× が B)
+    in.buttons = (1u << 7) | (1u << 9) | (1u << 10);
+    CHECK_EQ(platform::joystickTurboBits(in), InputSink::JOY_B);
+    in.sony = true;
+    CHECK_EQ(platform::joystickTurboBits(in), InputSink::JOY_A);
+    in.buttons = (1u << 7) | (1u << 8);
+    CHECK_EQ(platform::joystickTurboBits(in), 0);
+    in.sony = false;
+    in.buttons = 1u << 9;
+    CHECK_EQ(platform::joystickTurboBits(in), 0);
+    // 連射 (TurboPhase): 押したフレームから 2 フレーム押して 2 フレーム離す。ボタンごとに数える
+    {
+        platform::TurboPhase ph;
+        CHECK_EQ(ph.on(0, 5), 0);
+        const int want[8] = {1, 1, 0, 0, 1, 1, 0, 0};
+        for (unsigned long f = 0; f < 8; f++) CHECK_EQ(ph.on(1, 7 + f), want[f]); // フレームの番号によらず「押す」から
+        CHECK_EQ(ph.on(0, 15), 0);
+        CHECK_EQ(ph.on(1, 18), 1); // 押し直すと、また「押す」から
+        CHECK_EQ(ph.on(1, 19), 1);
+        CHECK_EQ(ph.on(1, 20), 0);
+        // 連射のボタンを足しても、先に押していたボタンはずれない (足したほうは「押す」から)
+        CHECK_EQ(ph.on(1 | 0x8000, 21), 0x8000);
+        CHECK_EQ(ph.on(1 | 0x8000, 22), 1 | 0x8000);
+        CHECK_EQ(ph.on(1 | 0x8000, 23), 1);
+        CHECK_EQ(ph.on(1 | 0x8000, 24), 0);
+        CHECK_EQ(ph.on(0x8000, 25), 0x8000);
+        // 呼ぶ間に離して押し直したボタン (again) は、「押す」から始め直す
+        platform::TurboPhase q;
+        CHECK_EQ(q.on(1, 0), 1);
+        CHECK_EQ(q.on(1, 1), 1);
+        CHECK_EQ(q.on(1, 2), 0);
+        CHECK_EQ(q.on(1, 3, 1), 1);
+        CHECK_EQ(q.on(1, 4), 1);
+        CHECK_EQ(q.on(1, 5), 0);
+    }
+    // 任天堂の並び (上が X = bit10、左が Y = bit7) は、位置に合わせて入れ替える
+    CHECK_EQ(platform::padButtonsByPosition((1u << 10) | (1u << 9), true), (1u << 7) | (1u << 9));
+    CHECK_EQ(platform::padButtonsByPosition(1u << 7, true), 1u << 10);
+    CHECK_EQ(platform::padButtonsByPosition((1u << 7) | (1u << 10), true), (1u << 7) | (1u << 10));
+    CHECK_EQ(platform::padButtonsByPosition((1u << 10) | (1u << 9), false), (1u << 10) | (1u << 9));
+    in.buttons = platform::padButtonsByPosition(1u << 10, true); // Switch の X (上) はトリガ A の連射
+    CHECK_EQ(platform::joystickTurboBits(in), InputSink::JOY_A);
+    // 配置が分からないゲームパッドに連射はない
+    in.known = false;
+    in.buttons = 0xffff;
+    CHECK_EQ(platform::joystickTurboBits(in), 0);
+    in.known = true;
     // 配置が分からない: ボタン 1、2
     in.known = false;
     in.buttons = 3;
@@ -755,7 +810,455 @@ void testPadHeldAcrossMixer() {
     CHECK_EQ((int)out, (int)S::JOY_LEFT);
 }
 
+// 配置の分かるゲームパッド → サイバースティック (cyberStickFromPad()。#526)
+static void testCyberStickFromPad() {
+    printf("cyber stick from a known gamepad\n");
+    using platform::CyberPadAxis;
+    typedef platform::InputSink S;
+    // DS4: 軸は 0 から 255、中央は 128 付近。左 X、左 Y、右 X、右 Y。右スティックがスティック、左スティックの上下がスロットル
+    CyberPadAxis ax[4] = {{40, 0, 255}, {131, 0, 255}, {128, 0, 255}, {125, 0, 255}};
+    S::AnalogStick st = platform::cyberStickFromPad(0, 4, ax);
+    CHECK_EQ(st.ch[0], 0x80); // 中央の近くは $80 にそろえる
+    CHECK_EQ(st.ch[1], 0x80);
+    CHECK_EQ(st.ch[2], 0x80); // 左スティックの左右は使わない
+    CHECK_EQ(st.ch[3], 0x80);
+    CHECK_EQ(st.buttons, 0);
+    ax[2].value = 0;   // 右スティックを左いっぱい
+    ax[3].value = 255; // 下いっぱい
+    ax[1].value = 0;   // 左スティックを上いっぱい: スロットルは速いほう ($FF)
+    st = platform::cyberStickFromPad(0, 4, ax);
+    CHECK_EQ(st.ch[1], 0x00);
+    CHECK_EQ(st.ch[0], 0xff);
+    CHECK_EQ(st.ch[2], 0xff);
+    ax[1].value = 255; // 下いっぱい: 遅いほう
+    CHECK_EQ(platform::cyberStickFromPad(0, 4, ax).ch[2], 0x01);
+    ax[2].value = 64;
+    ax[3].value = 192;
+    ax[1].value = 128;
+    st = platform::cyberStickFromPad(0, 4, ax);
+    CHECK_EQ(st.ch[1], 0x45); // 遊び (振れ幅の 4%) の外を $00〜$7F に伸ばすので、半分より少し中央寄り
+    CHECK_EQ(st.ch[0], 0xba);
+    // SDL の軸 (-32768 から 32767)
+    const CyberPadAxis sdl[4] = {{0, -32768, 32767}, {500, -32768, 32767}, {-32768, -32768, 32767}, {32767, -32768, 32767}};
+    st = platform::cyberStickFromPad(0, 4, sdl);
+    CHECK_EQ(st.ch[1], 0x00);
+    CHECK_EQ(st.ch[0], 0xff);
+    CHECK_EQ(st.ch[2], 0x80);
+    // 範囲の外の値と、最小と最大が同じ軸
+    const CyberPadAxis odd[4] = {{0, 0, 0}, {7, 7, 7}, {-5, 0, 255}, {300, 0, 255}};
+    st = platform::cyberStickFromPad(0, 4, odd);
+    CHECK_EQ(st.ch[1], 0x00);
+    CHECK_EQ(st.ch[0], 0xff);
+    CHECK_EQ(st.ch[2], 0x80);
+    // 軸が 2 本だけならスティックは中央 (スロットルだけ動く)
+    st = platform::cyberStickFromPad(0, 2, odd);
+    CHECK_EQ(st.ch[0], 0x80);
+    CHECK_EQ(st.ch[1], 0x80);
+    // 中央の補正 (CyberCenter): 手を離したときの値がずれているスティック (右スティックの X が 95、Y が 130 など)。
+    // 値が need 回続けて動かなければ、その値を中央として覚える
+    {
+        platform::CyberCenter cal(10);
+        CyberPadAxis d[4] = {{128, 0, 255}, {126, 0, 255}, {95, 0, 255}, {130, 0, 255}};
+        for (int k = 0; k < 9; k++) cal.apply(d, 4);
+        CHECK_EQ(cal.learned(), 0); // まだ 9 回
+        CHECK_EQ(cal.center(2), CyberPadAxis::NOMINAL);
+        CHECK_EQ(platform::cyberStickFromPad(0, 4, d).ch[1] < 0x80, 1); // 覚えるまでは、ずれたまま
+        cal.apply(d, 4);
+        CHECK_EQ(cal.learned(), 1);
+        CHECK_EQ(cal.center(2), 95);
+        CHECK_EQ(cal.center(3), 130);
+        S::AnalogStick c = platform::cyberStickFromPad(0, 4, d);
+        CHECK_EQ(c.ch[0], 0x80);
+        CHECK_EQ(c.ch[1], 0x80);
+        CHECK_EQ(c.ch[2], 0x80);
+        auto at = [&](int v) {
+            d[2].value = v;
+            cal.apply(d, 4);
+            return (int)platform::cyberStickFromPad(0, 4, d).ch[1];
+        };
+        // 覚えた中央のまわりの遊び (255 の 4% = 10)
+        CHECK_EQ(at(95 - 10), 0x80);
+        CHECK_EQ(at(95 + 10), 0x80);
+        CHECK_EQ(at(95 - 11) < 0x80, 1);
+        // 端まで倒すと $00 / $FF に届く。途中は、中央から端までをそれぞれ伸ばす
+        CHECK_EQ(at(0), 0x00);
+        CHECK_EQ(at(255), 0xff);
+        CHECK_EQ(at(180), 0x80 + 75 * 127 / 150); // 右側は 105 から 255 を $80〜$FF に
+        CHECK_EQ(at(42), 42 * 128 / 85);          // 左側は 0 から 85 を $00〜$80 に
+        CHECK_EQ(cal.center(2), 95);              // 動かしている間は、覚えた中央は変わらない
+        // 大きく倒したまま止めても覚えない (真ん中から振れ幅の 16% = 40 より外)
+        for (int k = 0; k < 30; k++) at(20);
+        CHECK_EQ(cal.center(2), 95);
+        for (int k = 0; k < 30; k++) at(128 + 41);
+        CHECK_EQ(cal.center(2), 95);
+        // 戻る途中の値 (毎回違う) は覚えない。メニューを閉じたあとに手を離したときも同じ
+        for (int v = 200; v > 100; v -= 4) at(v);
+        CHECK_EQ(cal.center(2), 95);
+        // 少し揺れていても (振れ幅の 1% = 2 以内)、止まっているとみる。別の位置で止まれば、そこを覚え直す
+        for (int k = 0; k < 12; k++) at(100 + (k & 1) * 2);
+        CHECK_EQ(cal.center(2) >= 100 && cal.center(2) <= 102, 1);
+        // 1 回でも大きく動けば、数え直す
+        for (int k = 0; k < 9; k++) at(120);
+        at(140);
+        for (int k = 0; k < 9; k++) at(120);
+        CHECK_EQ(cal.center(2) >= 100 && cal.center(2) <= 102, 1);
+        at(120);
+        CHECK_EQ(cal.center(2), 120);
+        // X を大きく倒している間は、Y が止まっていても Y だけを覚えない (スティック 1 本の 2 軸をまとめて覚える)
+        d[3].value = 140;
+        for (int k = 0; k < 30; k++) at(250);
+        CHECK_EQ(cal.center(3), 130);
+        CHECK_EQ(cal.center(2), 120);
+        for (int k = 0; k < 12; k++) at(121); // X も真ん中の近くで止まれば、2 軸とも覚える
+        CHECK_EQ(cal.center(3), 140);
+        CHECK_EQ(cal.center(2) >= 120 && cal.center(2) <= 122, 1);
+        // 覚えてよいスティックを選ぶ (スロットルに使うスティックは覚えさせない)
+        {
+            platform::CyberCenter right(5);
+            CyberPadAxis h[4] = {{140, 0, 255}, {150, 0, 255}, {110, 0, 255}, {120, 0, 255}};
+            for (int k = 0; k < 8; k++) right.apply(h, 4, 2u);
+            CHECK_EQ(right.center(0), CyberPadAxis::NOMINAL);
+            CHECK_EQ(right.center(1), CyberPadAxis::NOMINAL);
+            CHECK_EQ(right.center(2), 110);
+            CHECK_EQ(right.center(3), 120);
+            CHECK_EQ(h[1].center, CyberPadAxis::NOMINAL);
+            for (int k = 0; k < 8; k++) right.apply(h, 4, 3u);
+            CHECK_EQ(right.center(0), 140);
+            CHECK_EQ(right.center(1), 150);
+            // 覚えさせないスティックに戻すと、前に覚えた中央も捨てる (スティックを入れ替えたとき)
+            right.apply(h, 4, 2u);
+            CHECK_EQ(right.center(0), CyberPadAxis::NOMINAL);
+            CHECK_EQ(right.center(1), CyberPadAxis::NOMINAL);
+            CHECK_EQ(h[1].center, CyberPadAxis::NOMINAL);
+            CHECK_EQ(right.center(2), 110);
+        }
+        // 外したら忘れる
+        cal.forget();
+        CHECK_EQ(cal.learned(), 0);
+        CHECK_EQ(cal.center(2), CyberPadAxis::NOMINAL);
+        // SDL の軸 (-32768 から 32767)。つないでから最初のレポートが届くまでは全部 0 で、0 は真ん中なので害がない
+        platform::CyberCenter sc(10);
+        CyberPadAxis e[4] = {{0, -32768, 32767}, {0, -32768, 32767}, {0, -32768, 32767}, {0, -32768, 32767}};
+        for (int k = 0; k < 10; k++) sc.apply(e, 4);
+        CHECK_EQ(sc.center(2), 0);
+        CHECK_EQ(platform::cyberStickFromPad(0, 4, e).ch[1], 0x80);
+        e[2].value = -8000;
+        for (int k = 0; k < 10; k++) sc.apply(e, 4);
+        CHECK_EQ(sc.center(2), -8000);
+        CHECK_EQ(platform::cyberStickFromPad(0, 4, e).ch[1], 0x80);
+        e[2].value = -32768;
+        sc.apply(e, 4);
+        CHECK_EQ(platform::cyberStickFromPad(0, 4, e).ch[1], 0x00);
+        e[2].value = 32767;
+        sc.apply(e, 4);
+        CHECK_EQ(platform::cyberStickFromPad(0, 4, e).ch[1], 0xff);
+        // 最初に倒した値を中央として覚えない (1 回だけの値。全部 0 のまま止まっていたコントローラを初めて倒したとき)
+        e[2].value = 10000;
+        sc.apply(e, 4);
+        CHECK_EQ(sc.center(2), -8000);
+        // assign() は覚えた中央を入れるだけで、数えない
+        CyberPadAxis g[4] = {{0, -32768, 32767}, {0, -32768, 32767}, {12345, -32768, 32767}, {0, -32768, 32767}};
+        for (int k = 0; k < 30; k++) sc.assign(g, 4);
+        CHECK_EQ(g[2].center, -8000);
+        CHECK_EQ(sc.center(2), -8000);
+        // 軸が 2 本しかないゲームパッド
+        platform::CyberCenter two(3);
+        for (int k = 0; k < 5; k++) two.apply(e, 2);
+        CHECK_EQ(two.center(3), CyberPadAxis::NOMINAL);
+    }
+    // スロットルが端に届いていると、左スティックを倒していても値に出ない。倒していることは busy で分かる
+    {
+        CyberPadAxis b[6] = {{128, 0, 255}, {0, 0, 255}, {128, 0, 255}, {128, 0, 255}, {0, 0, 255}, {0, 0, 255}};
+        bool busy = false;
+        S::AnalogStick bs = platform::cyberStickFromPad(0, 6, b, 0xff, 0, nullptr, &busy);
+        CHECK_EQ(bs.ch[2], 0xff);
+        CHECK_EQ(busy, 1);
+        platform::CyberStickHold hold;
+        hold.update(true, bs, 0xff, busy);
+        hold.update(false, bs, 0xff, busy);
+        CHECK_EQ(hold.held(), 1); // 倒したままなので、解かない
+        b[1].value = 128;
+        bs = platform::cyberStickFromPad(0, 6, b, 0xff, 0, nullptr, &busy);
+        CHECK_EQ(busy, 0);
+        hold.update(false, bs, 0xff, busy);
+        CHECK_EQ(hold.held(), 0);
+    }
+    // 十字キーではスティックは動かない (上 / 下は E2 / E1)
+    ax[2].value = ax[3].value = 128;
+    st = platform::cyberStickFromPad((1u << 15) | (1u << 16), 4, ax);
+    CHECK_EQ(st.ch[0], 0x80);
+    CHECK_EQ(st.ch[1], 0x80);
+    CHECK_EQ(st.buttons, S::ANALOG_E2);
+    // ボタン (RT (R2) → B、LT (L2) → A は下): L3 → E1、R3 → E2、B (○) → A'、A (×) → B' (○ が決定の側)、X (□) → C、Y (△) → D、十字キーの上 / 下 → E2 / E1、
+    // Start / Select と + / - → START / SELECT。LB (L1)、L3、十字キーの左右、Guide は使わない
+    static const struct {
+        int bit;
+        unsigned want;
+    } kButtons[] = {{6, 0},                {13, S::ANALOG_E2},     {8, S::ANALOG_A2},    {9, S::ANALOG_B2},
+                    {10, S::ANALOG_C},     {7, S::ANALOG_D},       {15, S::ANALOG_E2},   {17, S::ANALOG_E1},
+                    {14, S::ANALOG_START}, {11, S::ANALOG_SELECT}, {19, S::ANALOG_START}, {20, S::ANALOG_SELECT},
+                    {0, 0},                {5, 0},                 {12, S::ANALOG_E1},   {16, 0},
+                    {18, 0}};
+    for (const auto& b : kButtons) CHECK_EQ(platform::cyberStickFromPad(1u << b.bit, 4, ax).buttons, b.want);
+    CHECK_EQ(platform::cyberStickFromPad((1u << 8) | (1u << 13), 4, ax).buttons, S::ANALOG_A2 | S::ANALOG_E2);
+    // 連射 (RB (R1) が B、LB (L1) が A): ボタンには入れず、turbo に返す。2 フレーム押して 2 フレーム離す
+    {
+        uint16_t turbo = 0xffff;
+        CHECK_EQ(platform::cyberStickFromPad(1u << 6, 4, ax, 0x80, 0, &turbo).buttons, 0);
+        CHECK_EQ(turbo, S::ANALOG_B);
+        CHECK_EQ(platform::cyberStickFromPad(1u << 8, 4, ax, 0x80, 0, &turbo).buttons, S::ANALOG_A2);
+        CHECK_EQ(turbo, 0);
+        CHECK_EQ(platform::cyberStickFromPad(1u << 5, 4, ax, 0x80, 0, &turbo).buttons, 0);
+        CHECK_EQ(turbo, S::ANALOG_A);
+        platform::cyberStickFromPad((1u << 5) | (1u << 6), 4, ax, 0x80, platform::CYBER_SWAP, &turbo);
+        CHECK_EQ(turbo, S::ANALOG_A | S::ANALOG_B);
+    }
+    // スティックの入れ替え (CYBER_SWAP): 左スティックがスティック、右スティックの上下がスロットル。ボタンは変わらない
+    {
+        CyberPadAxis m[6] = {{0, 0, 255}, {255, 0, 255}, {128, 0, 255}, {0, 0, 255}, {0, 0, 255}, {0, 0, 255}};
+        S::AnalogStick ms = platform::cyberStickFromPad(0, 6, m, 0x80, platform::CYBER_SWAP);
+        CHECK_EQ(ms.ch[1], 0x00); // 左スティックを左いっぱい
+        CHECK_EQ(ms.ch[0], 0xff); // 下いっぱい
+        CHECK_EQ(ms.ch[2], 0xff); // 右スティックを上いっぱい: 速い
+        // 入れ替えなしなら、同じ値は「右スティックは左右が中央で上いっぱい、左スティックは下いっぱい」
+        ms = platform::cyberStickFromPad(0, 6, m, 0x80, 0);
+        CHECK_EQ(ms.ch[1], 0x80);
+        CHECK_EQ(ms.ch[0], 0x00);
+        CHECK_EQ(ms.ch[2], 0x01);
+        CHECK_EQ(platform::cyberAimSticks(0), 2u);
+        CHECK_EQ(platform::cyberAimSticks(platform::CYBER_SWAP), 1u);
+        CHECK_EQ(platform::cyberAimSticks(platform::CYBER_SWAP | platform::CYBER_INVERT_Y), 1u);
+        // 入れ替えても、十字キーは E2 / E1、LT / RT は A / B
+        m[4].value = 255;
+        ms = platform::cyberStickFromPad(1u << 15, 6, m, 0x80, platform::CYBER_SWAP);
+        CHECK_EQ(ms.buttons, S::ANALOG_E2 | S::ANALOG_A);
+        // スロットルのスティックの、手を離したときの値がずれていても (95 → $67。中央から $19)、離したとみる
+        // (スロットルのスティックは中央を覚えないので、幅を $33 と広く取ってある)
+        {
+            CyberPadAxis z[6] = {{128, 0, 255}, {95, 0, 255}, {128, 0, 255}, {128, 0, 255}, {0, 0, 255}, {0, 0, 255}};
+            bool zb = true;
+            const S::AnalogStick zs = platform::cyberStickFromPad(0, 6, z, 0x80, 0, nullptr, &zb);
+            CHECK_EQ(zb, 0);
+            platform::CyberStickHold zh;
+            zh.update(true, zs, 0x80, zb);
+            CHECK_EQ(zh.update(false, zs, 0x80, zb) == zs, 1);
+            CHECK_EQ(zh.held(), 0);
+            // スティック (機体) のほうは、$10 より外なら離したとみない
+            z[2].value = 128 + 40;
+            const S::AnalogStick ys = platform::cyberStickFromPad(0, 6, z, 0x80, 0, nullptr, &zb);
+            zh.update(true, ys, 0x80, zb);
+            zh.update(false, ys, 0x80, zb);
+            CHECK_EQ(zh.held(), 1);
+        }
+        // スロットルが端に届いているときの busy は、スロットルのスティック (入れ替えたら右) を見る
+        bool busy = false;
+        platform::cyberStickFromPad(0, 6, m, 0xff, platform::CYBER_SWAP, nullptr, &busy);
+        CHECK_EQ(busy, 1);
+        m[3].value = 128;
+        platform::cyberStickFromPad(0, 6, m, 0xff, platform::CYBER_SWAP, nullptr, &busy);
+        CHECK_EQ(busy, 0);
+    }
+    // 上下の反転 (CYBER_INVERT_Y): 上に倒すと $FF の側。左右とスロットルは変わらない
+    {
+        CyberPadAxis v[6] = {{128, 0, 255}, {128, 0, 255}, {64, 0, 255}, {0, 0, 255}, {0, 0, 255}, {0, 0, 255}};
+        S::AnalogStick vs = platform::cyberStickFromPad(0, 6, v, 0x80, platform::CYBER_INVERT_Y);
+        CHECK_EQ(vs.ch[0], 0xff); // 右スティックを上いっぱい
+        CHECK_EQ(vs.ch[1], 0x45);
+        CHECK_EQ(vs.ch[2], 0x80);
+        v[3].value = 255;
+        CHECK_EQ(platform::cyberStickFromPad(0, 6, v, 0x80, platform::CYBER_INVERT_Y).ch[0], 0x00); // 下いっぱい
+        v[3].value = 64; // 半分上 ($45) → $BB
+        CHECK_EQ(platform::cyberStickFromPad(0, 6, v, 0x80, platform::CYBER_INVERT_Y).ch[0], 0x100 - 0x45);
+        v[3].value = 128;
+        CHECK_EQ(platform::cyberStickFromPad(0, 6, v, 0x80, platform::CYBER_INVERT_Y).ch[0], 0x80);
+        // 入れ替えと反転の両方: 左スティックの上で $FF
+        v[1].value = 0;
+        vs = platform::cyberStickFromPad(0, 6, v, 0x80, platform::CYBER_SWAP | platform::CYBER_INVERT_Y);
+        CHECK_EQ(vs.ch[0], 0xff);
+        CHECK_EQ(vs.ch[2], 0x80); // 右スティックの上下は中央
+    }
+    // メニューを開いている間と、閉じたあとにすべて離すまでは、中央で何も押していない (CyberStickHold)
+    {
+        platform::CyberStickHold hold;
+        S::AnalogStick pressed;
+        pressed.ch[2] = 0x00; // スロットルを下いっぱい (左スティックを倒したまま)
+        pressed.buttons = S::ANALOG_C;
+        CHECK_EQ(hold.update(false, pressed) == pressed, 1); // 開く前はそのまま
+        CHECK_EQ(hold.update(true, pressed) == S::AnalogStick(), 1);
+        CHECK_EQ(hold.update(false, pressed) == S::AnalogStick(), 1); // 閉じても、倒したままなら渡さない
+        S::AnalogStick half = pressed;
+        half.buttons = 0; // ボタンだけ離した
+        CHECK_EQ(hold.update(false, half) == S::AnalogStick(), 1);
+        S::AnalogStick near;
+        near.ch[0] = 0x80 + 0x20; // まだ少し倒している ($10 より外): 渡さない (倒したままの入力を届けない)
+        CHECK_EQ(hold.update(false, near) == S::AnalogStick(), 1);
+        CHECK_EQ(hold.held(), 1);
+        S::AnalogStick rest;
+        rest.ch[0] = 0x80 + 0x08; // 中央の近く ($10 以内)
+        CHECK_EQ(hold.update(false, rest) == rest, 1); // すべて離したので、ここから渡す
+        CHECK_EQ(hold.update(false, pressed) == pressed, 1);
+        CHECK_EQ(hold.held(), 0);
+        hold.update(true, rest);
+        CHECK_EQ(hold.held(), 1);
+        hold.reset();
+        CHECK_EQ(hold.update(false, pressed) == pressed, 1);
+    }
+    // RT (R2) → B、LT (L2) → A。押し込みの量が分かるとき (軸が 6 本) は 1/4 を超えたら押したことにする。ボタンのビットでもよい。
+    // スロットルは動かさない
+    CyberPadAxis t[6] = {{128, 0, 255}, {128, 0, 255}, {128, 0, 255}, {128, 0, 255}, {0, 0, 255}, {0, 0, 255}};
+    CHECK_EQ(platform::cyberStickFromPad(0, 6, t).buttons, 0);
+    t[5].value = 64; // ちょうど 1/4 はまだ
+    CHECK_EQ(platform::cyberStickFromPad(0, 6, t).buttons, 0);
+    t[5].value = 80;
+    CHECK_EQ(platform::cyberStickFromPad(0, 6, t).buttons, S::ANALOG_B);
+    CHECK_EQ(platform::cyberStickFromPad(0, 6, t).ch[2], 0x80);
+    t[4].value = 255;
+    CHECK_EQ(platform::cyberStickFromPad(0, 6, t).buttons, S::ANALOG_B | S::ANALOG_A);
+    t[5].value = 0;
+    CHECK_EQ(platform::cyberStickFromPad(1u << 4, 6, t).buttons, S::ANALOG_A | S::ANALOG_B); // 量が 0 でも、ボタンのビットが立っていれば押した扱い
+    t[4].value = 0;
+    CHECK_EQ(platform::cyberStickFromPad(1u << 4, 4, t).buttons, S::ANALOG_B); // 軸が 4 本ならボタンのビット
+    CHECK_EQ(platform::cyberStickFromPad(1u << 3, 4, t).buttons, S::ANALOG_A);
+    // SDL の LT / RT (0 から 32767)
+    const CyberPadAxis sdlT[6] = {{0, -32768, 32767}, {0, -32768, 32767}, {0, -32768, 32767}, {0, -32768, 32767},
+                                  {32767, 0, 32767},  {0, 0, 32767}};
+    CHECK_EQ(platform::cyberStickFromPad(0, 6, sdlT).buttons, S::ANALOG_A);
+    // タッチパッドのスロットル (CyberTouchThrottle): 指を動かした分だけ動く。触れた瞬間は変えない。離すとその位置で止まる
+    {
+        platform::CyberTouchThrottle touch;
+        CHECK_EQ(touch.value(), 0x80);
+        touch.touch(100, 942); // 触れた瞬間は、どこに触れても変わらない
+        CHECK_EQ(touch.value(), 0x80);
+        touch.touch(100, 942);
+        CHECK_EQ(touch.value(), 0x80);
+        touch.touch(100 + 235, 942); // 手前に 1/4 動かす: -$40 くらい
+        CHECK_EQ(touch.value() >= 0x3f && touch.value() <= 0x41, 1);
+        touch.touch(100, 942); // 元の場所に戻すと、元の値に戻る (端数を捨てない)
+        CHECK_EQ(touch.value(), 0x80);
+        touch.release(); // 離しても残る
+        CHECK_EQ(touch.value(), 0x80);
+        touch.touch(900, 942); // 別の場所に触れ直しても飛ばない
+        CHECK_EQ(touch.value(), 0x80);
+        touch.touch(900 - 470, 942); // 奥に半分動かす: +$7F くらいで $FF 近く
+        CHECK_EQ(touch.value() >= 0xfe, 1);
+        touch.touch(0, 942); // さらに奥へ: $FF で止まる
+        CHECK_EQ(touch.value(), 0xff);
+        touch.touch(941, 942); // 縦いっぱい手前に動かすと、端から端まで動く
+        CHECK_EQ(touch.value(), 0x00);
+        touch.touch(2000, 942); // 範囲の外は端の座標として扱う (動かない)
+        CHECK_EQ(touch.value(), 0x00);
+        touch.release();
+        touch.touch(941, 942);
+        touch.touch(941 - 706, 942); // 奥に 3/4
+        CHECK_EQ(touch.value() >= 0xbe && touch.value() <= 0xc0, 1);
+        // 少しだけ動かして離すのを繰り返しても、動かした分は端数ごと残る (向きで反応が変わらない)
+        {
+            platform::CyberTouchThrottle up, down;
+            for (int k = 0; k < 941; k++) {
+                up.touch(500, 942);
+                up.touch(499, 942); // 奥に 1
+                up.release();
+                down.touch(500, 942);
+                down.touch(501, 942); // 手前に 1
+                down.release();
+            }
+            CHECK_EQ(up.value(), 0xff);   // 合わせて縦いっぱい動かしたので、端まで
+            CHECK_EQ(down.value(), 0x00);
+            platform::CyberTouchThrottle half;
+            for (int k = 0; k < 235; k++) {
+                half.touch(300, 942);
+                half.touch(299, 942);
+                half.release();
+            }
+            CHECK_EQ(half.value() >= 0xbf && half.value() <= 0xc0, 1);
+        }
+        // 押し込むと中央に戻る。指を置いたままなら、そこから動かした分だけ動く
+        {
+            platform::CyberTouchThrottle c;
+            c.center(); // 触る前でも害はない
+            CHECK_EQ(c.value(), 0x80);
+            c.touch(900, 942);
+            c.touch(100, 942);
+            CHECK_EQ(c.value() > 0xf0, 1);
+            c.center();
+            CHECK_EQ(c.value(), 0x80);
+            c.touch(100 + 235, 942); // 手前に 1/4
+            CHECK_EQ(c.value() >= 0x3f && c.value() <= 0x41, 1);
+            c.release();
+            c.center();
+            CHECK_EQ(c.value(), 0x80);
+        }
+        touch.touch(5, 1); // 高さが分からないときは変えない
+        CHECK_EQ(touch.value() >= 0xbe && touch.value() <= 0xc0, 1);
+        touch.release();
+        touch.reset();
+        CHECK_EQ(touch.value(), 0x80);
+        // 少しずつ動かしても、まとめて動かしたのと同じだけ動く
+        touch.touch(500, 942);
+        for (int y = 499; y >= 265; y--) touch.touch(y, 942); // 奥に 235
+        CHECK_EQ(touch.value() >= 0xbf && touch.value() <= 0xc0, 1);
+        touch.release();
+        touch.reset();
+        touch.touch(500, 942);
+        touch.touch(263, 942); // 奥に 237: +$40 を少し超える
+        CHECK_EQ(touch.value(), 0xc0);
+        // 決めた位置を基準に、左スティックの上下のずれを足す
+        CHECK_EQ(platform::cyberStickFromPad(0, 6, t, touch.value()).ch[2], 0xc0);
+        t[1].value = 192; // 左スティックを半分下: -$40 くらい
+        {
+            const int v = platform::cyberStickFromPad(0, 6, t, touch.value()).ch[2];
+            CHECK_EQ(v >= 0x84 && v <= 0x88, 1);
+        }
+        t[1].value = 0; // 左スティックを上いっぱい: +$80 → $FF に収める
+        CHECK_EQ(platform::cyberStickFromPad(0, 6, t, touch.value()).ch[2], 0xff);
+        // メニューのあとの抑え: スロットルは決めた位置を中央とみなし、抑えている間もその位置を出す
+        platform::CyberStickHold hold;
+        t[1].value = 128;
+        S::AnalogStick now = platform::cyberStickFromPad(1u << 9, 6, t, touch.value());
+        CHECK_EQ(hold.update(true, now, touch.value()).ch[2], 0xc0);
+        CHECK_EQ(hold.update(true, now, touch.value()).buttons, 0);
+        CHECK_EQ(hold.update(false, now, touch.value()).buttons, 0); // A を押したまま
+        now = platform::cyberStickFromPad(0, 6, t, touch.value());
+        CHECK_EQ(hold.update(false, now, touch.value()) == now, 1); // 離した。スロットルが $C0 でも、決めた位置なので中央の扱い
+        CHECK_EQ(hold.held(), 0);
+        touch.reset();
+        CHECK_EQ(touch.value(), 0x80);
+    }
+}
+
+// ソニーのゲームパッド: ○ (B のビット) がトリガ A (メニューの決定)、× (A のビット) がトリガ B (戻る)。□ と △ は変えない
+static void testSonyPadButtons() {
+    printf("sony pads: circle is trigger A, cross is trigger B\n");
+    typedef platform::InputSink S;
+    platform::GamePadInput in;
+    in.known = true;
+    in.buttons = 1u << 9; // × (A)
+    CHECK_EQ(platform::joystickBits(in), S::JOY_A);
+    in.sony = true;
+    CHECK_EQ(platform::joystickBits(in), S::JOY_B);
+    in.buttons = 1u << 8; // ○ (B)
+    CHECK_EQ(platform::joystickBits(in), S::JOY_A);
+    in.sony = false;
+    CHECK_EQ(platform::joystickBits(in), S::JOY_B);
+    for (int k = 0; k < 2; k++) {
+        in.sony = k != 0;
+        in.buttons = 1u << 10; // □ (X) はどちらでもトリガ B (連射)
+        CHECK_EQ(platform::joystickBits(in), S::JOY_B);
+        in.buttons = 1u << 7; // △ (Y) はどちらでもトリガ A (連射)
+        CHECK_EQ(platform::joystickBits(in), S::JOY_A);
+        in.buttons = (1u << 8) | (1u << 9);
+        CHECK_EQ(platform::joystickBits(in), S::JOY_A | S::JOY_B);
+    }
+    // 配置の分からないゲームパッドには関係しない (1 番目のボタンがトリガ A)
+    in.known = false;
+    in.sony = true;
+    in.buttons = 1u;
+    CHECK_EQ(platform::joystickBits(in), S::JOY_A);
+}
+
 int main() {
+    testSonyPadButtons();
+    testCyberStickFromPad();
     testMouseButtonMask();
     testPadHeldAcrossMixer();
     testMouseTracker();

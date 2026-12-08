@@ -518,7 +518,30 @@ void SysPort::state(StateIO& s) {
     if (s.version() < STATE_CONTRAST && contrast_ == 0) contrast_ = CONTRAST_POWER_ON;
 }
 void Ioc::state(StateIO& s) { s.raw(*this); }
-void Ppi::state(StateIO& s) { s.raw(*this); }
+// 版 25 までは joy_、portC_、control_ の 4 バイトを丸ごと書いていた。版 26 から、サイバースティックの転送の状態を足す
+// (つなぐもの、クロック、今の軸とボタンは設定とフロントエンドが決めるので入れない)
+void Ppi::state(StateIO& s) {
+    s.io(joy_);
+    s.io(portC_);
+    s.io(control_);
+    if (s.version() < STATE_CYBER_STICK) {
+        if (s.applying() && s.ok())
+            for (Stick& st : stick_) st = Stick();
+        return;
+    }
+    for (Stick& st : stick_) {
+        s.time(st.fall); // CPU の時刻で持っている値
+        s.io(st.latched.ch);
+        s.io(st.latched.buttons);
+        s.io(st.busy);
+        s.range(st.sampled, 0, 4);
+        uint8_t picked = st.picked; // 0 から 3 か、まだ決まっていない (PICK_NONE)
+        s.loc(picked);
+        if (s.ok() && picked > 3 && picked != PICK_NONE) s.fail("bad Cyber Stick state");
+        if (s.applying() && s.ok()) st.picked = picked;
+        s.range(st.speed, 0, 3);
+    }
+}
 // 版 6 までは、アレイチェーンの BTC を、表を読んだときではなくブロックの終わりに減らしていた。ブロックの転送の途中
 // (動いていて、最初の表を読み終えているチャネル) では、版 6 までの BTC は今の BTC より 1 大きい。
 // 古い版を読むときは 1 減らし、古い版の並びで書くとき (試験用) は 1 増やして書く。
@@ -1388,6 +1411,7 @@ void Machine::state(StateIO& s) {
     if (s.applying() && windrv_) windrv_->reset();
     // コントラストは SysPort だけに書く。Video には読んだ値を入れる
     if (s.applying()) video_->setContrast(sysPort_.contrast());
+    if (s.applying()) video_->setStereo(sysPort_.stereo()); // 立体視端子のシャッターも同じ
 #ifndef PIX68K_NO_CPU020
     // 68060 の MMU が有効な間の TLB と ATC (版 9 から。版 8 までは空から始める)。fast page を決め直したあとに読む
     if (cpu020_ && s.version() >= 9) cpu020_->stateTlb(s);

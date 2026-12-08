@@ -47,8 +47,22 @@
 //   --mercury        まーきゅりーゆにっと (16 ビットの PCM と YMF288 2 個、$ECC080) をつなぐ (--no-mercury で外す)
 //   --mercury-rhythm DIR  YMF288 のリズム音源の音 (2608_BD.WAV など 6 つの WAV。platform/opn_rhythm.h) を置いたディレクトリ。
 //                    指定しなければ ROM のディレクトリから探す。なければリズムは鳴らない
+//   --joy1 D / --joy2 D  ジョイスティックのポート 1 / 2 につなぐもの (設定ファイルの joy1= / joy2=)。digital (既定) はふつうの
+//                    ジョイスティック、cyber はサイバースティックのアナログモード (ゲームコントローラの右スティックと、スロットルに左スティックの上下とタッチパッド)
+//   --cyber-swap     サイバースティックにしたポートで、左スティックをスティック、右スティックの上下をスロットルにする
+//                    (設定ファイルの cyber_swap=on。既定は右スティックがスティック)
+//   --cyber-invert-y サイバースティックにしたポートで、スティックの上下を反転する (設定ファイルの cyber_invert_y=on)
+//   --hold-key U:N   試験用。N 回めから、usage が U (16 進) のキーを押したままにする (押し続けないと読まれないキーのため。e3 は OPT.1)
+//   --cyber-debug    サイバースティックにしたポートについて、ゲームコントローラから読んだ軸、覚えた中央、X68000 に渡す値を
+//                    標準エラーに出す (1 秒に 4 回まで。環境変数 PIX68K_CYBER_DEBUG でも同じ)
+//   --cyber-test P:Y,X,T,B  試験用。サイバースティックにしたポート P (1 か 2) の軸 (上下、左右、スロットル。0-255) とボタン
+//                    (16 進。platform::InputSink::AnalogButton) を、この値に固定する。終わるときに転送の数と速さを出す
 //   --sprite-ram S   スプライトのメモリの量 (設定ファイルの sprite_ram=)。32k (既定) は改造なし、64k はスプライトのメモリを
 //                    増設した状態にする (PCG を 512 個にする改造。x68k/video.h)
+//   --stereo S       立体視端子 (3D スコープ) を使うソフトの絵の出し方 (設定ファイルの stereo=)。off (既定) は今までどおり、
+//                    sbs は左右の目の絵を左右に並べて出す (Side by Side。platform/stereo_sbs.h)。--screenshot は、
+//                    並べて出していれば並べた絵を書く
+//   --stereo-swap    左右の目を入れ替える (設定ファイルの stereo_swap=on。--no-stereo-swap で打ち消す)
 //   --neptune        ネットワークボード Neptune-X (NE2000 互換、$ECE000) をつなぐ (--no-neptune で外す)
 //   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME。host_ether.h)。--neptune も付けたことになる
 //   --neptune-mac M  ボードの MAC アドレス (既定 02:68:6b:00:00:01)
@@ -123,7 +137,7 @@
 // ウィンドウから出なくなる)。中ボタンのクリックか、Ctrl と Alt (Mac は control と option) を同時に押すと戻る。
 // ウィンドウからフォーカスが外れたときも戻る。
 // ジョイスティック: SDL のゲームコントローラ (つないだ順に 1、2) の十字キーと左スティックを上下左右、
-// A / X をトリガ A、B / Y をトリガ B にする。
+// A をトリガ A、B をトリガ B、Y (上のボタン) をトリガ A の連射、X (左のボタン) をトリガ B の連射にする。
 // ウィンドウのタイトルに、キーボードの LED (CAPS、かな、INS など) とマウスの状態を出す。
 // ROM がなければ、そのことを表示してテストパターンを出す (ROM のない CI でも host_smoke が通るように)。
 #include <SDL.h>
@@ -198,6 +212,7 @@ static inline char* realpath(const char* p, char* out) {
 #include "platform/uart_midi.h"
 #include "platform/time_arg.h"
 #include "platform/sound_info.h"
+#include "platform/stereo_sbs.h"
 #include "platform/wav_file.h"
 #include "platform/test_pattern.h"
 #include "x68k/machine.h"
@@ -230,9 +245,31 @@ platform::Settings hostDefaultSettings() {
     return d;
 }
 
+// stereo=sbs (#541): 表示期間の終わり (x68k::Renderer::setFrameEndHook()) に、描き終えたフレームを目の絵として写す。
+// Machine::runFrame() は次のフレームの表示期間に入ってから戻ることがあり、戻ってから写すと、次のフレーム (反対の目) の
+// 上のほうのラインが混ざるため (ベアメタル版は Emulator::publishFrame() が同じ時機に写す)
+struct HostStereo {
+    platform::StereoSbs sbs;
+    const x68k::Renderer* renderer = nullptr;
+    const uint32_t* screen = nullptr; // Renderer の描く先 (1 行 pitch 画素)
+    int pitch = 0;
+    bool ready = false; // 最後に終えたフレームを、左右に並べて出すか
+    static void frameEnd(void* ctx) {
+        HostStereo& h = *(HostStereo*)ctx;
+        h.ready = h.sbs.update(h.renderer->frameStereo(), h.screen, h.pitch, h.renderer->width(), h.renderer->height());
+    }
+    bool takeReady() {
+        const bool r = ready;
+        ready = false;
+        return r;
+    }
+};
+
 class SdlVideo : public platform::Video {
 public:
-    bool init(int w, int h) {
+    // texW は X68000 の画面を受け取るテクスチャの幅 (stereo=sbs なら、左右に並べた絵が入る幅)
+    bool init(int w, int h, int texW = x68k::Renderer::MAX_WIDTH) {
+        texW_ = texW;
         window_ = SDL_CreateWindow("pix68k", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                                    SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
         if (!window_) return false;
@@ -241,9 +278,16 @@ public:
         if (!renderer_) renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
         if (!renderer_) return false;
         texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING,
-                                     x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_HEIGHT);
+                                     texW_, x68k::Renderer::MAX_HEIGHT);
         return texture_ != nullptr;
     }
+    // ウィンドウの中の描く範囲の大きさ (画素)。取れなければ false
+    bool outputSize(int& w, int& h) const {
+        return SDL_GetRendererOutputSize(renderer_, &w, &h) == 0 && w > 0 && h > 0;
+    }
+    // 次の present() に渡す絵が、左右の目の絵を並べたものか (stereo=sbs。platform/stereo_sbs.h)。並べた絵は、
+    // video_scale= に関係なくウィンドウいっぱいに出し、ゆがみ (curve) は掛けない (ベアメタル版の CKernel::ShowFrame() と同じ)
+    void setStereo(bool on) { stereo_ = on; }
     void setTitle(const char* title) {
         if (window_) SDL_SetWindowTitle(window_, title);
     }
@@ -279,14 +323,24 @@ public:
     // 描くのはウィンドウの画素の座標で (SDL_RenderSetLogicalSize() は使わない)
     void present(const uint32_t* pixels, int width, int height, int pitch) override {
         if (width <= 0 || height <= 0) return;
-        if (width > x68k::Renderer::MAX_WIDTH) width = x68k::Renderer::MAX_WIDTH;
+        if (width > texW_) width = texW_;
         if (height > x68k::Renderer::MAX_HEIGHT) height = x68k::Renderer::MAX_HEIGHT;
         width_ = width;
         height_ = height;
         SDL_RenderClear(renderer_);
         int ow = 0, oh = 0;
         if (SDL_GetRendererOutputSize(renderer_, &ow, &oh) != 0 || ow <= 0 || oh <= 0) ow = oh = 0;
-        frame_ = platform::videoWindowFrame(scale_, ow, oh, width, height);
+        if (stereo_ && ow > 0) {
+            // 左右に並べた絵はウィンドウの幅いっぱいに出す。4:3 より縦に長いウィンドウでは (video_scale=full でなければ)、
+            // 高さを 幅 * 3 / 4 にして上下を空ける (HMD が左右の半分を横に伸ばしたあとの絵が 4:3 になる)。
+            // ベアメタル版は並べた絵の中に上下の余白を入れるが、ホスト版は縦に長いウィンドウでバッファの行数が足りなくなるので、
+            // ウィンドウの中の置き方で合わせる
+            const int sh = platform::stereoWindowHeight(ow, oh, scale_ == platform::VIDEO_SCALE_FULL);
+            frame_ = platform::videoWindowFrame(platform::VIDEO_SCALE_FULL, ow, sh, width, height);
+            frame_.s.dstY += (oh - sh) / 2;
+        } else {
+            frame_ = platform::videoWindowFrame(scale_, ow, oh, width, height);
+        }
         const platform::FrameScale& fs = frame_.s;
         if (fs.dstW > 0 && !presentCrt(pixels, pitch)) {
             // 効果がなければ SDL に拡大させる (整数倍でない枠も、いちばん近い画素を取る)
@@ -297,9 +351,15 @@ public:
             SDL_RenderCopy(renderer_, texture_, &src, &dst);
         }
         osdRect_ = platform::OsdRect();
+        // 隅の表示を置く範囲。並べた絵を出しているときは、ウィンドウの左半分に置き、右半分の同じ位置にも描く
+        // (左右の目の両方に見えるように。ベアメタル版と同じ platform::osdStereoHalf())
+        half_ = stereo_ && fs.dstX == 0 && fs.dstW == ow ? platform::osdStereoHalf(ow) : 0;
+        placeW_ = half_ != 0 ? half_ : ow;
+        picW_ = half_ != 0 ? half_ : fs.dstW;
         // ミキサーに重なる数字とメッセージは出さない (ベアメタル版と同じ)
         const bool mixer = mixer_ != nullptr && mixer_->open && ow > 0;
-        mixerRect_ = mixer ? platform::placeMixer(ow, oh, fs.dstX, fs.dstY, fs.dstW, fs.dstH) : platform::OsdRect();
+        // 片目の幅に入らなければ (縦に長い小さなウィンドウ)、左右の目にまたがって 1 つだけ出す (platform::placeStereoMixer())
+        mixerRect_ = mixer ? platform::placeStereoMixer(ow, oh, fs.dstX, fs.dstY, fs.dstW, fs.dstH, half_) : platform::OsdRect();
         if (osd_.valid()) drawOsd();
         if (msg_ != nullptr && msg_->lines != 0) drawMessage();
         if (mixerRect_.w > 0) drawMixer();
@@ -307,25 +367,34 @@ public:
     }
 
 private:
+    // テクスチャ tex の src を dst に描く。r.mirror があれば (並べた絵を出しているとき)、右半分の同じ位置にも描く
+    void copyOverlay(SDL_Texture* tex, const SDL_Rect* src, const platform::OsdRect& r) {
+        for (int c = 0; c < (r.mirror != 0 ? 2 : 1); c++) {
+            const SDL_Rect dst = {r.x + c * r.mirror, r.y, r.w, r.h};
+            SDL_RenderCopy(renderer_, tex, src, &dst);
+        }
+    }
+
     // 効果 (video_filter=) を掛けた絵を、表 (frame_.cw x frame_.ch) の大きさで CPU で作り、SDL に絵の大きさまで拡大させて
     // 描く (ベアメタル版と同じ platform/crt_effect.h)。掛けなかったら (効果がない、表を作れない) false を返す。
     // X68000 の画面 (pixels) は変えない (--screenshot とステートには入らない)。右上の数字と左上のメッセージはこのあとに
     // 描くので、ゆがまない
     bool presentCrt(const uint32_t* pixels, int pitch) {
-        if (crt_ <= platform::CRT_OFF || crt_ >= platform::CRT_PRESET_COUNT) return false;
+        const int crt = stereo_ ? crt_ & ~platform::CRT_CURVE : crt_; // 並べた絵にはゆがみを掛けない
+        if (crt <= platform::CRT_OFF || crt >= platform::CRT_PRESET_COUNT) return false;
         const platform::FrameScale& fs = frame_.s;
         const int cw = frame_.cw, ch = frame_.ch;
         if (cw == 0) return false;
         // 表の大きさで描くか (1 画素が 1 画素)、SDL に拡大させるか
         const bool scaled = cw != fs.dstW || ch != fs.dstH;
-        if (!crtMap_.tried(crt_, fs.srcW, fs.srcH, cw, ch)) {
+        if (!crtMap_.tried(crt, fs.srcW, fs.srcH, cw, ch)) {
             if (cw > crtMap_.maxW || ch > crtMap_.maxH) {
                 crtMem_.assign(platform::crtMapBytes(cw, ch) / 4 + 1, 0);
                 platform::crtMapInit(crtMap_, crtMem_.data(), cw, ch);
                 crtLine_[0].assign((size_t)cw + 4, 0);
                 crtLine_[1].assign((size_t)cw + 4, 0);
             }
-            platform::crtBuildMap(crtMap_, crt_, fs.srcW, fs.srcH, cw, ch);
+            platform::crtBuildMap(crtMap_, crt, fs.srcW, fs.srcH, cw, ch);
         }
         if (!crtMap_.valid) return false;
         if (!crtTexture_ || crtTexW_ != cw || crtTexH_ != ch) {
@@ -365,8 +434,10 @@ private:
         // テクスチャの幅は OSD_CHARS なので、それより長くしない (ホスト版は IP アドレスを入れないが、念のため)
         const int n = platform::osdChars(osd_);
         const int chars = n < platform::OSD_CHARS ? n : platform::OSD_CHARS;
-        const platform::OsdRect rect = platform::placeOsd(ow, oh, fs.dstX, fs.dstY, fs.dstW, fs.dstH, scale, chars);
-        if (rect.w <= 0 || (rect.overlay && !osdOverlay_) || platform::mixerCovers(rect, mixerRect_)) return;
+        // 並べた絵はウィンドウいっぱいなので、osd=on (重ねない) でも重ねて出す
+        const platform::OsdRect rect =
+            platform::osdMirror(platform::placeOsd(placeW_, oh, fs.dstX, fs.dstY, picW_, fs.dstH, scale, chars), half_);
+        if (rect.w <= 0 || (rect.overlay && !osdOverlay_ && half_ == 0) || platform::mixerCovers(rect, mixerRect_)) return;
         osdRect_ = rect;
         const int tw = platform::OSD_CHARS * 8, th = 16;
         if (!osdTexture_) {
@@ -383,10 +454,9 @@ private:
             SDL_UpdateTexture(osdTexture_, nullptr, pixels, tw * 4);
             osdDrawn_ = osd_;
         }
-        const SDL_Rect dst = {rect.x, rect.y, rect.w, rect.h};
         // 文字は右寄せなので、テクスチャの右の chars 文字分を写す
         const SDL_Rect src = {tw - chars * 8, 0, chars * 8, th};
-        SDL_RenderCopy(renderer_, osdTexture_, &src, &dst);
+        copyOverlay(osdTexture_, &src, rect);
     }
 
     // 左上のメッセージを、ウィンドウの左上に描く (置き方はベアメタル版と同じ platform::placeMessage()。右上の数字と
@@ -396,8 +466,9 @@ private:
         if (SDL_GetRendererOutputSize(renderer_, &ow, &oh) != 0 || ow <= 0 || oh <= 0) return;
         const platform::FrameScale& fs = frame_.s;
         const int scale = oh / 512 < 1 ? 1 : oh / 512;
-        const int limitX = platform::messageLimitX(ow, oh, osdRect_, *msg_, scale);
-        const platform::OsdRect r = platform::placeMessage(ow, oh, fs.dstX, fs.dstY, fs.dstW, fs.dstH, *msg_, scale, limitX);
+        const int limitX = platform::messageLimitX(placeW_, oh, osdRect_, *msg_, scale);
+        const platform::OsdRect r = platform::osdMirror(
+            platform::placeMessage(placeW_, oh, fs.dstX, fs.dstY, picW_, fs.dstH, *msg_, scale, limitX), half_);
         if (r.w <= 0 || platform::mixerCovers(r, mixerRect_)) return;
         const int tw = platform::MSG_COLS * 8, th = platform::MSG_LINES * 16;
         if (!msgTexture_) {
@@ -416,8 +487,7 @@ private:
             msgDrawn_ = msgGen_;
         }
         const SDL_Rect src = {0, 0, r.w / r.scale, r.h / r.scale};
-        const SDL_Rect dst = {r.x, r.y, r.w, r.h};
-        SDL_RenderCopy(renderer_, msgTexture_, &src, &dst);
+        copyOverlay(msgTexture_, &src, r);
     }
 
     // 左下のミキサー。1 倍の絵をテクスチャに描き (変わった行だけ)、倍率は SDL が拡大する
@@ -437,8 +507,7 @@ private:
         for (int i = 0; i < platform::MIXER_ROWS; i++)
             if (rows >> i & 1) platform::renderMixerRow(mixerImage_.data(), one, *mixer_, i);
         if (rows) SDL_UpdateTexture(mixerTexture_, nullptr, mixerImage_.data(), tw * 4);
-        const SDL_Rect dst = {mixerRect_.x, mixerRect_.y, mixerRect_.w, mixerRect_.h};
-        SDL_RenderCopy(renderer_, mixerTexture_, nullptr, &dst);
+        copyOverlay(mixerTexture_, nullptr, mixerRect_);
     }
 
     SDL_Window* window_ = nullptr;
@@ -465,6 +534,10 @@ private:
     platform::OsdValue osd_, osdDrawn_;
     bool osdOverlay_ = true;
     int width_ = 0, height_ = 0;
+    int texW_ = x68k::Renderer::MAX_WIDTH;
+    bool stereo_ = false;
+    // 最後の present() で隅の表示を置いた範囲: 表示の幅、X68000 の画面の幅、左右の両方に出すときの半分の幅 (出さなければ 0)
+    int placeW_ = 0, picW_ = 0, half_ = 0;
 };
 
 class KeyLogger : public platform::InputSink {
@@ -503,12 +576,25 @@ public:
         canCapture_ = !(driver && !strcmp(driver, "dummy"));
     }
     ~HostInput() {
-        for (int i = 0; i < 2; i++)
+        // Restart で作り直したときに同じポートへ戻せるように、どのパッドがどのポートかを覚えておく
+        for (int i = 0; i < 2; i++) {
+            lastPadId_[i] = pads_[i] ? SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) : -1;
             if (pads_[i]) SDL_GameControllerClose(pads_[i]);
+        }
     }
     HostInput(const HostInput&) = delete;
     HostInput& operator=(const HostInput&) = delete;
     bool captured() const { return captured_; }
+    // つないであるパッドを開く。SDL は追加イベントを最初の 1 回しか出さないので、Restart で作り直したときに要る
+    // 前の HostInput でポートについていたパッドは、同じポートに戻す (1 台目を抜いたあとの Restart で、2 台目がポート 1 に
+    // 移らないように)。残りは空いたポートの先頭から
+    void openConnectedPads() {
+        const int n = SDL_NumJoysticks();
+        for (int slot = 0; slot < 2; slot++)
+            for (int i = 0; i < n && lastPadId_[slot] >= 0; i++)
+                if (SDL_JoystickGetDeviceInstanceID(i) == lastPadId_[slot]) openPad(i, slot);
+        for (int i = 0; i < n; i++) openPad(i);
+    }
 
     // イベントを処理する。終了の要求があれば true
     bool poll() {
@@ -534,8 +620,44 @@ public:
             case SDL_CONTROLLERDEVICEADDED: openPad(e.cdevice.which); break;
             case SDL_CONTROLLERDEVICEREMOVED: closePad(e.cdevice.which); break;
             case SDL_CONTROLLERBUTTONDOWN:
-            case SDL_CONTROLLERBUTTONUP:
-            case SDL_CONTROLLERAXISMOTION: updateJoysticks(); break;
+                // 押したボタンは、次のフレームが終わるまで覚えておく (padTap_)。押して離すのが同じ poll() に収まっても、
+                // 1 フレームは押したことになる (ボタンはいまの状態を読むので、覚えておかないと見えない)
+                for (int i = 0; i < 2; i++)
+                    if (pads_[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) == e.cbutton.which &&
+                        e.cbutton.button < 32)
+                        padTap_[i] |= 1u << e.cbutton.button;
+                updateJoysticks();
+                break;
+            case SDL_CONTROLLERAXISMOTION:
+                // LT / RT (サイバースティックのトリガ A / B) を引いたことも、同じように覚えておく (軸はいまの値を読むので、
+                // 引いて戻すのが同じ poll() に収まると見えない)
+                if (e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
+                    const platform::CyberPadAxis ax = {e.caxis.value, 0, 32767};
+                    if (platform::cyberTrigger(ax) > 0x20)
+                        for (int i = 0; i < 2; i++)
+                            if (pads_[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) == e.caxis.which)
+                                padTap_[i] |= e.caxis.axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ? TAP_LT : TAP_RT;
+                }
+                updateJoysticks();
+                break;
+            case SDL_CONTROLLERBUTTONUP: updateJoysticks(); break;
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+            case SDL_CONTROLLERTOUCHPADDOWN:
+            case SDL_CONTROLLERTOUCHPADUP:
+            case SDL_CONTROLLERTOUCHPADMOTION:
+                // タッチパッドのスロットル (DualShock 4 など): 1 本目の指を前後に動かした分だけ動かす (離しても残る)。
+                // まとめて届いたイベントも、1 つずつ順に渡す (いまの指の位置を読み直すと、途中の動きや離したことを落とす)
+                // 設定メニューやミキサーを開いている間は動かさない (触れていても、離したものとして扱う)
+                if (e.ctouchpad.touchpad == 0 && e.ctouchpad.finger == 0) {
+                    for (int i = 0; i < 2; i++) {
+                        if (!pads_[i] || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) != e.ctouchpad.which) continue;
+                        if (e.type == SDL_CONTROLLERTOUCHPADUP || inputToMenu()) touchThrottle_[i].release();
+                        else touchThrottle_[i].touch((int)(e.ctouchpad.y * 1000.0f), 1001);
+                    }
+                }
+                updateJoysticks();
+                break;
+#endif
             default: break;
             }
         }
@@ -550,8 +672,9 @@ public:
             shift_ = (uint8_t)(down ? shift_ | bit : shift_ & ~bit);
         }
         if (menuOpen()) {
-            // メニューには押したときと、OS のキーリピートを渡す (↑↓ を押し続けて動かせるように)
-            if (down) menu_->key(sc);
+            // メニューには押したときと、上下左右の OS のキーリピートを渡す (↑↓ を押し続けて動かせるように)。ほかのキーの
+            // 繰り返しは渡さない (F12 や Enter を押し続けて、閉じる前の確かめをそのまま通り抜けないように。#536)
+            if (down && (!repeat || platform::MenuKeyRepeat::repeats(sc))) menu_->key(sc);
             return;
         }
         if (mixerOpen()) {
@@ -601,6 +724,41 @@ public:
 
     // メニューかミキサーを閉じたあとに呼ぶ (ゲームコントローラの今の状態を X68000 に送り直す)
     void refresh() { updateJoysticks(); }
+    // サイバースティックにしたポート (joy1= / joy2= が cyber)
+    void setCyber(int port, bool on) { cyber_[port & 1] = on; }
+    void setCyberDebug(bool on) { cyberDebug_ = on; }
+    // X68000 のフレームごとに呼ぶ。連射のボタンを押していれば、押す / 離すの切り替わりで X68000 に渡し直す
+    void tickCyber(unsigned long frame) {
+        // このあと (次のフレームの前の poll()) に届くイベントは、次のフレームで X68000 に見える。連射のボタンを押した
+        // フレームを 1 つ前に数えると、最初の「押す」が 1 フレームで終わるので、戻る前に次のフレームの番号にしておく
+        struct Next {
+            unsigned long& f;
+            unsigned long v;
+            ~Next() { f = v; }
+        } next{cyberFrame_, frame + 1};
+        cyberFrame_ = frame;
+        // 押して離すのがフレームの間に収まったボタン (padTap_) は、このフレームの間だけ押したことにし、次のフレームで離す
+        const bool tapped = padTap_[0] != 0 || padTap_[1] != 0;
+        struct Taps {
+            HostInput& in;
+            bool tapped;
+            ~Taps() {
+                in.padTap_[0] = in.padTap_[1] = 0;
+                in.padTapRelease_ = tapped;
+            }
+        } taps{*this, tapped};
+        // (前のフレームで押したことにしたボタンは、ここで離したことを渡す)
+        if (!cyber_[0] && !cyber_[1] && !joyTurbo_[0] && !joyTurbo_[1] && !tapped && !padTapRelease_) return;
+        // フレームごとに軸を読む: 連射の押す / 離すを切り替える。スティックが止まっていれば中央を覚えるが、数えるのは
+        // 実時間の 14 ミリ秒に 1 回まで (最高速モードではフレームが速く進むので、フレームの数では 1 秒にならない。
+        // 60Hz のフレームの間隔が 15 ミリ秒と読める回も数えるよう、16 ではなく 14)
+        const Uint32 now = SDL_GetTicks();
+        cyberLearn_ = now - cyberLearnAt_ >= 14;
+        if (cyberLearn_) cyberLearnAt_ = now;
+        updateJoysticks();
+        cyberLearn_ = false;
+    }
+    void setCyberFlags(unsigned flags) { cyberFlags_ = flags; } // platform::CyberFlag (cyber_swap= / cyber_invert_y=)
     // ゲームコントローラの Start + Select (Back) を押したときに呼ぶもの (X68000 のリセット)
     void setPadReset(std::function<void()> onReset) { onPadReset_ = onReset; }
 
@@ -698,10 +856,15 @@ private:
         }
     }
 
-    void openPad(int index) {
+    // slot が 0 か 1 なら、そのポートが空いているときだけ、そこに開く
+    void openPad(int index, int slot = -1) {
         if (!SDL_IsGameController(index)) return;
+        // 開いているパッドは開き直さない (openConnectedPads() で開いたあとに、同じパッドの追加イベントが来る)
+        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(index);
+        for (int i = 0; i < 2; i++)
+            if (pads_[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) == id) return;
         for (int i = 0; i < 2; i++) {
-            if (pads_[i]) continue;
+            if (pads_[i] || (slot >= 0 && i != slot)) continue;
             pads_[i] = SDL_GameControllerOpen(index);
             padInput_.reset(i);
             if (pads_[i]) printf("joystick %d: %s\n", i + 1, SDL_GameControllerName(pads_[i]));
@@ -715,6 +878,8 @@ private:
             if (!pads_[i] || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) != id) continue;
             SDL_GameControllerClose(pads_[i]);
             pads_[i] = nullptr;
+            touchThrottle_[i].reset();
+            cyberCenter_[i].forget();
             padInput_.reset(i);
             printf("joystick %d removed\n", i + 1);
         }
@@ -722,19 +887,47 @@ private:
     }
 
     // Guide、Back、Start を TGamePadButton の Home、Select、Start のビットにする (platform::PadPairInput)
-    static unsigned padButtons(SDL_GameController* p) {
+    // ボタンを押しているか。tap は、前のフレームのあとに押したボタン (padTap_。もう離していても、押したことにする)
+    // 任天堂の並びのゲームコントローラ (Switch の Pro コントローラなど) か。SDL は刻印のとおり、上のボタンを X、左のボタンを
+    // Y で返す。連射とサイバースティックの C / D はボタンの位置で決めるので、X と Y を入れ替えて読む
+    // (ベアメタル版の platform::padButtonsByPosition() と同じ)
+    static bool padNintendo(SDL_GameController* p) {
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+        // SDL_GAMECONTROLLER_USE_BUTTON_LABELS=0 なら、SDL がもう位置で返している (入れ替えない)
+        return SDL_GameControllerGetType(p) == SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO &&
+               SDL_GetHintBoolean(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, SDL_TRUE);
+#else
+        (void)p;
+        return false;
+#endif
+    }
+    static SDL_GameControllerButton padTop(SDL_GameController* p) {
+        return padNintendo(p) ? SDL_CONTROLLER_BUTTON_X : SDL_CONTROLLER_BUTTON_Y;
+    }
+    static SDL_GameControllerButton padLeft(SDL_GameController* p) {
+        return padNintendo(p) ? SDL_CONTROLLER_BUTTON_Y : SDL_CONTROLLER_BUTTON_X;
+    }
+
+    static bool padPressed(SDL_GameController* p, uint32_t tap, SDL_GameControllerButton b) {
+        return SDL_GameControllerGetButton(p, b) != 0 || ((unsigned)b < 32 && (tap >> (unsigned)b & 1));
+    }
+
+    static unsigned padButtons(SDL_GameController* p, uint32_t tap) {
         if (!p) return 0;
         unsigned v = 0;
-        if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_GUIDE)) v |= platform::PadMenuInput::HOME_BITS;
+        if (padPressed(p, tap, SDL_CONTROLLER_BUTTON_GUIDE)) v |= platform::PadMenuInput::HOME_BITS;
+        // Back と Start は、いま押しているかだけを見る (同時に押したときのリセットと、Back + 上に使う。短い押下を覚えた分を
+        // 入れると、Back を離してから Start を押しても、同じ poll() に収まれば同時に押したことになってしまう)
         if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_BACK)) v |= platform::PadMenuInput::SELECT_BITS;
         if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_START)) v |= platform::PadResetCombo::START_BITS;
         return v;
     }
 
-    static uint8_t padBits(SDL_GameController* p) {
+    static uint8_t padBits(SDL_GameController* p, uint32_t tap, uint8_t* turbo = nullptr) {
+        if (turbo) *turbo = 0;
         if (!p) return 0;
         const int dead = 12000; // 左スティックの遊び (最大 32767)
-        auto btn = [p](SDL_GameControllerButton b) { return SDL_GameControllerGetButton(p, b) != 0; };
+        auto btn = [p, tap](SDL_GameControllerButton b) { return padPressed(p, tap, b); };
         int ax = SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTX);
         int ay = SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_LEFTY);
         uint8_t v = 0;
@@ -742,23 +935,108 @@ private:
         if (btn(SDL_CONTROLLER_BUTTON_DPAD_DOWN) || ay > dead) v |= Sink::JOY_DOWN;
         if (btn(SDL_CONTROLLER_BUTTON_DPAD_LEFT) || ax < -dead) v |= Sink::JOY_LEFT;
         if (btn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || ax > dead) v |= Sink::JOY_RIGHT;
-        if (btn(SDL_CONTROLLER_BUTTON_A) || btn(SDL_CONTROLLER_BUTTON_X)) v |= Sink::JOY_A;
-        if (btn(SDL_CONTROLLER_BUTTON_B) || btn(SDL_CONTROLLER_BUTTON_Y)) v |= Sink::JOY_B;
+        // ソニーのゲームパッド (DualShock など) は、○ をトリガ A (メニューでは決定)、× をトリガ B (戻る) にする
+        // (ベアメタル版の platform::GamePadInput::sony と同じ)。SDL の A は下のボタン (×)、B は右のボタン (○)
+        bool sony = false;
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+        const SDL_GameControllerType type = SDL_GameControllerGetType(p);
+        sony = type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4;
+#endif
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        sony = sony || SDL_GameControllerGetType(p) == SDL_CONTROLLER_TYPE_PS5;
+#endif
+        const SDL_GameControllerButton a = sony ? SDL_CONTROLLER_BUTTON_B : SDL_CONTROLLER_BUTTON_A;
+        const SDL_GameControllerButton b = sony ? SDL_CONTROLLER_BUTTON_A : SDL_CONTROLLER_BUTTON_B;
+        // SDL の Y (上のボタン、△) はトリガ A の連射、X (左のボタン、□) はトリガ B の連射 (ベアメタル版と同じ。
+        // platform::joystickTurboBits())。turbo には、連射のボタンだけで押しているトリガを返す
+        const SDL_GameControllerButton top = padTop(p), left = padLeft(p);
+        if (btn(a) || btn(top)) v |= Sink::JOY_A;
+        if (btn(b) || btn(left)) v |= Sink::JOY_B;
+        if (turbo) {
+            *turbo = 0;
+            if (btn(top) && !btn(a)) *turbo |= Sink::JOY_A;
+            if (btn(left) && !btn(b)) *turbo |= Sink::JOY_B;
+        }
         return v;
+    }
+
+    // サイバースティックにしたポート (joy1= / joy2= が cyber) に渡す、今の軸とボタン。ボタンは Circle の TGamePadButton の
+    // ビットに並べ、ベアメタル版と同じ platform::cyberStickFromPad() で割り当てる (割り当てはそこの説明)
+    Sink::AnalogStick padAnalog(int slot, bool learn) {
+        SDL_GameController* p = pads_[slot];
+        cyberTurbo_[slot] = 0;
+        cyberBusy_[slot] = false;
+        if (!p) return Sink::AnalogStick();
+        const uint32_t tap = padTap_[slot];
+        auto btn = [p, tap](SDL_GameControllerButton b) { return padPressed(p, tap, b); };
+        unsigned b = 0;
+        if (btn(SDL_CONTROLLER_BUTTON_A)) b |= 1u << 9;
+        if (btn(SDL_CONTROLLER_BUTTON_B)) b |= 1u << 8;
+        if (btn(padLeft(p))) b |= 1u << 10;
+        if (btn(padTop(p))) b |= 1u << 7;
+        if (btn(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) b |= 1u << 5;
+        if (btn(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) b |= 1u << 6;
+        if (btn(SDL_CONTROLLER_BUTTON_LEFTSTICK)) b |= 1u << 12;
+        if (btn(SDL_CONTROLLER_BUTTON_RIGHTSTICK)) b |= 1u << 13;
+        if (btn(SDL_CONTROLLER_BUTTON_START)) b |= 1u << 14;
+        if (btn(SDL_CONTROLLER_BUTTON_BACK)) b |= 1u << 11;
+        if (btn(SDL_CONTROLLER_BUTTON_DPAD_UP)) b |= 1u << 15;
+        if (btn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) b |= 1u << 16;
+        if (btn(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) b |= 1u << 17;
+        if (btn(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) b |= 1u << 18;
+        static const SDL_GameControllerAxis kAxes[4] = {SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY,
+                                                        SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY};
+        platform::CyberPadAxis axes[6];
+        for (int i = 0; i < 4; i++) axes[i] = {SDL_GameControllerGetAxis(p, kAxes[i]), -32768, 32767};
+        axes[4] = {SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERLEFT), 0, 32767}; // 離して 0
+        axes[5] = {SDL_GameControllerGetAxis(p, SDL_CONTROLLER_AXIS_TRIGGERRIGHT), 0, 32767};
+        const int rawLt = axes[4].value, rawRt = axes[5].value; // --cyber-debug には、引いたことにする前の値を出す
+        // 前のフレームのあとに引いたトリガは、もう戻していても、引いたことにする
+        if (tap & TAP_LT) axes[4].value = 32767;
+        if (tap & TAP_RT) axes[5].value = 32767;
+        // 手を離して止まっているときの値を中央にする (フレームごとに見て、1 秒ほど動かなければ覚える。platform::CyberCenter)。
+        // learn が false のとき (フレームの途中のイベント) は、覚えた中央を当てるだけ
+        // スロットルに使うスティックは、覚えさせない (倒した位置を保つ使い方をする)
+        if (learn) cyberCenter_[slot].apply(axes, 6, platform::cyberAimSticks(cyberFlags_));
+        else cyberCenter_[slot].assign(axes, 6);
+        const Sink::AnalogStick st =
+            platform::cyberStickFromPad(b, 6, axes, touchThrottle_[slot].value(), cyberFlags_, &cyberTurbo_[slot], &cyberBusy_[slot]);
+        if (cyberDebug_) {
+            // --cyber-debug: SDL から読んだ軸 (左 X、左 Y、右 X、右 Y、LT、RT)、覚えた中央、渡す値を、1 秒に 4 回まで出す。
+            // ここでは前半だけを作り、渡す値は updateJoysticks() で連射と抑えを当てたあとに足す (cyberDebugOut())
+            const Uint32 now = SDL_GetTicks();
+            if (now - cyberDebugAt_[slot] >= 250) {
+                cyberDebugAt_[slot] = now;
+                char* line = cyberDebugLine_[slot];
+                const size_t size = sizeof cyberDebugLine_[slot];
+                int len = snprintf(line, size, "cyber%d raw lx=%d ly=%d rx=%d ry=%d lt=%d rt=%d | center", slot + 1,
+                                   axes[0].value, axes[1].value, axes[2].value, axes[3].value, rawLt, rawRt);
+                for (int i = 0; i < 4 && len > 0 && (size_t)len < size; i++) {
+                    if (!cyberCenter_[slot].learned() || cyberCenter_[slot].center(i) == platform::CyberPadAxis::NOMINAL)
+                        len += snprintf(line + len, size - len, " -");
+                    else len += snprintf(line + len, size - len, " %d", cyberCenter_[slot].center(i));
+                }
+                cyberDebugDue_[slot] = true;
+            }
+        }
+        return st;
     }
 
     // メニューを開いている間は、ジョイスティックを離したことにする。
     // Start + Select (Back) を押したら X68000 をリセットする (ベアメタル版と同じ判定。メニューを開いている間は扱わない)
     // Guide (Home) か、Back (Select) を押しながら上で、設定メニューを開く / 閉じる。メニューの中では、十字キーと左スティックを
-    // ↑↓←→、A / X を Enter、B / Y を Esc にする。Start + Back で X68000 をリセットする (メニューを開いている間は扱わない)。
+    // ↑↓←→、A / Y を Enter、B / X を Esc にする。Start + Back で X68000 をリセットする (メニューを開いている間は扱わない)。
     // 判定はベアメタル版と同じ platform::PadResetCombo と PadMenuInput (2 台をまとめて platform::PadPairInput)
     void updateJoysticks() {
         const bool wasOpen = inputToMenu();
         platform::PadPairInput::Pad in[2];
         for (int i = 0; i < 2; i++) {
             in[i].present = pads_[i] != nullptr;
-            in[i].buttons = padButtons(pads_[i]);
-            in[i].bits = padBits(pads_[i]);
+            in[i].buttons = padButtons(pads_[i], padTap_[i]);
+            // Back を押している間は、方向もいま押しているかだけを見る (Back + 上でメニューを開く判定に、前に短く押した
+            // 上が残らないように)
+            const bool back = pads_[i] && SDL_GameControllerGetButton(pads_[i], SDL_CONTROLLER_BUTTON_BACK);
+            in[i].bits = padBits(pads_[i], back ? 0 : padTap_[i], &joyTurbo_[i]);
         }
         const platform::PadPairInput::Result r = padInput_.update(in, wasOpen);
         // 1 台目でメニューを閉じたら、2 台目のキーは渡さない
@@ -768,14 +1046,67 @@ private:
         }
         for (int i = 0; i < 2; i++) {
             uint8_t v = r.joy[i];
+            // 連射のトリガ: 2 フレーム押して 2 フレーム離す (キーボードで同じトリガを押していれば、押したまま)
+            joyTurbo_[i] &= v;
+            if (i == 0 && !wasOpen) joyTurbo_[i] &= (uint8_t)~keyJoy_;
+            // 押したフレームから「押す」で始める
+            v = (uint8_t)((v & ~joyTurbo_[i]) | joyPhase_[i].on(joyTurbo_[i], cyberFrame_));
             if (i == 0 && !wasOpen) v |= keyJoy_;
             if (v != joy_[i]) {
                 joy_[i] = v;
                 sink_.onJoystick(i, v);
             }
+            if (cyber_[i]) {
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+                // タッチパッドを押し込むと、スロットルを中央に戻す。押し込んだ瞬間だけ見る (メニューやミキサーを開いて
+                // いる間に押し込んだまま戻ってきても、中央に戻さない)
+                const bool click = pads_[i] && padPressed(pads_[i], padTap_[i], SDL_CONTROLLER_BUTTON_TOUCHPAD);
+                if (click && !touchClick_[i] && !inputToMenu()) touchThrottle_[i].center();
+                touchClick_[i] = click;
+#endif
+                // メニューを開いている間と、閉じたあとにスティックとボタンをすべて離すまでは、中央で何も押していない
+                if (inputToMenu()) {
+                    cyberTurbo_[i] = 0; // メニューを開いている間は、連射のボタンも握っているトリガも見ない
+                    cyberBusy_[i] = false;
+                    // タッチパッドは離したものとして扱う (指を置いたまま開閉しても、閉じたあとの最初の動きは、そこからの分だけ動く)
+                    touchThrottle_[i].release();
+                }
+                Sink::AnalogStick st = inputToMenu() ? Sink::AnalogStick() : padAnalog(i, cyberLearn_);
+                if (i == 0 && keyJoy_) {
+                    // --joy-keys: カーソルキーはスティックを端まで倒し、Z / X は A / B にする
+                    // 上下は cyber_invert_y= に合わせる (on なら、上のキーで $FF の側)
+                    const bool inv = (cyberFlags_ & platform::CYBER_INVERT_Y) != 0;
+                    if ((keyJoy_ & Sink::JOY_UP) && !(keyJoy_ & Sink::JOY_DOWN)) st.ch[0] = inv ? 0xff : 0x00;
+                    if ((keyJoy_ & Sink::JOY_DOWN) && !(keyJoy_ & Sink::JOY_UP)) st.ch[0] = inv ? 0x00 : 0xff;
+                    if ((keyJoy_ & Sink::JOY_LEFT) && !(keyJoy_ & Sink::JOY_RIGHT)) st.ch[1] = 0x00;
+                    if ((keyJoy_ & Sink::JOY_RIGHT) && !(keyJoy_ & Sink::JOY_LEFT)) st.ch[1] = 0xff;
+                    if (keyJoy_ & Sink::JOY_A) st.buttons |= Sink::ANALOG_A;
+                    if (keyJoy_ & Sink::JOY_B) st.buttons |= Sink::ANALOG_B;
+                }
+                // 連射のボタン: 押している間は押したものとして抑えの判定に入れ、渡すときに 2 フレームごとに押す / 離す
+                const uint16_t plain = st.buttons;
+                st.buttons |= cyberTurbo_[i];
+                st = cyberHold_[i].update(inputToMenu(), st, touchThrottle_[i].value(), cyberBusy_[i]);
+                // (押したフレームから「押す」で始める。抑えている間は、ボタンは 0 のまま)
+                const uint16_t pressed = cyberPhase_[i].on(cyberTurbo_[i], cyberFrame_);
+                if (st.buttons) st.buttons = (uint16_t)((plain | pressed) & st.buttons);
+                if (cyberDebugDue_[i]) cyberDebugOut(i, st);
+                if (st != analog_[i]) {
+                    analog_[i] = st;
+                    sink_.onAnalogStick(i, st);
+                }
+            }
         }
         if (r.reset && onPadReset_) onPadReset_();
         if (r.open && menu_ && !inputToMenu()) openMenu();
+    }
+    // --cyber-debug の 1 行を出す。st はゲームに渡す値
+    void cyberDebugOut(int slot, const Sink::AnalogStick& st) {
+        cyberDebugDue_[slot] = false;
+        SDL_GameController* p = pads_[slot];
+        const char* name = p && SDL_GameControllerName(p) ? SDL_GameControllerName(p) : "?";
+        fprintf(stderr, "%s | touch=%02x | out ch0(Y)=%02x ch1(X)=%02x ch2(T)=%02x ch3=%02x btn=%03x | %s\n",
+                cyberDebugLine_[slot], touchThrottle_[slot].value(), st.ch[0], st.ch[1], st.ch[2], st.ch[3], st.buttons, name);
     }
     // メニューの中で、ゲームコントローラの上下左右を押し続けたら繰り返す (キーボードは OS のキーリピートを渡している)
     void repeatPadMenuKey() {
@@ -803,6 +1134,31 @@ private:
     uint8_t buttons_ = 0;
     uint8_t keyJoy_ = 0;
     uint8_t joy_[2] = {0, 0};
+    platform::TurboPhase joyPhase_[2], cyberPhase_[2]; // 連射の押す / 離す
+    uint8_t joyTurbo_[2] = {0, 0}; // 連射にしているトリガ (連射のボタンだけで押している間)
+    bool cyber_[2] = {false, false}; // サイバースティックにしたポート (setCyber())
+    Sink::AnalogStick analog_[2];
+    platform::CyberStickHold cyberHold_[2];
+    Uint32 cyberLearnAt_ = 0;            // 最後に中央を数えた時刻 (SDL_GetTicks())
+    bool cyberLearn_ = false;            // tickCyber() から呼んでいる (中央を覚えてよい)
+    bool cyberBusy_[2] = {false, false}; // まだ握っているトリガがある (platform::cyberStickFromPad() の busy)
+    uint16_t cyberTurbo_[2] = {0, 0}; // 連射にしているサイバースティックのボタン (連射のボタンを押している間)
+    unsigned long cyberFrame_ = 0;
+    bool cyberDebug_ = false; // --cyber-debug
+    unsigned cyberFlags_ = 0; // platform::CyberFlag
+    Uint32 cyberDebugAt_[2] = {0, 0};
+    // --cyber-debug の行の前半 (軸と中央)。後半の out は、連射と抑えを当てたあとの値を足して出す
+    char cyberDebugLine_[2][192] = {};
+    bool cyberDebugDue_[2] = {false, false};
+    // 前の HostInput (Restart の前) で、ポートごとについていたパッドの instance ID。なければ -1
+    static inline SDL_JoystickID lastPadId_[2] = {-1, -1};
+    platform::CyberCenter cyberCenter_[2] = {platform::CyberCenter(60), platform::CyberCenter(60)};           // スティックの中央の補正
+    // padTap_ のうち、ボタンではないもの: LT / RT を引いた (SDL_GameControllerButton は 21 個ほどで、上のビットは空いている)
+    static constexpr uint32_t TAP_LT = 1u << 30, TAP_RT = 1u << 31;
+    uint32_t padTap_[2] = {0, 0}; // 前のフレームのあとに押したボタン (SDL_GameControllerButton のビット)
+    bool padTapRelease_ = false;  // 前のフレームで padTap_ を使った (次のフレームで、離したことを渡す)
+    bool touchClick_[2] = {false, false}; // タッチパッドを押し込んでいる
+    platform::CyberTouchThrottle touchThrottle_[2]; // タッチパッドで決めたスロットルの位置
     uint8_t sent_[32] = {}; // X68000 に押したと送ったキー (ジョイスティックにしたキーを含む)
     SDL_GameController* pads_[2] = {nullptr, nullptr};
 };
@@ -1051,7 +1407,7 @@ struct Options {
     char profilePath[1024] = {0}; // --profile のファイル (--config のディレクトリの pix68k-NAME.cfg)
     char imageDir[1024] = {0};  // --image-dir
     char stateDir[1024] = {0};  // --state-dir
-    char press[1024] = {0};     // --press
+    char press[32768] = {0};    // --press (PressScript は 4096 個まで)
     long pressAfter = 60;
     // 設定ファイルを読んだときの値 (メニューの「Save settings」は、これと違う項目だけを書く)
     platform::Settings fileSettings = hostDefaultSettings();
@@ -1064,6 +1420,15 @@ struct Options {
     char mercuryRhythm[1024] = {0}; // その YMF288 のリズムの WAV のディレクトリ (空なら romDir)
     bool neptune = false;         // Neptune-X
     bool spriteRam = false;       // スプライトのメモリの増設
+    int stereo = 0;               // 立体視端子の絵の出し方 (platform::StereoMode)
+    bool stereoSwap = false;      // 左右の目を入れ替える
+    int holdKey = 0;         // --hold-key (試験用。usage)
+    long holdAfter = 0;
+    bool cyberDebug = false; // --cyber-debug
+    bool cyberSwap = false;    // --cyber-swap (設定ファイルの cyber_swap=)
+    bool cyberInvertY = false; // --cyber-invert-y (設定ファイルの cyber_invert_y=)
+    int cyberTest[2][4] = {{-1, 0, 0, 0}, {-1, 0, 0, 0}}; // --cyber-test (先頭が -1 なら使わない)
+    bool joyCyber[2] = {false, false}; // ジョイスティックのポートをサイバースティック (アナログモード) にする (joy1= / joy2=)
     char neptuneMac[platform::Settings::PATH_SIZE] = {0};  // その MAC アドレス (空なら既定)
     char neptuneLink[platform::Settings::PATH_SIZE] = {0}; // フレームの送受信の先 (空なら echo)
     char rs232c[platform::Settings::PATH_SIZE] = {0};      // RS-232C の相手 (空ならつながない)
@@ -1339,6 +1704,11 @@ void applySettings(const platform::Settings& s, Options& opt) {
     configPath(opt.config, s.mercuryRhythm, opt.mercuryRhythm, sizeof opt.mercuryRhythm);
     opt.neptune = s.neptune != 0;
     opt.spriteRam = s.spriteRam != 0;
+    opt.stereo = s.stereo;
+    opt.stereoSwap = s.stereoSwap != 0;
+    for (int i = 0; i < 2; i++) opt.joyCyber[i] = s.joy[i] != 0;
+    opt.cyberSwap = s.cyberSwap != 0;
+    opt.cyberInvertY = s.cyberInvertY != 0;
     platform::copyString(opt.neptuneMac, sizeof opt.neptuneMac, s.neptuneMac);
     platform::copyString(opt.neptuneLink, sizeof opt.neptuneLink, s.neptuneLink);
     platform::copyString(opt.rs232c, sizeof opt.rs232c, s.rs232c);
@@ -1478,6 +1848,10 @@ void applyRestartSettings(const platform::Settings& s, Options& opt) {
 }
 
 // いま動いている設定 (メニューに渡す)。ホスト版で使わない項目 (render_core など) は設定ファイルの値のまま
+static unsigned cyberFlagsOf(const Options& opt) {
+    return (opt.cyberSwap ? platform::CYBER_SWAP : 0u) | (opt.cyberInvertY ? platform::CYBER_INVERT_Y : 0u);
+}
+
 platform::Settings runningSettings(const Options& opt) {
     platform::Settings s = opt.fileSettings;
     for (int d = 0; d < 2; d++) platform::copyString(s.fd[d], sizeof s.fd[d], opt.diskPath[d]);
@@ -1510,6 +1884,11 @@ platform::Settings runningSettings(const Options& opt) {
     platform::copyString(s.mercuryRhythm, sizeof s.mercuryRhythm, opt.mercuryRhythm);
     s.neptune = opt.neptune;
     s.spriteRam = opt.spriteRam;
+    s.stereo = opt.stereo;
+    s.stereoSwap = opt.stereoSwap;
+    for (int i = 0; i < 2; i++) s.joy[i] = opt.joyCyber[i];
+    s.cyberSwap = opt.cyberSwap;
+    s.cyberInvertY = opt.cyberInvertY;
     platform::copyString(s.neptuneMac, sizeof s.neptuneMac, opt.neptuneMac);
     platform::copyString(s.neptuneLink, sizeof s.neptuneLink, opt.neptuneLink);
     platform::copyString(s.rs232c, sizeof s.rs232c, opt.rs232c);
@@ -1625,9 +2004,9 @@ void composeMenu(const uint32_t* screen, int w, int h, uint32_t* out, const plat
 class PressScript {
 public:
     PressScript(const char* list, long after) : after_(after) {
-        char buf[1024];
+        static char buf[4096 * 8]; // 長い並びも試験に使う
         snprintf(buf, sizeof buf, "%s", list);
-        for (char* tok = strtok(buf, ","); tok && count_ < 128; tok = strtok(nullptr, ",")) {
+        for (char* tok = strtok(buf, ","); tok && count_ < (int)(sizeof keys_ / sizeof keys_[0]); tok = strtok(nullptr, ",")) {
             static const struct {
                 const char* name;
                 uint8_t usage;
@@ -1662,7 +2041,7 @@ public:
 private:
     long after_;
     static constexpr uint16_t SHIFT = 0x100;
-    uint16_t keys_[128];
+    uint16_t keys_[4096];
     int count_ = 0;
 };
 
@@ -1891,8 +2270,11 @@ public:
         if (prevented) platform::menuCdChangedText(msg, name[0] != 0, true);
         return 1;
     }
+    // メニューでリセットしたか、ステートを読んだ (stereo=sbs で、前の目の絵を捨てる。閉じたときに下ろす)
+    bool machineChanged = false;
     void resetMachine() override {
         m_.powerOn();
+        machineChanged = true;
         printf("menu: reset\n");
     }
     bool saveState(int slot, platform::MenuText& msg) override {
@@ -1922,6 +2304,7 @@ public:
             return false;
         }
         const char* err = nullptr;
+        machineChanged = true; // 読めなかったときも、途中まで書き換えていることがある
         bool ok = x68k::loadState(m_, data, size, err);
         free(data);
         if (!ok) {
@@ -1999,6 +2382,10 @@ public:
     }
     const platform::Settings& restartSettings() const { return restart_; }
     void osdChanged(int osd) override { opt_.osd = osd; }
+    void cyberOptionsChanged(int swap, int invertY) override { // 主ループが HostInput に渡す
+        opt_.cyberSwap = swap != 0;
+        opt_.cyberInvertY = invertY != 0;
+    }
     // 音のミキサー (#300)。音量はこの Machine の Sound にすぐ渡す。ミキサーの画面の最大は、X68000 が動いていた直近の
     // 10 秒ほど (メニューを閉じている間、X68000 の 1 秒ごとに tickSound() で進める)
     bool hasMixer() const override { return true; }
@@ -2353,6 +2740,19 @@ int runMachine(Options& opt) {
         delete m;
         return 1;
     }
+    for (int i = 0; i < 2; i++) {
+        if (opt.cyberTest[i][0] >= 0 && !opt.joyCyber[i])
+            fprintf(stderr, "--cyber-test %d:...: joystick %d is not a Cyber Stick (add --joy%d cyber); ignored\n", i + 1, i + 1, i + 1);
+        if (!opt.joyCyber[i]) continue;
+        m->setJoyDevice(i, true);
+        printf("joystick %d: Cyber Stick (analog mode)\n", i + 1);
+        if (opt.cyberTest[i][0] >= 0) {
+            platform::InputSink::AnalogStick st;
+            for (int c = 0; c < 3; c++) st.ch[c] = (uint8_t)opt.cyberTest[i][c];
+            st.buttons = (uint16_t)opt.cyberTest[i][3];
+            m->input().onAnalogStick(i, st);
+        }
+    }
     if (opt.spriteRam) {
         m->setSpriteRam(true);
         printf("Sprite RAM expansion (512 patterns)\n");
@@ -2519,16 +2919,44 @@ int runMachine(Options& opt) {
     // メニューを開いている間に出す画面 (X68000 の画面を 768x512 に引き伸ばし、メニューを重ねる)
     uint32_t* overlay = (uint32_t*)calloc((size_t)kMenuWidth * kMenuHeight, 4);
     SdlVideo* video = new SdlVideo;
-    if (!screen || !overlay || !video->init(768, 512)) {
+    // stereo=sbs (#541): 左右の目の絵を並べた絵 (1 行 kStereoPitch 画素)。並べないフレームは screen をそのまま出す
+    static constexpr int kStereoPitch = 2048;
+    bool stereoOn = opt.stereo == platform::STEREO_SBS;
+    HostStereo stereo;
+    uint32_t* stereoScreen = nullptr;
+    uint32_t* stereoEyes[2] = {nullptr, nullptr}; // 左目と右目の絵 (calloc() で取る。取れなければ並べない)
+    int stereoWidth = 0, stereoHeight = 0; // 最後に出したフレームが並べた絵なら、その大きさ (--screenshot 用)
+    bool menuStereo = false; // メニューを開いている間、メニューを重ねた絵を左右に並べて出したか
+    int stereoShotW = 0, stereoShotH = 0; // そのときのウィンドウの大きさ (--screenshot は、画面に出ているとおりにこの大きさで書く)
+    if (stereoOn) {
+        stereoScreen = (uint32_t*)calloc((size_t)kStereoPitch * x68k::Renderer::MAX_HEIGHT, 4);
+        for (uint32_t*& e : stereoEyes) e = (uint32_t*)calloc((size_t)x68k::Renderer::MAX_WIDTH * x68k::Renderer::MAX_HEIGHT, 4);
+        if (!stereoScreen ||
+            !stereo.sbs.init(stereoEyes[0], stereoEyes[1], x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_HEIGHT)) {
+            fprintf(stderr, "stereo=sbs: out of memory; showing one picture\n");
+            stereoOn = false;
+        }
+        stereo.sbs.setSwap(opt.stereoSwap);
+    }
+    if (!screen || !overlay || !video->init(768, 512, stereoOn ? kStereoPitch : x68k::Renderer::MAX_WIDTH)) {
         fprintf(stderr, "video init: %s\n", SDL_GetError());
         delete video;
         free(screen);
+        free(stereoScreen);
+        free(stereoEyes[0]);
+        free(stereoEyes[1]);
         free(overlay);
         delete m;
         return 1;
     }
     x68k::Renderer renderer(m->video());
     renderer.setTarget(screen, x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_HEIGHT);
+    if (stereoOn) {
+        stereo.renderer = &renderer;
+        stereo.screen = screen;
+        stereo.pitch = x68k::Renderer::MAX_WIDTH;
+        renderer.setFrameEndHook(HostStereo::frameEnd, &stereo);
+    }
     m->setLineListener(&renderer);
     static platform::WavFile wav;
     static int16_t audioBuf[2 * 4096];
@@ -2623,6 +3051,11 @@ int runMachine(Options& opt) {
         menu.open(runningSettings(opt), opt.fileSettings);
         printf("menu: opened\n");
     }, &mixer);
+    // --cyber-test で値を固定したポートには、ゲームコントローラの値を渡さない
+    for (int i = 0; i < 2; i++) input.setCyber(i, opt.joyCyber[i] && opt.cyberTest[i][0] < 0);
+    input.setCyberFlags(cyberFlagsOf(opt));
+    input.setCyberDebug(opt.cyberDebug || getenv("PIX68K_CYBER_DEBUG") != nullptr);
+    input.openConnectedPads();
     input.setPadReset([&]() {
         m->powerOn();
         printf("gamepad Start+Select: reset\n");
@@ -2648,6 +3081,9 @@ int runMachine(Options& opt) {
         const uint64_t frameTicks = SDL_GetPerformanceCounter(), frameCycles = m->totalCycles();
         quit = input.poll();
         press.step(frame, input);
+        input.setCyberFlags(cyberFlagsOf(opt)); // 設定メニューで変えたら、すぐに反映する
+        input.tickCyber((unsigned long)frame);
+        if (opt.holdKey && frame == opt.holdAfter) input.key((uint8_t)opt.holdKey, true); // --hold-key
         // ミキサー (#364)。X68000 は止めない
         if (mixer.isOpen() != mixerWasOpen) {
             mixerWasOpen = mixer.isOpen();
@@ -2685,12 +3121,41 @@ int runMachine(Options& opt) {
             video->setOsd(platform::OsdValue()); // メニューを開いている間は出さない
             video->setMessage(nullptr, messageGen);
             video->setMixer(nullptr);
-            video->present(overlay, kMenuWidth, kMenuHeight, kMenuWidth);
+            // 左右に並べた絵を出していたら (stereo=sbs)、メニューを重ねた絵を左右の目の両方に並べて出す
+            int mw = 0, mh = 0;
+            platform::StereoLayout ml;
+            if (stereoWidth != 0 && video->outputSize(mw, mh))
+                ml = platform::stereoWindowLayout(kMenuWidth, kMenuHeight, mw, mh, opt.videoScale == platform::VIDEO_SCALE_FULL,
+                                                  kStereoPitch);
+            if (ml.ok()) {
+                platform::StereoSbs::composePair(overlay, overlay, kMenuWidth, kMenuWidth, kMenuHeight, stereoScreen,
+                                                 kStereoPitch, ml);
+                video->setStereo(true);
+                video->present(stereoScreen, ml.width(), ml.height, kStereoPitch);
+                // メニューを開いたまま終わったときの --screenshot も、左右に並べた絵を書く
+                stereoWidth = ml.width();
+                stereoHeight = ml.height;
+                stereoShotW = mw;
+                stereoShotH = mh;
+                menuStereo = true;
+            } else {
+                menuStereo = false;
+                video->setStereo(false);
+                video->present(overlay, kMenuWidth, kMenuHeight, kMenuWidth);
+            }
             if (!opt.noWait) SDL_Delay(16);
             continue;
         }
         if (menuWasOpen) {
             menuWasOpen = false;
+            menuStereo = false;
+            // メニューでステートを読んだりリセットしたりしたあとは、前の目の絵と並べない
+            // (最初に終わるフレームは使わない。上のほうに、読む前のラインが残っていることがある)。
+            // そのほかで閉じたときは、目の絵を捨てない (捨てると、そろうまでの 2 フレームが 1 枚の絵で出て、HMD では
+            // 左右の目に画面の別々の半分が見える)
+            if (menuHost.machineChanged) stereo.sbs.reset(1);
+            menuHost.machineChanged = false;
+            stereo.takeReady();
             printf("menu: closed (%s)\n", menu.status());
             input.refresh();
             if (menu.restartRequested()) {
@@ -2754,7 +3219,24 @@ int runMachine(Options& opt) {
                               messageGen);
             video->setMixer(&mixer.view());
         }
-        video->present(screen, renderer.width(), renderer.height(), x68k::Renderer::MAX_WIDTH);
+        // stereo=sbs: 左右の目の絵がそろっていれば、左右に並べた絵を出す (ウィンドウを表示とみなして並べる)
+        stereoWidth = 0;
+        int ow = 0, oh = 0;
+        if (stereoOn && stereo.takeReady() && video->outputSize(ow, oh)) {
+            // 上下の余白は入れない (縦に長いウィンドウでは SdlVideo::present() が上下を空ける)
+            const platform::StereoLayout l = platform::stereoWindowLayout(
+                stereo.sbs.width(), stereo.sbs.height(), ow, oh, opt.videoScale == platform::VIDEO_SCALE_FULL, kStereoPitch);
+            if (l.ok()) {
+                stereo.sbs.compose(stereoScreen, kStereoPitch, l);
+                stereoWidth = l.width();
+                stereoHeight = l.height;
+                stereoShotW = ow;
+                stereoShotH = oh;
+            }
+        }
+        video->setStereo(stereoWidth != 0);
+        if (stereoWidth != 0) video->present(stereoScreen, stereoWidth, stereoHeight, kStereoPitch);
+        else video->present(screen, renderer.width(), renderer.height(), x68k::Renderer::MAX_WIDTH);
         if (fuk) logFukEvents(*fuk);
         if (opt.maxSpeed)
             maxSpeed.update(*m, (uint64_t)((double)(m->totalCycles() - frameCycles) * 1e6 / cpuHz),
@@ -2793,6 +3275,9 @@ int runMachine(Options& opt) {
     double wallSec = (double)(SDL_GetPerformanceCounter() - startTicks) / (double)freq;
     printf("%ld frames: emulated %.3f s, wall %.3f s (%.1f%% of real time), %.2f frames/s emulated\n", frame, emuSec,
            wallSec, wallSec > 0 ? emuSec / wallSec * 100.0 : 0.0, emuSec > 0 ? frame / emuSec : 0.0);
+    for (int i = 0; i < 2; i++)
+        if (opt.cyberTest[i][0] >= 0)
+            printf("joystick %d: Cyber Stick: %u transfers, speed %d\n", i + 1, m->ppi().stickTransfers(i), m->ppi().stickSpeed(i));
     if (fuk) {
         logFukEvents(*fuk);
         while (fuk->flushEvents()) logFukEvents(*fuk);
@@ -2846,10 +3331,17 @@ int runMachine(Options& opt) {
         x68k::readTextScreen(m->video(), cg, text);
         for (int row = 0; row < x68k::TEXT_ROWS; row++) printf("|%s\n", text[row]);
     }
-    if (opt.screenshot && menu.isOpen()) {
+    if (opt.screenshot && menu.isOpen() && !(menuStereo && stereoWidth != 0)) {
         // メニューを開いたまま終わったときは、メニューを重ねた画面を書き出す
         writePpm(overlay, kMenuWidth, kMenuWidth, kMenuHeight, opt.screenshot);
         printf("screenshot %dx%d (menu): %s\n", kMenuWidth, kMenuHeight, opt.screenshot);
+    } else if (opt.screenshot && stereoWidth != 0) {
+        // 画面に出ているとおり (ウィンドウの大きさ、縦に長いウィンドウなら上下に余白) に書く
+        std::vector<uint32_t> shot((size_t)stereoShotW * stereoShotH);
+        platform::stereoToWindow(stereoScreen, kStereoPitch, stereoWidth, stereoHeight, shot.data(), stereoShotW, stereoShotH,
+                                 opt.videoScale == platform::VIDEO_SCALE_FULL);
+        writePpm(shot.data(), stereoShotW, stereoShotW, stereoShotH, opt.screenshot);
+        printf("screenshot %dx%d (stereo=sbs): %s\n", stereoShotW, stereoShotH, opt.screenshot);
     } else if (opt.screenshot && renderer.width() > 0 && renderer.height() > 0) {
         writePpm(screen, x68k::Renderer::MAX_WIDTH, renderer.width(), renderer.height(), opt.screenshot);
         printf("screenshot %dx%d: %s\n", renderer.width(), renderer.height(), opt.screenshot);
@@ -2888,6 +3380,9 @@ int runMachine(Options& opt) {
     }
     m->setLineListener(nullptr);
     delete video;
+    free(stereoScreen);
+    free(stereoEyes[0]);
+    free(stereoEyes[1]);
     free(screen);
     free(overlay);
     delete m;
@@ -2909,7 +3404,7 @@ void usage(const char* argv0) {
             "          [--sram-memsize fix|keep] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--windrv dir] [--windrv-readonly] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--windrv dir] [--windrv-readonly] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|none] [--vol name=dB]...\n"
@@ -3019,6 +3514,39 @@ int main(int argc, char** argv) {
             opt.fpuBoard = 0;
         } else if (!strcmp(a, "--mercury") || !strcmp(a, "--no-mercury")) {
             opt.mercury = a[2] == 'm';
+        } else if (!strcmp(a, "--cyber-swap")) {
+            opt.cyberSwap = true;
+        } else if (!strcmp(a, "--cyber-invert-y")) {
+            opt.cyberInvertY = true;
+        } else if (!strcmp(a, "--hold-key") && hasArg) { // 試験用: USAGE:N。N 回めから、usage (16 進) のキーを押したままにする
+            unsigned u = 0;
+            long n = 0;
+            if (sscanf(argv[++i], "%x:%ld", &u, &n) != 2 || u == 0 || u > 0xff || n < 0) {
+                fprintf(stderr, "--hold-key: must be USAGE:N (hex usage, count): %s\n", argv[i]);
+                return 2;
+            }
+            opt.holdKey = (int)u;
+            opt.holdAfter = n;
+        } else if (!strcmp(a, "--cyber-debug")) {
+            opt.cyberDebug = true;
+        } else if (!strcmp(a, "--cyber-test") && hasArg) {
+            int port = 0, y = 0, x = 0, t = 0;
+            unsigned b = 0;
+            if (sscanf(argv[++i], "%d:%d,%d,%d,%x", &port, &y, &x, &t, &b) != 5 || port < 1 || port > 2 || (y | x | t) < 0 ||
+                y > 255 || x > 255 || t > 255 || b > 0x3ff) {
+                fprintf(stderr, "--cyber-test: must be P:Y,X,T,B (P 1-2, Y X T 0-255, B hex 0-3ff): %s\n", argv[i]);
+                return 2;
+            }
+            opt.cyberTest[port - 1][0] = y, opt.cyberTest[port - 1][1] = x, opt.cyberTest[port - 1][2] = t;
+            opt.cyberTest[port - 1][3] = (int)b;
+        } else if ((!strcmp(a, "--joy1") || !strcmp(a, "--joy2")) && hasArg) { // 設定ファイルの joy1= / joy2= と同じ値
+            platform::Settings tmp;
+            const int port = a[5] - '1';
+            if (platform::applySetting(tmp, a + 2, argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "%s: must be digital or cyber: %s\n", a, argv[i]);
+                return 2;
+            }
+            opt.joyCyber[port] = tmp.joy[port] != 0;
         } else if (!strcmp(a, "--sprite-ram") && hasArg) { // 設定ファイルの sprite_ram= と同じ値
             platform::Settings tmp;
             if (platform::applySetting(tmp, "sprite_ram", argv[++i]) != platform::SettingResult::OK) {
@@ -3026,6 +3554,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
             opt.spriteRam = tmp.spriteRam != 0;
+        } else if (!strcmp(a, "--stereo") && hasArg) { // 設定ファイルの stereo= と同じ値
+            platform::Settings tmp;
+            if (platform::applySetting(tmp, "stereo", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "--stereo: must be off or sbs: %s\n", argv[i]);
+                return 2;
+            }
+            opt.stereo = tmp.stereo;
+        } else if (!strcmp(a, "--stereo-swap") || !strcmp(a, "--no-stereo-swap")) {
+            opt.stereoSwap = a[2] == 's';
         } else if (!strcmp(a, "--mercury-rhythm") && hasArg) {
             snprintf(opt.mercuryRhythm, sizeof opt.mercuryRhythm, "%s", argv[++i]);
             opt.mercury = true;

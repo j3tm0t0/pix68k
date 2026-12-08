@@ -55,6 +55,12 @@
 //                                           ディレクトリ (/ で始まらなければ /pix68k から。書かなければ /pix68k)。なければリズムは鳴らない
 //                         sprite_ram=32k    スプライトのメモリの量。64k ならスプライトのメモリを増設した状態にする (PCG を 512 個にする改造。
 //                                           CYNTHIA の 2 組目のチップセレクトに SRAM を足したもの。x68k/video.h の setSpriteRam())
+//                         stereo=off        sbs なら、立体視端子 (3D スコープ。$E8E003 の bit1-0) を使うソフトの左右の目の絵を、
+//                                           HDMI に左右に並べて出す (Side by Side。platform/stereo_sbs.h、#541)
+//                         stereo_swap=off   on なら、左右の目を入れ替える
+//                         joy1=digital      ジョイスティックのポート 1 につなぐもの (joy2= はポート 2)。cyber ならサイバースティックの
+//                                           アナログモード (配置の分かるゲームパッドのスティック。cyber_swap=on で左右のスティックを入れ替え、
+//                                           cyber_invert_y=on で上下を反転する。docs/cyberstick.md)
 //                         neptune=off       on ならネットワークボード Neptune-X (NE2000 互換、$ECE000、IRQ2) をつなぐ。
 //                                           有線の Ethernet でフレームを出し入れする (net_bridge.h)
 //                         neptune_mac=...   ボードの MAC アドレス (既定 02:68:6b:00:00:01)。pi なら Pi の MAC アドレスを使う
@@ -1198,11 +1204,17 @@ bool CKernel::PauseForFukRead() {
         m_Mouse.flush([emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
         for (int s = 0; s < 2; s++)
             if (m_PadSent[s] != 0 && emu->joystickEvent(s, 0)) m_PadSent[s] = 0;
+        for (int s = 0; s < 2; s++) ReleaseAnalogStick(s); // サイバースティックも中央にし、離すまで渡さない
         const bool done = !m_Keys.pending() && !m_Mouse.pending() && m_PadSent[0] == 0 && m_PadSent[1] == 0;
         if (done) emu->setDiscardInput(true);
         LeaveCritical();
         if (done) break;
-        if (CTimer::GetClockTicks64() - t0 > 2 * CLOCKHZ) return false;
+        if (CTimer::GetClockTicks64() - t0 > 2 * CLOCKHZ) {
+            EnterCritical();
+            for (int s = 0; s < 2; s++) ResumeCyberStick(s);
+            LeaveCritical();
+            return false;
+        }
         CoreSev();
     }
     emu->requestPause(true);
@@ -1210,7 +1222,10 @@ bool CKernel::PauseForFukRead() {
         CoreSev();
         if (CTimer::GetClockTicks64() - t0 > 5 * CLOCKHZ) {
             emu->requestPause(false);
+            EnterCritical();
             emu->setDiscardInput(false);
+            for (int s = 0; s < 2; s++) ResumeCyberStick(s);
+            LeaveCritical();
             return false;
         }
     }
@@ -1236,6 +1251,9 @@ void CKernel::FinishFukRead() {
     if (m_DeployHeld || m_RebootRequested) return;
     EnterCritical();
     m_pEmulator->setDiscardInput(false);
+    // サイバースティックは、最後に受け取った値から見直す (メニューを開いている間は、閉じたときに ClosedPadMenu() がする)
+    if (!m_MenuActive)
+        for (int s = 0; s < 2; s++) ResumeCyberStick(s);
     LeaveCritical();
     if (m_MenuActive) return;
     PublishOsd(platform::OsdValue());
@@ -2256,7 +2274,12 @@ bool CKernel::StartMachine() {
     if (cg == nullptr) m_Logger.Write(FromMachine, LogWarning, "CGROM.DAT (768KB) not found; characters will be blank");
 
     Emulator* emu = new Emulator;
+    // stereo=sbs (#541): init() の前に、フレームのバッファを広く取らせる。目の絵か広いバッファのメモリが取れなければ、
+    // 並べずにふつうの幅で動かす (init() が取り直す)
+    if (emu != nullptr && m_Settings.stereo == platform::STEREO_SBS) emu->enableStereo(m_Settings.stereoSwap != 0);
     bool ok = emu != nullptr && emu->init(ipl, cg, kDefaultLocalTime, m_Config, m_RenderCore, m_SoundCore, scsiRom);
+    if (ok && m_Settings.stereo == platform::STEREO_SBS && !emu->stereoEnabled())
+        m_Logger.Write(FromMachine, LogWarning, "stereo=sbs: out of memory; showing one picture");
     delete[] ipl;
     delete[] cg;
     delete[] scsiRom;
@@ -2288,6 +2311,12 @@ bool CKernel::StartMachine() {
         ok = emu->machine().setMercury(true);
         m_Logger.Write(FromMachine, ok ? LogNotice : LogWarning, "Mercury Unit at $ECC080%s", ok ? "" : ": out of memory");
         if (ok) LoadOpnRhythm();
+    }
+    __atomic_store_n(&m_CyberFlags, CyberFlagsOf(m_Settings), __ATOMIC_RELAXED);
+    for (int port = 0; port < 2; port++) {
+        if (!m_Settings.joy[port]) continue;
+        emu->machine().setJoyDevice(port, true);
+        m_Logger.Write(FromMachine, LogNotice, "joystick %d: Cyber Stick (analog mode)", port + 1);
     }
     if (m_Settings.spriteRam) {
         emu->machine().setSpriteRam(true);
@@ -2438,9 +2467,9 @@ bool CKernel::StartMachine() {
     // 変わった行だけをフレームバッファに写すための、前に写した画面の写し (platform/frame_scale.h の FrameRowCache)。
     // カーネルのオプション pix68k_fb_rows=0 なら使わず、毎回すべての行を写す (前と比べるため)
     if (m_Options.GetAppOptionDecimal("pix68k_fb_rows", 1) != 0) {
-        m_RowCache.pixels = new uint32_t[(size_t)Emulator::PITCH * x68k::Renderer::MAX_HEIGHT];
+        m_RowCache.pixels = new uint32_t[(size_t)emu->framePitch() * x68k::Renderer::MAX_HEIGHT];
         if (m_RowCache.pixels != nullptr) {
-            m_RowCache.pitch = Emulator::PITCH;
+            m_RowCache.pitch = emu->framePitch();
             m_RowCache.rows = x68k::Renderer::MAX_HEIGHT;
         } else {
             m_Logger.Write(FromMachine, LogWarning, "screen: out of memory; copying every row to the framebuffer");
@@ -2509,6 +2538,7 @@ TShutdownMode CKernel::RunMachine() {
     ScanUsb(true);
     // ネットワークの口は USB の装置を探し終えてから始める (Pi 3 の Ethernet は USB の先にある)
     StartHostNet();
+    StartBluetooth();
     // MIDI の SoundFont か MT-32 の ROM (midi=on、midi_out=sf2 か mt32 のとき)。主ループに入る前に読む
     LoadMidiSoundFont();
     LoadMidiMt32();
@@ -2530,6 +2560,16 @@ TShutdownMode CKernel::RunMachine() {
         else
             WithComposerPresenting([this] { UpdateUsbDevices(); });
         ServiceFuk();
+        // ファームウェアの読み込みと鍵の保存で SD カードを読み書きすることがある。ほかの読み書きと同じく、その間は
+        // 合成するコアに画面を写させる
+        if (m_MenuActive)
+            m_Bt.Service();
+        else
+            WithComposerPresenting([this] { m_Bt.Service(); });
+        if (m_BtResendWanted) {
+            m_BtResendWanted = false;
+            m_Bt.ResendPads();
+        }
         // Circle のスピンロックを QEMU で待っているコアを起こす (RunM0() を参照)
         CoreSev();
         unsigned mask = __atomic_load_n(&m_Cores.startedMask, __ATOMIC_RELAXED);
@@ -2562,6 +2602,7 @@ TShutdownMode CKernel::RunMachine() {
         ServiceMixer();
         ServicePadSetup();
         ServicePadOffer();
+        ServiceCyberStick();
         ServiceWebMixer();
         for (int d = 0; d < 2; d++) WarnBootSector(d);
         ServiceMessage();
@@ -2847,7 +2888,7 @@ void CKernel::ShowTsFrame() {
         (m_TsFrame->selected() || m_TsMainShown == m_FramesShownByCore0))) return;
     const Emulator::Frame* main = m_pLastFrame;
     const x68k::Ts6bga::Image pass{main ? main->pixels : nullptr,
-        main ? unsigned(main->width) : 0, main ? unsigned(main->height) : 0, Emulator::PITCH};
+        main ? unsigned(main->width) : 0, main ? unsigned(main->height) : 0, unsigned(m_pEmulator->framePitch())};
     m_TsChanged = false;
     m_TsMainShown = m_FramesShownByCore0;
     m_TsFrame->renderRows(m_TsDisplay->GetWidth(), m_TsDisplay->GetHeight(),
@@ -3139,7 +3180,7 @@ bool CKernel::netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& hei
     width = f->width;
     height = f->height;
     for (int y = 0; y < height; y++)
-        platform::xrgbToRgb(f->pixels + (size_t)y * Emulator::PITCH, rgb + (size_t)y * width * 3, width);
+        platform::xrgbToRgb(f->pixels + (size_t)y * m_pEmulator->framePitch(), rgb + (size_t)y * width * 3, width);
     return true;
 }
 
@@ -3423,6 +3464,9 @@ void CKernel::ServiceDuringUsbScan(bool insideUsbTransfer) {
     // 画面は合成するコアが写している (PresentFromComposer())。コア 0 はフレームバッファに書かない
     const u64 now = CTimer::GetClockTicks64();
     ServiceDisks(now, platform::diskIoAllowed(m_BootOnUsb, insideUsbTransfer));
+    // Bluetooth のパッド: 受信を処理する (USB の装置を探している間は 2 秒を超えて主ループが回らないことがあり、放っておくと
+    // 受信のリングバッファがあふれて、パッドが切れる)。ファイルは読み書きしない
+    m_Bt.Service(false);
     // midi_out=uart: 主ループに入る前 (USB の装置を探す間、ROM を読む間) も、送るコアを決めて送る
     if (m_pUartMidi != nullptr) ServiceMidiUart();
     if (WatchdogOn() && now - m_ScanLastAlive >= CLOCKHZ) {
@@ -3484,6 +3528,32 @@ void CKernel::StartCrt() {
     // 枠の絵を先に読む (読めなければログに理由を出し、枠なしで写す。設定は変えない)
     if ((filter & platform::CRT_BEZEL_BITS) != 0) LoadBezel(filter);
     __atomic_store_n(&m_Video, scale << 16 | filter, __ATOMIC_RELAXED);
+    // stereo=sbs (#541): 左右の目の絵を並べて出せる表示かを確かめ、表示の大きさを合成するコアに伝える
+    if (m_Settings.stereo == platform::STEREO_SBS && m_pEmulator != nullptr && m_pEmulator->stereoEnabled()) {
+        const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
+        if (m_TsDisplay != nullptr) {
+            // TS-6BGA をつないでいるときは並べない。TS-6BGA の画面 (第 2 HDMI か、X68000 の画面と共有) に X68000 の画面を
+            // 写すとき (MIRROR) は、フレームの縦横比のまま拡大するので、並べたフレームは縦につぶれる
+            m_Logger.Write(FromMachine, LogWarning, "stereo=sbs is not available with the TS-6BGA; showing one picture");
+        } else if (m_CrtMap.sx != nullptr && platform::stereoSbsDisplayOk(sw, sh, ScaleLinePixels - 4, m_GpuScaleX, m_GpuScaleY,
+                                                                   platform::kCrtFillMaxH)) {
+            m_StereoSbs = true;
+            m_Logger.Write(FromMachine, LogNotice,
+                           "screen: stereo=sbs stereo_swap=%s; frames for the left and right eyes are shown side by side",
+                           m_Settings.stereoSwap ? "on" : "off");
+        } else {
+            m_Logger.Write(FromMachine, LogWarning,
+                           "stereo=sbs is not available on this display (%dx%d); showing one picture", sw, sh);
+        }
+        UpdateStereoDisplay(scale);
+    }
+}
+
+// stereo=sbs の並べ方を、合成するコアに伝える (video_scale=full なら余白なし、それ以外は 4:3 になる余白を付ける。
+// platform/stereo_sbs.h)。起動のときと、設定メニューで video_scale= を変えたときに呼ぶ (コア 0)
+void CKernel::UpdateStereoDisplay(int scale) {
+    if (!m_StereoSbs || m_pEmulator == nullptr) return;
+    m_pEmulator->setStereoDisplay((int)m_Screen.GetWidth(), (int)m_Screen.GetHeight(), scale == platform::VIDEO_SCALE_FULL);
 }
 
 // モニタの枠の絵 (video_filter= の cz-600de / cz-600db) を起動したドライブの /pix68k/ から読む (platform/bezel.h)。読めたもの、
@@ -3575,7 +3645,16 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     const unsigned pitch = fb->GetPitch();
     const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
     // 画面の出し方 (video_scale= は上の 16 ビット、video_filter= は下の 16 ビット。CKernel::videoChanged())
-    const int video = __atomic_load_n(&m_Video, __ATOMIC_RELAXED);
+    // 左右の目の絵を並べたフレーム (stereo=sbs。platform/stereo_sbs.h) は、video_scale= に関係なく表示の幅いっぱいの枠
+    // (video_scale=full と同じ) に写す (HMD が左半分と右半分を片目ずつに見せるので、幅いっぱいでないと左右の目の位置が
+    // ずれる。4:3 にする余白は、並べた絵の中に入っている)。ゆがみ (curve) と枠 (cz-600de など) は画面全体に掛かるので
+    // 外す。Pi 3 までは、full と組にできない mask も外す (platform::videoAllowedPi3())
+    int video = __atomic_load_n(&m_Video, __ATOMIC_RELAXED);
+    if (frame.stereo) {
+        int filter = video & platform::CRT_EFFECT_BITS & ~platform::CRT_CURVE;
+        if (!VideoAllowed(platform::VIDEO_SCALE_FULL, filter)) filter &= ~platform::CRT_MASK;
+        video = platform::VIDEO_SCALE_FULL << 16 | filter;
+    }
     const int mode = video >> 16;
     const bool scaleOn = mode != platform::VIDEO_SCALE_OFF;
     const platform::FrameScale intScale = platform::computeFrameScale(
@@ -3615,7 +3694,9 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         const u64 b0 = CTimer::GetClockTicks64();
         // 作れなかった表 (大きすぎる、区間が多すぎる) は作り直さず、ログの数にも入れない (platform::crtMapPrepare())
         const platform::CrtPrepared prep = platform::crtMapPrepare(
-            m_CrtMap, crt, cs.srcW, cs.srcH, cs.dstW, cs.dstH, stopped,
+            // 左右に並べたフレームは、表を 1 回で作る (できるまで整数倍の枠に写すと、幅いっぱいにならず、HMD で左右の目の
+            // 絵の位置がずれる。並べたフレームにはゆがみを掛けないので、表はすぐにできる)
+            m_CrtMap, crt, cs.srcW, cs.srcH, cs.dstW, cs.dstH, stopped || frame.stereo,
             intChanged ? 0 : (u64)kCrtBuildSliceUs * (CLOCKHZ / 1000000), [] { return (uint64_t)CTimer::GetClockTicks64(); });
         if (prep.worked) {
             // ログ用 (コア 0 が読む)。作り進めた回数、合わせた時間、1 回の最大、作り終えた表の数
@@ -3644,8 +3725,12 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     // 大きさか倍率が変わった (下で枠の外を塗り、すべての行を写す)
     // 枠を写すか (表ができてガラスの矩形に写すときだけ。枠を替えたときも枠の外を描き直す)
     const int bezelShown = bezel != nullptr && platform::isBezelScale(*bezel, scale) ? bezelId : 0;
+    // stereo=sbs で左右に並べた絵を表示の幅いっぱいに写すときは、画面の隅の表示を左右の目の両方に出す
+    // (左半分に置き、右半分の同じ位置にも描く。platform::osdStereoHalf())。並べた絵か、幅いっぱいかが変わったときも、
+    // 枠の外を塗り直し、隅の表示を置き直す
+    const int stereoHalf = frame.stereo && scale.dstX == 0 && scale.dstW == sw ? platform::osdStereoHalf(sw) : 0;
     const bool modeChanged = frame.width != m_ShownWidth || frame.height != m_ShownHeight || scale != m_ShownScale ||
-                             bezelShown != m_BezelShown;
+                             bezelShown != m_BezelShown || stereoHalf != m_ShownStereoHalf;
     const bool scanline = !useMap && crt == platform::CRT_SCANLINE;
     // 効果か写し方を切り替えたときは、すべての行を写し直す
     const int shownKey = (useMap ? kCrtShownMap : 0) | crt;
@@ -3678,6 +3763,7 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         m_ShownWidth = frame.width;
         m_ShownHeight = frame.height;
         m_ShownScale = scale;
+        m_ShownStereoHalf = stereoHalf;
     }
     __atomic_store_n(&m_BezelSkip, bezelSkip, __ATOMIC_RELEASE);
     const u64 t0 = CTimer::GetClockTicks64();
@@ -3691,15 +3777,18 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     MixerMem* const xm = __atomic_load_n(&s_pMixer, __ATOMIC_ACQUIRE);
     if (xm != nullptr && xm->box.version() != m_MixerSeqLoaded) xm->box.load(xm->view, m_MixerSeqLoaded);
     const bool mixerOn = xm != nullptr && xm->view.open && !m_MenuActive;
+    // 隅の表示を置く表示の幅と、X68000 の画面の幅 (stereo=sbs で左右の両方に出すときは、表示の左半分)
+    const int placeW = stereoHalf != 0 ? stereoHalf : sw, picW = stereoHalf != 0 ? stereoHalf : scale.dstW;
     const platform::OsdRect mixerRect =
-        mixerOn ? platform::placeMixer(sw, sh, scale.dstX, scale.dstY, scale.dstW, scale.dstH) : platform::OsdRect();
+        mixerOn ? platform::placeStereoMixer(sw, sh, scale.dstX, scale.dstY, scale.dstW, scale.dstH, stereoHalf) : platform::OsdRect();
     const platform::OsdValue osdValue = LoadOsd();
     // 置く場所は、X68000 の画面の右の余白 (縦に並べる) か、なければ上の余白の横 1 行。どちらも X68000 の画面に重なるときは、
     // 縦に並べたものを右上に重ねる (platform::chooseOsd())。枠は写す範囲 (scale): video_scale=aspect、full は表ができたら
     // platform::videoFrameScale() の枠、できるまでは整数倍の枠 (枠が替わるフレームで置き直す)
-    const platform::OsdRect osdRect = platform::chooseOsd(osdMode, sw, sh, scale.dstX, scale.dstY, scale.dstW, scale.dstH,
-                                                          platform::osdChars(osdValue), platform::osdRows(osdValue),
-                                                          platform::osdRowsNarrow(osdValue), platform::osdRows(osdValue, false));
+    const platform::OsdRect osdRect = platform::osdMirror(
+        platform::chooseOsd(osdMode, placeW, sh, scale.dstX, scale.dstY, picW, scale.dstH, platform::osdChars(osdValue),
+                            platform::osdRows(osdValue), platform::osdRowsNarrow(osdValue), platform::osdRows(osdValue, false)),
+        stereoHalf);
     // 置く場所がなければ、UpdateOsd() は温度を読まない (コア 0 が読む)
     __atomic_store_n(&m_OsdPlaced, osdRect.w > 0, __ATOMIC_RELAXED);
     const platform::OsdState::Step osd = m_OsdState.update(osdOn && !platform::mixerCovers(mixerRect, osdRect), osdValue, osdRect);
@@ -3708,9 +3797,10 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     // ぶつかれば出さない。値は LoadOsd() のあとに読む (コア 0 は右上の数字より先に置く)
     platform::OsdValue barsValue;
     barsValue.a = __atomic_load_n(&m_OsdBars, __ATOMIC_RELAXED);
-    const platform::OsdRect barsRect =
-        platform::placeOsdBars(osdMode, sw, sh, scale.dstX, scale.dstY, scale.dstW, scale.dstH,
-                               m_OsdState.shown ? m_OsdState.rect : platform::OsdRect());
+    const platform::OsdRect barsRect = platform::osdMirror(
+        platform::placeOsdBars(osdMode, placeW, sh, scale.dstX, scale.dstY, picW, scale.dstH,
+                               m_OsdState.shown ? m_OsdState.rect : platform::OsdRect()),
+        stereoHalf);
     const platform::OsdState::Step bars = m_BarsState.update(m_OsdState.shown && __atomic_load_n(&m_Settings.osdBars, __ATOMIC_RELAXED) != 0 &&
                                                                  !platform::mixerCovers(mixerRect, barsRect),
                                                              barsValue, barsRect);
@@ -3727,8 +3817,9 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     if (msgOn) {
         const int ms = platform::messageScale(sh);
         const int limitX =
-            platform::messageLimitX(sw, sh, m_OsdState.shown ? m_OsdState.rect : platform::OsdRect(), mm->shown, ms);
-        msgRect = platform::placeMessage(sw, sh, scale.dstX, scale.dstY, scale.dstW, scale.dstH, mm->shown, ms, limitX);
+            platform::messageLimitX(placeW, sh, m_OsdState.shown ? m_OsdState.rect : platform::OsdRect(), mm->shown, ms);
+        msgRect = platform::osdMirror(
+            platform::placeMessage(placeW, sh, scale.dstX, scale.dstY, picW, scale.dstH, mm->shown, ms, limitX), stereoHalf);
     }
     const platform::OsdState::Step msg =
         m_MsgState.update(msgOn && !platform::mixerCovers(mixerRect, msgRect), m_MsgSeqLoaded, msgRect);
@@ -3737,11 +3828,16 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     // 消すのを先にすべて済ませてから描く (消す場所が、もう一方の新しい場所に重なることがあるため)
     // 枠を写しているときは、消した場所を枠の絵に戻す
     const platform::BezelImage* const shownBezel = m_BezelShown != 0 ? &m_Bezel[m_BezelShown - 1] : nullptr;
+    // r.mirror があれば、右半分の同じ位置も消す (stereo=sbs)
     auto erase = [&](const platform::OsdRect& r) {
-        if (shownBezel != nullptr)
-            platform::restoreBezel(base, pitch, *shownBezel, r.x, r.y, r.w, r.h);
-        else
-            platform::eraseOsd(base, pitch, r, platform::OSD_BG);
+        for (int c = 0; c < (r.mirror != 0 ? 2 : 1); c++) {
+            platform::OsdRect e = r;
+            e.x += c * r.mirror;
+            if (shownBezel != nullptr)
+                platform::restoreBezel(base, pitch, *shownBezel, e.x, e.y, e.w, e.h);
+            else
+                platform::eraseOsd(base, pitch, e, platform::OSD_BG);
+        }
     };
     if (osd.erase) {
         erase(osd.eraseRect);
@@ -3781,6 +3877,7 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         ovMixer.y = mixerRect.y;
         ovMixer.w = mixerRect.w;
         ovMixer.h = mixerRect.h;
+        ovMixer.mirror = mixerRect.mirror;
     }
     if (m_OsdState.overlaid()) {
         ov.pixels = s_OsdImage;
@@ -3788,6 +3885,7 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         ov.y = osdRect.y;
         ov.w = osdRect.w;
         ov.h = osdRect.h;
+        ov.mirror = osdRect.mirror;
     }
     if (m_BarsState.overlaid()) {
         ovBars.pixels = s_BarsImage;
@@ -3795,6 +3893,7 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         ovBars.y = barsRect.y;
         ovBars.w = barsRect.w;
         ovBars.h = barsRect.h;
+        ovBars.mirror = barsRect.mirror;
     }
     if (m_MsgState.overlaid()) {
         ovMsg.pixels = mm->image;
@@ -3802,6 +3901,7 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         ovMsg.y = msgRect.y;
         ovMsg.w = msgRect.w;
         ovMsg.h = msgRect.h;
+        ovMsg.mirror = msgRect.mirror;
     }
     platform::CrtBezel cb;
     if (shownBezel != nullptr) {
@@ -3811,12 +3911,12 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         cb.right = shownBezel->right;
     }
     if (useMap)
-        platform::presentCrt(frame.pixels, Emulator::PITCH, base, pitch, scale, m_CrtMap, m_ScaleLine, m_ScaleLine2,
+        platform::presentCrt(frame.pixels, m_pEmulator->framePitch(), base, pitch, scale, m_CrtMap, m_ScaleLine, m_ScaleLine2,
                              m_OsdState.overlaid() ? &ov : nullptr, m_RowCache.pixels != nullptr ? &m_RowCache : nullptr,
                              m_MsgState.overlaid() ? &ovMsg : nullptr, shownBezel != nullptr ? &cb : nullptr,
                              m_BarsState.overlaid() ? &ovBars : nullptr, m_MixerState.overlaid() ? &ovMixer : nullptr);
     else
-        platform::presentScaled(frame.pixels, Emulator::PITCH, base, pitch, scale, m_ScaleLine,
+        platform::presentScaled(frame.pixels, m_pEmulator->framePitch(), base, pitch, scale, m_ScaleLine,
                                 m_OsdState.overlaid() ? &ov : nullptr,
                                 m_RowCache.pixels != nullptr ? &m_RowCache : nullptr, scanline,
                                 m_MsgState.overlaid() ? &ovMsg : nullptr, m_BarsState.overlaid() ? &ovBars : nullptr,
@@ -3826,11 +3926,16 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     __atomic_store_n(&m_RowsSkipped, m_RowCache.skipped, __ATOMIC_RELAXED);
     // 枠の外の部分 (重ねるときに枠からはみ出した部分を含む) は、変わったときに描く
     // 枠を写しているときは、背景を枠の絵の半分の明るさにする (黒の半透明に見える。m_ScaleLine は写し終えたので使ってよい)
+    // r.mirror があれば、右半分の同じ位置にも描く (stereo=sbs)
     auto drawImage = [&](const platform::OsdRect& r, const uint32_t* image) {
-        if (shownBezel != nullptr)
-            platform::drawOsdOnBezel(base, pitch, *shownBezel, r.x, r.y, r.w, r.h, image, platform::OSD_BG, m_ScaleLine);
-        else
-            platform::drawOsdImage(base, pitch, r, image);
+        for (int c = 0; c < (r.mirror != 0 ? 2 : 1); c++) {
+            platform::OsdRect d = r;
+            d.x += c * r.mirror;
+            if (shownBezel != nullptr)
+                platform::drawOsdOnBezel(base, pitch, *shownBezel, d.x, d.y, d.w, d.h, image, platform::OSD_BG, m_ScaleLine);
+            else
+                platform::drawOsdImage(base, pitch, d, image);
+        }
     };
     if (osd.draw) drawImage(osdRect, s_OsdImage);
     if (msg.draw) drawImage(msgRect, mm->image);
@@ -4415,6 +4520,42 @@ void CKernel::LoadMidiSoundFont() {
                    (const char*)path, (unsigned)synth->presetCount(), m_Settings.midiVoices, (unsigned)(usedBytes >> 20),
                    (unsigned)((t1 - t0) * 1000 / CLOCKHZ), (unsigned)(fileTicks * 1000 / CLOCKHZ),
                    (unsigned)((t1 - t0 - fileTicks) * 1000 / CLOCKHZ));
+}
+
+// bluetooth=on (cmdline.txt の pix68k_bt=on / off が勝つ): 内蔵の Bluetooth を始める (#525)。
+// Pi 3 / Pi 4 / Pi 400 / Zero 2 W では、Bluetooth のチップは UART0 につながっていて、GPIO 14 / 15 に出しているログの UART と
+// 同じもの。ログを UART に出すのをやめてから始める。midi_out=uart がその UART を使っていたら、Bluetooth は始めない
+void CKernel::StartBluetooth() {
+    static const char FromBt[] = "bt";
+    const char* opt = m_Options.GetAppOptionString("pix68k_bt", m_Settings.bluetooth ? "on" : "off");
+    if (strcmp(opt, "on") != 0) {
+        if (m_Settings.bluetooth) m_BtOffWhy = "pix68k_bt=off in cmdline.txt";
+        return;
+    }
+    if (!CBtPads::HwAvailable()) {
+        m_Logger.Write(FromBt, LogWarning, "bluetooth=on: not supported on this model yet");
+        m_BtOffWhy = "not supported on this model yet";
+        return;
+    }
+    if (CBtPads::HwSharesLogUart()) {
+        if (m_pUartMidi != nullptr && m_UartMidiDevice == 0) {
+            m_Logger.Write(FromBt, LogWarning, "bluetooth=on: UART 0 is used by midi_out=uart; Bluetooth is not started");
+            m_BtOffWhy = "UART 0 is used by midi_out=uart";
+            return;
+        }
+        m_Logger.Write(FromBt, LogNotice,
+                       "bluetooth=on: the Bluetooth chip uses UART 0; the log no longer goes to the UART (GPIO 14)");
+        m_Tee.DisableFirst();
+        CTimer::SimpleMsDelay(5); // UART の FIFO に残ったログを送り終えるのを待つ
+    }
+    m_Bt.SetPadHandler(BtPadHandler, this);
+    if (!m_Bt.Start(m_BootDrive)) return;
+    // 試験用: cmdline.txt に pix68k_bt_pair=<回数> と書くと、起動したら周りを探して、見つけたゲームパッドを登録する
+    // (1 回が約 10 秒)
+    const unsigned pair = m_Options.GetAppOptionDecimal("pix68k_bt_pair", 0);
+    if (pair != 0) m_Bt.StartPairing((int)pair);
+    // 試験用: pix68k_bt_restart=<秒> で、使えるようになってからその秒数のあと、受信を取りこぼしたときのやり直しを 1 回する
+    m_Bt.TestRestartAfter(m_Options.GetAppOptionDecimal("pix68k_bt_restart", 0));
 }
 
 // midi_out=uart: midi_uart= の UART を 31.25kbps にして、MIDI ボードの音源にする (StartMidi() から呼ぶ)。
@@ -5386,7 +5527,21 @@ void CKernel::ReleaseInput() {
     for (int s = 0; s < 2; s++) {
         m_PadWant[s] = 0;
         SendGamePad(s);
+        ReleaseAnalogStick(s);
     }
+}
+
+// サイバースティックにしたポートを、中央で何も押していない状態にする。次にスティックとボタンをすべて離すまで渡さない
+// (USB の割り込みか、割り込みを止めたコア 0 から呼ぶ)
+void CKernel::ReleaseAnalogStick(int slot) {
+    m_CyberLive[slot] = false; // 次に X68000 に渡してよいレポートが来るまで、主ループからは渡し直さない
+    // タッチパッドは離したものとして扱う (指を置いたままでも、戻ったあとの最初の動きは、そこからの分だけ動く。
+    // 変わったときしかレポートを送らないゲームパッドでは、止めている間に「離した」が届かない)
+    m_CyberTouch[slot].release();
+    // スロットルは、タッチパッドで動かした位置のまま (レバーは動かない)
+    const platform::InputSink::AnalogStick rest =
+        m_CyberHold[slot].update(true, platform::InputSink::AnalogStick(), m_CyberTouch[slot].value());
+    if (m_pEmulator != nullptr) m_pEmulator->setAnalogStick(slot, rest, 0, true);
 }
 
 // 並びの分からないゲームパッドの、ボタンの長押しだけで設定を始める (platform::PadSetupOffer)。主ループから毎回呼ぶ
@@ -5544,8 +5699,10 @@ void CKernel::ResendKeys() {
 // ゲームパッドのジョイスティックのビットが、コア 1 に送ったものと違えば送る
 // (USB の割り込みか、割り込みを止めたコア 0 から呼ぶ)
 void CKernel::SendGamePad(int slot) {
-    if (m_PadSent[slot] == (int)m_PadWant[slot]) return;
-    if (m_pEmulator->joystickEvent(slot, m_PadWant[slot])) m_PadSent[slot] = m_PadWant[slot];
+    // 下位 8 ビットがジョイスティックのビット、その上が連射にするトリガ
+    const int want = m_PadWant[slot] | (m_PadTurbo[slot] & m_PadWant[slot]) << 8;
+    if (m_PadSent[slot] == want) return;
+    if (m_pEmulator->joystickEvent(slot, m_PadWant[slot], (u8)(want >> 8))) m_PadSent[slot] = want;
 }
 
 // ゲームパッドの Start + Select を押したとき (コア 0 の主ループ)。設定メニューの Reset と同じく、X68000 を止めて
@@ -5576,7 +5733,9 @@ void CKernel::ResetFromGamePad() {
 }
 
 bool CKernel::InputPending() const {
-    return m_Mouse.pending() || m_PadSent[0] != (int)m_PadWant[0] || m_PadSent[1] != (int)m_PadWant[1];
+    for (int s = 0; s < 2; s++)
+        if (m_PadSent[s] != (m_PadWant[s] | (m_PadTurbo[s] & m_PadWant[s]) << 8)) return true;
+    return m_Mouse.pending();
 }
 
 // 送れていないマウスとジョイスティックの変化を送り直す (コア 0 の主ループ)

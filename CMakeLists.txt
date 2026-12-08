@@ -269,6 +269,11 @@ target_link_libraries(contrast_test x68k)
 target_compile_definitions(contrast_test PRIVATE PIX68K_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_options(contrast_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME contrast_test COMMAND contrast_test)
+# 立体視端子のシャッター ($E8E003 の bit1-0、#541): 書き込みが Video と合成するコアに届くこと
+add_executable(stereo_port_test tests/unit/stereo_port_test.cpp)
+target_link_libraries(stereo_port_test x68k)
+target_compile_options(stereo_port_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME stereo_port_test COMMAND stereo_port_test)
 
 # 画面の合成 (Renderer) だけの速さを測る (テストではない)。場面は tests/bench/video_bench.cpp の先頭の表
 set(VIDEO_BENCH_SOURCES tests/bench/video_bench.cpp)
@@ -404,6 +409,11 @@ target_include_directories(frame_scale_scalar_test PRIVATE src)
 target_compile_definitions(frame_scale_scalar_test PRIVATE PIX68K_FRAME_NO_VECTOR)
 target_compile_options(frame_scale_scalar_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME frame_scale_scalar_test COMMAND frame_scale_scalar_test)
+# 左右の目の絵を左右に並べる (stereo=sbs、#541)
+add_executable(stereo_sbs_test tests/unit/stereo_sbs_test.cpp)
+target_include_directories(stereo_sbs_test PRIVATE src)
+target_compile_options(stereo_sbs_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME stereo_sbs_test COMMAND stereo_sbs_test)
 add_executable(crt_effect_test tests/unit/crt_effect_test.cpp)
 target_include_directories(crt_effect_test PRIVATE src)
 target_compile_options(crt_effect_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
@@ -517,9 +527,10 @@ add_test(NAME host_real_floppy_test COMMAND host_real_floppy_test)
 
 # pix68k.cfg の読み書きと項目の表 (platform/config_text.h、settings.h)、設定メニュー (platform/menu.h)、
 # ベアメタル版のネットワークの口の部品 (platform/net_*.h、key_type.h)、読み書きするドライブの選び方 (platform/boot_drive.h)、
-# 起動の組み合わせ (platform/boot_profile.h)、実物のフロッピーディスクドライブからの読み出し (platform/real_floppy.h)
+# 起動の組み合わせ (platform/boot_profile.h)、実物のフロッピーディスクドライブからの読み出し (platform/real_floppy.h)、
+# Bluetooth の HID ホスト (platform/bt_host.h、bt_h4.h、bt_ds4.h、bt_dualsense.h。#525、#548)、内蔵のチップにファームウェアを読ませる手順 (platform/bt_bcm.h)
 foreach(t config_test menu_test file_replace_test net_test boot_drive_test boot_profile_test real_floppy_test display_select_test ts6bga_output_test sha256_test ufi_disk_test ufd_driver_test floppy_restore_test floppy_write_text_test wifi_config_test wifi_menu_test
-          config_kernel_test update_rollback_test floppy_image_save_test mixer_test zip_entry_test ota_release_test ota_apply_test vnc_test)
+          config_kernel_test update_rollback_test floppy_image_save_test mixer_test zip_entry_test ota_release_test ota_apply_test vnc_test bt_host_test bt_bcm_test bt_menu_test bt_keys_test)
   add_executable(${t} tests/unit/${t}.cpp)
   target_link_libraries(${t} x68k)
   target_compile_options(${t} PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
@@ -540,6 +551,14 @@ if(NOT WIN32)
   target_include_directories(ota_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
   target_link_libraries(ota_probe bearssl)
   target_compile_options(ota_probe PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+endif()
+
+# Bluetooth のスタック (platform/bt_host.h、#525) を Linux の HCI のソケットにつないで、本物のゲームパッドで確かめる
+# bt_probe (tools/bt_probe/main.cpp)。root の権限と Bluetooth のコントローラが要るので、テストには足さない (ビルドだけ)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(bt_probe tools/bt_probe/main.cpp)
+  target_include_directories(bt_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+  target_compile_options(bt_probe PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 endif()
 
 # mDNS の答え方 (platform/mdns.h、#421) と Host: の .local

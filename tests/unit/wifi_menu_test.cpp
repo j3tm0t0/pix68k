@@ -252,6 +252,8 @@ public:
         return true;
     }
     WifiHost* wifiHost() override { return wifi; }
+    bool savesOnRestart = false;
+    bool restartSaves() const override { return savesOnRestart; }
 };
 
 // 主のページの label の項目まで下へ動かす
@@ -451,6 +453,12 @@ void testManualAndRestart() {
     CHECK_STR(w.cfg, "country=JP\nnetwork={\n\tssid=\"Hidden\"\n\tscan_ssid=1\n\tkey_mgmt=NONE\n\tpriority=1\n}\n");
     CHECK_STR(m.status(), "saved; Restart to use Wi-Fi");
     CHECK_EQ(m.pending().wifi, 1);
+    // wifi が on になったので、その場で保存と再起動を尋ねる (#536)。状態の行はそのまま出す
+    CHECK_EQ(m.inLeavePrompt(), true);
+    CHECK_STR(m.currentLabel(), "Restart");
+    CHECK_EQ(anyLineHas(m, "saved; Restart to use Wi-Fi"), true);
+    m.key(menu_key::ESC);
+    CHECK_EQ(m.inWifi(), true);
     CHECK_STR(m.currentLabel(), "Restart");
     CHECK_EQ(anyLineHas(m, "* = applied after Restart"), true);
     m.key(menu_key::ENTER);
@@ -484,6 +492,33 @@ void testCloseWipes() {
     CHECK_EQ(m.wifiForTest().passWipedForTest(), true);
     CHECK_EQ(w.open, false);
     CHECK_EQ(w.writes, 0);
+    // 設定を変えてある: 閉じる前の確かめ (#536) が出る。戻ればパスワードは残り、閉じれば消す
+    m.open(s, s);
+    moveTo(m, "RAM");
+    m.key(menu_key::RIGHT);
+    moveTo(m, "Wi-Fi");
+    m.key(menu_key::ENTER);
+    moveTo(m, "Add by name");
+    m.key(menu_key::ENTER);
+    typeUs(m, "Net");
+    m.key(menu_key::DOWN);
+    typeUs(m, "secretpass");
+    m.key(menu_key::SCROLL_LOCK);
+    CHECK_EQ(m.isOpen(), true);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    CHECK_EQ(m.wifiForTest().passLenForTest(), 10u);
+    m.key(menu_key::ESC);
+    CHECK_EQ(m.inWifi(), true);
+    CHECK_EQ(m.wifiForTest().passLenForTest(), 10u);
+    CHECK_EQ(w.open, true);
+    m.key(menu_key::SCROLL_LOCK);
+    m.key(menu_key::DOWN);
+    CHECK_STR(m.currentLabel(), "Close without saving");
+    m.key(menu_key::ENTER);
+    CHECK_EQ(m.isOpen(), false);
+    CHECK_EQ(m.wifiForTest().passWipedForTest(), true);
+    CHECK_EQ(w.open, false);
+    CHECK_EQ(w.writes, 0);
     // Esc での取り消しも消す
     m.open(s, s);
     moveTo(m, "Wi-Fi");
@@ -500,6 +535,102 @@ void testCloseWipes() {
 }
 
 // 名前を打って足した網 (scan_ssid=1) のパスワードを変えても、scan_ssid=1 を残す
+// Wi-Fi の on / off を変えたら、その場で保存と再起動を尋ねる (#536)。on にしても再起動で動かないとき (net=off など) は
+// 出さない (ページの 2 行目の理由を隠さない)
+void testToggleAsksRestart() {
+    FakeWifi w;
+    w.st.live = false;
+    w.st.restartHelps = true;
+    Host h;
+    h.wifi = &w;
+    Menu m(h);
+    Settings s;
+    m.open(s, s);
+    if (!moveTo(m, "Wi-Fi")) return;
+    m.key(menu_key::ENTER);
+    CHECK_STR(m.currentLabel(), "Wi-Fi");
+    m.key(menu_key::RIGHT);
+    CHECK_EQ(m.pending().wifi, 1);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    m.key(menu_key::ENTER);
+    CHECK_EQ(h.restarts, 1);
+    CHECK_EQ(h.restarted.wifi, 1);
+    CHECK_EQ(m.isOpen(), false);
+    CHECK_EQ(w.open, false);
+    // 再起動しても動かない
+    w.st.restartHelps = false;
+    w.st.reason = "Wi-Fi needs net=on in pix68k.cfg";
+    h.savesOnRestart = true; // ベアメタル版と同じ
+    m.open(s, s);
+    moveTo(m, "Wi-Fi");
+    m.key(menu_key::ENTER);
+    m.key(menu_key::RIGHT);
+    CHECK_EQ(m.pending().wifi, 1);
+    CHECK_EQ(m.inLeavePrompt(), false);
+    // そのまま閉じようとしたときの確かめには、動かない理由を出す
+    m.key(menu_key::SCROLL_LOCK);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    CHECK_EQ(anyLineHas(m, "Wi-Fi needs net=on in pix68k.cfg"), true);
+    // Back で戻り、主のページで保存する: 「再起動で反映」とは言わず、理由を添える。閉じるときの 2 行目も同じ
+    m.key(menu_key::ESC);
+    m.key(menu_key::ESC);
+    CHECK_EQ(m.inWifi(), false);
+    moveTo(m, "Save settings");
+    m.key(menu_key::ENTER);
+    CHECK_STR(m.status(), "settings saved; Wi-Fi needs net=on in pix68k.cfg");
+    m.key(menu_key::ESC);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    CHECK_EQ(anyLineHas(m, "Wi-Fi needs net=on in pix68k.cfg"), true);
+    CHECK_STR(m.currentLabel(), "Back"); // 再起動は勧めない
+    m.key(menu_key::UP);
+    CHECK_STR(m.currentLabel(), "Close (saved)");
+    m.key(menu_key::ENTER);
+    CHECK_EQ(m.isOpen(), false);
+    // 動いているのを off にする
+    w.st.live = true;
+    Settings on;
+    on.wifi = 1;
+    m.open(on, on);
+    moveTo(m, "Wi-Fi");
+    m.key(menu_key::ENTER);
+    m.key(menu_key::RIGHT);
+    CHECK_EQ(m.pending().wifi, 0);
+    CHECK_EQ(m.inLeavePrompt(), true);
+}
+
+// 消す確かめ (Delete の 1 回目) のあとで設定メニューのキーを押し、閉じる前の確かめ (#536) から戻ったら、次の Enter では消さない
+void testDeleteDisarmedByLeavePrompt() {
+    FakeWifi w;
+    w.st.live = true;
+    strcpy(w.cfg, "country=JP\nnetwork={\n\tssid=\"Hidden\"\n\tscan_ssid=1\n\tpsk=\"oldpass1\"\n\tpriority=1\n}\n");
+    w.cfgLen = strlen(w.cfg);
+    Host h;
+    h.wifi = &w;
+    Menu m(h);
+    Settings s;
+    s.wifi = 1;
+    m.open(s, s);
+    if (!moveTo(m, "RAM")) return;
+    m.key(menu_key::RIGHT);
+    if (!moveTo(m, "Wi-Fi")) return;
+    m.key(menu_key::ENTER);
+    if (!moveTo(m, "Saved networks")) return;
+    m.key(menu_key::ENTER);
+    m.key(menu_key::ENTER); // Hidden
+    if (!moveTo(m, "Delete")) return;
+    m.key(menu_key::ENTER);
+    CHECK_STR(m.status(), "press Enter again to delete");
+    m.key(menu_key::SCROLL_LOCK);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    m.key(menu_key::ESC);
+    CHECK_EQ(m.inWifi(), true);
+    m.key(menu_key::ENTER);
+    CHECK_EQ(w.writes, 0);
+    CHECK_STR(m.status(), "press Enter again to delete");
+    m.key(menu_key::ENTER);
+    CHECK_EQ(w.writes, 1);
+}
+
 void testChangePasswordKeepsHidden() {
     FakeWifi w;
     w.st.live = true;
@@ -659,6 +790,8 @@ int main() {
     testScanAndSave();
     testManualAndRestart();
     testCloseWipes();
+    testToggleAsksRestart();
+    testDeleteDisarmedByLeavePrompt();
     testChangePasswordKeepsHidden();
     testReconnectSettles();
     testReconnectFailures();

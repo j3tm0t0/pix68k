@@ -137,6 +137,7 @@ void VideoReplayer::apply(uint32_t e) {
         else if (off == VideoJournal::CTL_VDISP) shadow_.beginVerticalDisplay();
         else if (off == VideoJournal::CTL_CONTRAST) shadow_.setContrast(v);
         else if (off == VideoJournal::CTL_SPRITE_RAM) shadow_.setSpriteRam(v != 0);
+        else if (off == VideoJournal::CTL_STEREO) shadow_.setStereo((uint8_t)v);
         break;
     }
 }

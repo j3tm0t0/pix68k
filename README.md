@@ -124,6 +124,8 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `neptune_mac` | MAC アドレス、`pi` (ベアメタル版だけ) | `02:68:6b:00:00:01` | Neptune-X の MAC アドレス。`pi` は Raspberry Pi の MAC アドレスを使う。ホスト版で `pi` を書くと、`neptune=on` のときは正しくない MAC アドレスとして終了する | ○ |
 | `neptune_link` | `eth`、`echo` など | ベアメタル版は `eth`、ホスト版は `echo` | Neptune-X のフレームの送受信先 | ○ |
 | `sprite_ram` | `32k`、`64k` | `32k` | スプライトのメモリの量。`64k` でスプライトのメモリを増設した状態にする (PCG のパターンを 256 個から 512 個にする本体の改造。[video.md](docs/video.md) の「スプライトのメモリの増設」) | ○ |
+| `stereo` | `off`、`sbs` | `off` | 立体視端子 (3D スコープ) を使うソフトの左右の目の絵を、HDMI に Side by Side 表示で出す。3D 対応の HMD やテレビで立体に見る ([video.md](docs/video.md) の「立体視端子の絵を Side by Side 表示で出す」) | ○ |
+| `stereo_swap` | `on`、`off` | `off` | `stereo=` で出すときに、左右の目を入れ替える | ○ |
 | `rs232c` | `off`、`tcp:PORT` | `off` | RS-232C を TCP につなぐ。ベアメタル版は `net=on` が要る | ○ |
 | `fuk` | `off`、`on`、ホスト版は `PORT_A,PORT_B` も | `off` | USB につないだ FUK (ふろっぴU君。実物の FDC と FDD) を、内蔵の FDC の代わりに使う。ベアメタル版は Pi 4 と Pi 5 だけ。使っている間は `fd0`、`fd1` を使わず、ステートは保存できない ([fuk.md](docs/fuk.md)) | ○ |
 | `fuk_lead` | `0`〜`200000` | `0` | FUK の DMA の Read のデータを渡し始めるまでの遅れ (マイクロ秒)。`0` は 1 フレーム + その 1/8 を上限に自動で決める ([fuk.md](docs/fuk.md) の「Read のデータを渡す時刻」) | ○ |
@@ -137,6 +139,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `midi_uart` | `0`〜`5`、`10` | `0` | `midi_out=uart` で使う UART の番号 (使える番号は機種で違う) | - |
 | `midi_uart_family` | `gs`、`mt32` | `gs` | UART の先の音源の種類 | ○ |
 | `net` | `on`、`off` | `off` | ネットワークの口 (HTTP と syslog) ([network-api.md](docs/network-api.md)) | - |
+| `bluetooth` | `on`、`off` | `off` | ベアメタル版の Pi 4 / Pi 400 / Pi 5 で、内蔵の Bluetooth でゲームパッド (DualShock 4) をつなぐ。試作。ファームウェアを別に置く ([bluetooth.md](docs/bluetooth.md)) | - |
 | `net_ip`、`net_gw`、`net_dns` | アドレス | DHCP | 固定のアドレス (`192.168.1.50/24`)、ゲートウェイ、DNS サーバ | - |
 | `net_name` | ホスト名 | `pix68k` | DHCP で送るホスト名 | - |
 | `net_allow` | CIDR かアドレスの並び | なし | ネットワークの口を使ってよい相手 | - |
@@ -229,7 +232,7 @@ autotype_wait = 15
   何か押すと待つのをやめる (Shift などの修飾キーだけと、ゲームパッドの左右では止まらない。起動したときから押したままのゲームパッドのボタンも数えない)。組み合わせが 1 つもなければメニューは出さず、今までどおり `pix68k.cfg` で起動する。
   メニューを出すときは、その分 (`profile_wait=` 秒ほど) 起動が遅くなる。キーボードとゲームパッドのために USB の装置を X68000 を動かす前に探し、探し終えてから少なくとも 2 秒は待つ
 - **pix68k.cfg との重ね方**: 組み合わせを選んだときは、`pix68k.cfg` からは共通の項目 (`net`、`net_*`、`syslog`、`keyboard`、`hat`、
-  `video_filter`、`video_scale`、`osd`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`write_back`、`boot_warn`、`profile_wait`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
+  `video_filter`、`video_scale`、`osd`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`write_back`、`boot_warn`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
   X68000 の構成 (CPU、メモリ、ディスク、拡張ボード、MIDI、`autotype`) は組み合わせのファイルだけから読む。書いていない項目は既定の値になる。
   `pix68k.cfg` の `fd0=` などが組み合わせに混ざらないようにするためで、`pix68k.cfg` に写して使っていた控えのファイルは、そのまま置けば写したときと同じ構成になる。
   組み合わせのファイルに共通の項目を書けば、そちらを使う
@@ -289,6 +292,7 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
 - Raspberry Pi 400: 本体のキーボードは、ラズベリーのキーを押している間ほかのキーを X68000 にしかないキーに置き換える (ラズベリー + 1〜5 が XF1〜XF5 など)。
   英語 (US) 版と日本語版は自動で見分ける (日本語版では 半角/全角 のキーが 全角 になる)。ほかの国の配列の Pi 400 は US 版として扱う
 - マウスとゲームパッド: USB マウスは X68000 のマウス、USB ゲームパッドはジョイスティック 1、2 になる。
+  `joy1=cyber` / `joy2=cyber` で、そのポートをサイバースティックのアナログモードにし、ゲームパッドの右スティック (スロットルは左スティックの上下など) で操作する ([docs/cyberstick.md](docs/cyberstick.md))。
   ゲームパッドの Start と Select を同時に押すと、X68000 をリセットする (設定メニューの Reset と同じ。ベアメタル版では、Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S と PCEngine PAD) か、`pads.txt` に Start と Select を割り当てたゲームパッドで使える。`pads.txt` は設定メニューの Gamepad setup で作れる ([docs/settings-menu.md](docs/settings-menu.md)))
   ホスト版では、ウィンドウの中を左クリックするとマウスを取り込み、中ボタンのクリックか Ctrl + Alt で戻す ([build-and-test.md](docs/build-and-test.md))
 

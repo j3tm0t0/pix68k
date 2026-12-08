@@ -602,13 +602,28 @@ struct OsdRect {
     int scale = 1;                  // 文字の倍率
     bool overlay = false;           // X68000 の画面に重なる (写すたびに描く)
     bool vertical = false;          // 1 項目ずつ縦に並べる (OSD_V_COLS 文字か、狭い並びの OSD_V_ITEM 文字 x h / 16 行)。false なら横 1 行
+    int mirror = 0;                 // 0 でなければ、x + mirror にも同じ絵を描く (stereo=sbs で左右の目の両方に出す。stereo_sbs.h)
 
     bool operator==(const OsdRect& o) const {
         return x == o.x && y == o.y && w == o.w && h == o.h && scale == o.scale && overlay == o.overlay &&
-               vertical == o.vertical;
+               vertical == o.vertical && mirror == o.mirror;
     }
     bool operator!=(const OsdRect& o) const { return !(*this == o); }
 };
+
+// stereo=sbs (左右の目の絵を並べて出す。stereo_sbs.h) の間の、画面の隅の表示 (右上の数字、左上のメッセージ、右下のバー、
+// 左下のミキサー) と設定メニューの置き方。表示の左半分 (幅 osdStereoHalf()) を 1 つの表示とみなして置き、右半分の
+// 同じ位置にもう 1 度描く (左右の目で同じ位置に見えるので、画面と同じ奥行きに見える)。幅は 4 画素にそろえる
+// (重ねる絵の x は 4 の倍数。1366 のように半分が 4 の倍数でない表示では、右の絵が半分の境目から 1〜3 画素ずれる)
+inline int osdStereoHalf(int fbW) { return fbW > 0 ? (fbW / 2) & ~3 : 0; }
+// 左半分に置いた r を、右半分にも描くようにする (half は osdStereoHalf())。並べた絵は表示いっぱいに出すので、
+// 必ず X68000 の画面に重ねる (overlay)。r が出さないもの (w が 0) なら、そのまま
+inline OsdRect osdMirror(OsdRect r, int half) {
+    if (half <= 0 || r.w <= 0 || r.x + r.w > half) return r;
+    r.mirror = half;
+    r.overlay = true;
+    return r;
+}
 
 // r が狭い並び (縦に並べて、1 行 OSD_V_ITEM 文字) か。並びは幅で見分ける
 inline bool osdIsNarrow(const OsdRect& r) { return r.vertical && r.w == OSD_V_ITEM * 8 * r.scale; }

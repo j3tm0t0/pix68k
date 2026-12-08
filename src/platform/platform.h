@@ -28,6 +28,22 @@ public:
         JOY_UP = 0x01, JOY_DOWN = 0x02, JOY_LEFT = 0x04, JOY_RIGHT = 0x08, JOY_A = 0x10, JOY_B = 0x20,
     };
 
+    // onAnalogStick() の状態 (サイバースティック CZ-8NJ2 / XE-1AJ のアナログモード)。
+    // ch[0] スティックの上下 (上が $00、下が $FF)、ch[1] 左右 (左が $00)、ch[2] スロットル (値が大きいほうが速い)、ch[3] オプション。
+    // 中央は $80。buttons は押していれば 1 (A2 / B2 は A' / B')
+    enum AnalogButton : uint16_t {
+        ANALOG_A = 0x001, ANALOG_B = 0x002, ANALOG_C = 0x004, ANALOG_D = 0x008, ANALOG_E1 = 0x010, ANALOG_E2 = 0x020,
+        ANALOG_START = 0x040, ANALOG_SELECT = 0x080, ANALOG_A2 = 0x100, ANALOG_B2 = 0x200,
+    };
+    struct AnalogStick {
+        uint8_t ch[4] = {0x80, 0x80, 0x80, 0x80};
+        uint16_t buttons = 0;
+        bool operator==(const AnalogStick& o) const {
+            return ch[0] == o.ch[0] && ch[1] == o.ch[1] && ch[2] == o.ch[2] && ch[3] == o.ch[3] && buttons == o.buttons;
+        }
+        bool operator!=(const AnalogStick& o) const { return !(*this == o); }
+    };
+
     virtual ~InputSink() {}
     virtual void onKey(uint8_t usage, bool down) = 0;
     // マウスが動いた / ボタンが変わった。dx、dy は前回からの移動量 (右と下が正)
@@ -40,6 +56,11 @@ public:
     virtual void onJoystick(int port, uint8_t bits) {
         (void)port;
         (void)bits;
+    }
+    // サイバースティックにしたポート (port は 0 か 1) の、今の軸とボタン。ふつうのジョイスティックのポートでは使わない
+    virtual void onAnalogStick(int port, const AnalogStick& stick) {
+        (void)port;
+        (void)stick;
     }
 };
 

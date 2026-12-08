@@ -48,6 +48,14 @@ int main() {
     // 設定メニュー (#449) の書きかけ
     CHECK_EQ(wifiSecretFile(fs, WIFI_CONFIG_TMP) == ImageCheck::IN_USE, true);
     CHECK_EQ(wifiSecretFile(fs, WIFI_CONFIG_BAD) == ImageCheck::IN_USE, true);
+    // Bluetooth のパッドのリンクキー (#525)
+    fs.error = false;
+    CHECK_EQ(wifiSecretFile(fs, "/pix68k/bt_keys.txt") == ImageCheck::IN_USE, true);
+    CHECK_EQ(wifiSecretFile(fs, "/PIX68K/BT_KEYS.TXT.old") == ImageCheck::IN_USE, true);
+    CHECK_EQ(wifiSecretFile(fs, "/pix68k/bt_keys.new") == ImageCheck::IN_USE, true);
+    CHECK_EQ(wifiSecretFile(fs, "/pix68k/bt_keysx.txt") == ImageCheck::FREE, true);
+    CHECK_EQ(wifiSecretFile(fs, "/pix68k/bt/BCM4345C5.hcd") == ImageCheck::FREE, true);
+    fs.error = true;
     // 別名になりえない名前は、読めなくても今までと同じ
     CHECK_EQ(wifiSecretFile(fs, "/pix68k/pix68k.cfg") == ImageCheck::FREE, true);
 
@@ -56,6 +64,10 @@ int main() {
     CHECK_EQ(putDirsToMake("/pix68k/pix68k.cfg", dirs), 1);
     CHECK_EQ(strcmp(dirs[0], "/pix68k"), 0);
     CHECK_EQ(putDirsToMake("/pix68k/wifi", dirs), 1); // /pix68k の直下のファイル
+    CHECK_EQ(putDirsToMake("/pix68k/bt/BCM4345C5.hcd", dirs), 2);
+    CHECK_EQ(strcmp(dirs[1], "/pix68k/bt"), 0);
+    CHECK_EQ(putDirsToMake("/pix68k/bt/x/y", dirs), 0);
+    CHECK_EQ(putDirsToMake("/pix68k/bt", dirs), 1);
     CHECK_EQ(putDirsToMake("/pix68k/wifi/brcmfmac43456-sdio.bin", dirs), 2);
     CHECK_EQ(strcmp(dirs[0], "/pix68k"), 0);
     CHECK_EQ(strcmp(dirs[1], "/pix68k/wifi"), 0);

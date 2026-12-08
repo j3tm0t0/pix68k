@@ -108,6 +108,8 @@ void CKernel::ClosedPadMenu() {
     for (int s = 0; s < 2; s++) {
         m_PadMenu[s].closed();
         m_PadWant[s] = 0;
+        ReleaseAnalogStick(s);
+        ResumeCyberStick(s); // 最後に受け取った値から見直す (手を離していれば、次の押下から渡る)
     }
 }
 
@@ -126,6 +128,7 @@ void CKernel::OpenMenu() {
         m_Mouse.flush([emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
         for (int s = 0; s < 2; s++)
             if (m_PadSent[s] != 0 && emu->joystickEvent(s, 0)) m_PadSent[s] = 0;
+        for (int s = 0; s < 2; s++) ReleaseAnalogStick(s); // サイバースティックも中央にし、離すまで渡さない
         const bool done = !m_Keys.pending() && !m_Mouse.pending() && m_PadSent[0] == 0 && m_PadSent[1] == 0;
         LeaveCritical();
         if (done) break;
@@ -260,7 +263,11 @@ void CKernel::DrawMenu() {
     m_MixerState.invalidate(); // 左下のミキサーも同じ (メニューを開いている間は出さない)
     // 日本語のファイル名は CGROM の字で描く
     const uint8_t* cg = m_pEmulator != nullptr ? m_pEmulator->cgRom() : nullptr;
-    m_Menu.draw((uint32_t*)base, (int)(pitch / 4), sw, sh, 0xff000000u, cg, cg != nullptr ? x68k::Machine::CG_SIZE : 0);
+    // stereo=sbs で左右に並べた絵を表示の幅いっぱいに写しているときは、メニューを左右の目の両方に描く
+    // (表示の左半分と右半分を 1 つずつの表示とみなす。platform::osdStereoHalf())
+    const int half = main != nullptr && main->stereo ? m_ShownStereoHalf : 0;
+    m_Menu.drawHalves((uint32_t*)base, (int)(pitch / 4), sw, sh, half, 0xff000000u, cg,
+                      cg != nullptr ? x68k::Machine::CG_SIZE : 0);
     if (canvas != nullptr && !lost) platform::copyFrame(shown, pitch, canvas, pitch, sw, sh);
     // X68000 の画面の上にメニューを描いたので、次に写すときはすべての行を写す
     m_RowCache.valid = false;
@@ -484,6 +491,11 @@ const char* CKernel::SavePadMap(const platform::PadMap& map, int slot) {
         if (found == nullptr || (s != slot && found == m_PadMap[s] && !found->sameKey(map))) continue;
         m_PadMap[s] = found;
         m_PadLayout[s] = nullptr;
+        // pads.txt の割り当てがあるゲームパッドは、サイバースティックに使わない。次のレポートで決め直すまで、
+        // 前の判定でアナログの値を渡さないようにする (メニューを閉じたときの ResumeCyberStick())
+        m_CyberEligible[s] = false;
+        m_CyberLive[s] = false;
+        ReleaseAnalogStick(s);
         m_PadReset[s].reset();
         if (!m_PadRawValid[s]) continue;
         const int hat0 = m_PadRaw[s].nhats > 0 ? m_PadHat[s].decode(m_PadRaw[s].hats[0]) : 8;
