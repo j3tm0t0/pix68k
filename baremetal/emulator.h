@@ -228,7 +228,13 @@ public:
     bool discardingInput() const { return __atomic_load_n(&discardInput_, __ATOMIC_ACQUIRE) != 0; }
     void setDiscardInput(bool on) { __atomic_store_n(&discardInput_, on ? 1u : 0u, __ATOMIC_RELEASE); }
     // X68000 のキーボードの LED (Keyboard::leds() の値)
-    uint8_t leds() const { return __atomic_load_n(&leds_, __ATOMIC_RELAXED); }
+    uint8_t leds() const { return (uint8_t)__atomic_load_n(&leds_, __ATOMIC_RELAXED); }
+    // LED の明るさ (Keyboard::ledBrightness() の値。0 が最も明るい)。LED と同じ値から読む (leds() と別々に読むと、間で変わることがある)
+    void leds(uint8_t& leds, uint8_t& brightness) const {
+        const uint16_t v = __atomic_load_n(&leds_, __ATOMIC_RELAXED);
+        leds = (uint8_t)v;
+        brightness = (uint8_t)(v >> 8);
+    }
     // マウス: X68000 に送ったパケットの数と、受け取った移動量の合計 (ログ用)
     void mouseStats(uint32_t& packets, int32_t& dx, int32_t& dy) const {
         packets = __atomic_load_n(&mousePackets_, __ATOMIC_RELAXED);
@@ -550,7 +556,7 @@ private:
     uint8_t joyTurboSeen_[2] = {0, 0};
     uint8_t joyTurboPressed_[2] = {0, 0}; // 同じく、ふつうのジョイスティックの連射のトリガ (コア 1 だけが使う)
     uint32_t analogAxesSent_[2] = {ANALOG_CENTER, ANALOG_CENTER}, analogButtonsSent_[2] = {0, 0}; // コア 1 が Machine に渡した値
-    uint8_t leds_ = 0xff;
+    uint16_t leds_ = 0xff; // 下位 8 ビットが Keyboard::leds()、上位が Keyboard::ledBrightness()
     uint32_t mousePackets_ = 0;
     uint16_t mouseQueued_ = 0;     // コア 0 (USB の割り込みか、割り込みを止めたコア 0) が書く
     uint16_t mouseDispatched_ = 0; // コア 1 が書く

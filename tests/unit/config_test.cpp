@@ -237,6 +237,10 @@ void testSettings() {
     CHECK_EQ((int)applySetting(s, "max_speed_limit", "100"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(s, "keyboard", "pi400"), (int)SettingResult::OK);
     CHECK_EQ(s.keyboard, 2);
+    // ZUIKI X68000 Z のキーボード (#565)。読んだあと、ほかの値に戻す
+    CHECK_EQ((int)applySetting(s, "keyboard", "zuiki"), (int)SettingResult::OK);
+    CHECK_EQ(s.keyboard, 4);
+    CHECK_EQ((int)applySetting(s, "keyboard", "pi400"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(s, "hat", "1"), (int)SettingResult::OK);
     CHECK_EQ(s.hat, 1);
     CHECK_EQ(s.padLog, 0);
@@ -763,6 +767,24 @@ void testEject() {
     CHECK_EQ(v[0], 0);
 }
 
+// keyboard=zuiki を保存し、読み直すと同じ値になる (#565)
+void testKeyboardZuikiSave() {
+    printf("keyboard=zuiki: save and reload\n");
+    const char* text = "keyboard=auto\n";
+    ConfigText c;
+    c.load(text, strlen(text));
+    Settings base;
+    platform::readSettings(c, base, [](const char*, const char*, SettingResult) {}, [](const char*) {});
+    CHECK_EQ(base.keyboard, 0);
+    Settings z = base;
+    z.keyboard = 4;
+    CHECK_EQ(platform::writeSettings(c, z, base), 1);
+    CHECK_EQ(same(c, "keyboard=zuiki\n"), 1);
+    Settings again;
+    platform::readSettings(c, again, [](const char*, const char*, SettingResult) {}, [](const char*) {});
+    CHECK_EQ(again.keyboard, 4);
+}
+
 // bus_sync_sprite を変えて保存し、読み直すと同じ値になる (on にする場合と、off に戻す場合。#218)
 void testBusSyncSpriteSave() {
     printf("bus_sync_sprite: save and reload\n");
@@ -909,6 +931,7 @@ int main() {
     testBom();
     testSettings();
     testEject();
+    testKeyboardZuikiSave();
     testBusSyncSpriteSave();
     testLegacySave();
     return finish();

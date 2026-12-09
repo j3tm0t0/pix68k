@@ -1,7 +1,7 @@
 // 設定メニュー: X68000 の画面の上に重ねて出す。ベアメタル版とホスト版で同じものを使う。
 //
 // 開き方: メニューのキー (isMenuKey(): Scroll Lock、Application、Menu。ベアメタル版は左 GUI + M も Menu にする
-// (platform/key_remap.h。Pi 400 はラズベリー + M)。ホスト版は F12 も)。
+// (platform/key_remap.h。Pi 400 はラズベリー + M、ZUIKI X68000 Z のキーボードは OPT.1 + OPT.2 + HELP)。ホスト版は F12 も)。
 // ゲームパッドの Home か Select + 上でも開き、メニューの中のボタンはこれらのキーに置き換えて渡す (platform/input_map.h の PadMenuInput)。
 // どれも X68000 のキーに対応していない usage なので、X68000 のキーを潰さない。
 // 開いている間、キーは X68000 に送らない (MenuKeyFilter)。開くときに押しているキーはすべて離したことにし、

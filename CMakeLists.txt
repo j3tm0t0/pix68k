@@ -480,6 +480,11 @@ target_link_libraries(key_remap_test x68k)
 target_include_directories(key_remap_test PRIVATE src)
 target_compile_options(key_remap_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME key_remap_test COMMAND key_remap_test)
+add_executable(zuiki_kbd_test tests/unit/zuiki_kbd_test.cpp)
+target_link_libraries(zuiki_kbd_test x68k)
+target_include_directories(zuiki_kbd_test PRIVATE src)
+target_compile_options(zuiki_kbd_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME zuiki_kbd_test COMMAND zuiki_kbd_test)
 
 # 何台かの USB キーボードを合わせる処理と、Ctrl + Alt + Delete (ベアメタル版の再起動) の見分け方
 add_executable(key_merge_test tests/unit/key_merge_test.cpp)
@@ -511,6 +516,8 @@ set_tests_properties(circle_dma_patch_test PROPERTIES SKIP_RETURN_CODE 77)
 # あとからつないだ USB の装置 (#308): Circle の書き換え (tools/circle_hotplug_patch.sh) が、つないでから待って探し直すこと
 add_test(NAME circle_hotplug_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_hotplug_patch_test.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME circle_genet_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_genet_patch_test.sh ${CMAKE_SOURCE_DIR})
+# ZUIKI X68000 Z のキーボード (#565): Circle の書き換え (tools/circle_kbd_patch.sh) が、つないだときの SetLEDs() を Z にだけ送らないこと
+add_test(NAME circle_kbd_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_kbd_patch_test.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME circle_wlan_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_wlan_patch_test.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(circle_wlan_patch_test PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME circle_xhci_cmd_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_xhci_cmd_patch_test.sh ${CMAKE_SOURCE_DIR})

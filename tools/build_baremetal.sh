@@ -67,7 +67,7 @@ rsync -a --delete --exclude .git \
   --exclude /lib/dmachannel.cpp --exclude /lib/dma4channel.cpp --exclude /lib/sound/dmasoundbuffers.cpp \
   --exclude /lib/usb/xhcirootport.cpp --exclude /lib/usb/usbstandardhub.cpp --exclude /lib/usb/xhcicommandmanager.cpp \
   --exclude /include/circle/usb/xhcicommandmanager.h --exclude /lib/usb/xhciusbdevice.cpp --exclude /lib/usb/usbdevice.cpp \
-  --exclude /lib/bcm54213.cpp --exclude /include/circle/usb/pix68k_ufi_gate.h \
+  --exclude /lib/bcm54213.cpp --exclude /lib/usb/usbkeyboard.cpp --exclude /include/circle/usb/pix68k_ufi_gate.h \
   "$ROOT/external/circle/" "$OUT/circle/"
 cd "$OUT/circle"
 if [ -n "$WIFI" ]; then sh "$ROOT/tools/circle_wlan_patch.sh" "$ROOT/external/circle" .; fi
@@ -196,6 +196,10 @@ done
 GENET=lib/bcm54213.cpp
 sh "$ROOT/tools/circle_genet_patch.sh" "$ROOT/external/circle/$GENET" "$GENET.tmp"
 if cmp -s "$GENET.tmp" "$GENET"; then rm "$GENET.tmp"; else mv "$GENET.tmp" "$GENET"; fi
+# USB キーボード: ZUIKI X68000 Z のキーボードには、つないだときの SetLEDs() を送らない (#565。理由は tools/circle_kbd_patch.sh に書いた)
+USBKBD=lib/usb/usbkeyboard.cpp
+sh "$ROOT/tools/circle_kbd_patch.sh" "$ROOT/external/circle/$USBKBD" "$USBKBD.tmp"
+if cmp -s "$USBKBD.tmp" "$USBKBD"; then rm "$USBKBD.tmp"; else mv "$USBKBD.tmp" "$USBKBD"; fi
 
 # カーネルの大きさの上限 (Circle の KERNEL_MAX_SIZE。MB の単位。既定は 2MB)。.bss を含めた終わり (_end) が
 # 読み込む番地 (64 ビットは 0x80000、32 ビットの Pi 2 は 0x8000) + この値を超えると、Circle の sysinit() が何も表示せずに止まる。Pi 3 / Pi 4 / Pi 5 は 68030 / 68060 の命令表

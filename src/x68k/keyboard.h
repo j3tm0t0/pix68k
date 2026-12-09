@@ -9,7 +9,9 @@
 // 本体からキーボードへのコマンド (MFP の送信データ):
 //   $40-$47  マウスの制御信号 (MSCTRL)。無視する
 //   $48/$49  キーデータの送出を禁止 / 許可
-//   $50-$5F  X1 互換モード、LED の明るさ、テレビの制御など。無視する
+//   $54-$57  LED の明るさ ($54 が最も明るく、$57 が最も暗い)。ledBrightness() で読める (ZUIKI X68000 Z のキーボードに出す。
+//            platform/zuiki_kbd.h)。状態の保存には入れない (ステートを読んでも、そのときの明るさのまま)
+//   $50-$5F  ほか (X1 互換モード、テレビの制御など)。無視する
 //   $60-$6F  リピートが始まるまでの時間 = 200 + 100 * n ms (既定 500ms)
 //   $70-$7F  リピートの間隔 = 30 + 5 * n * n ms (既定 110ms)
 //   $80-$FF  LED (bit0 かな、1 ローマ字、2 コード入力、3 CAPS、4 INS、5 ひらがな、6 全角。0 で点灯)。
@@ -82,6 +84,8 @@ public:
     bool enabled() const { return enabled_; }
     // LED の状態 (本体から受けた $80-$FF の値。0 のビットが点灯)
     uint8_t leds() const { return leds_; }
+    // LED の明るさ (本体から受けた $54-$57 の下 2 ビット。0 が最も明るい)
+    uint8_t ledBrightness() const { return ledBrightness_; }
     // LED のビット (leds() で 0 なら点灯)
     enum Led : uint8_t {
         LED_KANA = 0x01, LED_ROMAJI = 0x02, LED_CODE = 0x04, LED_CAPS = 0x08, LED_INS = 0x10,
@@ -115,6 +119,7 @@ private:
     bool anyPending_ = false;
     bool enabled_ = true;
     uint8_t leds_ = 0xff;
+    uint8_t ledBrightness_ = 0;
     uint32_t delayMs_ = 500, intervalMs_ = 110;
     uint8_t repeatCode_ = 0;   // リピートするキー (0 ならなし)
     uint64_t nextRepeat_ = 0;

@@ -109,8 +109,14 @@ void testMemoryMapPeek() {
     CHECK_EQ(ok, true);
     CHECK_EQ(m.peek8(0xf00000, ok), 0x34);
     CHECK_EQ(m.peek8(0xfbffff, ok), 0x56);
-    m.peek8(0xfc0000, ok); // 内蔵 SCSI の ROM はない
-    CHECK_EQ(ok, false);
+    // 内蔵 SCSI の ROM はない: $FC0000-$FDFFFF は使われておらず、IPL ROM と同じものが読める (#560。ch30_omake.sys は
+    // バスエラーの用意をせずに $FC0024 を読んで、内蔵 SCSI の ROM があるかを見る)
+    CHECK_EQ(m.peek8(0xfc0000, ok), 0x12);
+    CHECK_EQ(ok, true);
+    bool ok2 = false;
+    CHECK_EQ(m.peek8(0xfdffff, ok), m.peek8(0xffffff, ok2));
+    CHECK_EQ(ok, true);
+    CHECK_EQ(ok2, true);
     m.peek8(0x3fffff, ok); // RAM 4MB の最後
     CHECK_EQ(ok, true);
     m.peek8(0x400000, ok); // RAM の外
@@ -153,6 +159,30 @@ void testBusErrors() {
     // ROM への書き込み
     CHECK_EQ(causesBusError({0x13c0, 0x00fe, 0x0000}), true); // move.b d0,$fe0000
     CHECK_EQ(causesBusError({0x13c0, 0x00f0, 0x0000}), true); // move.b d0,$f00000 (CGROM)
+    // 内蔵 SCSI の ROM の場所は、ROM がなくても読める (IPL ROM と同じものが見える。#560)
+    CHECK_EQ(causesBusError({0x2039, 0x00fc, 0x0024}), false); // move.l $fc0024,d0
+    CHECK_EQ(causesBusError({0x1039, 0x00fd, 0xffff}), false); // move.b $fdffff,d0
+    CHECK_EQ(causesBusError({0x13c0, 0x00fc, 0x0000}), true); // move.b d0,$fc0000 (書き込みはバスエラーのまま)
+    // XVI、Compact、X68030 の IPL ROM (SRAM の初期値の ROM 起動の番地が $FC0000) では、内蔵 SCSI の ROM がなければバスエラー
+    // (これらの IPL ROM は STD の起動で $FC0000 を読み、バスエラーで内蔵 SCSI がないとみる)
+    // IPL ROM 1.0 でも、SRAM の ROM 起動の番地 ($ED000C) がいま $FC0000-$FDFFFF を指していればバスエラー (IPL ROM 1.0 も
+    // STD の起動でこの番地を読む。XVI などの IPL ROM で初期化した SRAM を使い回したとき)。
+    // ウェイトを入れるとき (68000 の既定) と入れないとき (読み出しが表 (updateFastPages) を通る) の両方で見る
+    for (bool waits : {true, false})
+        for (uint32_t def : {0x00fc0000u, 0x00bffffcu})
+            for (uint32_t live : {0x00000000u, 0x00fc0000u, 0x00ea0020u}) {
+                x68k::Config cfg;
+                cfg.busWait68000 = waits;
+                x68k::Machine m(cfg);
+                Rom rom;
+                memcpy(rom.b + 0x10842, "\x82\x77" "68000W", 8);
+                rom.put32(0x10842 + 0x0c, def);
+                for (int i = 0; i < 4; i++) m.sram()[0x0c + i] = (uint8_t)(live >> (24 - 8 * i));
+                rom.code({0x2039, 0x00fc, 0x0024}); // move.l $fc0024,d0
+                Result r = runRom(m, rom);
+                CHECK_EQ(r.d7 == 1, def == 0x00fc0000u || live == 0x00fc0000u);
+                CHECK_EQ(x68k::Machine::iplExpectsScsiRom(rom.b), def == 0x00fc0000u);
+            }
     // ボードがない I/O
     CHECK_EQ(causesBusError({0x1039, 0x00ea, 0x0000}), true); // 外付け SCSI
     CHECK_EQ(causesBusError({0x1039, 0x00e9, 0xe000}), true); // 数値演算プロセッサ
@@ -1961,11 +1991,42 @@ void testScsiRom30() {
 }
 #endif
 
+// CPU が本体の 24 ビットのバスに出す番地 (boot_warn の SCSI の起動の番地の判定に使う。#560)
+void testReachesBus24() {
+    {
+        x68k::Machine m;
+        CHECK_EQ(m.reachesBus24(0x05ea0024), true);
+        CHECK_EQ(m.reachesBus24(0x01ea0020), true);
+    }
+    {
+        x68k::Config cfg;
+        if (!cfg.setCpu(68030)) return;
+        cfg.highMemSize = 4u << 20;
+        x68k::Machine m(cfg);
+        CHECK_EQ(m.reachesBus24(0x00ea0024), true);
+        CHECK_EQ(m.reachesBus24(0xffea0024), true);
+        CHECK_EQ(m.reachesBus24(0x01000000), false); // ハイメモリ
+        CHECK_EQ(m.reachesBus24(0x013fffff), false);
+        CHECK_EQ(m.reachesBus24(0x01400000), true); // ハイメモリの外
+        CHECK_EQ(m.reachesBus24(0x10000000), true);
+    }
+    {
+        x68k::Config cfg;
+        if (!cfg.setCpu(68060)) return;
+        x68k::Machine m(cfg);
+        CHECK_EQ(m.reachesBus24(0x01000000), true); // 060turbo にハイメモリはない
+        CHECK_EQ(m.reachesBus24(0x10000000), false); // ローカルメモリ
+        CHECK_EQ(m.reachesBus24(0x1fffffff), false);
+        CHECK_EQ(m.reachesBus24(0x20ea0020), true);
+    }
+}
+
 int main() {
     const Case cases[] = {
         {"reset vector", testResetVector},
         {"memory map (peek)", testMemoryMapPeek},
         {"bus errors", testBusErrors},
+        {"reaches the 24-bit bus", testReachesBus24},
         {"user I/O area", testUserIo},
         {"FC2 pin cut", testCutFc2Pin},
         {"68000 memory (12MB, no high memory)", testMemory68000},

@@ -134,6 +134,7 @@ void Keyboard::reset() {
     anyPending_ = false;
     enabled_ = true;
     leds_ = 0xff;
+    ledBrightness_ = 0;
     delayMs_ = 500;
     intervalMs_ = 110;
     repeatCode_ = 0;
@@ -247,13 +248,15 @@ void Keyboard::command(uint8_t v) {
         leds_ = v;
     } else if ((v & 0xf8) == 0x48) {
         enabled_ = (v & 1) != 0;
+    } else if ((v & 0xfc) == 0x54) {
+        ledBrightness_ = (uint8_t)(v & 3);
     } else if ((v & 0xf0) == 0x60) {
         delayMs_ = 200 + 100u * (v & 0x0f);
     } else if ((v & 0xf0) == 0x70) {
         uint32_t n = v & 0x0f;
         intervalMs_ = 30 + 5 * n * n;
     }
-    // $40-$47 (マウスの制御)、$50-$5F (表示の制御など)、$00-$3F (テレビの制御) は何もしない
+    // $40-$47 (マウスの制御)、$54-$57 を除く $50-$5F (表示の制御など)、$00-$3F (テレビの制御) は何もしない
 }
 
 void Keyboard::flushPendingBreaks() {

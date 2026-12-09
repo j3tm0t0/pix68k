@@ -289,18 +289,22 @@ bool CKernel::runFloppyWrite(bool acceptPartial, platform::MenuText& msg) {
     return ok;
 }
 
-// 書き込みを許していること (experimental) と、前の書き込みが終わっていないことを、起動のあとで知らせる
-void CKernel::WarnUfdWrite() {
+// 書き込みを許していること (experimental) と、前の書き込みが終わっていないことを、起動のあとで知らせる。
+// 何か出したら true
+bool CKernel::WarnUfdWrite() {
+    bool shown = false;
     if (platform::UfiGate::enabledUnit() >= 0) {
         static const char kEnabled[] = "experimental:FDへの書き込みが有効です";
         netMessage(kEnabled, sizeof kEnabled - 1, 15);
+        shown = true;
     }
-    if (m_BootDrive == nullptr) return;
+    if (m_BootDrive == nullptr) return shown;
     CString mark;
     mark.Format("%s%s", m_BootDrive, kUfdMarkName);
     FILINFO fi;
-    if (f_stat(mark, &fi) != FR_OK) return;
+    if (f_stat(mark, &fi) != FR_OK) return shown;
     m_Logger.Write(FromMachine, LogWarning, "usb-fdd: the last write did not finish; see %s for the backup", (const char*)mark);
     static const char kText[] = "FDへの書き込みが終わっていません";
     netMessage(kText, sizeof kText - 1, 15);
+    return true;
 }

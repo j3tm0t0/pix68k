@@ -143,7 +143,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `net_allow` | CIDR かアドレスの並び | なし | ネットワークの口を使ってよい相手 | - |
 | `net_token` | 文字列 | なし | 書き込みとファイルの読み出しに要るトークン | - |
 | `syslog` | `アドレス:ポート` | なし | ログを UDP の syslog で送る先 (ポートを省くと 514) | - |
-| `keyboard` | `auto`、`usb`、`pi400us`、`pi400jp` | `auto` | キーボードの種類。`auto` は VID:PID から決める。Pi 400 の英語 (US) 版と日本語版は、ファームウェアが渡す配列の番号か、キーボードが返す国のコードで見分ける (ほかの国の配列は US 版として扱う) ([keyboard.md](docs/keyboard.md)) | - |
+| `keyboard` | `auto`、`usb`、`pi400us`、`pi400jp`、`zuiki` | `auto` | キーボードの種類。`auto` は VID:PID から決める。Pi 400 の英語 (US) 版と日本語版は、ファームウェアが渡す配列の番号か、キーボードが返す国のコードで見分ける (ほかの国の配列は US 版として扱う)。`zuiki` は ZUIKI X68000 Z のキーボード (`33dd:0011`。`auto` でも見つける) ([keyboard.md](docs/keyboard.md)) | - |
 | `hat` | `auto`、`0`、`1` | `auto` | ゲームパッドのハットの値の範囲を 0-7 / 1-8 に固定する | - |
 | `pad_log` | `on`、`off` | `off` | ゲームパッドのボタンとハットの生の値が変わるたびにログに出す (配置の分からないゲームパッドの並びを調べるため。調べ終えたら `off` に戻す) | - |
 | `video_scale` | `off`、`integer`、`aspect`、`full` | `aspect` (Raspberry Pi 2 は `integer`) | 画面の拡大の仕方 (下の「画面の出し方」) | ○ |

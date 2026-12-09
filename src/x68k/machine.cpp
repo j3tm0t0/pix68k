@@ -204,6 +204,8 @@ void Machine::updateFastPages() {
         for (uint32_t a = 0; a < Video::TVRAM_SIZE; a += 0x10000)
             setFastPage(s, (int)((0xe00000 + a) >> 16), video_->tvram() + a, nullptr);
         for (uint32_t a = 0; a < CG_SIZE; a += 0x10000) setFastPage(s, (int)((0xf00000 + a) >> 16), cg_ + a, nullptr);
+        // $FC0000-$FDFFFF: 内蔵 SCSI の ROM。内蔵 SCSI のない機種で IPL ROM と同じものが見えるとき (fcRom()) は、SRAM の
+        // 中身で変わるので表に入れず、readByte() で読む
         if (scsiRom_)
             for (uint32_t a = 0; a < SCSI_ROM_SIZE; a += 0x10000)
                 setFastPage(s, (int)((0xfc0000 + a) >> 16), scsiRom_ + a, nullptr);
@@ -237,7 +239,21 @@ bool Machine::setIplRom(const uint8_t* data, size_t size) {
     if (size != IPL_SIZE || !ipl_) return false;
     memcpy(ipl_, data, size);
     if (config_.cpuModel == m68k::CpuModel::M68060) patchIplFor060();
+    iplMirrorsAtFc_ = !iplExpectsScsiRom(ipl_);
     return true;
+}
+
+// IPL ROM が内蔵 SCSI のある機種のものか。SRAM の初期値の表 (先頭が SRAM の識別子 "\x82\x77" "68000W") で、ROM 起動の
+// 番地 ($ED000C) の初期値が内蔵 SCSI の ROM ($FC0000-$FDFFFF) を指していればそう見る。XVI、Compact、X68030 の IPL ROM は
+// $FC0000、内蔵 SCSI のない機種の IPL ROM 1.0 は $BFFFFC。表が見つからなければ false
+bool Machine::iplExpectsScsiRom(const uint8_t* ipl) {
+    static const uint8_t kMagic[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+    for (uint32_t i = 0; i + 0x10 <= IPL_SIZE; i += 2) {
+        if (memcmp(ipl + i, kMagic, sizeof kMagic) != 0) continue;
+        const uint32_t a = (uint32_t)ipl[i + 0x0c] << 24 | (uint32_t)ipl[i + 0x0d] << 16 | (uint32_t)ipl[i + 0x0e] << 8 | ipl[i + 0x0f];
+        return a >= 0xfc0000 && a < 0xfe0000;
+    }
+    return false;
 }
 
 // 060turbo では 68060 で動く IPL ROM (XEiJ の IPLROM 1.6 など、バージョン 1.4 以降) を使う。X68030 の IPL ROM (1.3) を
@@ -1394,7 +1410,10 @@ int Machine::readByte(uint32_t addr, int fc) {
     if (addr < 0xe80000) return video_->tvramRead(addr - 0xe00000);
     if (addr < 0xf00000) return ioRead(addr);
     if (addr < 0xfc0000) return cg_[addr - 0xf00000];
-    if (addr < 0xfe0000) return scsiRom_ ? scsiRom_[addr - 0xfc0000] : BUS_ERROR;
+    if (addr < 0xfe0000) {
+        const uint8_t* fc = fcRom();
+        return fc ? fc[addr - 0xfc0000] : BUS_ERROR;
+    }
     return ipl_[addr - 0xfe0000];
 }
 

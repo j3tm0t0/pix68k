@@ -2866,6 +2866,7 @@ int runMachine(Options& opt) {
     }
 
     bool sramBootWarn = false;
+    int scsiBootWarnId = -1; // SCSI の起動の設定の警告 (platform/boot_warn.h の 3 と 4。scsiBootWarn())
     if (opt.useSram) {
         // 正しい SRAM のファイル (16KB か、ベアメタル版の 16KB + 後書き。x68k/sram_file.h) のときだけ写す
         // (途中までのファイルで SRAM を半端に書き換えない)
@@ -2884,6 +2885,24 @@ int runMachine(Options& opt) {
             fprintf(stderr, "SRAM: %s is not a valid SRAM file (%zu bytes); ignored\n", opt.sram, size);
         }
         free(data);
+    }
+    if (opt.bootWarn) {
+        // SCSI から起動する ID と、外付け SCSI ボードから起動しない SRAM (platform/boot_warn.h の 3 と 4)。SRAM のファイルが
+        // ないときも見る (IPL ROM が初期値を書く)
+        const uint8_t* s = m->sram();
+        auto id0 = [](x68k::Spc& spc) { return spc.image(0) != nullptr || spc.isCdrom(0); };
+        // FUK (実物の FDD) にディスクが入っているかは分からないので、FUK のときは FD があるとみる
+        const bool otherBootDisk = m->fuk() != nullptr || m->fdc().image(0) != nullptr || m->fdc().image(1) != nullptr ||
+                                   m->sasi().image(0) != nullptr;
+        scsiBootWarnId = platform::scsiBootWarn(s, m->reachesBus24(platform::sramBootRomRaw(s)), m->scsiRom() != nullptr,
+                                                m->hasScsiEx(), m->scsiRom() && id0(m->spc()), m->hasScsiEx() && id0(m->spcEx()),
+                                                otherBootDisk);
+        if (scsiBootWarnId == platform::SCSI_BOOT_WARN_EX)
+            fprintf(stderr, "SRAM: SCSI ID 0 of the external SCSI board is not the boot target ($ED0018 = $%02X%02X, $ED000C = $%02X%02X%02X%02X%s) (boot_warn)\n",
+                    s[0x18], s[0x19], s[0x0c], s[0x0d], s[0x0e], s[0x0f], memcmp(s, "\x82\x77" "68000W", 8) ? ", not initialized" : "");
+        else if (scsiBootWarnId >= 0)
+            fprintf(stderr, "SRAM: the SCSI boot ID is %d, not 0 ($ED000C = $%02X%02X%02X%02X) (boot_warn)\n", scsiBootWarnId,
+                    s[0x0c], s[0x0d], s[0x0e], s[0x0f]);
     }
     m->setTime(opt.startTime >= 0 ? opt.startTime : localSeconds());
 
@@ -3014,6 +3033,11 @@ int runMachine(Options& opt) {
         messageDeadline = (uint64_t)SDL_GetTicks() + (uint64_t)platform::BOOT_WARN_SEC * 1000;
     };
     if (sramBootWarn) showWarn(platform::kBootWarnSram);
+    else if (scsiBootWarnId >= 0 && !opt.messageText[0]) { // --message の文を優先する
+        char text[64];
+        platform::scsiBootWarnText(scsiBootWarnId, text, sizeof text);
+        showWarn(text);
+    }
 
     HostMenu menuHost(opt, *m, disks, units);
     menuHost.midiFault = midiFault;

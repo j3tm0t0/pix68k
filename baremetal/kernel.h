@@ -418,7 +418,7 @@ private:
     struct TUfdWrite;
     TUfdWrite* m_pUfdWrite = nullptr;
     u8* m_pUfdBuf = nullptr;
-    void WarnUfdWrite();
+    bool WarnUfdWrite();
 public:
     bool ufdProgress(int phase, unsigned done, unsigned total);
 private:
@@ -433,6 +433,7 @@ private:
     void LoadSram();
     bool SaveSram(const u8* data);
     bool m_SramBootWarn = false; // 読んだ SRAM の起動装置が SRAM だった (WarnSramBoot())
+    int m_ScsiBootWarnId = -1;   // SCSI の起動の設定の警告 (platform/boot_warn.h の 3 と 4。scsiBootWarn()。WarnSramBoot())
     platform::BootWarnSeen m_BootWarnSeen;
     // dest を渡すと、フレームバッファの代わりにそこへ描く (1 行の大きさはフレームバッファと同じ。メニューの下書き)。
     // そのあとの m_RowCache、右上の数字などの状態、m_ShownScale、m_BezelShown は dest の中身を表すので、呼ぶ側は
@@ -651,7 +652,7 @@ private:
     static int OsdPiModel();
     void ExpireOsd();
     void ServiceMessage();
-    void WarnSramBoot();         // 起動装置が SRAM なら知らせる (boot_warn=。platform/boot_warn.h)
+    void WarnSramBoot(bool shown); // 起動装置が SRAM か、SCSI の起動の設定がおかしければ知らせる (boot_warn=。platform/boot_warn.h)
     void WarnBootSector(int drive); // FD のブートセクタが書き換えられていれば知らせる
     void SendGamePad(int slot);
     void ResumeCyberStick(int slot); // メニューや FUK の読み出しのあと、最後に受け取った値から見直す (割り込みを止めて呼ぶ)
@@ -1171,6 +1172,10 @@ private:
     platform::LedSender m_Leds[MaxKeyboards] = {platform::LedSender{CLOCKHZ / 4}, platform::LedSender{CLOCKHZ / 4},
                                                 platform::LedSender{CLOCKHZ / 4}, platform::LedSender{CLOCKHZ / 4}};
     int m_LedNext = 0; // 次に LED を送るかを見るキーボードの枠 (1 回の主ループで送るのは 1 台まで)
+    // キーボードごとの、ZUIKI X68000 Z のキーボード (33DD:0011) か。LED を SetLEDs() ではなく interface 1 への Feature report で送る
+    // (platform/zuiki_kbd.h)。keyboard= の種類ではなく VID:PID で決める (keyboard=zuiki をほかのキーボードに送らず、
+    // keyboard=usb にした Z のキーボードにも SetLEDs() を送らないため)
+    bool m_KbdZuiki[MaxKeyboards] = {};
     int32_t m_MouseShownDx = 0, m_MouseShownDy = 0; // ログに出したマウスの移動量の合計
     u64 m_MouseShownAt = 0;            // マウスの移動量をログに出した時刻 (1 秒に 1 回まで)
     x68k::SramSlots m_SramSlots;       // SRAM.DAT (スロット 0) と SRAM.BAK (スロット 1)

@@ -395,7 +395,7 @@ void Emulator::run() {
             m.ts6bga()->snapshot(tsFrames_[tsHandoff_.writer()]);
             tsHandoff_.publish([](unsigned) {}); // コア1は表示を受け持たない
         }
-        __atomic_store_n(&leds_, m.keyboard().leds(), __ATOMIC_RELAXED);
+        __atomic_store_n(&leds_, (uint16_t)(m.keyboard().leds() | m.keyboard().ledBrightness() << 8), __ATOMIC_RELAXED);
         __atomic_store_n(&mousePackets_, m.mouse().packets(), __ATOMIC_RELAXED);
         publishMouseFeedback();
         serviceRequests();

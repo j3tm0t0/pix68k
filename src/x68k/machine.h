@@ -451,6 +451,15 @@ public:
     // 足りないところは $FF。大きさが 0 か 8192 を超えるなら false
     bool setScsiExRom(const uint8_t* data, size_t size);
     bool hasScsiEx() const { return scsiExRom_ != nullptr; }
+    // CPU が番地 a を読むと、本体の 24 ビットのバス (a の下の 24 ビット) に出るか。68000 はいつも出る。68030 と 68060 は、
+    // ハイメモリ ($01000000 から highMemSize) と 060turbo のローカルメモリの範囲 ($10000000-$1FFFFFFF) でなければ出る
+    // (Cpu020 は、それ以外の番地を上の 8 ビットを無視して読む)。MMU の変換は見ない
+    bool reachesBus24(uint32_t a) const {
+        if (config_.cpuModel == m68k::CpuModel::M68000) return true;
+        if (config_.highMemSize && a - 0x01000000u < config_.highMemSize) return false;
+        if (config_.cpuModel == m68k::CpuModel::M68060 && a - Config::LOCAL_MEM_BASE < 0x10000000u) return false;
+        return true;
+    }
     void attachScsiEx(int id, HardDiskImage* image, bool cdrom = false, const CdToc* toc = nullptr) {
         spcEx_.attach(id, image, cdrom, toc);
         cdChanged();
@@ -579,6 +588,23 @@ public:
     const uint8_t* iplRom() const { return ipl_; }
     const uint8_t* cgRom() const { return cg_; }
     const uint8_t* scsiRom() const { return scsiRom_; }     // 内蔵 SCSI の ROM (なければ nullptr)
+    // $FC0000-$FDFFFF に見えるもの。内蔵 SCSI の ROM があればそれ。なければ、内蔵 SCSI のない機種の IPL ROM (1.0 など) では
+    // IPL ROM と同じもの (実機と同じ。ch30_omake.sys はバスエラーの用意をせずに $FC0024 を読む。#560)。XVI、Compact、X68030 の
+    // IPL ROM では nullptr (バスエラー)。これらの IPL ROM は STD の起動でも $ED000C (初期値 $FC0000) のロングを読んで内蔵 SCSI
+    // から起動しようとし、バスエラーなら内蔵 SCSI がないとみる。IPL ROM と同じものが見えると、そこへ飛んでエラーで止まる。
+    // IPL ROM 1.0 も STD の起動で $ED000C を読むので、SRAM の $ED000C がいま $FC0000-$FDFFFF を指していれば (XVI などの
+    // IPL ROM で初期化した SRAM を使い回したとき) nullptr にする。SRAM は書き換わるので、読むたびに見る (表 (updateFastPages)
+    // には IPL ROM と同じものは入れない)
+    const uint8_t* fcRom() const {
+        if (scsiRom_) return scsiRom_;
+        return iplMirrorsAtFc_ && !sramBootsFromFc() ? ipl_ : nullptr;
+    }
+    static bool iplExpectsScsiRom(const uint8_t* ipl); // IPL ROM が内蔵 SCSI のある機種のものか (IPL_SIZE バイト)
+    // SRAM の ROM 起動の番地 ($ED000C) が $FC0000-$FDFFFF を指しているか (上の 24 ビットで見る)
+    bool sramBootsFromFc() const {
+        const uint32_t a = (uint32_t)sram_[0x0d] << 16 | (uint32_t)sram_[0x0e] << 8 | sram_[0x0f];
+        return a >= 0xfc0000 && a < 0xfe0000;
+    }
     const uint8_t* scsiExRom() const { return scsiExRom_; } // 外付け SCSI ボードの ROM (なければ nullptr)
     uint64_t frameCount() const { return frames_; }
     int rasterLine() const { return line_; }
@@ -714,6 +740,7 @@ private:
     uint8_t* ipl_ = nullptr;
     uint8_t* cg_ = nullptr;
     uint8_t* scsiRom_ = nullptr; // なければ nullptr
+    bool iplMirrorsAtFc_ = false; // 内蔵 SCSI の ROM がないとき、$FC0000-$FDFFFF に IPL ROM と同じものが見えるか (fcRom())
     uint8_t sram_[SRAM_SIZE];
     bool sramDirty_ = false;
     // 空の SRAM を IPL ROM が初期化する間、メインメモリの容量への書き込みを差し替えるための状態 (ステートに入る)。

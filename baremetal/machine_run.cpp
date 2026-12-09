@@ -794,6 +794,7 @@ void CKernel::ApplySettings() {
     m_KeyLayoutAuto = m_Settings.keyboard == 0;
     m_KeyLayoutCfg = m_Settings.keyboard == 2   ? platform::KeyLayout::PI400_US
                      : m_Settings.keyboard == 3 ? platform::KeyLayout::PI400_JP
+                     : m_Settings.keyboard == 4 ? platform::KeyLayout::ZUIKI
                                                 : platform::KeyLayout::STANDARD;
 }
 
@@ -2182,6 +2183,26 @@ void CKernel::LoadSram() {
         m_Logger.Write(FromMachine, LogNotice, "SRAM: no valid %s/pix68k/%s; it will be created when SRAM is written",
                        m_BootDrive, SramName(m_Config, 0));
     }
+    // SCSI から起動する ID と、外付け SCSI ボードから起動しない SRAM (platform/boot_warn.h の 3 と 4)。LoadDisk()、
+    // LoadHardDisk()、LoadScsi() で装置をつないだあとに呼ぶ。SRAM のファイルがないときも見る (IPL ROM が初期値を書く)
+    if (m_Settings.bootWarn) {
+        x68k::Machine& m = m_pEmulator->machine();
+        const u8* s = m.sram();
+        auto id0 = [](x68k::Spc& spc) { return spc.image(0) != nullptr || spc.isCdrom(0); };
+        // FUK (実物の FDD) にディスクが入っているかは分からないので、FUK のときは FD があるとみる
+        const bool otherBootDisk = m.fuk() != nullptr || m.fdc().image(0) != nullptr || m.fdc().image(1) != nullptr ||
+                                   m.sasi().image(0) != nullptr;
+        m_ScsiBootWarnId = platform::scsiBootWarn(s, m.reachesBus24(platform::sramBootRomRaw(s)), m.scsiRom() != nullptr,
+                                                  m.hasScsiEx(), m.scsiRom() && id0(m.spc()), m.hasScsiEx() && id0(m.spcEx()),
+                                                  otherBootDisk);
+        if (m_ScsiBootWarnId == platform::SCSI_BOOT_WARN_EX)
+            m_Logger.Write(FromMachine, LogWarning,
+                           "SRAM: SCSI ID 0 of the external SCSI board is not the boot target ($ED0018 = $%02X%02X, $ED000C = $%02X%02X%02X%02X%s) (boot_warn)",
+                           s[0x18], s[0x19], s[0x0c], s[0x0d], s[0x0e], s[0x0f], n >= 0 ? "" : ", no valid SRAM file");
+        else if (m_ScsiBootWarnId >= 0)
+            m_Logger.Write(FromMachine, LogWarning, "SRAM: the SCSI boot ID is %d, not 0 ($ED000C = $%02X%02X%02X%02X) (boot_warn)",
+                           m_ScsiBootWarnId, s[0x0c], s[0x0d], s[0x0e], s[0x0f]);
+    }
     for (int i = 0; i < 2; i++) {
         if (data[i] != nullptr && n != i) {
             uint32_t gen;
@@ -2546,10 +2567,11 @@ TShutdownMode CKernel::RunMachine() {
     // 主な確保 (X68000 のメモリ、ディスクのイメージ、MIDI の音源の ROM と SoundFont) を終えたあとのヒープの使った量
     // (それぞれの大きさは、読んだときのログに出ている)
     ReportHeap(FromMachine, "after loading");
+    bool shown = false; // 画面に出せるのは 1 つ。SRAM の警告 > USB-FDD の書き込みの警告 > SCSI の起動 ID の警告の順に優先する
 #if RASPPI >= 4
-    WarnUfdWrite(); // 画面に出せるのは 1 つなので、SRAM の警告を優先する
+    shown = WarnUfdWrite();
 #endif
-    WarnSramBoot();
+    WarnSramBoot(shown);
     for (;;) {
         ShowTsFrame();
         // 装置をつないだり外したりしたあとは、UpdatePlugAndPlay() が装置を登録するまで 0.1 秒ほど戻らない。
@@ -4181,8 +4203,15 @@ bool CKernel::netMessage(const char* text, unsigned n, unsigned sec) {
     return true;
 }
 
-void CKernel::WarnSramBoot() {
-    if (m_SramBootWarn) netMessage(platform::kBootWarnSram, sizeof platform::kBootWarnSram - 1, platform::BOOT_WARN_SEC);
+// shown: ほかの警告をもう画面に出した (SCSI の起動 ID の警告はログだけにする)
+void CKernel::WarnSramBoot(bool shown) {
+    if (m_SramBootWarn) {
+        netMessage(platform::kBootWarnSram, sizeof platform::kBootWarnSram - 1, platform::BOOT_WARN_SEC);
+    } else if (m_ScsiBootWarnId >= 0 && !shown) {
+        char text[64];
+        platform::scsiBootWarnText(m_ScsiBootWarnId, text, sizeof text);
+        netMessage(text, strlen(text), platform::BOOT_WARN_SEC);
+    }
 }
 
 // 主ループと、ディスクを取り出す前 (EjectDisk()) に呼ぶ
@@ -5501,9 +5530,9 @@ void CKernel::LogVsync() {
 // (platform/key_merge.h)。ErrorRollOver などを含むレポートは無視する (そのキーボードの前の状態のまま)
 void CKernel::KeyReport(int slot, unsigned char modifiers, const unsigned char rawKeys[6]) {
     if (slot < 0 || slot >= MaxKeyboards) return;
-    unsigned char mods, keys[6];
-    m_KeyRemap[slot].apply(modifiers, rawKeys, mods, keys);
-    if (!m_KeyMerge.set(slot, mods, keys)) return;
+    unsigned char mods, keys[platform::KeyRemap::MAX_OUT];
+    const int n = m_KeyRemap[slot].applyAll(modifiers, rawKeys, mods, keys);
+    if (!m_KeyMerge.set(slot, mods, keys, n)) return;
     DispatchKeys();
 }
 
@@ -5753,22 +5782,50 @@ void CKernel::ResendInput() {
 // 送れなかったら、間を空けて何回か送り直す (platform::LedSender)。送れないキーボード (QEMU など) で毎回は試さない
 // つないでいるすべてのキーボードに送る (キーボードごとに、種類に合わせて直した値を、送れたかを別々に覚えて送る)。
 // 答えないキーボードへの転送は Circle の中で最大 3 秒ほど待つことがあるので、1 回の主ループで送る (送ろうとする) のは
-// 1 台までにし、次の回は次の枠から見る (4 台に続けて送ってコア 0 が長く止まらないように)
+// 1 台までにし、次の回は次の枠から見る (4 台に続けて送ってコア 0 が長く止まらないように)。
+// ZUIKI X68000 Z のキーボード (m_KbdZuiki) には SetLEDs() を使わず、7 つの LED と明るさ ($54〜$57) を interface 1 への
+// Feature report で送る (platform/zuiki_kbd.h。#565)。interface 1 のドライバは使わず、同じ装置の endpoint 0 に送る
 void CKernel::UpdateKeyboardLeds() {
-    const u8 base = x68k::Keyboard::hidLeds(m_pEmulator->leds());
+    u8 x68kLeds, brightness;
+    m_pEmulator->leds(x68kLeds, brightness);
+    const u8 base = x68k::Keyboard::hidLeds(x68kLeds);
     for (int i = 0; i < MaxKeyboards; i++) {
         const int s = (m_LedNext + i) % MaxKeyboards;
         CUSBKeyboardDevice* kb = m_pKeyboard[s];
         if (kb == nullptr) continue;
-        const int leds = m_KeyRemap[s].hidLeds(base);
+        const bool zuiki = m_KbdZuiki[s];
+        const int leds = zuiki ? platform::zuikiLedState(x68kLeds, brightness) : m_KeyRemap[s].hidLeds(base);
         platform::LedSender& sender = m_Leds[s];
         // LED を送る転送は QEMU で 30ms ほどかかるので、その間は合成するコアが画面を写す
-        const platform::LedSender::Result result = sender.update(leds, CTimer::GetClockTicks64(), [this, kb](int v) {
+        const platform::LedSender::Result result = sender.update(leds, CTimer::GetClockTicks64(), [this, kb, zuiki](int v) {
+            auto send = [this, kb, zuiki, v]() -> bool {
+                if (!zuiki) return kb->SetLEDs((u8)v) != FALSE;
+                // 65 バイトの DMA のバッファ。64 バイトに揃えるだけ (DMA_BUFFER) では 64KB の境界をまたぐことがあり、xHCI の
+                // 1 つの TRB では許されないので、128 バイトに揃える
+                // (長さ以上の 2 のべき乗に揃えたバッファは、64KB の境界をまたがない)
+                struct alignas(128) Buffer {
+                    u8 b[128];
+                } buffer;
+                static_assert(alignof(Buffer) >= platform::ZUIKI_LED_REPORT_SIZE && sizeof buffer.b >= platform::ZUIKI_LED_REPORT_SIZE,
+                              "ZUIKI LED report buffer");
+                u8* report = buffer.b;
+                platform::zuikiLedReport((u8)v, (u8)(v >> 8), report);
+                const int r = kb->GetHost()->ControlMessage(kb->GetEndpoint0(), platform::ZUIKI_LED_REQUEST_TYPE,
+                                                            platform::ZUIKI_LED_REQUEST, platform::ZUIKI_LED_VALUE,
+                                                            platform::ZUIKI_LED_INTERFACE, report,
+                                                            platform::ZUIKI_LED_REPORT_SIZE);
+                // 送れた長さは、Circle の DWHCI (Pi 3) のスプリット転送では数え方が違うことがあり、実機で確かめていない。
+                // 65 バイトに足りなくても失敗にはせず (送り直し続けないように)、ログに出す
+                if (r >= 0 && r != (int)platform::ZUIKI_LED_REPORT_SIZE)
+                    m_Logger.Write(FromMachine, LogWarning, "ZUIKI keyboard LEDs: sent %d of %u bytes", r,
+                                   platform::ZUIKI_LED_REPORT_SIZE);
+                return r >= 0;
+            };
             bool ok = false;
             if (m_MenuActive)
-                ok = kb->SetLEDs((u8)v) != FALSE;
+                ok = send();
             else
-                WithComposerPresenting([&] { ok = kb->SetLEDs((u8)v) != FALSE; });
+                WithComposerPresenting([&] { ok = send(); });
             return ok;
         });
         switch (result) {

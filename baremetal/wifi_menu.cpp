@@ -31,9 +31,12 @@ void CWifiMenu::wifiPageOpen(bool open) {
 }
 
 bool CWifiMenu::wifiJisKeyboard() const {
-    if (!m_Kernel.m_KeyLayoutAuto && m_Kernel.m_KeyLayoutCfg == platform::KeyLayout::PI400_JP) return true;
+    // ZUIKI X68000 Z のキーボードも JIS 配列。Pi 400 の日本語版と同じく、つないでいるどれか 1 台が JIS なら JIS で始める
+    // (打っているキーボードは見ない。違うときはページの中で US / JIS を切り替える)
+    auto jis = [](platform::KeyLayout l) { return l == platform::KeyLayout::PI400_JP || l == platform::KeyLayout::ZUIKI; };
+    if (!m_Kernel.m_KeyLayoutAuto && jis(m_Kernel.m_KeyLayoutCfg)) return true;
     for (int i = 0; i < CKernel::MaxKeyboards; i++)
-        if (m_Kernel.m_pKeyboard[i] != nullptr && m_Kernel.m_KeyRemap[i].layout() == platform::KeyLayout::PI400_JP) return true;
+        if (m_Kernel.m_pKeyboard[i] != nullptr && jis(m_Kernel.m_KeyRemap[i].layout())) return true;
     return false;
 }
 

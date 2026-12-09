@@ -1562,10 +1562,6 @@ void CKernel::UpdateUsbDevices() {
         name.Format("upad%u", n);
         CUSBGamePadDevice* pad = (CUSBGamePadDevice*)m_DeviceNameService.GetDevice(name, FALSE);
         if (pad == nullptr || pad == m_pGamePad[0] || pad == m_pGamePad[1]) continue;
-        int slot = PadSlotFree(0) ? 0 : PadSlotFree(1) ? 1 : -1;
-        if (slot < 0) break;
-        m_PadIndex[slot] = n - 1;
-        m_PadKnown[slot] = (pad->GetProperties() & GamePadPropertyIsKnown) != 0;
         unsigned vid = 0, pid = 0;
         CUSBDevice* dev = pad->GetDevice();
         const TUSBDeviceDescriptor* desc = dev ? dev->GetDeviceDescriptor() : nullptr;
@@ -1573,6 +1569,17 @@ void CKernel::UpdateUsbDevices() {
             vid = desc->idVendor;
             pid = desc->idProduct;
         }
+        // ZUIKI X68000 Z のキーボードの interface 1 (HID、class 3/0/0。LED の Feature report を受ける) は、レポート記述子に
+        // ボタンなどがあると Circle がゲームパッドにする。ジョイスティックにはしない (#565。記述子の中身はまだ調べていない)
+        if (platform::isZuikiKeyboard((uint16_t)vid, (uint16_t)pid)) {
+            m_Logger.Write(FromKernel, LogNotice, "%s: ZUIKI X68000 Z keyboard (interface %u); not used as a gamepad",
+                           (const char*)name, (unsigned)pad->GetInterfaceNumber());
+            continue;
+        }
+        int slot = PadSlotFree(0) ? 0 : PadSlotFree(1) ? 1 : -1;
+        if (slot < 0) break;
+        m_PadIndex[slot] = n - 1;
+        m_PadKnown[slot] = (pad->GetProperties() & GamePadPropertyIsKnown) != 0;
         m_PadSony[slot] = vid == 0x054c && m_PadKnown[slot]; // ソニー (DualShock 3 / 4 など): ○ が決定、× が戻る
         // 任天堂 (Switch の Pro コントローラ) と、pix68k の表にある Switch 互換のゲームパッド: 上が X、左が Y
         m_PadNintendo[slot] = (vid == 0x057e && m_PadKnown[slot]) || platform::findPadLayout((uint16_t)vid, (uint16_t)pid) != nullptr;
@@ -1654,9 +1661,10 @@ void CKernel::SetupKeyLayout(int slot, const char* name) {
     m_KeyMerge.clear(slot);
     LeaveCritical();
     m_Leds[slot].reset();
-    m_Logger.Write(FromKernel, LogNotice, "keyboard attached (%04x:%04x, country %u, rpi-country %u, layout %s%s, %s, keyboard %d)",
+    m_KbdZuiki[slot] = platform::isZuikiKeyboard((uint16_t)vid, (uint16_t)pid);
+    m_Logger.Write(FromKernel, LogNotice, "keyboard attached (%04x:%04x, country %u, rpi-country %u, layout %s%s, %s, keyboard %d, interface %u)",
                    vid, pid, (unsigned)country, (unsigned)rpiCountry, platform::keyLayoutName(layout), m_KeyLayoutAuto ? ", auto" : "", name,
-                   slot + 1);
+                   slot + 1, (unsigned)kb->GetInterfaceNumber());
     if (m_BootTicks[BootKeyboard] == 0) LogBootTime(BootKeyboard, "keyboard attached");
 }
 
@@ -1722,6 +1730,7 @@ void CKernel::KeyboardRemovedHandler(CDevice* device, void* context) {
     if (slot < 0 || slot >= MaxKeyboards || k->m_pKeyboard[slot] != (CUSBKeyboardDevice*)device) return;
     k->m_Logger.Write(FromKernel, LogNotice, "keyboard removed (keyboard %d)", slot + 1);
     k->m_Leds[slot].reset(); // 次にこの枠に入れたキーボードに LED を送り直す
+    k->m_KbdZuiki[slot] = false;
     // キューの書き手を 1 つにするため、USB の割り込みを止めて送る
     EnterCritical();
     k->m_pKeyboard[slot] = nullptr;

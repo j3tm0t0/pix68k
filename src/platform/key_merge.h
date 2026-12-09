@@ -20,15 +20,16 @@ public:
     KeyMerger() {
         for (int s = 0; s < N; s++) clear(s);
     }
-    // キーボード slot のレポート。ErrorRollOver などを含むレポートなら何もせず false
-    bool set(int slot, uint8_t mods, const uint8_t keys[6]) {
+    // キーボード slot のレポート (キーは n 個。普通は 6。KeyRemap::applyAll() のあとは 6 を超えることがある)。
+    // ErrorRollOver などを含むレポートなら何もせず false
+    bool set(int slot, uint8_t mods, const uint8_t* keys, int n = 6) {
         if (slot < 0 || slot >= N) return false;
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < n; i++)
             if (keys[i] >= 1 && keys[i] <= 3) return false;
         Slot& s = slots_[slot];
         s.mods = mods;
         memset(s.down, 0, sizeof s.down);
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < n; i++) {
             const uint8_t u = keys[i];
             if (u == 0) continue;
             // 修飾キーの usage がキーの欄に来たら、修飾キーのビットにする

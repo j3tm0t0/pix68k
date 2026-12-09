@@ -41,7 +41,7 @@ struct Settings {
     int cyberSwap = 0;          // cyber_swap= (サイバースティックにしたポート: on なら左スティックがスティック、右スティックの上下がスロットル。platform::CYBER_SWAP)
     int cyberInvertY = 0;       // cyber_invert_y= (サイバースティックにしたポート: on ならスティックの上下を反転する。platform::CYBER_INVERT_Y)
     int padLog = 0;             // pad_log= (ベアメタル版だけ。ゲームパッドのボタンとハットの生の値が変わったらログに出す)
-    int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp)
+    int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp、4 zuiki)
     int fixSramMemsize = 1;     // sram_memsize= (1 fix、0 keep)
     int scsiEx = 0;             // scsi_ex= (外付け SCSI ボード)
     char scsiExRom[PATH_SIZE] = {}; // scsi_ex_rom= (外付け SCSI ボードの ROM。空なら SCSIEXROM.DAT)
@@ -171,8 +171,8 @@ static const char* const kHatChoices[] = {"auto", "0", "1", nullptr};
 static const int kHatValues[] = {-1, 0, 1};
 static const char* const kJoyChoices[] = {"digital", "cyber", nullptr};
 static const int kJoyValues[] = {0, 1};
-static const char* const kKeyboardChoices[] = {"auto", "usb", "pi400us", "pi400jp", "pi400", nullptr};
-static const int kKeyboardValues[] = {0, 1, 2, 3, 2};
+static const char* const kKeyboardChoices[] = {"auto", "usb", "pi400us", "pi400jp", "pi400", "zuiki", nullptr};
+static const int kKeyboardValues[] = {0, 1, 2, 3, 2, 4};
 static const char* const kSramChoices[] = {"fix", "keep", nullptr};
 static const int kSramValues[] = {1, 0};
 static const char* const kVideoScaleChoices[] = {"off", "integer", "aspect", "full", nullptr};

@@ -1,6 +1,6 @@
 # キーボード
 
-USB キーボード、Ctrl + Alt + Delete での再起動、Raspberry Pi 400 のキーボードのキーの置き換え。
+USB キーボード、Ctrl + Alt + Delete での再起動、Raspberry Pi 400 のキーボードのキーの置き換え、ZUIKI X68000 Z のキーボード。
 
 ## USB キーボードと Ctrl + Alt + Delete
 
@@ -14,8 +14,8 @@ USB キーボードは 4 台まで使える (Circle の `ukbd1`〜`ukbd8` のう
   タイムアウトがないので、LED の要求に答えないキーボードがあると主ループが回らなくなり、Ctrl + Alt + Delete も受け付けない (前からある制約)
 - 合わせたあとの押しているキーが 6 つを超えても、すべて X68000 に送る。1 台のキーボードが ErrorRollOver (押しすぎ) を送ってきたときは、
   そのキーボードの前の状態のままにする
-- 接続したときのログに `keyboard attached (0627:0001, country 0, rpi-country 0, layout usb, auto, ukbd1, keyboard 1)` のように、
-  Circle の装置の名前と、何台目の枠に入れたかを出す
+- 接続したときのログに `keyboard attached (0627:0001, country 0, rpi-country 0, layout usb, auto, ukbd1, keyboard 1, interface 0)` のように、
+  Circle の装置の名前と、何台目の枠に入れたか、USB のインタフェースの番号を出す
 
 USB キーボードの Ctrl + Alt + Delete で Raspberry Pi を再起動する (離れた場所にある pix68k 専用の Pi を、USB キーボードとして動く
 マイコンなどから再起動するため)。
@@ -106,13 +106,13 @@ X68000 にしかないキーを置ける余りのキーがないので、ラズ�
   自動で見分けられなければ、`pix68k.cfg` に `keyboard=pi400jp` と書いて選ぶ。`keyboard=usb` と書くと、ラズベリーのキーの置き換えをしない
   (普通の USB キーボードと同じく、ラズベリー + M だけは Menu キーにする。下の「左 Windows + M で設定メニューを開く」)
 - 外付けの USB キーボードもいっしょに使える。ラズベリーのキーの置き換えをするのは、Pi 400 の本体のキーボード (`04d9:0007`) だけ (`keyboard=auto` のとき。上の「USB キーボードと Ctrl + Alt + Delete」を参照)
-- 接続したときのログに `keyboard attached (04d9:0007, country 0, rpi-country 4, layout pi400us, auto, ukbd1, keyboard 1)` のように、VID:PID、`bCountryCode`、`rpi-country-code` (読まなかったときとなかったときは 0。読むのは Pi 400 で `keyboard=auto` のときだけ)、選んだキーボードの種類を出す
+- 接続したときのログに `keyboard attached (04d9:0007, country 0, rpi-country 4, layout pi400us, auto, ukbd1, keyboard 1, interface 0)` のように、VID:PID、`bCountryCode`、`rpi-country-code` (読まなかったときとなかったときは 0。読むのは Pi 400 で `keyboard=auto` のときだけ)、選んだキーボードの種類を出す
 - Ctrl + Alt + Delete は Raspberry Pi の再起動になる。X68000 のリセット (ホットリスタート、CTRL + OPT.1 + DEL) は Ctrl + ラズベリー + O + Delete で打つ (ラズベリー + O を押してから Delete。ラズベリーを押していても、OPT.1 を押している間は Delete を INS に置き換えない)
 
 ### 左 Windows + M で設定メニューを開く
 
 普通の USB キーボードでも、左 Windows (Mac のキーボードは左 Command) + M で設定メニュー、Shift + 左 Windows + M でミキサー、Ctrl + 左 Windows + M で
-X68000 の画面と TS-6BGA の切り替え (TS-6BGA と画面を共有していないときは設定メニュー) になる (#511)。`keyboard=` の設定によらない。Scroll Lock も Menu もない US のコンパクトキーボードなどで、
+X68000 の画面と TS-6BGA の切り替え (TS-6BGA と画面を共有していないときは設定メニュー) になる (#511)。`keyboard=` の設定によらない (`zuiki` を除く。Z のキーボードでは左 GUI が ひらがな なので、OPT.1 + OPT.2 + HELP で開く)。Scroll Lock も Menu もない US のコンパクトキーボードなどで、
 設定を書かずにメニューを開けるようにするため。
 
 - 左 Windows + M の M を Menu キーに置き換えている (`src/platform/key_remap.h`)。普通の USB キーボードでは、左 Windows は X68000 の
@@ -155,3 +155,45 @@ X68000 の画面と TS-6BGA の切り替え (TS-6BGA と画面を共有してい
 - 日本語版の 無変換、変換、カタカナひらがな のキー
 - Fn + Delete (Insert) 以外の Fn の組み合わせ (Home、Page Up など) で送られる usage ID。
   Fn の組み合わせを使わずに打てるよう、HOME、ROLL UP、ROLL DOWN、INS もラズベリーのキーとの組み合わせに割り当てた
+
+## ZUIKI X68000 Z のキーボード
+
+ZUIKI の X68000 Z に付いているキーボード (VID:PID `33dd:0011`) は、X68000 のキーをすべて持ち、普通の USB キーボードと同じ HID の usage ID で送ってくる (#565)。
+`keyboard=auto` ではこのキーボードを見つけると `zuiki` の種類にし、キーの刻印どおりの X68000 のキーにして送る (`src/platform/key_remap.h`)。
+`pix68k.cfg` に `keyboard=zuiki` と書くと、つないだすべてのキーボードをこの種類にする。背面のスイッチは X68 の側にしておく。
+
+| Z のキー | Z が送ってくる usage | その usage は、普通の USB キーボードでは |
+| --- | --- | --- |
+| OPT.1 / OPT.2 | F11 / F12 | XF1 / XF2 |
+| ひらがな / 全角 | 左 GUI / 右 GUI | OPT.1 / OPT.2 |
+| XF1 / XF5 | 左 Alt / 右 Alt | 同じ |
+| XF2 / XF3 / XF4 | 無変換 / 変換 / カタカナひらがな | 同じ |
+| かな / ローマ字 / コード入力 | Print Screen / Scroll Lock / Pause | COPY / 設定メニュー / BREAK |
+| 記号入力 / 登録 / HELP | Mute / Volume Down / Volume Up | なし |
+| BREAK | ` (JIS の 半角/全角 の位置) | ¥ |
+| COPY | Application | 設定メニュー |
+| ROLL UP / ROLL DOWN | Page Up / Page Down | ROLL DOWN / ROLL UP |
+| CAPS、INS、HOME、DEL、UNDO、CLR | Caps Lock、Insert、Home、Delete、End、Num Lock | 同じ |
+| ¥、_、] | International3、International1、Non-US # | 同じ |
+| テンキーの = と , | テンキーの = と , | 同じ |
+
+ほかのキーは JIS 配列どおりで、普通の USB キーボードと同じ。X68000 のキーは kani7/USBKBD2X68K の `keymap_zuikey.h` (公開のコード) と同じにした
+(`tests/unit/zuiki_kbd_test.cpp` で、その表のキーがすべて同じ X68000 のキーになることを確かめている)。
+
+- 設定メニューは OPT.1 + OPT.2 + HELP の同時押しで開く (Scroll Lock と Application が X68000 のキーになるため)。OPT.1 + OPT.2 + HELP に Shift を足すとミキサー、Ctrl を足すと
+  X68000 の画面と TS-6BGA の切り替え (普通の USB キーボードのメニューのキーと同じ)。開いているときに OPT.1 + OPT.2 + HELP をもう一度押すと閉じる。
+  3 つがそろった時点で、この 3 つは X68000 に送らない (先に押した OPT.1 と OPT.2 は X68000 に届いていて、そろったときに離したことになる)。
+  一度離したキーから、また X68000 に送る
+- Ctrl + Alt + Delete での Pi の再起動は普通の USB キーボードと同じ。Z では CTRL + XF1 + DEL を X68000 に送れない (XF1 が左 Alt のため)。
+  X68000 のリセット (CTRL + OPT.1 + DEL) は、そのまま X68000 に届く
+- LED は 7 つ (かな、ローマ字、コード入力、CAPS、INS、ひらがな、全角) すべてを X68000 の状態に合わせて点け、X68000 の明るさの設定 ($54〜$57) も反映する。
+  標準の LED の出力レポートではなく、interface 1 への HID の SET_REPORT (Feature、report ID 10、65 バイト) で送る (`src/platform/zuiki_kbd.h`)。
+  Circle がつないだときに送る標準の LED のレポートも、このキーボードには送らない (`tools/circle_kbd_patch.sh`。送ると Z の LED が点かなくなることがあるという報告があるため)。
+  LED の送り方は、`keyboard=` の設定によらず VID:PID で決める
+- 明るさは $54 から順に 0xFF、0x80、0x40、0x20 で送る (XEiJ と同じ値)。明るさはステートに保存しないので、ステートを読み込んでも戻らない
+- interface 1 は、Circle がゲームパッドとして扱うことがあるので、ジョイスティックには使わない (ログに `ZUIKI X68000 Z keyboard (interface 1); not used as a gamepad` と出る)
+- 設定メニューでは、ROLL UP は普通のキーボードの Page Down と同じく先 (下) へ、ROLL DOWN は前 (上) へ動く (X68000 の ROLL UP は次のページを出すキーのため)
+- Wi-Fi のパスワードを打つページは、Z のキーボードをつないでいると JIS 配列で始まる (Pi 400 の日本語版と同じ。ほかのキーボードで打つときは、ページの中で US に切り替える)
+
+実機の Pi 5 に黒のキーボード (背面のスイッチは X68 の側) をつないで、キー、7 つの LED と明るさ、メニューの同時押し (開く、閉じる)、CTRL + OPT.1 + DEL、抜き差しを確かめた。
+まだ確かめていないもの: Pi 3 (USB のポートが内蔵のハブの先にある)、Zero 2 W、USB ハブを通したときの LED の転送、背面のスイッチを逆の側にしたとき、黒以外の色のキーボード、OPT.1 + OPT.2 + HELP + Shift でのミキサー。
