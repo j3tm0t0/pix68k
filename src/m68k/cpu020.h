@@ -83,6 +83,12 @@ public:
     // 68000 のコアと同じ形のレジスタ (ssp はスーパーバイザのスタックポインタ: M=0 なら ISP、M=1 なら MSP)
     void getRegisters(Registers& r) const;
     void setRegisters(const Registers& r);
+    // レジスタを 1 本ずつ読み書きする (n = 0..7 が D0-D7、8..15 が A0-A7。68000 のコアの reg() / setReg() と同じ)
+    uint32_t reg(int n) const { return n < 8 ? d_[n & 7] : a_[n & 7]; }
+    void setReg(int n, uint32_t v) {
+        if (n < 8) d_[n & 7] = v;
+        else a_[n & 7] = v;
+    }
 
     // サイクル数 (Machine のクロック)。内部では 1/SUB サイクル単位で数える。
     // SUB は、setSpeed() の速さの刻みを細かくするために大きくしてある (800 の 16 倍。#131)。既定の速さ (100) では、

@@ -112,6 +112,8 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `sc0`〜`sc6` | ファイル名 | なし | SCSI のハードディスクのイメージ (HDS)。外付け SCSI ボードがなければ X68030 / 060turbo の内蔵 SCSI | ○ |
 | `cd` | ファイル名 | なし | CD-ROM のイメージ (ISO か CUE) | ○ |
 | `cd_id` | `0`〜`6` | `6` | CD-ROM をつなぐ SCSI ID | ○ |
+| `windrv` | フォルダ | なし | ホストのフォルダを、WindrvXM 互換の口で Human68k のドライブとして見せる (読み書きできる。いまはホスト版だけで、ベアメタル版は無視する。[windrv.md](docs/windrv.md)) | ○ |
+| `windrv_readonly` | `on` / `off` | `off` | `windrv` のドライブを読み出しだけにする | ○ |
 | `boot_warn` | `on`、`off` | `on` | SRAM の起動装置が SRAM のとき (起動時) と、FD のブートセクタが書き換えられたときに、ログと画面の左上で知らせる ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
 | `write_back` | `on`、`off` | `on` | X68000 が書いた内容をイメージのファイルに書き戻す | - |
 | `write_protect` | `fd0 fd1 hd0 sc0`〜`sc6` | なし | 書き込み禁止にするディスクを「,」か空白で区切って並べる | - |

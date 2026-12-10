@@ -1,5 +1,6 @@
 #include "x68k/machine.h"
 #include "x68k/state.h"
+#include "x68k/windrv.h"
 
 #include <string.h>
 
@@ -1525,6 +1526,7 @@ __attribute__((noinline, cold)) int Machine::boardRead(uint32_t addr) {
     }
     switch ((addr - 0xe80000) >> 13) {
     case 15: { // $E9E000-$E9E01F、$E9E080-$E9E09F: 数値演算プロセッサボード (16 ビットの読み書きは read16() で受ける)
+        if (windrv_ && (off == 0x1000 || off == 0x1001)) return windrv_->read(off & 1); // $E9F000、$E9F001: WindrvXM
         FpuBoard* b = fpuBoardAt(off);
         if (!b) return BUS_ERROR;
 #ifndef PIX68K_NO_FPU_BOARD
@@ -1565,6 +1567,10 @@ __attribute__((noinline, cold)) bool Machine::boardWrite(uint32_t addr, uint8_t 
     }
     switch ((addr - 0xe80000) >> 13) {
     case 15: {
+        if (windrv_ && (off == 0x1000 || off == 0x1001)) {
+            windrv_->write(off & 1, v);
+            return true;
+        }
         FpuBoard* b = fpuBoardAt(off);
         if (!b) return false;
 #ifndef PIX68K_NO_FPU_BOARD
@@ -1826,6 +1832,58 @@ uint8_t Machine::peek8(uint32_t addr, bool& ok) {
     int v = readByte(addr, m68k::FC_SUPER_DATA);
     ok = v != BUS_ERROR;
     return ok ? (uint8_t)v : 0;
+}
+
+uint32_t Machine::cpuReg(int n) const {
+#ifndef PIX68K_NO_CPU020
+    if (cpu020_) return cpu020_->reg(n);
+#endif
+    return cpu_.reg(n);
+}
+
+void Machine::setCpuReg(int n, uint32_t v) {
+#ifndef PIX68K_NO_CPU020
+    if (cpu020_) {
+        cpu020_->setReg(n, v);
+        return;
+    }
+#endif
+    cpu_.setReg(n, v);
+}
+
+// ハイメモリかローカルメモリなら、その中の位置 (p) を返す。どちらでもなければ nullptr
+static inline uint8_t* extMemory(uint32_t addr, uint8_t* high, uint32_t highSize, uint8_t* local, uint32_t localSize) {
+    if (high && addr >= 0x01000000 && addr - 0x01000000 < highSize) return high + (addr - 0x01000000);
+    if (local && addr >= Config::LOCAL_MEM_BASE && addr - Config::LOCAL_MEM_BASE < localSize)
+        return local + (addr - Config::LOCAL_MEM_BASE);
+    return nullptr;
+}
+
+bool Machine::guestRead8(uint32_t addr, uint8_t& v) {
+    if (use020()) {
+        if (uint8_t* p = extMemory(addr, highMem_, config_.highMemSize, localMem_, config_.localMemSize)) {
+            v = *p;
+            return true;
+        }
+    }
+    addr &= 0xffffff;
+    if (addr >= 0xe80000 && addr < 0xf00000) return false; // I/O (読むと状態が変わるものがある)
+    const int r = readByte(addr, m68k::FC_SUPER_DATA);
+    if (r == BUS_ERROR) return false;
+    v = (uint8_t)r;
+    return true;
+}
+
+bool Machine::guestWrite8(uint32_t addr, uint8_t v) {
+    if (use020()) {
+        if (uint8_t* p = extMemory(addr, highMem_, config_.highMemSize, localMem_, config_.localMemSize)) {
+            *p = v;
+            return true;
+        }
+    }
+    addr &= 0xffffff;
+    if (addr >= 0xe80000 && addr < 0xf00000) return false;
+    return writeByte(addr, v, m68k::FC_SUPER_DATA);
 }
 
 } // namespace x68k

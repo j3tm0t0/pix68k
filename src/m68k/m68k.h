@@ -91,6 +91,14 @@ public:
 
     void getRegisters(Registers& r) const;
     void setRegisters(const Registers& r);
+    // データレジスタ (n = 0..7) とアドレスレジスタ (n = 8..15。15 は今の SP) を 1 本ずつ読み書きする。
+    // setRegisters() と違って PC やフラグに触れないので、命令の途中 (バスの読み書きの中) から呼んでよい
+    // (x68k/windrv.h が要求ヘッダのアドレスを A5 から読み、結果を D0 に返す)
+    uint32_t reg(int n) const { return n < 8 ? d_[n & 7] : a_[n & 7]; }
+    void setReg(int n, uint32_t v) {
+        if (n < 8) d_[n & 7] = v;
+        else a_[n & 7] = v;
+    }
 
     uint64_t cycles() const { return cycles_; }
     void addCycles(int n) { cycles_ += n; }
