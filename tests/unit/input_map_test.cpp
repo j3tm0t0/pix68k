@@ -1256,9 +1256,60 @@ static void testSonyPadButtons() {
     CHECK_EQ(platform::joystickBits(in), S::JOY_A);
 }
 
+// USB のサイバースティック (XE1AJ-USB): ボタン 1〜8 = A、B、C、D、E1、E2、SELECT、START、軸 X、Y、Z、Rz (スロットル)
+static void testCyberStickUsb() {
+    printf("USB Cyber Stick (XE1AJ-USB)\n");
+    typedef platform::InputSink S;
+    CHECK_EQ(platform::isCyberStickUsb(0x17a7, 0x0005), true);
+    CHECK_EQ(platform::isCyberStickUsb(0x17a7, 0x0006), false);
+    CHECK_EQ(platform::isCyberStickUsb(0x054c, 0x0005), false);
+
+    // digital: A、B がトリガ A、B。C、D、E1、E2 と、ボタン 9 以降は使わない
+    platform::GamePadInput in;
+    in.known = true;
+    in.buttons = platform::cyberStickUsbJoystickButtons(1u << 0);
+    CHECK_EQ(platform::joystickBits(in), S::JOY_A);
+    in.buttons = platform::cyberStickUsbJoystickButtons(1u << 1);
+    CHECK_EQ(platform::joystickBits(in), S::JOY_B);
+    CHECK_EQ(platform::cyberStickUsbJoystickButtons(0x1f3cu), 0);
+    CHECK_EQ(platform::cyberStickUsbJoystickButtons(1u << 6), 1u << 11); // SELECT
+    CHECK_EQ(platform::cyberStickUsbJoystickButtons(1u << 7), 1u << 14); // START
+
+    // cyber: 同じ名前のボタンになる
+    platform::CyberPadAxis axes[4] = {{128, 0, 255}, {128, 0, 255}, {128, 0, 255}, {128, 0, 255}};
+    const uint16_t names[8] = {S::ANALOG_A, S::ANALOG_B,  S::ANALOG_C,      S::ANALOG_D,
+                               S::ANALOG_E1, S::ANALOG_E2, S::ANALOG_SELECT, S::ANALOG_START};
+    for (int i = 0; i < 8; i++) {
+        const S::AnalogStick st = platform::cyberStickFromPad(platform::cyberStickUsbAnalogButtons(1u << i), 4, axes, 0x80, platform::CYBER_SWAP);
+        CHECK_EQ(st.buttons, names[i]);
+    }
+    CHECK_EQ(platform::cyberStickUsbAnalogButtons(0x1f00u), 0);
+
+    // X、Y がスティック、Rz がスロットル (前 = 小さいほうが速い)。Z は使わない
+    axes[0].value = 0;
+    axes[1].value = 255;
+    axes[2].value = 0;
+    axes[3].value = 0;
+    S::AnalogStick st = platform::cyberStickFromPad(0, 4, axes, 0x80, platform::CYBER_SWAP);
+    CHECK_EQ(st.ch[1], 0x00);
+    CHECK_EQ(st.ch[0], 0xff);
+    CHECK_EQ(st.ch[2], 0xff);
+
+    // スロットルのレバーを倒したままでも、メニューを閉じたあと、ほかを離せば渡る
+    platform::CyberStickHold hold;
+    st = hold.update(true, S::AnalogStick());
+    axes[0].value = 128;
+    axes[1].value = 128;
+    st = platform::cyberStickFromPad(0, 4, axes, 0x80, platform::CYBER_SWAP);
+    const S::AnalogStick out = hold.update(false, st, st.ch[2], false);
+    CHECK_EQ(hold.held(), false);
+    CHECK_EQ(out.ch[2], 0xff);
+}
+
 int main() {
     testSonyPadButtons();
     testCyberStickFromPad();
+    testCyberStickUsb();
     testMouseButtonMask();
     testPadHeldAcrossMixer();
     testMouseTracker();

@@ -580,6 +580,33 @@ private:
     bool held_ = false;
 };
 
+// USB のサイバースティック (電波新聞社の XE1AJ-USB)。HID のレポートは、ボタン 13 個、ハット、軸 X、Y、Z、Rz の順で、
+// 公式の割り当ては次のとおり (docs/cyberstick.md):
+//   スティックの左右 / 前後 = X / Y、スロットル = Rz、ボタン 1〜8 = A、B、C、D、E1、E2、SELECT、START
+// 軸は X、Y、Z、Rz の順に並ぶので、そのまま cyberStickFromPad() の axes に入れて CYBER_SWAP を立てると、X、Y がスティック、
+// Rz がスロットルになる。スロットルのレバーは止めた位置に残るので、CyberStickHold の「離した」の判定には入れない
+// (throttleBase に、いまのスロットルの値を渡す)
+inline bool isCyberStickUsb(uint16_t vid, uint16_t pid) { return vid == 0x17a7 && pid == 0x0005; }
+// report のビット 0 がボタン 1
+inline unsigned remapCyberStickUsb(unsigned report, const unsigned (&map)[8]) {
+    unsigned v = 0;
+    for (int i = 0; i < 8; i++)
+        if (report & (1u << i)) v |= map[i];
+    return v;
+}
+// ふつうのジョイスティック (digital) として使うとき: A、B をトリガ A、B にする。C、D、E1、E2 は使わない。
+// 返すのは TGamePadButton のビット (joystickBits() に渡す)
+inline unsigned cyberStickUsbJoystickButtons(unsigned report) {
+    static const unsigned kMap[8] = {1u << 9, 1u << 8, 0, 0, 0, 0, 1u << 11, 1u << 14};
+    return remapCyberStickUsb(report, kMap);
+}
+// サイバースティックのアナログモードで使うとき: cyberStickFromPad() に渡すと、同じ名前のボタンになる TGamePadButton の
+// ビットにする (A は LT、B は RT、C は X、D は Y、E1 は L3、E2 は R3 の位置)
+inline unsigned cyberStickUsbAnalogButtons(unsigned report) {
+    static const unsigned kMap[8] = {1u << 3, 1u << 4, 1u << 10, 1u << 7, 1u << 12, 1u << 13, 1u << 11, 1u << 14};
+    return remapCyberStickUsb(report, kMap);
+}
+
 // Circle が配置を知らないゲームパッド (CUSBGamePadStandardDevice が HID のレポートのボタンを順に並べて渡す) のうち、
 // VID:PID でボタンの並びが分かるもの。レポートの i 番目のボタンを、Circle が配置を知っているゲームパッドと同じ
 // TGamePadButton のビット (map[i]) に並べ直し、known と同じに扱う (十字キーはハットのまま)

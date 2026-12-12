@@ -19,6 +19,26 @@
 | `cyber_swap=on` | Cyber Stick: swap sticks | `--cyber-swap` | 左スティックをスティック、右スティックの上下をスロットルにする (既定の `off` はその逆) |
 | `cyber_invert_y=on` | Cyber Stick: invert Y | `--cyber-invert-y` | スティックの上下を反転する。上に倒すと機体が上がる (既定の `off` は、本物と同じく、奥に倒すと機体が下がる) |
 
+## USB のサイバースティック (XE1AJ-USB)
+
+電波新聞社の USB のサイバースティック (XE1AJ-USB、VID:PID は 17a7:0005) は、設定なしでそのまま使える。ホスト版では
+ログに `joystick 1: XE1AJ-USB` と出る (ベアメタル版の対応は [baremetal.md](baremetal.md))。`cyber` のときは実物と同じ名前の
+ボタンと軸になり、`digital` のときはふつうのジョイスティックになる。
+
+| XE1AJ-USB | `cyber` | `digital` |
+| --- | --- | --- |
+| スティック | スティック | 上下左右 (ハットも) |
+| スロットル | スロットル | 使わない |
+| A、B | A、B | トリガ A、B |
+| C、D、E1、E2 | C、D、E1、E2 | 使わない |
+| SELECT、START | SELECT、START | SELECT、START |
+
+SELECT を押しながらスティックを奥に倒すと設定メニューが開き、START + SELECT で X68000 をリセットする。
+スロットルは止めた位置に残るので、設定メニューを閉じたあとは、スロットルを戻さなくても、スティックとボタンを離せば
+操作が渡る。`cyber_swap=` はこのスティックには効かない。`cyber_invert_y=` は効く。
+
+ホスト版では、`SDL_GAMECONTROLLERCONFIG` などでこの機器の割り当てを指定していれば、そちらを使う。
+
 ## ゲームパッドの割り当て
 
 ベアメタル版では、Circle (ベアメタル版が使っている USB のライブラリ) がボタンと軸の配置を知っているゲームパッド

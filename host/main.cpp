@@ -613,6 +613,12 @@ public:
                 if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) setCapture(false);
                 break;
             case SDL_CONTROLLERDEVICEADDED: openPad(e.cdevice.which); break;
+            // USB のサイバースティックは、SDL がまだゲームコントローラと認識していないので、ジョイスティックの追加で開く
+            case SDL_JOYDEVICEADDED:
+                if (platform::isCyberStickUsb(SDL_JoystickGetDeviceVendor(e.jdevice.which),
+                                              SDL_JoystickGetDeviceProduct(e.jdevice.which)))
+                    openPad(e.jdevice.which);
+                break;
             case SDL_CONTROLLERDEVICEREMOVED: closePad(e.cdevice.which); break;
             case SDL_CONTROLLERBUTTONDOWN:
                 // 押したボタンは、次のフレームが終わるまで覚えておく (padTap_)。押して離すのが同じ poll() に収まっても、
@@ -851,9 +857,35 @@ private:
         }
     }
 
+    // USB のサイバースティック (platform::isCyberStickUsb()) は SDL の一覧にないので、割り当てを足して、ゲームコントローラと
+    // して開けるようにする。A、B は LT、RT、C、D は X、Y にする (padAnalog() で、サイバースティックの同じ名前のボタンに
+    // なる)。右スティックの上下 (righty) はスロットル。SDL_GAMECONTROLLERCONFIG などで割り当てがあれば、そちらを使う
+    // (ここには来ない)
+    static bool addCyberStickMapping(int index) {
+        if (!platform::isCyberStickUsb(SDL_JoystickGetDeviceVendor(index), SDL_JoystickGetDeviceProduct(index)))
+            return false;
+        char guid[33];
+        SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(index), guid, sizeof guid);
+        char mapping[512];
+        snprintf(mapping, sizeof mapping,
+                 "%s,XE1AJ-USB,lefttrigger:b0,righttrigger:b1,x:b2,y:b3,leftstick:b4,rightstick:b5,back:b6,start:b7,"
+                 "leftx:a0,lefty:a1,righty:a3,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,",
+                 guid);
+        if (SDL_GameControllerAddMapping(mapping) < 0) {
+            fprintf(stderr, "warning: cannot add the Cyber Stick mapping: %s\n", SDL_GetError());
+            return false;
+        }
+        return SDL_IsGameController(index);
+    }
+    static bool padCyberStick(SDL_GameController* p) {
+        if (!p) return false;
+        SDL_Joystick* j = SDL_GameControllerGetJoystick(p);
+        return platform::isCyberStickUsb(SDL_JoystickGetVendor(j), SDL_JoystickGetProduct(j));
+    }
+
     // slot が 0 か 1 なら、そのポートが空いているときだけ、そこに開く
     void openPad(int index, int slot = -1) {
-        if (!SDL_IsGameController(index)) return;
+        if (!SDL_IsGameController(index) && !addCyberStickMapping(index)) return;
         // 開いているパッドは開き直さない (openConnectedPads() で開いたあとに、同じパッドの追加イベントが来る)
         const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(index);
         for (int i = 0; i < 2; i++)
@@ -945,6 +977,15 @@ private:
         // SDL の Y (上のボタン、△) はトリガ A の連射、X (左のボタン、□) はトリガ B の連射 (ベアメタル版と同じ。
         // platform::joystickTurboBits())。turbo には、連射のボタンだけで押しているトリガを返す
         const SDL_GameControllerButton top = padTop(p), left = padLeft(p);
+        if (padCyberStick(p)) {
+            // USB のサイバースティック: A、B (割り当てでは LT、RT) がトリガ A、B。C、D は使わない (連射にもしない)
+            auto pulled = [p, tap](SDL_GameControllerAxis axis, uint32_t bit) {
+                return (tap & bit) != 0 || SDL_GameControllerGetAxis(p, axis) > 16384;
+            };
+            if (pulled(SDL_CONTROLLER_AXIS_TRIGGERLEFT, TAP_LT)) v |= Sink::JOY_A;
+            if (pulled(SDL_CONTROLLER_AXIS_TRIGGERRIGHT, TAP_RT)) v |= Sink::JOY_B;
+            return v;
+        }
         if (btn(a) || btn(top)) v |= Sink::JOY_A;
         if (btn(b) || btn(left)) v |= Sink::JOY_B;
         if (turbo) {
@@ -992,10 +1033,12 @@ private:
         // 手を離して止まっているときの値を中央にする (フレームごとに見て、1 秒ほど動かなければ覚える。platform::CyberCenter)。
         // learn が false のとき (フレームの途中のイベント) は、覚えた中央を当てるだけ
         // スロットルに使うスティックは、覚えさせない (倒した位置を保つ使い方をする)
-        if (learn) cyberCenter_[slot].apply(axes, 6, platform::cyberAimSticks(cyberFlags_));
+        // USB のサイバースティックは、左がスティック、右の上下がスロットル (cyber_swap= にはよらない)
+        const unsigned flags = padCyberStick(p) ? cyberFlags_ | platform::CYBER_SWAP : cyberFlags_;
+        if (learn) cyberCenter_[slot].apply(axes, 6, platform::cyberAimSticks(flags));
         else cyberCenter_[slot].assign(axes, 6);
         const Sink::AnalogStick st =
-            platform::cyberStickFromPad(b, 6, axes, touchThrottle_[slot].value(), cyberFlags_, &cyberTurbo_[slot], &cyberBusy_[slot]);
+            platform::cyberStickFromPad(b, 6, axes, touchThrottle_[slot].value(), flags, &cyberTurbo_[slot], &cyberBusy_[slot]);
         if (cyberDebug_) {
             // --cyber-debug: SDL から読んだ軸 (左 X、左 Y、右 X、右 Y、LT、RT)、覚えた中央、渡す値を、1 秒に 4 回まで出す。
             // ここでは前半だけを作り、渡す値は updateJoysticks() で連射と抑えを当てたあとに足す (cyberDebugOut())
@@ -1081,7 +1124,10 @@ private:
                 // 連射のボタン: 押している間は押したものとして抑えの判定に入れ、渡すときに 2 フレームごとに押す / 離す
                 const uint16_t plain = st.buttons;
                 st.buttons |= cyberTurbo_[i];
-                st = cyberHold_[i].update(inputToMenu(), st, touchThrottle_[i].value(), cyberBusy_[i]);
+                // USB のサイバースティックのスロットルは止めた位置に残るので、「離した」の判定に入れない
+                const bool lever = padCyberStick(pads_[i]);
+                st = cyberHold_[i].update(inputToMenu(), st, lever ? st.ch[2] : touchThrottle_[i].value(),
+                                          !lever && cyberBusy_[i]);
                 // (押したフレームから「押す」で始める。抑えている間は、ボタンは 0 のまま)
                 const uint16_t pressed = cyberPhase_[i].on(cyberTurbo_[i], cyberFrame_);
                 if (st.buttons) st.buttons = (uint16_t)((plain | pressed) & st.buttons);
