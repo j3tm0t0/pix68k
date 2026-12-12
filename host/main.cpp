@@ -268,6 +268,11 @@ public:
         window_ = SDL_CreateWindow("pix68k", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                                    SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
         if (!window_) return false;
+#if defined(_WIN32) && SDL_VERSION_ATLEAST(2, 0, 16)
+        // Windows キー (X68000 の OPT.1 / OPT.2) を押しても、スタートメニューが開かないようにする。このウィンドウが
+        // 選ばれている間だけ効き、Alt + Tab は使える (SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED の既定)
+        SDL_SetWindowKeyboardGrab(window_, SDL_TRUE);
+#endif
         // 速さは X68000 の時間に合わせるので、ホストの垂直同期 (60Hz) は待たない
         renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_ACCELERATED);
         if (!renderer_) renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
