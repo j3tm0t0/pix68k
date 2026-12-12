@@ -106,6 +106,11 @@ struct Config {
     // SRAM のメインメモリの容量 ($ED0008) を、ramSize にそろえるかどうか。そろえないと、IPL ROM の初期値 (1MB) や
     // SRAM のファイルに残っていた値のままになり、Human68k が使うメモリがつないだ容量と食い違う
     bool fixSramMemorySize = true;      // 既定ではそろえる
+    // SRAM の起動装置 ($ED0018 のワード) を、電源を入れるたびにこの値にする。-1 なら変えない。$A000 (ROM からの起動) の
+    // ときは ROM 起動の番地 ($ED000C の 4 バイト) を、$B000 (SRAM からの起動) のときは SRAM 起動の番地 ($ED0010 の 4 バイト)
+    // も sramBootAddress にする
+    int32_t sramBootDevice = -1;
+    uint32_t sramBootAddress = 0;
 
     // CPU。M68030 なら X68030 (68030 と 68882)
     m68k::CpuModel cpuModel = m68k::CpuModel::M68000;
@@ -416,6 +421,10 @@ public:
     // 設定で有効にしたときのメモリの容量の 4 バイトと、060turbo のキャッシュの設定の 1 バイトだけで、
     // メモリの容量を書き換えたときは sramDirty() が true になる (machine.cpp の powerOn() を参照)
     uint8_t* sram() { return sram_; }
+    // 起動の設定の警告 (platform/boot_warn.h) が見る SRAM の先頭。Config::sramBootDevice の上書きは powerOn() と
+    // IPL ROM の初期化で入るので、その前に、上書きしたあとの内容を out に作る。SRAM は変えない
+    static constexpr size_t SRAM_HEAD_SIZE = 0x20;
+    void sramHeadWithBootOverride(uint8_t (&out)[SRAM_HEAD_SIZE]) const;
     uint8_t* mainRam() { return ram_; }
     bool sramDirty() const { return sramDirty_; }
     void clearSramDirty() { sramDirty_ = false; }
@@ -749,6 +758,8 @@ private:
     bool sramInitPending_ = false;
     uint8_t sramInitWritten_ = 0;
     void storeSram(uint32_t offset, uint8_t v);
+    // Config::sramBootDevice で空の SRAM を差し替える間、まだ差し替えていないバイト (ステートには入れない)
+    uint8_t sramBootPending_ = 0;
     void writeSram(uint32_t offset, uint8_t v);
     void notifyRaster();
     uint8_t areaSet_ = 0;

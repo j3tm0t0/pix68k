@@ -19,6 +19,80 @@
 
 namespace platform {
 
+// sram_boot= の値 (SRAM の起動装置の上書き)。実機の SWITCH.X の BOOT= の書き方に合わせる (大文字と小文字は区別しない)
+//   空、keep       変えない (device = -1)
+//   std            標準の起動 ($ED0018 = $0000)。FD などで起動できなければ ROM 起動の番地 ($ED000C) を使うので、
+//                  そこが外付け SCSI ボードを指していれば SCSI から起動する。std は $ED000C を変えない (SWITCH.X と同じ)
+//   hd0 - hd15     SASI のハードディスク ($8000 - $8F00)
+//   2hd0 - 2hd3    フロッピーディスク ($9070 - $9370)
+//   scsi0 - scsi6  SCSI の ID。ROM 起動 ($A000) で、番地は外付け SCSI ボード (scsiEx) があれば $EA0020 + ID x 4、
+//                  なければ内蔵 SCSI の $FC0000 + ID x 4
+//   rom$XXXXXX     ROM の XXXXXX 番地から起動 ($A000、番地は $ED000C)
+//   ram$XXXXXX     SRAM の XXXXXX 番地から起動 ($B000、番地は $ED0010)
+// SWITCH.X が書く値は、実際に動かして SRAM を読んで確かめた。番地は 16 進で 24 ビットまでの偶数。読めなければ false
+inline bool parseSramBoot(const char* s, bool scsiEx, int32_t& device, uint32_t& address) {
+    device = -1;
+    address = 0;
+    if (*s == 0) return true;
+    char v[16]; // 小文字にした値
+    size_t len = 0;
+    for (; s[len]; len++) {
+        if (len + 1 >= sizeof v) return false;
+        v[len] = s[len] >= 'A' && s[len] <= 'Z' ? (char)(s[len] + 0x20) : s[len];
+    }
+    v[len] = 0;
+    if (strcmp(v, "keep") == 0) return true;
+    if (strcmp(v, "std") == 0) {
+        device = 0;
+        return true;
+    }
+    // 名前のあとの 10 進の番号 (0 から max)。読めなければ -1
+    auto number = [](const char* p, int max) {
+        int n = 0;
+        if (*p == 0) return -1;
+        for (; *p; p++) {
+            if (*p < '0' || *p > '9') return -1;
+            n = n * 10 + (*p - '0');
+            if (n > max) return -1;
+        }
+        return n;
+    };
+    if (strncmp(v, "hd", 2) == 0) {
+        const int n = number(v + 2, 15);
+        if (n < 0) return false;
+        device = 0x8000 + n * 0x100;
+        return true;
+    }
+    if (strncmp(v, "2hd", 3) == 0) {
+        const int n = number(v + 3, 3);
+        if (n < 0) return false;
+        device = 0x9070 + n * 0x100;
+        return true;
+    }
+    if (strncmp(v, "scsi", 4) == 0) {
+        const int n = number(v + 4, 6);
+        if (n < 0) return false;
+        device = 0xa000;
+        address = (scsiEx ? 0xea0020u : 0xfc0000u) + (uint32_t)n * 4;
+        return true;
+    }
+    const bool rom = strncmp(v, "rom$", 4) == 0;
+    if ((!rom && strncmp(v, "ram$", 4) != 0) || v[4] == 0) return false;
+    uint32_t a = 0;
+    for (const char* p = v + 4; *p; p++) {
+        int d;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else return false;
+        a = a * 16 + (uint32_t)d;
+        if (a > 0xffffff) return false;
+    }
+    if (a & 1) return false;
+    device = rom ? 0xa000 : 0xb000;
+    address = a;
+    return true;
+}
+
 struct Settings {
     static constexpr size_t PATH_SIZE = 128;
     char fd[2][PATH_SIZE] = {}; // fd0= / fd1= (空なら、ベアメタル版は /pix68k/fd<N>.{xdf,dim,d88} を探す)
@@ -43,6 +117,7 @@ struct Settings {
     int padLog = 0;             // pad_log= (ベアメタル版だけ。ゲームパッドのボタンとハットの生の値が変わったらログに出す)
     int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp、4 zuiki)
     int fixSramMemsize = 1;     // sram_memsize= (1 fix、0 keep)
+    char sramBoot[PATH_SIZE] = {}; // sram_boot= (SRAM の起動装置の上書き。空か keep なら変えない。parseSramBoot())
     int scsiEx = 0;             // scsi_ex= (外付け SCSI ボード)
     char scsiExRom[PATH_SIZE] = {}; // scsi_ex_rom= (外付け SCSI ボードの ROM。空なら SCSIEXROM.DAT)
     char sc[7][PATH_SIZE] = {}; // sc0= から sc6= (SCSI のハードディスクのイメージ)
@@ -144,6 +219,7 @@ struct Settings {
         c.highMemSize = (uint32_t)highMemMB << 20;
         c.localMemSize = (uint32_t)(localMemMB >= 0 ? localMemMB : (cpu == 68060 ? 128 : 0)) << 20;
         c.fixSramMemorySize = fixSramMemsize != 0;
+        if (!parseSramBoot(sramBoot, scsiEx != 0, c.sramBootDevice, c.sramBootAddress)) c.sramBootDevice = -1;
         c.speed060 = speed060;
         c.maxSpeedLimit060 = maxSpeedLimit;
     }
@@ -222,6 +298,7 @@ static const SettingKey kSettingKeys[] = {
     {"render_core",  SettingKey::ONOFF,  PIX68K_OFF(renderCore),      0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sound_core",   SettingKey::ONOFF,  PIX68K_OFF(soundCore),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sram_memsize", SettingKey::CHOICE, PIX68K_OFF(fixSramMemsize),  0, 0,   nullptr, settings_detail::kSramChoices, settings_detail::kSramValues,               true,  true},
+    {"sram_boot",    SettingKey::PATH,   PIX68K_OFF(sramBoot),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"hat",          SettingKey::CHOICE, PIX68K_OFF(hat),             0, 0,   nullptr, settings_detail::kHatChoices, settings_detail::kHatValues,                 true,  false},
     {"joy1",         SettingKey::CHOICE, PIX68K_OFF(joy[0]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
     {"joy2",         SettingKey::CHOICE, PIX68K_OFF(joy[1]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
@@ -524,6 +601,9 @@ inline SettingResult applyKnownSetting(Settings& s, const char* key, const char*
         char* p = settingPath(s, *k);
         size_t n = strlen(value);
         if (n >= Settings::PATH_SIZE) return SettingResult::BAD_VALUE;
+        int32_t device;
+        uint32_t address;
+        if (strcmp(key, "sram_boot") == 0 && !parseSramBoot(value, false, device, address)) return SettingResult::BAD_VALUE;
         memcpy(p, value, n + 1);
         return SettingResult::OK;
     }

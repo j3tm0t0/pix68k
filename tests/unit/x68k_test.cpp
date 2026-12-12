@@ -540,6 +540,72 @@ void testSramMemorySize() {
         static const uint8_t kOneMB[4] = {0x00, 0x10, 0x00, 0x00};
         for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[8 + k], kOneMB[k]);
     }
+    // sram_boot=rom$EA0020: 初期化済みの SRAM は、電源投入で起動装置と ROM の番地が変わる
+    x68k::Config romCfg;
+    romCfg.sramBootDevice = 0xa000;
+    romCfg.sramBootAddress = 0xea0020;
+    static const uint8_t kRomAddress[4] = {0x00, 0xea, 0x00, 0x20};
+    {
+        x68k::Machine m(romCfg);
+        static const uint8_t kInit[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+        memcpy(m.sram(), kInit, sizeof kInit);
+        Rom rom;
+        runRom(m, rom, 0);
+        for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[0x0c + k], kRomAddress[k]);
+        CHECK_EQ(m.sram()[0x18], 0xa0);
+        CHECK_EQ(m.sram()[0x19], 0x00);
+        CHECK_EQ(m.sramDirty(), true);
+    }
+    // 空の SRAM: IPL ROM が初期値を書くときに差し替える。そのあとの書き込みはそのまま
+    {
+        x68k::Machine m(romCfg);
+        Rom rom;
+        rom.code({0x13fc, 0x0031, 0x00e8, 0xe00d});         // move.b #$31,$e8e00d
+        rom.code({0x23fc, 0x8277, 0x3638, 0x00ed, 0x0000}); // move.l #$82773638,$ed0000
+        rom.code({0x23fc, 0x3030, 0x3057, 0x00ed, 0x0004}); // move.l #'000W',$ed0004
+        rom.code({0x23fc, 0x00bf, 0xfffc, 0x00ed, 0x000c}); // move.l #$00bffffc,$ed000c
+        rom.code({0x33fc, 0x0000, 0x00ed, 0x0018});         // move.w #0,$ed0018
+        rom.code({0x13fc, 0x0090, 0x00ed, 0x0018});         // move.b #$90,$ed0018 (SWITCH.X などで変える)
+        CHECK_EQ(runRom(m, rom).d7, 0);
+        for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[0x0c + k], kRomAddress[k]);
+        CHECK_EQ(m.sram()[0x18], 0x90);
+        CHECK_EQ(m.sram()[0x19], 0x00);
+    }
+    // sram_boot=ram$ED0100: SRAM 起動の番地 ($ED0010) を変え、ROM 起動の番地は変えない
+    {
+        x68k::Config ramCfg;
+        ramCfg.sramBootDevice = 0xb000;
+        ramCfg.sramBootAddress = 0xed0100;
+        x68k::Machine m(ramCfg);
+        static const uint8_t kInit[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+        memcpy(m.sram(), kInit, sizeof kInit);
+        Rom rom;
+        runRom(m, rom, 0);
+        CHECK_EQ(m.sram()[0x0d], 0x00);
+        CHECK_EQ(m.sram()[0x11], 0xed);
+        CHECK_EQ(m.sram()[0x12], 0x01);
+        CHECK_EQ(m.sram()[0x18], 0xb0);
+    }
+    // 起動の警告が見る内容は、powerOn() の前でも上書き後のもの。SRAM 自体は変えない
+    {
+        x68k::Machine m(romCfg); // 空の SRAM
+        uint8_t head[x68k::Machine::SRAM_HEAD_SIZE];
+        m.sramHeadWithBootOverride(head);
+        CHECK_EQ(head[0], 0x82);
+        for (int k = 0; k < 4; k++) CHECK_EQ(head[0x0c + k], kRomAddress[k]);
+        CHECK_EQ(head[0x18], 0xa0);
+        CHECK_EQ(m.sram()[0x18], 0x00);
+        CHECK_EQ(m.sramDirty(), false);
+    }
+    // sram_boot=std と空の SRAM: IPL ROM の初期値のままになるので、初期化されていない内容を返す
+    {
+        x68k::Config stdCfg;
+        stdCfg.sramBootDevice = 0;
+        x68k::Machine m(stdCfg);
+        uint8_t head[x68k::Machine::SRAM_HEAD_SIZE];
+        m.sramHeadWithBootOverride(head);
+        CHECK_EQ(memcmp(head, m.sram(), sizeof head), 0);
+    }
 }
 
 void testCpuInfo() {
