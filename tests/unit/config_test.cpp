@@ -247,6 +247,37 @@ void testSettings() {
     CHECK_EQ((int)applySetting(s, "pad_log", "on"), (int)SettingResult::OK);
     CHECK_EQ(s.padLog, 1);
     CHECK_EQ((int)applySetting(s, "sram_memsize", "keep"), (int)SettingResult::OK);
+    {
+        // 値は SWITCH.X が SRAM に書くものと同じ
+        struct Case {
+            const char* value;
+            bool scsiEx;
+            int32_t device;
+            uint32_t address;
+        };
+        static const Case kCases[] = {
+            {"keep", false, -1, 0},           {"STD", false, 0, 0},
+            {"hd0", false, 0x8000, 0},        {"HD15", false, 0x8f00, 0},
+            {"2hd0", false, 0x9070, 0},       {"2HD3", false, 0x9370, 0},
+            {"scsi0", true, 0xa000, 0xea0020}, {"SCSI1", true, 0xa000, 0xea0024},
+            {"scsi0", false, 0xa000, 0xfc0000}, {"scsi6", false, 0xa000, 0xfc0018},
+            {"rom$EA0020", false, 0xa000, 0xea0020}, {"RAM$ed0100", false, 0xb000, 0xed0100},
+        };
+        int32_t device;
+        uint32_t address;
+        for (const Case& c : kCases) {
+            CHECK_EQ(platform::parseSramBoot(c.value, c.scsiEx, device, address), true);
+            CHECK_EQ(device, c.device);
+            CHECK_EQ(address, c.address);
+        }
+        static const char* const kBad[] = {"rom", "rom$", "rom$EA0021", "rom$1000000", "ram$xyz", "hd", "hd16",
+                                           "2hd4", "scsi7", "scsi", "fd0"};
+        for (const char* v : kBad) CHECK_EQ(platform::parseSramBoot(v, false, device, address), false);
+        platform::Settings b;
+        CHECK_EQ((int)applySetting(b, "sram_boot", "rom$ea0020"), (int)SettingResult::OK);
+        CHECK_EQ((int)applySetting(b, "sram_boot", "typo"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ(strcmp(b.sramBoot, "rom$ea0020"), 0);
+    }
     CHECK_EQ(s.fixSramMemsize, 0);
     // video_scale= と video_filter= (画面の出し方)
     {

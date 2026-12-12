@@ -66,6 +66,21 @@ SCSI の ROM はリポジトリに入れていない。`~/.cache/pix68k/rom/SCSI
 外付け SCSI のハードディスクから起動するには、SRAM の起動デバイスを ROM 起動、ROM 起動のアドレスを $EA0020 + ID x 4 にする
 (Human68k の `SWITCH.X` の `BOOT` など)。`x68k_boot` では `--boot-rom EA0020` で同じ設定にして起動できる。
 
+### 68000 の機種で SCSI から起動できないとき
+
+SRAM が初期値のままだと、ROM 起動のアドレスが外付け SCSI ボードを指していないので、起動装置が標準 (`STD`) でも SCSI からは起動しない。
+画面には「ディスクから起動できません」か「エラーが発生しました。リセットしてください。」が出る。次の手順で一度だけ設定する。
+
+1. `SWITCH.X` の入った Human68k のフロッピーディスクから起動する
+2. `SWITCH.X BOOT=SCSI0` を実行する (SCSI ID 0 から起動する。ほかの ID なら `SCSI1` など)
+3. フロッピーディスク、SCSI の順に起動したいときは、続けて `SWITCH.X BOOT=STD` を実行する
+4. エミュレータを終了して SRAM のファイルに保存し、フロッピーディスクを抜いて起動し直す
+
+`BOOT=STD` は起動装置だけを変え、ROM 起動のアドレスは書かないので、先に `BOOT=SCSI0` を実行する必要がある。
+
+フロッピーディスクがないときは、`sram_boot=scsi0` (ホスト版は `--sram-boot scsi0` も) で起動すると同じ設定になる。そのあと `sram_boot=std` に
+変えるか、指定を消す ([build-and-test.md](build-and-test.md))。`sram_boot=` を指定したときは、下の起動の警告 (`boot_warn=`) は上書きしたあとの設定で判断する。
+
 CD-ROM 装置 (`src/x68k/cd_drive.h`、コマンドは `src/x68k/spc.cpp`) は、SCSI-2 の規格 (X3T9.2/375R revision 10L) の次のコマンドに答える:
 TEST UNIT READY、REZERO UNIT、REQUEST SENSE、INQUIRY (装置タイプ 5、取り外しできる媒体)、READ(6) / READ(10)、READ CAPACITY、
 READ TOC (すべてのトラックとリードアウト、LBA と MSF)、READ SUB-CHANNEL (今の位置とオーディオステータス)、

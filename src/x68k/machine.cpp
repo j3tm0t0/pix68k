@@ -666,6 +666,32 @@ static uint8_t memorySizeByte(uint32_t ramSize, uint32_t offset) {
     return bytes[offset - kSramMemorySize];
 }
 
+// Config::sramBootDevice で書き換えるのは、起動装置 ($ED0018 の 2 バイト) と、ROM 起動の番地 ($ED000C の 4 バイト) か
+// SRAM 起動の番地 ($ED0010 の 4 バイト)。n は 0、1 が起動装置、2 から 5 が番地
+static int sramBootBytes(const Config& c) {
+    return c.sramBootDevice < 0 ? 0 : c.sramBootDevice == 0xa000 || c.sramBootDevice == 0xb000 ? 6 : 2;
+}
+
+static uint32_t sramBootOffset(const Config& c, int n) {
+    if (n < 2) return 0x18 + (uint32_t)n;
+    return (c.sramBootDevice == 0xb000 ? 0x10u : 0x0cu) + (uint32_t)(n - 2);
+}
+
+static uint8_t sramBootByte(const Config& c, int n) {
+    if (n < 2) return (uint8_t)((uint32_t)c.sramBootDevice >> (8 * (1 - n)));
+    return (uint8_t)(c.sramBootAddress >> (8 * (5 - n)));
+}
+
+void Machine::sramHeadWithBootOverride(uint8_t (&out)[SRAM_HEAD_SIZE]) const {
+    memcpy(out, sram_, SRAM_HEAD_SIZE);
+    // 初期化されていない SRAM で起動装置が STD なら、ROM 起動の番地は IPL ROM の初期値のままなので、そのまま返す。
+    // ほかの起動装置は、IPL ROM が初期化したあとにその装置になるので、識別子を入れて初期化済みとして扱う
+    if (config_.sramBootDevice < 0 || (config_.sramBootDevice == 0 && !sramValid(sram_))) return;
+    static const uint8_t kMagic[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+    memcpy(out, kMagic, sizeof kMagic);
+    for (int n = 0; n < sramBootBytes(config_); n++) out[sramBootOffset(config_, n)] = sramBootByte(config_, n);
+}
+
 // SRAM の 1 バイトを書く。値が変わったときだけ、ファイルに書き戻す対象にする (sramDirty_)
 void Machine::storeSram(uint32_t offset, uint8_t v) {
     if (sram_[offset] == v) return;
@@ -683,6 +709,14 @@ void Machine::writeSram(uint32_t offset, uint8_t v) {
         if (sramValid(sram_)) {
             sramInitWritten_ |= (uint8_t)(1u << (offset - kSramMemorySize));
             sramInitPending_ = sramInitWritten_ != 0x0f;
+        }
+    }
+    // 起動装置と起動の番地も同じように差し替える
+    if (sramBootPending_) {
+        for (int n = 0; n < sramBootBytes(config_); n++) {
+            if (offset != sramBootOffset(config_, n) || !(sramBootPending_ & (1u << n))) continue;
+            v = sramBootByte(config_, n);
+            if (sramValid(sram_)) sramBootPending_ &= (uint8_t)~(1u << n);
         }
     }
     // 060turbo で空の SRAM を IPL ROM が初期化している間 (先頭の識別子がまだない間) は、キャッシュの設定 ($ED0090) を
@@ -713,6 +747,13 @@ void Machine::powerOn() {
         } else {
             sramInitPending_ = true;
         }
+    }
+    sramBootPending_ = 0;
+    for (int n = 0; n < sramBootBytes(config_); n++) {
+        if (sramValid(sram_))
+            storeSram(sramBootOffset(config_, n), sramBootByte(config_, n));
+        else
+            sramBootPending_ |= (uint8_t)(1u << n);
     }
     video_->reset();
     rtc_.reset();

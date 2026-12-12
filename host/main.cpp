@@ -110,6 +110,9 @@
 //                    NetBSD/x68k の X サーバを動かすときの改造 (機種や CPU を問わない) で、ユーザプロセスがスーパーバイザ専用の I/O を mmap して直接使う OS では要る
 //   --sram-memsize fix|keep  fix (既定) なら起動のたびに、SRAM に書かれたメインメモリの容量をエミュレータの容量
 //                    (--ram、既定 4MB) に書き換える。keep なら SRAM の値をそのまま使う (設定ファイルの sram_memsize=)
+//   --sram-boot DEV  起動のたびに SRAM の起動装置を書き換える (SWITCH.X の BOOT= の書き方。std、hd0-hd15、scsi0-scsi6、
+//                    2hd0-2hd3、rom$XXXXXX、ram$XXXXXX。既定 keep は変えない)。SRAM のファイルにも保存される
+//                    (設定ファイルの sram_boot=)
 //   --joy-keys       カーソルキーと Z / X をジョイスティック 1 (上下左右とトリガ A / B) にする。
 //                    これらのキーは X68000 のキーボードには送らない (既定では送る)
 //   --config FILE    設定ファイル (ベアメタル版の pix68k.cfg と同じ形式と項目。platform/settings.h)。
@@ -1397,6 +1400,7 @@ struct Options {
     bool sramGiven = false;
     bool bootWarn = true;          // --no-boot-warn (boot_warn=。platform/boot_warn.h)
     bool fixSramMemorySize = true; // --sram-memsize (false なら keep)
+    char sramBoot[platform::Settings::PATH_SIZE] = {0}; // --sram-boot (空か keep なら変えない)
     char config[1024] = {0};    // --config (空ならなし)
     char profile[64] = {0};     // --profile (空ならなし)
     char profilePath[1024] = {0}; // --profile のファイル (--config のディレクトリの pix68k-NAME.cfg)
@@ -1683,6 +1687,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     opt.videoScale = s.videoScale;
     opt.videoFilter = s.videoFilter;
     opt.fixSramMemorySize = s.fixSramMemsize != 0;
+    platform::copyString(opt.sramBoot, sizeof opt.sramBoot, s.sramBoot);
     opt.bootWarn = s.bootWarn != 0;
     opt.scsiEx = s.scsiEx != 0;
     configPath(opt.config, s.scsiExRom, opt.scsiExRom, sizeof opt.scsiExRom);
@@ -1859,6 +1864,7 @@ platform::Settings runningSettings(const Options& opt) {
     s.videoScale = opt.videoScale;
     s.videoFilter = opt.videoFilter;
     s.fixSramMemsize = opt.fixSramMemorySize;
+    platform::copyString(s.sramBoot, sizeof s.sramBoot, opt.sramBoot);
     s.bootWarn = opt.bootWarn ? 1 : 0;
     s.scsiEx = opt.scsiEx;
     platform::copyString(s.scsiExRom, sizeof s.scsiExRom, opt.scsiExRom);
@@ -2688,6 +2694,11 @@ int runMachine(Options& opt) {
     config.localMemSize = (uint32_t)opt.localMemMB << 20;
     config.ramSize = (uint32_t)opt.ramMB << 20;
     if (!opt.fixSramMemorySize) config.fixSramMemorySize = false; // --sram-memsize keep
+    platform::parseSramBoot(opt.sramBoot, opt.scsiEx != 0, config.sramBootDevice, config.sramBootAddress); // 値は確かめてある
+    if (!opt.scsiEx && !x68030 && (opt.sramBoot[0] == 's' || opt.sramBoot[0] == 'S') && (opt.sramBoot[1] == 'c' || opt.sramBoot[1] == 'C')) {
+        fprintf(stderr, "sram_boot=%s: no SCSI (use --scsi-ex or --cpu 68030)\n", opt.sramBoot);
+        return 2;
+    }
     config.speed060 = opt.speed060;
     config.maxSpeedLimit060 = opt.maxSpeedLimit;
     x68k::Machine* m = new x68k::Machine(config);
@@ -2877,7 +2888,9 @@ int runMachine(Options& opt) {
             memcpy(m->sram(), data, x68k::Machine::SRAM_SIZE);
             printf("SRAM: %s\n", opt.sram);
             uint32_t address;
-            if (opt.bootWarn && platform::sramBootsFromSram(m->sram(), address)) {
+            uint8_t head[x68k::Machine::SRAM_HEAD_SIZE];
+            m->sramHeadWithBootOverride(head); // --sram-boot で上書きしたあとの内容を見る
+            if (opt.bootWarn && platform::sramBootsFromSram(head, address)) {
                 sramBootWarn = true;
                 fprintf(stderr, "SRAM: the boot device is SRAM ($ED0018 = $B000, address $%08X) (boot_warn)\n", (unsigned)address);
             }
@@ -2889,7 +2902,8 @@ int runMachine(Options& opt) {
     if (opt.bootWarn) {
         // SCSI から起動する ID と、外付け SCSI ボードから起動しない SRAM (platform/boot_warn.h の 3 と 4)。SRAM のファイルが
         // ないときも見る (IPL ROM が初期値を書く)
-        const uint8_t* s = m->sram();
+        uint8_t s[x68k::Machine::SRAM_HEAD_SIZE];
+        m->sramHeadWithBootOverride(s);
         auto id0 = [](x68k::Spc& spc) { return spc.image(0) != nullptr || spc.isCdrom(0); };
         // FUK (実物の FDD) にディスクが入っているかは分からないので、FUK のときは FD があるとみる
         const bool otherBootDisk = m->fuk() != nullptr || m->fdc().image(0) != nullptr || m->fdc().image(1) != nullptr ||
@@ -3397,7 +3411,7 @@ void usage(const char* argv0) {
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
             "          [--sram file | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
             "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|50|75|100]\n"
-            "          [--sram-memsize fix|keep] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
+            "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
             "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--config file] [--profile name] [--image-dir dir]\n"
@@ -3447,7 +3461,7 @@ int main(int argc, char** argv) {
     // 拾わないよう、値を取るオプションはその値を飛ばす
     static const char* const kTakesValue[] = {
         "--frames", "-r", "-0", "-1", "-h", "--sram", "--screenshot", "--type", "--type-after", "--wav", "--time",
-        "--sram-memsize", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
+        "--sram-memsize", "--sram-boot", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--speed060",
         "--max-speed-limit", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
@@ -3718,6 +3732,13 @@ int main(int argc, char** argv) {
             opt.testPattern = true;
         } else if (!strcmp(a, "--joy-keys")) {
             opt.joyKeys = true;
+        } else if (!strcmp(a, "--sram-boot") && hasArg) { // 設定ファイルの sram_boot= と同じ値
+            platform::Settings tmp;
+            if (platform::applySetting(tmp, "sram_boot", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "--sram-boot: must be keep, std, hdN, scsiN, 2hdN, rom$ADDR or ram$ADDR: %s\n", argv[i]);
+                return 2;
+            }
+            platform::copyString(opt.sramBoot, sizeof opt.sramBoot, tmp.sramBoot);
         } else if (!strcmp(a, "--sram-memsize") && hasArg) { // 設定ファイルの sram_memsize= と同じ値
             platform::Settings tmp;
             if (platform::applySetting(tmp, "sram_memsize", argv[++i]) != platform::SettingResult::OK) {
