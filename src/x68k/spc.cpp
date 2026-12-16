@@ -907,14 +907,16 @@ void Spc::executeCd() {
         cd_->setPrevent((cdb_[4] & 1) != 0);
         good();
         return;
-    case OP_START_STOP_UNIT: { // START STOP UNIT: LoEj (bit1) があればトレイを動かす。なければ、Start = 0 で再生を止める
+    case OP_START_STOP_UNIT: { // START STOP UNIT: LoEj (bit1) があればトレイを動かす。なければ、Start の値によらず再生を止める
+        // (CDDRV.SYS や SUSIE.x は、CD コントロールコールの Stop を Start = 1 で送り、
+        //  回転開始コマンドの副作用で演奏が止まることを当てにしている)
         const bool loej = (cdb_[4] & 2) != 0, start = (cdb_[4] & 1) != 0;
         if (loej && !start && cd_->prevented()) {
             check(KEY_ILLEGAL, ASC_REMOVAL_PREVENTED, 0x02);
             return;
         }
         if (loej) cd_->setTray(!start);
-        else if (!start) cd_->stop();
+        else cd_->stop();
         good();
         return;
     }

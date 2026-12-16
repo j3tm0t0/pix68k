@@ -767,8 +767,13 @@ void testPlay() {
     CHECK_EQ(be32(f.buf + 8) >= kTrack3, true);
     CHECK_EQ(cd.playing(), true);
 
-    // START STOP UNIT: Start = 1 だけでは止まらず、Start = 0 で止まる。READ と SEEK でも止まる
+    // START STOP UNIT: LoEj でなければ Start の値によらず止まる
+    // (CDDRV.SYS や SUSIE.x はコントロールコールの Stop を Start = 1 で送る)。
+    // READ と SEEK でも止まる
     CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x01, 0}), 0);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_NONE);
+    CHECK_EQ(cd.playing(), false);
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 60, 0, 0, 60, 0}), 0);
     CHECK_EQ(f.status(), CdDrive::AUDIO_PLAY);
     CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x00, 0}), 0);
     CHECK_EQ(f.status(), CdDrive::AUDIO_NONE);
@@ -862,6 +867,23 @@ void testVolume() {
     CHECK_EQ(lba, 150);
     CHECK_EQ(f.status(), CdDrive::AUDIO_DONE);
     CHECK_EQ(modeSelect6(0x04, 1, 255, 2, 255), 0);
+}
+
+// START STOP UNIT (コマンド 1Bh): LoEj でないときは Start の値によらず止まる。
+// CDDRV.SYS や SUSIE.x は CD コントロールコールの Stop を Start = 1 で送るため
+void testStartStopUnit() {
+    printf("start stop unit\n");
+    Fixture f;
+    CdDrive& cd = f.cd();
+    int16_t out[2 * 588];
+    // 再生していないときの Start = 1 はエラーではない
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x01, 0}), 0);
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 60, 0, 0, 60, 0}), 0);
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x01, 0}), 0);
+    CHECK_EQ(cd.playing(), false);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_NONE);
+    CHECK_EQ(cd.produce(40000, out, 441), 0);
 }
 
 // 再生がデータトラックに入ったら止まり、次のコマンドに遅れて知らせるエラーを返す
@@ -1992,6 +2014,7 @@ int main() {
     testMediumChange();
     testPlay();
     testVolume();
+    testStartStopUnit();
     testPlayIntoData();
     testMixer();
     testMixerStep();

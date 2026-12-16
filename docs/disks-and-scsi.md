@@ -99,7 +99,7 @@ TEST UNIT READY、REZERO UNIT、REQUEST SENSE、INQUIRY (装置タイプ 5、取
 READ TOC (すべてのトラックとリードアウト、LBA と MSF)、READ SUB-CHANNEL (今の位置とオーディオステータス)、
 MODE SENSE(6) / (10)、MODE SELECT(6) / (10) (ページ 0Eh だけ反映し、ほかは受け取って捨てる)、START STOP UNIT、PREVENT ALLOW MEDIUM REMOVAL、SEEK、VERIFY、
 PLAY AUDIO(10) / (12)、PLAY AUDIO MSF、PLAY AUDIO TRACK INDEX、PAUSE RESUME。
-書き込みのコマンドは不正なコマンドとして断る。ブロックの大きさの変更、メディアカタログ番号と ISRC はない。X68000 の CD-ROM のドライバが実際に出すコマンドは確かめていない (ドライバが手元にない)。
+書き込みのコマンドは不正なコマンドとして断る。ブロックの大きさの変更、メディアカタログ番号と ISRC はない。CDDRV.SYS と SUSIE.x が実際に出すコマンドは確認済み (下記の再生の項)。ほかのドライバは確かめていない。
 
 - PLAY AUDIO TRACK INDEX のインデックス: イメージから分かるのは 0 (プリギャップ) と 1 だけ。始まりが 0 ならプリギャップの始まりから、1 なら INDEX 01 から、2 以上なら次のトラックの始まりから鳴らす (鳴らすところがなければ、何もせずに正常に終わる)。終わりのインデックスは、0 でも 1 以上でも、終わりのトラックの終わりまで
 - ハードディスクの MODE SENSE のページ: 03h (フォーマットのパラメータ) と 04h (ドライブの形)。イメージに形はないので、8 ヘッド、1 トラック 32 セクタとして、シリンダ数をブロック数から決める
@@ -112,7 +112,8 @@ PLAY AUDIO(10) / (12)、PLAY AUDIO MSF、PLAY AUDIO TRACK INDEX、PAUSE RESUME�
   2048 バイトだけを返す。WAV は 44.1kHz、16 ビット、ステレオの PCM だけ。BIN / WAV は CUE シートと同じディレクトリから探す。
   ホスト版は `FILE` が複数の CUE シート (ISO + トラックごとの WAV など) も読む。ベアメタル版は `FILE` が 1 つの CUE シートだけ
   (複数のファイルを 1 つのイメージとして読む仕組みがない。警告を出して無視する)
-- オーディオのトラックの再生: PLAY AUDIO で始め (始まりが FFFFFFFFh、PLAY AUDIO MSF では FF:FF:FF なら、今の位置から。SCSI-2 にはなく、あとの MMC の決まり)、PAUSE RESUME で一時停止と再開、START STOP UNIT (Start = 0 か LoEj)、READ、SEEK、REZERO UNIT、VERIFY で止まる。
+- オーディオのトラックの再生: PLAY AUDIO で始め (始まりが FFFFFFFFh、PLAY AUDIO MSF では FF:FF:FF なら、今の位置から。SCSI-2 にはなく、あとの MMC の決まり)、PAUSE RESUME で一時停止と再開、START STOP UNIT (LoEj でないときは Start の値によらず。CDDRV.SYS や SUSIE.x は
+  CD コントロールコールの Stop を Start = 1 で送り、回転開始コマンドの副作用で演奏が止まることを当てにしているため)、READ、SEEK、REZERO UNIT、VERIFY で止まる。
   再生は X68000 の時間で進む (1 秒に 75 ブロック)。44.1kHz のステレオを、OPM のサンプル (62.5kHz) ごとに線形補間し、
   さらに出力のサンプリング周波数に線形補間して、1/2 にして出力のフレームに足す。MIDI の音源と同じく、X68000 の出力のフィルタ
   (直流を切るフィルタと低域通過フィルタ) は通さない (実機の CD-ROM 装置のオーディオは装置の出力から出て、X68000 の音声の回路を
