@@ -122,7 +122,8 @@ void senseData(uint8_t* buf, uint8_t code, uint8_t key, uint8_t asc, uint8_t asc
 
 // MODE SENSE(6) / (10) の答えを buf (MODE_SENSE_MAX バイト) に作る (SCSI-2 の 8.2.10、8.2.11)。
 // ヘッダ、ブロックディスクリプタ (DBD = 1 なら省く)、ページ (pages の count 個。どれも [0] がページコード、[1] が長さ)。
-// PC = 1 (変えられるビット) は全部 0、PC = 2 (既定の値) は今の値と同じ、PC = 3 (保存した値) はない。
+// PC = 1 (変えられるビット) は全部 0 (changeable = true のときは pages の値をそのまま返す。呼ぶ側が
+// 変えられるビットの形にしておく)、PC = 2 (既定の値) は pages の値、PC = 3 (保存した値) はない。
 // 転送するバイト数 (割り当て長で切った数) を len に入れて true。断るときは追加センスコードを asc に入れて false
 struct BlockDescriptor {
     uint8_t density;
@@ -130,7 +131,8 @@ struct BlockDescriptor {
     uint32_t blockSize;
 };
 bool modeSenseData(uint8_t* buf, const uint8_t* cdb, const uint8_t (*pages)[MODE_PAGE_BYTES], int count,
-                   const BlockDescriptor& desc, bool writeProtected, uint32_t& len, uint8_t& asc);
+                   const BlockDescriptor& desc, bool writeProtected, uint32_t& len, uint8_t& asc,
+                   bool changeable = false);
 
 // ハードディスクのコマンドを 1 つ実行した結果。バスの側 (SPC か SASI) が、この結果どおりにフェーズを進める
 struct DiskResult {

@@ -1236,6 +1236,18 @@ void CdDrive::state(StateIO& s) {
     s.io(frame_);
     s.range(acc_, 0u, 39999u); // クロックの端数 (40000 で割った余り。大きな値だと、そのぶんフレームを作る)
     s.io(buf_);
+    if (s.version() >= STATE_CD_AUDIO_PAGE) {
+        s.io(audioFlags_);
+        s.io(portSel_);
+        s.io(portVol_);
+    } else if (s.applying()) {
+        audioFlags_ = 0x04;
+        portSel_[0] = 1;
+        portSel_[1] = 2;
+        portSel_[2] = portSel_[3] = 0;
+        portVol_[0] = portVol_[1] = 255;
+        portVol_[2] = portVol_[3] = 0;
+    }
     if (!s.applying()) return;
     // 読んでいる位置 (cursor_) とまだ取り出していないフレームは入れない: 次に進めたときに位置から作り直す
     owed_ = 0;

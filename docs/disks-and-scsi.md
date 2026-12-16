@@ -97,15 +97,16 @@ SRAM が初期値のままだと、ROM 起動のアドレスが外付け SCSI �
 CD-ROM 装置 (`src/x68k/cd_drive.h`、コマンドは `src/x68k/spc.cpp`) は、SCSI-2 の規格 (X3T9.2/375R revision 10L) の次のコマンドに答える:
 TEST UNIT READY、REZERO UNIT、REQUEST SENSE、INQUIRY (装置タイプ 5、取り外しできる媒体)、READ(6) / READ(10)、READ CAPACITY、
 READ TOC (すべてのトラックとリードアウト、LBA と MSF)、READ SUB-CHANNEL (今の位置とオーディオステータス)、
-MODE SENSE(6) / (10)、MODE SELECT(6) (受け取って捨てる)、START STOP UNIT、PREVENT ALLOW MEDIUM REMOVAL、SEEK、VERIFY、
+MODE SENSE(6) / (10)、MODE SELECT(6) / (10) (ページ 0Eh だけ反映し、ほかは受け取って捨てる)、START STOP UNIT、PREVENT ALLOW MEDIUM REMOVAL、SEEK、VERIFY、
 PLAY AUDIO(10) / (12)、PLAY AUDIO MSF、PLAY AUDIO TRACK INDEX、PAUSE RESUME。
-書き込みのコマンドは不正なコマンドとして断る。ブロックの大きさの変更、音量と出力の切り替え (MODE SELECT のページ 0Eh)、
-メディアカタログ番号と ISRC はない。X68000 の CD-ROM のドライバが実際に出すコマンドは確かめていない (ドライバが手元にない)。
+書き込みのコマンドは不正なコマンドとして断る。ブロックの大きさの変更、メディアカタログ番号と ISRC はない。X68000 の CD-ROM のドライバが実際に出すコマンドは確かめていない (ドライバが手元にない)。
 
 - PLAY AUDIO TRACK INDEX のインデックス: イメージから分かるのは 0 (プリギャップ) と 1 だけ。始まりが 0 ならプリギャップの始まりから、1 なら INDEX 01 から、2 以上なら次のトラックの始まりから鳴らす (鳴らすところがなければ、何もせずに正常に終わる)。終わりのインデックスは、0 でも 1 以上でも、終わりのトラックの終わりまで
 - ハードディスクの MODE SENSE のページ: 03h (フォーマットのパラメータ) と 04h (ドライブの形)。イメージに形はないので、8 ヘッド、1 トラック 32 セクタとして、シリンダ数をブロック数から決める
 - CD-ROM 装置の MODE SENSE のページ: 01h (読み出しのエラー回復)、0Dh (CD-ROM のパラメータ。1 分 = 60 秒、1 秒 = 75 フレーム)、
-  0Eh (オーディオの制御。PLAY AUDIO は再生を始めたらすぐ終わる、次のトラックへ続けて再生する、音量は最大)。3Fh はこの 3 つをすべて返す
+  0Eh (オーディオの制御。PLAY AUDIO は再生を始めたらすぐ終わる。出力ポート 0 (左) / 1 (右) のチャネル選択と音量 (0〜255、線形) を
+  再生に反映し、ポート 2 / 3 は値だけ覚える。SOTC を立てるとトラックの境目で止まる。MODE SENSE は今の値 / 変えられるビット / 既定の値を
+  区別して返す)。3Fh はこの 3 つをすべて返す
 - CUE シート: `FILE` (BINARY / MOTOROLA / WAVE)、`TRACK` (AUDIO、MODE1/2048、MODE1/2352、MODE2/2336、MODE2/2352)、`INDEX`、
   `PREGAP`、`POSTGAP`、`FLAGS` を読む (`src/platform/cue_sheet.h`)。2352 バイト / セクタのデータトラックは、セクタごとにユーザデータの
   2048 バイトだけを返す。WAV は 44.1kHz、16 ビット、ステレオの PCM だけ。BIN / WAV は CUE シートと同じディレクトリから探す。

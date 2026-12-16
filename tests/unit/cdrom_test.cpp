@@ -163,6 +163,22 @@ int runCommand(Spc& s, int id, std::initializer_list<uint8_t> cdb, uint8_t* data
     return st;
 }
 
+// コマンドを送り、データアウトで data を送って、ステータスを返す (MODE SELECT 用)
+int runCommandOut(Spc& s, int id, std::initializer_list<uint8_t> cdb, const uint8_t* data, uint32_t n) {
+    if (!select(s, id)) return -1;
+    uint8_t buf[12];
+    int len = 0;
+    for (uint8_t b : cdb) buf[len++] = b;
+    CHECK_EQ(transferOut(s, Spc::PH_COMMAND, buf, (uint32_t)len), Spc::INTS_COMPLETE);
+    CHECK_EQ(s.read(Spc::PSNS) & 7, Spc::PH_DATA_OUT);
+    CHECK_EQ(transferOut(s, Spc::PH_DATA_OUT, data, n), Spc::INTS_COMPLETE);
+    CHECK_EQ(s.read(Spc::PSNS), Spc::PSNS_REQ | Spc::PSNS_BSY | Spc::PH_STATUS);
+    const int st = manualIn(s);
+    CHECK_EQ(manualIn(s), 0);
+    CHECK_EQ(s.read(Spc::PSNS), 0);
+    return st;
+}
+
 void initSpc(Spc& s) {
     s.reset();
     s.write(Spc::SCTL, Spc::SCTL_RESET); // リセットの状態で ID を決める
@@ -777,6 +793,75 @@ void testPlay() {
     f.s.write(Spc::SCMD, 0);
     f.s.write(Spc::INTS, 0xff);
     CHECK_EQ(cd.playing(), false);
+}
+
+// MODE SELECT ページ 0Eh (音量とチャネル選択)
+void testVolume() {
+    printf("mode select audio page\n");
+    Fixture f;
+    CdDrive& cd = f.cd();
+    int16_t out[2 * 588];
+    auto modeSelect6 = [&](uint8_t flags, uint8_t sel0, uint8_t vol0, uint8_t sel1, uint8_t vol1) {
+        uint8_t list[4 + 16] = {};
+        list[4] = 0x0e;
+        list[5] = 14;
+        list[6] = flags;
+        list[4 + 8] = sel0;
+        list[4 + 9] = vol0;
+        list[4 + 10] = sel1;
+        list[4 + 11] = vol1;
+        return runCommandOut(f.s, 6, {0x15, 0x10, 0, 0, sizeof list, 0}, list, sizeof list);
+    };
+    // 論理ブロック 60 から再生。既定では PCM そのまま
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 60, 0, 0, 60, 0}), 0);
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(out[0], pcmLeft(60, 0));
+    CHECK_EQ(out[1], pcmRight(60, 0));
+    // 音量を左 128、右 0 にする (フェードアウトの途中と同じ)。次のフレームから効く
+    CHECK_EQ(modeSelect6(0x04, 1, 128, 2, 0), 0);
+    CHECK_EQ(cd.audioVolume(0), 128);
+    CHECK_EQ(cd.audioVolume(1), 0);
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(out[0], pcmLeft(60, 441) * 128 / 255);
+    CHECK_EQ(out[1], 0);
+    // MODE SENSE: 今の値 (PC = 0) は設定した音量、既定の値 (PC = 2) は最大、変えられるビット (PC = 1) は音量が全部 1
+    CHECK_EQ(f.run({0x1a, 0x08, 0x0e, 0, 255, 0}, 255), 0);
+    CHECK_EQ(f.buf[13], 128);
+    CHECK_EQ(f.buf[15], 0);
+    CHECK_EQ(f.run({0x1a, 0x08, 0x8e, 0, 255, 0}, 255), 0);
+    CHECK_EQ(f.buf[13], 0xff);
+    CHECK_EQ(f.buf[15], 0xff);
+    CHECK_EQ(f.run({0x1a, 0x08, 0x4e, 0, 255, 0}, 255), 0);
+    CHECK_EQ(f.buf[12], 0x0f);
+    CHECK_EQ(f.buf[13], 0xff);
+    // チャネルを入れ替える (出力 0 にチャネル 1、出力 1 にチャネル 0)
+    CHECK_EQ(modeSelect6(0x04, 2, 255, 1, 255), 0);
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(out[0], pcmRight(61, 294));
+    CHECK_EQ(out[1], pcmLeft(61, 294));
+    // MODE SELECT(10) でも戻せる (ヘッダ 8 バイト + ページ)
+    {
+        uint8_t list[8 + 16] = {};
+        list[8] = 0x0e;
+        list[9] = 14;
+        list[10] = 0x04;
+        list[8 + 8] = 1;
+        list[8 + 9] = 255;
+        list[8 + 10] = 2;
+        list[8 + 11] = 255;
+        CHECK_EQ(runCommandOut(f.s, 6, {0x55, 0x10, 0, 0, 0, 0, 0, 0, sizeof list, 0}, list, sizeof list), 0);
+    }
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(out[0], pcmLeft(62, 147));
+    CHECK_EQ(out[1], pcmRight(62, 147));
+    // SOTC: トラックの境目 (トラック 2 の終わり = 論理ブロック 150) で止まる
+    CHECK_EQ(modeSelect6(0x06, 1, 255, 2, 255), 0);
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 145, 0, 0, 20, 0}), 0);
+    uint32_t lba = 145, fr = 0;
+    CHECK_EQ(checkFrames(cd, 4000000, lba, fr), 5 * 588);
+    CHECK_EQ(lba, 150);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_DONE);
+    CHECK_EQ(modeSelect6(0x04, 1, 255, 2, 255), 0);
 }
 
 // 再生がデータトラックに入ったら止まり、次のコマンドに遅れて知らせるエラーを返す
@@ -1906,6 +1991,7 @@ int main() {
     testModePages();
     testMediumChange();
     testPlay();
+    testVolume();
     testPlayIntoData();
     testMixer();
     testMixerStep();
