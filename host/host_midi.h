@@ -1,5 +1,6 @@
 // ホスト版の MIDI の行き先 midi_out=host: MIDI ボード (YM3802) が送ったバイトを、ホスト OS の MIDI 出力デバイスに送る。
-// 今は Windows (WinMM) だけ。ほかの OS では openHostMidiPort() が nullptr を返す。
+// デバイスの API は Windows が WinMM、macOS が CoreMIDI、Linux が ALSA のシーケンサ (libasound なしでビルドしたときは
+// 使えず、openHostMidiPort() が nullptr を返す)。
 //
 // バイトを溜めるリング、止めるバイトの差し込み、受けたバイトを MIDI のメッセージとして正しい順に並べることは、UART の出力
 // (platform/uart_midi.h) と同じものを使う。ここはそのバイトを 1 メッセージずつにまとめて、デバイスに渡す部分。
@@ -27,6 +28,8 @@ public:
     virtual bool longMsg(const uint8_t* data, size_t n) = 0;
 };
 
+// このビルドでデバイスに送れるか (デバイスがあるかは見ない)
+bool hostMidiSupported();
 // spec は midi_host_port= の値。空なら OS の既定の出力、数字ならその番号のデバイス、そのほかは名前の一部 (大文字と小文字は
 // 区別しない) に合うデバイス。開けなければ nullptr を返し、err に理由を入れる。返したデバイスは delete で閉じる
 HostMidiPort* openHostMidiPort(const char* spec, char* err, size_t errSize);

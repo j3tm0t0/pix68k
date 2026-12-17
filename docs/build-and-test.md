@@ -26,7 +26,7 @@ Release のビルドは `-fomit-frame-pointer` を付ける (#224。aarch64 の 
 Linux (Ubuntu 26.04 の GCC 15 で確かめている) では、次のパッケージを入れると同じ手順でビルドできる。
 
 ```sh
-sudo apt install build-essential cmake ninja-build libsdl2-dev python3
+sudo apt install build-essential cmake ninja-build libsdl2-dev libasound2-dev python3
 ```
 
 Windows では MSYS2 の UCRT64 端末でビルドできる。手元でビルドする人向けで、Windows 版はリリースに含めず、動作も保証しない。

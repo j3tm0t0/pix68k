@@ -161,6 +161,14 @@ void testThread() {
     CHECK_EQ(order, true);
 }
 
+// どの OS でも: ない名前のデバイスは開かずに理由を返す。一覧は、使えるビルドなら書ける (デバイスがなくてもよい)
+void testNoDevice() {
+    char err[256] = {};
+    CHECK_EQ(openHostMidiPort("no such device name", err, sizeof err) == nullptr, true);
+    CHECK_EQ(err[0] != 0, true);
+    CHECK_EQ(listHostMidiPorts(stdout), hostMidiSupported());
+}
+
 #ifdef _WIN32
 // WinMM: 番号が範囲外、名前が合わないときは開かずに理由を返す。開けるデバイスがあるときは開いて閉じる (鳴らさない)
 void testWinMm() {
@@ -190,6 +198,7 @@ int main() {
     testSysexTooLarge();
     testLongFails();
     testThread();
+    testNoDevice();
 #ifdef _WIN32
     testWinMm();
 #endif

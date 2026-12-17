@@ -81,7 +81,7 @@
 //                    dB は -40 から 12 の整数か off (既定は 0)。何度でも書ける。設定ファイルでは vol_opm=-6 のように書く
 //   --midi-out OUT   MIDI の音源: sf2 (既定。--midi-sf2 の SoundFont)、mt32 (--midi-mt32-ctrl と --midi-mt32-pcm の
 //                    ROM で Munt を鳴らす)、sc55 (--midi-sc55 の ROM で Nuked-SC55 を鳴らす)、none (捨てる)。
-//                    host (ホスト OS の MIDI 出力デバイスに送る。Windows だけ。--midi-host-port で選ぶ)、
+//                    host (ホスト OS の MIDI 出力デバイスに送る。--midi-host-port で選ぶ)、
 //                    uart (ベアメタル版で UART から実機の音源に送るバイト列を、--midi-dump のファイルに書く)
 //   --midi-host-port list|N|NAME  --midi-out host の出力デバイス。list は一覧を出して終わる。N は一覧の番号、NAME は名前の
 //                    一部 (大文字と小文字は区別しない)。指定しなければ OS の既定。--midi と --midi-out host も付けたことになる
@@ -2444,14 +2444,9 @@ public:
         opt_.videoFilter = filter;
     }
     // uart はベアメタル版の行き先。ホスト版は --midi-dump でバイト列をファイルに書くときだけ使える。
-    // host (ホスト OS の MIDI デバイス) は Windows だけ
+    // host (ホスト OS の MIDI デバイス) は、その API を使えるビルドだけ
     bool hasMidiOut(int out) const override {
-#ifdef _WIN32
-        constexpr bool hostOk = true;
-#else
-        constexpr bool hostOk = false;
-#endif
-        if (out == 5) return hostOk;
+        if (out == 5) return hostMidiSupported();
         return out != 1 || opt_.midiDump[0] != 0;
     }
 
@@ -3614,7 +3609,7 @@ int main(int argc, char** argv) {
             opt.midiOut = 4;
         } else if (!strcmp(a, "--midi-host-port") && hasArg) {
             if (!strcmp(argv[i + 1], "list")) { // 出力デバイスの一覧を出して終わる
-                if (!listHostMidiPorts(stdout)) fprintf(stderr, "--midi-host-port list: only available on Windows\n");
+                if (!listHostMidiPorts(stdout)) fprintf(stderr, "--midi-host-port list: not available in this build (no ALSA)\n");
                 return 0;
             }
             snprintf(opt.midiHostPort, sizeof opt.midiHostPort, "%s", argv[++i]);

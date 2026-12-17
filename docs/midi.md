@@ -267,13 +267,17 @@ Pi 5 では、コア 3 が OPM と ADPCM と SC-55 (1 つのコアの 59%) を�
 
 `midi_out=host` なら、MIDI ボードが送ったバイトを、ホスト OS の MIDI 出力デバイス (ソフトウェアの音源、USB の MIDI インタフェース、
 loopMIDI のような仮想ポート) に送る (`host/host_midi.cpp`)。音は OS 側の音源が鳴らすので、pix68k の音には混ぜない (`vol_midi` は
-掛からず、ミキサーに MIDI の棒も出ない)。ホスト版の Windows (WinMM) だけ。ほかの OS のホスト版とベアメタル版では、ログに書いて
+掛からず、ミキサーに MIDI の棒も出ない)。ホスト版だけで、Windows は WinMM、macOS は CoreMIDI、Linux は ALSA のシーケンサを
+使う。ベアメタル版と、libasound なしでビルドした Linux 版では、ログに書いて
 MIDI は鳴らさずに続ける。
 
 - ホスト版: `--midi --midi-out host` (`--midi-host-port` を付ければ `--midi` と `--midi-out host` も付けたことになる)。
   設定ファイルでは `midi=on`、`midi_out=host`、`midi_host_port=`
 - `--midi-host-port list`: 出力デバイスの番号と名前を出して終わる。`--midi-host-port 1` (番号) か `--midi-host-port wavetable` (名前の
-  一部。大文字と小文字は区別しない) でデバイスを選ぶ。指定しなければ Windows の既定の MIDI 出力 (MIDI マッパー)
+  一部。大文字と小文字は区別しない) でデバイスを選ぶ。指定しなければ、Windows は既定の MIDI 出力 (MIDI マッパー)、
+  macOS は最初の出力先、Linux は Midi Through でない最初のポート
+- Linux の番号と名前はシーケンサのポート (`クライアント名:ポート名`)。ソフトウェアの音源 (FluidSynth など) は先に起動しておく。
+  ビルドには libasound2-dev が要る
 - `midi_uart_family=gs|mt32` (`--midi-uart-family`): つないだ音源の種類。UART と同じく、止めるバイトとステートを読んだときの
   設定の送り直しを決める。実際の音源が何かは pix68k からは分からないので、設定で選ぶ
 
@@ -299,6 +303,7 @@ UART と同じく 16 のチャネルの音を止めるバイトを差し込む�
 
 確かめていないこと:
 
+- Linux と macOS で、実際のデバイスに送ること (どちらも試せる環境がなく、音が出るかは見ていない)
 - パートとドラムの鳴り分け、リセットや終了で音が止まること、遅延
 - Bluetooth (BLE) の MIDI 機器への直接の出力はできない (WinMM のデバイスの一覧に出ない)
 

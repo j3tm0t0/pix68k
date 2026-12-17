@@ -351,13 +351,27 @@ if(WIN32)
 endif()
 target_compile_options(host_serial_test PRIVATE -Wall -Wextra)
 add_test(NAME host_serial_test COMMAND host_serial_test)
-# ホスト版の MIDI の行き先 midi_out=host (host/host_midi.cpp)。デバイスは偽物に差し替えて試す。Windows は WinMM (winmm) を使う
+# ホスト版の MIDI の行き先 midi_out=host (host/host_midi.cpp) が使う OS の MIDI の API: Windows は WinMM (midiOut*、
+# timeBeginPeriod)、macOS は CoreMIDI、Linux は ALSA のシーケンサ (libasound がなければ、使えないと知らせるだけになる)
+if(NOT WIN32 AND NOT APPLE)
+  find_package(ALSA)
+endif()
+function(pix68k_host_midi target)
+  if(WIN32)
+    target_link_libraries(${target} winmm)
+  elseif(APPLE)
+    target_link_libraries(${target} "-framework CoreMIDI" "-framework CoreFoundation")
+  elseif(ALSA_FOUND)
+    target_compile_definitions(${target} PRIVATE PIX68K_HAVE_ALSA)
+    target_include_directories(${target} PRIVATE ${ALSA_INCLUDE_DIRS})
+    target_link_libraries(${target} ${ALSA_LIBRARIES})
+  endif()
+endfunction()
+# デバイスは偽物に差し替えて試す
 add_executable(host_midi_test tests/unit/host_midi_test.cpp host/host_midi.cpp)
 target_include_directories(host_midi_test PRIVATE host src tests/unit)
 target_link_libraries(host_midi_test Threads::Threads)
-if(WIN32)
-  target_link_libraries(host_midi_test winmm)
-endif()
+pix68k_host_midi(host_midi_test)
 target_compile_options(host_midi_test PRIVATE -Wall -Wextra)
 add_test(NAME host_midi_test COMMAND host_midi_test)
 # ホスト版の FUK のシリアルポートの口 (pty、Windows では名前付きパイプの先に偽物の装置を置く) と、ベアメタル版のリング
@@ -954,9 +968,8 @@ if(PIX68K_HOST)
       target_link_options(pix68k PRIVATE -static-libgcc -static-libstdc++ -static)
       # RS-232C の TCP は Winsock を使う
       target_link_libraries(pix68k ws2_32)
-      # midi_out=host は WinMM (midiOut*、timeBeginPeriod) を使う
-      target_link_libraries(pix68k winmm)
     endif()
+    pix68k_host_midi(pix68k)
     # Neptune-X の neptune_link=pcap:IF に使う。なければ pcap の口なしで作る
     # (Windows は Npcap の wpcap.dll を実行するときに読む (host/host_ether.cpp) ので、ここでは探さない。ビルドに
     # Npcap の SDK は要らない)
