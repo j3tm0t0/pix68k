@@ -154,7 +154,7 @@ inline void fillSoundInfo(MenuHost::SoundInfo& info, const x68k::Sound::Levels& 
     info.peak[x68k::Sound::VOL_ADPCM] = soundPercent(lv.adpcm);
     info.peak[x68k::Sound::VOL_MERCURY] = src.mercury ? soundPercent(lv.mercury) : -1;
     info.peak[x68k::Sound::VOL_YMF288] = src.mercury ? soundPercent(lv.opn) : -1;
-    info.peak[x68k::Sound::VOL_MIDI] = src.midi && src.midiOut != 1 && src.midiOut != 2 ? soundPercent(lv.midiSrc) : -1;
+    info.peak[x68k::Sound::VOL_MIDI] = src.midi && !osdMidiOutIsExternal(src.midiOut) && src.midiOut != 2 ? soundPercent(lv.midiSrc) : -1;
     info.peak[x68k::Sound::VOL_CD] = src.cd ? soundPercent(lv.cd) : -1;
     info.peak[x68k::Sound::VOL_MASTER] = soundPercent(lv.out);
     info.clipped = lv.clipped;

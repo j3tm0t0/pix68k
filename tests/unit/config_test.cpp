@@ -549,6 +549,11 @@ void testSettings() {
     CHECK_EQ(s.midi, 1);
     CHECK_EQ((int)applySetting(s, "midi_out", "uart"), (int)SettingResult::OK);
     CHECK_EQ(s.midiOut, 1);
+    CHECK_EQ((int)applySetting(s, "midi_out", "host"), (int)SettingResult::OK);
+    CHECK_EQ(s.midiOut, 5);
+    CHECK_EQ(s.midiHostPort[0], 0);
+    CHECK_EQ((int)applySetting(s, "midi_host_port", "Roland"), (int)SettingResult::OK);
+    CHECK_EQ(strcmp(s.midiHostPort, "Roland"), 0);
     CHECK_EQ((int)applySetting(s, "midi_out", "usb"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ((int)applySetting(s, "midi_sf2", "GeneralUser.sf2"), (int)SettingResult::OK);
     CHECK_EQ(strcmp(s.midiSf2, "GeneralUser.sf2"), 0);

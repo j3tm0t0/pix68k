@@ -605,7 +605,7 @@ public:
         (void)msg;
         return false;
     }
-    // MIDI の行き先 (Settings::midiOut の値) をこの環境で選べるか (Pi 3 の sc55、ホスト版の uart は選べない)
+    // MIDI の行き先 (Settings::midiOut の値) をこの環境で選べるか (Pi 3 の sc55、ホスト版の uart、ベアメタル版の host は選べない)
     virtual bool hasMidiOut(int out) const {
         (void)out;
         return true;
@@ -1529,7 +1529,7 @@ private:
     }
     // MIDI の行き先の名前 (Settings::midiOut の値)
     static const char* midiOutName(int out) {
-        return out == 0 ? "SoundFont" : out == 1 ? "UART" : out == 2 ? "none" : out == 3 ? "MT-32" : out == 4 ? "SC-55" : "?";
+        return out == 0 ? "SoundFont" : out == 1 ? "UART" : out == 2 ? "none" : out == 3 ? "MT-32" : out == 4 ? "SC-55" : out == 5 ? "host" : "?";
     }
     // MIDI の行き先に要るファイル名 (メニューでは変えられない) を書いていなければ、そのキーを知らせる。
     // 知らせることがなければ状態の行は変えない (操作の説明や「settings saved」を残す)。前に出した案内だけは消す

@@ -61,7 +61,7 @@ struct Settings {
     char fuk[PATH_SIZE] = {};         // fuk= (FUK を内蔵の FDC の代わりに使う。空か off なら使わない。parseFuk())
     int fukLead = 0;                  // fuk_lead= (FUK から届いた Read のデータを DMAC に渡すまでの遅れ (us)。0 なら自動 (1 フレーム + 1/8 を上限に決める)。遅れなしは指定できない (1 で代用)。x68k::Fuk::setLeadUs())
     int midi = 0;               // midi= (MIDI ボード CZ-6BM1)
-    int midiOut = 0;            // midi_out= (MIDI の行き先: 0 sf2、1 uart (ベアメタル版だけ)、2 none、3 mt32、4 sc55)
+    int midiOut = 0;            // midi_out= (MIDI の行き先: 0 sf2、1 uart (ベアメタル版だけ)、2 none、3 mt32、4 sc55、5 host (ホスト版の Windows だけ。ホスト OS の MIDI 出力デバイス))
     char midiSf2[PATH_SIZE] = {}; // midi_sf2= (SoundFont のファイル。空なら鳴らさない)
     int midiVoices = 48;        // midi_voices= (SoundFont の音源の同時に鳴らすボイスの数)
     // vol_opm=、vol_adpcm=、vol_mercury=、vol_ymf288=、vol_midi=、vol_cd=、vol_master= (音源ごとの音量と全体の音量。dB で
@@ -71,6 +71,7 @@ struct Settings {
     char midiMt32Ctrl[PATH_SIZE] = {}; // midi_mt32_ctrl= (MT-32 / CM-32L の CONTROL の ROM)
     char midiMt32Pcm[PATH_SIZE] = {};  // midi_mt32_pcm= (MT-32 / CM-32L の PCM の ROM)
     char midiSc55[PATH_SIZE] = {};     // midi_sc55= (SC-55mkII の ROM を置いたディレクトリ)
+    char midiHostPort[PATH_SIZE] = {}; // midi_host_port= (midi_out=host の出力デバイス。番号か名前の一部。空なら Windows の既定の MIDI 出力)
     int midiUart = 0;           // midi_uart= (ベアメタル版だけ。midi_out=uart で使う UART。Circle の CSerialDevice の番号)
     int midiUartFamily = 0;     // midi_uart_family= (midi_out=uart の先の音源: 0 gs、1 mt32。送り直しと音の止め方を決める)
     int writeBack = 1;          // write_back= (ベアメタル版だけ。X68000 が書いた内容をイメージのファイルに書き戻す)
@@ -184,8 +185,8 @@ static const int kHdmiRateValues[] = {0, 1};
 // fpu_board= は on / off のほか、2 で 2 枚目のボード ($E9E080) もつなぐ。1 と 0 も受け付ける (書くときは on / off)
 static const char* const kFpuBoardChoices[] = {"off", "on", "2", "0", "1", nullptr};
 static const int kFpuBoardValues[] = {0, 1, 2, 0, 1};
-static const char* const kMidiOutChoices[] = {"sf2", "uart", "none", "mt32", "sc55", nullptr};
-static const int kMidiOutValues[] = {0, 1, 2, 3, 4};
+static const char* const kMidiOutChoices[] = {"sf2", "uart", "none", "mt32", "sc55", "host", nullptr};
+static const int kMidiOutValues[] = {0, 1, 2, 3, 4, 5};
 // 使えるかは機種で違う (Pi 3 は 0、Pi 4 は 0 と 2-5、Pi 5 は 0-4 と 10。ベアメタル版の StartMidiUart() が確かめる)
 static const int kMidiUartValues[] = {0, 1, 2, 3, 4, 5, 10, -1};
 // vol_*= は dB の整数 (-40 から 12。+6 のように + を付けてもよい) か off。書くときは + を付けない
@@ -267,7 +268,8 @@ static const SettingKey kSettingKeys[] = {
     {"midi_mt32_ctrl", SettingKey::PATH, PIX68K_OFF(midiMt32Ctrl),    0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"midi_mt32_pcm", SettingKey::PATH,  PIX68K_OFF(midiMt32Pcm),     0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"midi_sc55",    SettingKey::PATH,   PIX68K_OFF(midiSc55),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
-    {"midi_uart",    SettingKey::INT,    PIX68K_OFF(midiUart),        0, 10,  settings_detail::kMidiUartValues, nullptr, nullptr,                                 true,  false},
+    {"midi_host_port", SettingKey::PATH, PIX68K_OFF(midiHostPort),    0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"midi_uart",    SettingKey::INT,   PIX68K_OFF(midiUart),        0, 10,  settings_detail::kMidiUartValues, nullptr, nullptr,                                 true,  false},
     {"midi_uart_family", SettingKey::CHOICE, PIX68K_OFF(midiUartFamily), 0, 0, nullptr, settings_detail::kMidiUartFamilyChoices, settings_detail::kMidiUartFamilyValues, true, true},
     {"write_back",   SettingKey::ONOFF,  PIX68K_OFF(writeBack),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"boot_warn",    SettingKey::ONOFF,  PIX68K_OFF(bootWarn),        0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},

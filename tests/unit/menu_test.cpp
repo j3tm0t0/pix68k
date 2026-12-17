@@ -1844,13 +1844,18 @@ void testBoards() {
     CHECK_EQ(m.pending().mercury, 0);
     m.key(mk::LEFT);
     CHECK_EQ(m.pending().mercury, 1);
-    // MIDI の行き先は pix68k.cfg の選択肢の順 (sf2、uart、none、mt32、sc55) に回る
+    // MIDI の行き先は pix68k.cfg の選択肢の順 (sf2、uart、none、mt32、sc55、host) に回る
     if (!moveTo(m, "MIDI out")) return;
     CHECK_EQ(m.pending().midiOut, 0);
+    m.key(mk::LEFT);
+    CHECK_EQ(m.pending().midiOut, 5); // host (ホスト OS の MIDI デバイス) は要るファイルがない
+    CHECK_EQ(m.status()[0], 0);
     // ファイル名を書いていない行き先では、要るキーを知らせる
     m.key(mk::LEFT);
     CHECK_EQ(m.pending().midiOut, 4);
     CHECK_EQ(strcmp(m.status(), "SC-55 needs midi_sc55= in pix68k.cfg"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().midiOut, 5);
     m.key(mk::RIGHT);
     CHECK_EQ(m.pending().midiOut, 0);
     CHECK_EQ(strcmp(m.status(), "SoundFont needs midi_sf2= in pix68k.cfg"), 0);
@@ -1964,10 +1969,11 @@ void testBoards() {
     ms.key(mk::UP);
     CHECK_EQ(strcmp(ms.currentLabel(), "Save settings"), 0);
 
-    // この環境で選べない行き先 (Pi 3 の sc55、ホスト版の uart) は飛ばす。設定ファイルに書いてあった値は開いたときはそのまま
+    // この環境で選べない行き先 (Pi 3 の sc55、ホスト版の uart、ベアメタル版の host) は飛ばす。
+    // 設定ファイルに書いてあった値は開いたときはそのまま
     struct NoHost : FakeHost {
         bool none = false;
-        bool hasMidiOut(int out) const override { return !none && out != 1 && out != 4; }
+        bool hasMidiOut(int out) const override { return !none && out != 1 && out != 4 && out != 5; }
     } nh;
     Menu mn(nh);
     Settings saved = withSf2;

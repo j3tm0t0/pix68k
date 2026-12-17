@@ -69,10 +69,12 @@ enum OsdSound {
     OSD_SND_OPM = 1, OSD_SND_ADPCM = 2, OSD_SND_PCM = 4, OSD_SND_OPN = 8, OSD_SND_MIDI = 16, OSD_SND_CD = 32,
     OSD_SND_ALL = 63
 };
-// MIDI の行き先 (Settings::midiOut、0 sf2、1 uart、2 none、3 mt32、4 sc55) の短い名前 (画面に出す。5 文字まで)
+// MIDI の行き先 (Settings::midiOut、0 sf2、1 uart、2 none、3 mt32、4 sc55、5 host) の短い名前 (画面に出す。5 文字まで)
 inline const char* osdMidiOutName(int midiOut) {
-    return midiOut == 0 ? "SF2" : midiOut == 1 ? "UART" : midiOut == 3 ? "MT-32" : midiOut == 4 ? "SC-55" : "none";
+    return midiOut == 0 ? "SF2" : midiOut == 1 ? "UART" : midiOut == 3 ? "MT-32" : midiOut == 4 ? "SC-55" : midiOut == 5 ? "host" : "none";
 }
+// 音を作らず、バイトを外 (UART、ホスト OS の MIDI デバイス) に送る行き先か。ミキサーに音量の棒を出さない
+inline bool osdMidiOutIsExternal(int midiOut) { return midiOut == 1 || midiOut == 5; }
 // MIDI の音源を用意できなかったか (OsdStats::midiFault。#362)。読んでいる間は OK のまま
 enum OsdMidiFault {
     OSD_MIDI_OK = 0,
@@ -83,7 +85,7 @@ enum OsdMidiFault {
 // 用意できなかった理由の短い語 (6 文字)。OK と none (鳴らさない設定) では nullptr
 inline const char* osdMidiFaultText(int midiOut, int fault) {
     if (midiOut == 2 || fault <= OSD_MIDI_OK || fault > OSD_MIDI_FAULT_MAX) return nullptr;
-    if (fault == OSD_MIDI_FAILED || midiOut == 1) return "failed"; // uart にファイルはない
+    if (fault == OSD_MIDI_FAILED || osdMidiOutIsExternal(midiOut)) return "failed"; // uart と host にファイルはない
     return midiOut == 0 ? "no SF2" : "no ROM";
 }
 // TS-6BGA と画面を共有しているとき (#476)、いま出している画面 (OsdStats::screen)
@@ -228,7 +230,7 @@ inline OsdValue packOsd(const OsdStats& s) {
         v.b |= (uint64_t)s.pi << 34 | ((capTo(s.armMHz, OSD_ARM_MHZ_MAX) + 5) / 10) << 39;
     v.c = s.ipv4;
     v.c |= (uint64_t)(s.soundSources & OSD_SND_ALL) << 32 | (uint64_t)(s.soundActive & s.soundSources & OSD_SND_ALL) << 38 |
-           (uint64_t)(s.midiOut >= 0 && s.midiOut <= 4 ? s.midiOut : 2) << 44;
+           (uint64_t)(s.midiOut >= 0 && s.midiOut <= 5 ? s.midiOut : 2) << 44;
     // MIDI ボードがなければ 0 にする (出ない値の違いで描き直さないように)
     if ((s.soundSources & OSD_SND_MIDI) && s.midiFault > OSD_MIDI_OK && s.midiFault <= OSD_MIDI_FAULT_MAX)
         v.c |= (uint64_t)s.midiFault << 47;
@@ -263,7 +265,7 @@ inline OsdStats unpackOsd(const OsdValue& v) {
     s.soundSources = (unsigned)(v.c >> 32 & OSD_SND_ALL);
     s.soundActive = (unsigned)(v.c >> 38 & OSD_SND_ALL) & s.soundSources;
     const unsigned midi = (unsigned)(v.c >> 44 & 7);
-    s.midiOut = midi <= 4 ? (int)midi : 2;
+    s.midiOut = midi <= 5 ? (int)midi : 2;
     const unsigned fault = (unsigned)(v.c >> 47 & 3);
     s.midiFault = fault <= OSD_MIDI_FAULT_MAX ? (int)fault : OSD_MIDI_FAILED;
     const unsigned screen = (unsigned)(v.c >> 49 & 3);
@@ -429,7 +431,7 @@ inline int soundRows(Text* out, const OsdStats& s, bool narrow) {
     }
     if (src & OSD_SND_MIDI) {
         const char* fault = osdMidiFaultText(s.midiOut, s.midiFault);
-        const bool bright = fault == nullptr && (s.midiOut == 1 || (on & OSD_SND_MIDI) != 0);
+        const bool bright = fault == nullptr && (osdMidiOutIsExternal(s.midiOut) || (on & OSD_SND_MIDI) != 0);
         if (fault == nullptr || narrow) {
             out[k].str("MIDI:", bright);
             out[k].str(fault != nullptr ? fault : osdMidiOutName(s.midiOut), bright);
