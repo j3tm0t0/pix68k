@@ -4384,6 +4384,11 @@ void CKernel::StartMidi() {
         m_Logger.Write(FromMidi, LogNotice, "midi_out=none: MIDI is not played");
         return;
     }
+    if (m_Settings.midiOut == 5) {
+        m_Logger.Write(FromMidi, LogWarning, "midi_out=host is for the host build only: MIDI is not played");
+        m_MidiFault = platform::OSD_MIDI_FAILED;
+        return;
+    }
     if (m_Settings.midiOut == 1) {
         StartMidiUart();
         return;

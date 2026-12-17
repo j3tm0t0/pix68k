@@ -128,14 +128,15 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `fuk` | `off`、`on`、ホスト版は `PORT_A,PORT_B` も | `off` | USB につないだ FUK (ふろっぴU君。実物の FDC と FDD) を、内蔵の FDC の代わりに使う。ベアメタル版は Pi 4 と Pi 5 だけ。使っている間は `fd0`、`fd1` を使わず、ステートは保存できない ([fuk.md](docs/fuk.md)) | ○ |
 | `fuk_lead` | `0`〜`200000` | `0` | FUK の DMA の Read のデータを渡し始めるまでの遅れ (マイクロ秒)。`0` は 1 フレーム + その 1/8 を上限に自動で決める ([fuk.md](docs/fuk.md) の「Read のデータを渡す時刻」) | ○ |
 | `midi` | `on`、`off` | `off` | MIDI ボード CZ-6BM1。動作を保証しない試験的な機能 ([midi.md](docs/midi.md)) | ○ |
-| `midi_out` | `sf2`、`mt32`、`sc55`、`uart`、`none` | `sf2` | MIDI の行き先。UART への実際の出力はベアメタル版だけで、ホスト版の `uart` は `--midi-dump` のファイルに送るバイト列を書く。Raspberry Pi 2 / 3 では `sc55` は使えない | ○ |
+| `midi_out` | `sf2`、`mt32`、`sc55`、`host`、`uart`、`none` | `sf2` | MIDI の行き先。UART への実際の出力はベアメタル版だけで、ホスト版の `uart` は `--midi-dump` のファイルに送るバイト列を書く。`host` はホスト OS の MIDI 出力デバイスに送る (ホスト版の Windows だけ)。Raspberry Pi 2 / 3 では `sc55` は使えない | ○ |
 | `midi_sf2` | ファイル名 | なし | SoundFont (SF2) のファイル | ○ |
 | `midi_voices` | `4`〜`256` | `48` | SoundFont の音源の同時に鳴らすボイスの数 | ○ |
 | `vol_opm`、`vol_adpcm`、`vol_mercury`、`vol_ymf288`、`vol_midi`、`vol_cd`、`vol_master` | `-40`〜`12`、`off` | `0` | 音量 (dB)。OPM、ADPCM、まーきゅりーゆにっとの PCM、YMF288、MIDI の音源、CD-ROM 装置のオーディオと、全体。`off` は無音。ホスト版は `--vol opm=-6` のようにも書ける。上げると、足した音が 16 ビットを超えて止まり、歪むことがある。`vol_midi` は音を作る行き先 (SoundFont、MT-32、SC-55) だけで、`midi_out=uart` には掛からない。YMF288 は v0.2.2 までより 3.5dB 小さい (前に近づけるなら `vol_ymf288=4`。[expansion.md](docs/expansion.md)) | ○ |
 | `midi_mt32_ctrl`、`midi_mt32_pcm` | ファイル名 | なし | MT-32 / CM-32L の CONTROL と PCM の ROM | ○ |
 | `midi_sc55` | ディレクトリ名 | なし | SC-55mkII の ROM を置いたディレクトリ | ○ |
+| `midi_host_port` | 番号、名前の一部 | なし | `midi_out=host` の出力デバイス (`--midi-host-port list` で一覧)。なければ Windows の既定 | ○ |
 | `midi_uart` | `0`〜`5`、`10` | `0` | `midi_out=uart` で使う UART の番号 (使える番号は機種で違う) | - |
-| `midi_uart_family` | `gs`、`mt32` | `gs` | UART の先の音源の種類 | ○ |
+| `midi_uart_family` | `gs`、`mt32` | `gs` | UART とホスト OS の MIDI デバイスの先の音源の種類 | ○ |
 | `net` | `on`、`off` | `off` | ネットワークの口 (HTTP と syslog) ([network-api.md](docs/network-api.md)) | - |
 | `bluetooth` | `on`、`off` | `off` | ベアメタル版の Pi 4 / Pi 400 / Pi 5 で、内蔵の Bluetooth でゲームパッド (DualShock 4) をつなぐ。試作。ファームウェアを別に置く ([bluetooth.md](docs/bluetooth.md)) | - |
 | `net_ip`、`net_gw`、`net_dns` | アドレス | DHCP | 固定のアドレス (`192.168.1.50/24`)、ゲートウェイ、DNS サーバ | - |

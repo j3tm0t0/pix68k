@@ -73,7 +73,7 @@ inline bool mixerPresent(const SoundSources& src, int i) {
     using S = x68k::Sound;
     if (i == S::VOL_MERCURY || i == S::VOL_YMF288) return src.mercury;
     if (i == S::VOL_MIDI)
-        return src.midi && src.midiOut != 1 && src.midiOut != 2 && osdMidiFaultText(src.midiOut, src.midiFault) == nullptr;
+        return src.midi && !osdMidiOutIsExternal(src.midiOut) && src.midiOut != 2 && osdMidiFaultText(src.midiOut, src.midiFault) == nullptr;
     return i != S::VOL_CD || src.cd;
 }
 

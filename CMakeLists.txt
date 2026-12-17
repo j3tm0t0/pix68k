@@ -351,6 +351,15 @@ if(WIN32)
 endif()
 target_compile_options(host_serial_test PRIVATE -Wall -Wextra)
 add_test(NAME host_serial_test COMMAND host_serial_test)
+# ホスト版の MIDI の行き先 midi_out=host (host/host_midi.cpp)。デバイスは偽物に差し替えて試す。Windows は WinMM (winmm) を使う
+add_executable(host_midi_test tests/unit/host_midi_test.cpp host/host_midi.cpp)
+target_include_directories(host_midi_test PRIVATE host src tests/unit)
+target_link_libraries(host_midi_test Threads::Threads)
+if(WIN32)
+  target_link_libraries(host_midi_test winmm)
+endif()
+target_compile_options(host_midi_test PRIVATE -Wall -Wextra)
+add_test(NAME host_midi_test COMMAND host_midi_test)
 # ホスト版の FUK のシリアルポートの口 (pty、Windows では名前付きパイプの先に偽物の装置を置く) と、ベアメタル版のリング
 add_executable(host_fuk_test tests/unit/host_fuk_test.cpp host/host_fuk.cpp)
 target_include_directories(host_fuk_test PRIVATE host src tests/unit)
@@ -930,7 +939,7 @@ if(PIX68K_HOST)
     find_package(SDL2 CONFIG)
   endif()
   if(SDL2_FOUND)
-    add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_serial.cpp host/host_fuk.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
+    add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_serial.cpp host/host_fuk.cpp host/host_midi.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
     target_include_directories(pix68k PRIVATE src)
     target_compile_options(pix68k PRIVATE -Wall -Wextra)
     if(WIN32 AND TARGET SDL2::SDL2main)
@@ -945,6 +954,8 @@ if(PIX68K_HOST)
       target_link_options(pix68k PRIVATE -static-libgcc -static-libstdc++ -static)
       # RS-232C の TCP は Winsock を使う
       target_link_libraries(pix68k ws2_32)
+      # midi_out=host は WinMM (midiOut*、timeBeginPeriod) を使う
+      target_link_libraries(pix68k winmm)
     endif()
     # Neptune-X の neptune_link=pcap:IF に使う。なければ pcap の口なしで作る
     # (Windows は Npcap の wpcap.dll を実行するときに読む (host/host_ether.cpp) ので、ここでは探さない。ビルドに
@@ -988,6 +999,12 @@ if(PIX68K_HOST)
       "test -f \"$HOME/.cache/pix68k/rom/IPLROM.DAT\" || exit 77; '$<TARGET_FILE:pix68k>' --frames 3 --no-sram --wav host_midi_sc55.wav --midi-sc55 '${CMAKE_SOURCE_DIR}/external'")
     set_tests_properties(host_midi_sc55 PROPERTIES
       PASS_REGULAR_EXPRESSION "midi: .*external: no rom1.bin \\(R15199858, 32768 bytes\\); MIDI is not played"
+      SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+    # ホスト OS の MIDI デバイス (midi_out=host): 開けないデバイスは、知らせて音源なしで続ける (Windows 以外は使えないと知らせる)
+    add_test(NAME host_midi_host_bad_port COMMAND sh -c
+      "test -f \"$HOME/.cache/pix68k/rom/IPLROM.DAT\" || exit 77; '$<TARGET_FILE:pix68k>' --frames 3 --no-sram --no-audio --midi-host-port 9999")
+    set_tests_properties(host_midi_host_bad_port PROPERTIES
+      PASS_REGULAR_EXPRESSION "midi: .*; MIDI is not played"
       SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
     # UART の出力 (ホスト版はファイルに書く): 電源を入れたときのリセットで、16 のチャネルの音を止めるバイト (80 バイト) を書く
     add_test(NAME host_midi_uart COMMAND sh -c

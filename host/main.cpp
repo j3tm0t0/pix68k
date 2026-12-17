@@ -81,7 +81,11 @@
 //                    dB は -40 から 12 の整数か off (既定は 0)。何度でも書ける。設定ファイルでは vol_opm=-6 のように書く
 //   --midi-out OUT   MIDI の音源: sf2 (既定。--midi-sf2 の SoundFont)、mt32 (--midi-mt32-ctrl と --midi-mt32-pcm の
 //                    ROM で Munt を鳴らす)、sc55 (--midi-sc55 の ROM で Nuked-SC55 を鳴らす)、none (捨てる)。
+//                    host (ホスト OS の MIDI 出力デバイスに送る。Windows だけ。--midi-host-port で選ぶ)、
 //                    uart (ベアメタル版で UART から実機の音源に送るバイト列を、--midi-dump のファイルに書く)
+//   --midi-host-port list|N|NAME  --midi-out host の出力デバイス。list は一覧を出して終わる。N は一覧の番号、NAME は名前の
+//                    一部 (大文字と小文字は区別しない)。指定しなければ OS の既定。--midi と --midi-out host も付けたことになる
+//                    (設定ファイルでは midi_host_port=)。--midi-uart-family で、止めるバイトと送り直しを MT-32 向けにできる
 //   --midi-mt32-ctrl FILE  MT-32 / CM-32L の CONTROL の ROM。--midi と --midi-out mt32 も付けたことになる
 //   --midi-mt32-pcm FILE   MT-32 / CM-32L の PCM の ROM。--midi と --midi-out mt32 も付けたことになる
 //   --midi-sc55 DIR  SC-55mkII の 5 つの ROM を置いたディレクトリ (platform/sc55_synth.h)。--midi と --midi-out sc55 も
@@ -186,6 +190,7 @@ static inline char* realpath(const char* p, char* out) {
 #include "host_ether.h"
 #include "fuk_read.h"
 #include "host_fuk.h"
+#include "host_midi.h"
 #include "host_serial.h"
 #include "real_floppy_dev.h"
 
@@ -1439,6 +1444,7 @@ struct Options {
     char midiMt32Ctrl[1024] = {0}; // MT-32 の音源の ROM
     char midiMt32Pcm[1024] = {0};
     char midiSc55[1024] = {0};     // SC-55mkII の ROM のディレクトリ
+    char midiHostPort[1024] = {0}; // midi_out=host の出力デバイス (番号か名前の一部。空なら OS の既定)
     char midiDump[1024] = {0};     // --midi-dump のファイル (空なら書かない)
     int midiUartFamily = 0;        // --midi-out uart の先の音源 (0 gs、1 mt32)
     char scsiExRom[1024] = {0};   // その ROM (空なら romDir/SCSIEXROM.DAT)
@@ -1713,6 +1719,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     configPath(opt.config, s.midiMt32Ctrl, opt.midiMt32Ctrl, sizeof opt.midiMt32Ctrl);
     configPath(opt.config, s.midiMt32Pcm, opt.midiMt32Pcm, sizeof opt.midiMt32Pcm);
     configPath(opt.config, s.midiSc55, opt.midiSc55, sizeof opt.midiSc55);
+    platform::copyString(opt.midiHostPort, sizeof opt.midiHostPort, s.midiHostPort);
     opt.midiUartFamily = s.midiUartFamily;
 }
 
@@ -1889,6 +1896,7 @@ platform::Settings runningSettings(const Options& opt) {
     platform::copyString(s.midiMt32Ctrl, sizeof s.midiMt32Ctrl, opt.midiMt32Ctrl);
     platform::copyString(s.midiMt32Pcm, sizeof s.midiMt32Pcm, opt.midiMt32Pcm);
     platform::copyString(s.midiSc55, sizeof s.midiSc55, opt.midiSc55);
+    platform::copyString(s.midiHostPort, sizeof s.midiHostPort, opt.midiHostPort);
     s.midiUartFamily = opt.midiUartFamily;
     // コマンドラインで今のディレクトリから渡したもの (-0、-h、--sc、--cd など) は絶対パスにする。相対パスの値は
     // メニューで選んだ --image-dir からのパスとみなすため (cfgValue())
@@ -2435,8 +2443,17 @@ public:
         opt_.videoScale = scale;
         opt_.videoFilter = filter;
     }
-    // uart はベアメタル版の行き先。ホスト版は --midi-dump でバイト列をファイルに書くときだけ使える
-    bool hasMidiOut(int out) const override { return out != 1 || opt_.midiDump[0] != 0; }
+    // uart はベアメタル版の行き先。ホスト版は --midi-dump でバイト列をファイルに書くときだけ使える。
+    // host (ホスト OS の MIDI デバイス) は Windows だけ
+    bool hasMidiOut(int out) const override {
+#ifdef _WIN32
+        constexpr bool hostOk = true;
+#else
+        constexpr bool hostOk = false;
+#endif
+        if (out == 5) return hostOk;
+        return out != 1 || opt_.midiDump[0] != 0;
+    }
 
 private:
     void statePath(int slot, char* out, size_t size) const { snprintf(out, size, "%s/state%d.p68", opt_.stateDir, slot); }
@@ -2977,6 +2994,18 @@ int runMachine(Options& opt) {
                 fprintf(stderr, "midi: --midi-out uart needs --midi-dump FILE on the host; MIDI is not played\n");
                 midiFault = platform::OSD_MIDI_FAILED;
             }
+        } else if (opt.midiOut == 5) { // host: ホスト OS の MIDI 出力デバイス
+            char err[256];
+            if (HostMidiPort* port = openHostMidiPort(opt.midiHostPort, err, sizeof err)) {
+                const bool mt32 = opt.midiUartFamily == 1;
+                midiSynth.reset(new HostMidiOut(port, mt32 ? x68k::MidiOut::MT32 : x68k::MidiOut::GENERAL));
+                printf("MIDI: host MIDI output device%s%s (%s)\n", opt.midiHostPort[0] ? " " : "", opt.midiHostPort,
+                       mt32 ? "mt32" : "gs");
+            } else {
+                fprintf(stderr, "midi: %s; MIDI is not played\n", err);
+                midiFault = platform::OSD_MIDI_FAILED;
+            }
+            if (dump) midiTee.reset(new MidiDumpTee(dump, midiSynth.get()));
         } else {
             if (m->sound().outputRate() > 0) {
                 midiSynth.reset(loadMidiSynth(opt, m->sound().outputRate()));
@@ -3403,8 +3432,8 @@ void usage(const char* argv0) {
             "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
-            "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|none] [--vol name=dB]...\n"
-            "          [--midi-mt32-ctrl control.rom] [--midi-mt32-pcm pcm.rom] [--midi-sc55 dir]\n"
+            "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|host|none] [--vol name=dB]...\n"
+            "          [--midi-mt32-ctrl control.rom] [--midi-mt32-pcm pcm.rom] [--midi-sc55 dir] [--midi-host-port list|N|name]\n"
             "          [--state-dir dir] [--press keys] [--press-after N]\n",
             argv0);
 }
@@ -3449,7 +3478,7 @@ int main(int argc, char** argv) {
         "--frames", "-r", "-0", "-1", "-h", "--sram", "--screenshot", "--type", "--type-after", "--wav", "--time",
         "--sram-memsize", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
-        "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--speed060",
+        "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--speed060",
         "--max-speed-limit", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
@@ -3583,10 +3612,18 @@ int main(int argc, char** argv) {
             snprintf(opt.midiSc55, sizeof opt.midiSc55, "%s", argv[++i]);
             opt.midi = true;
             opt.midiOut = 4;
+        } else if (!strcmp(a, "--midi-host-port") && hasArg) {
+            if (!strcmp(argv[i + 1], "list")) { // 出力デバイスの一覧を出して終わる
+                if (!listHostMidiPorts(stdout)) fprintf(stderr, "--midi-host-port list: only available on Windows\n");
+                return 0;
+            }
+            snprintf(opt.midiHostPort, sizeof opt.midiHostPort, "%s", argv[++i]);
+            opt.midi = true;
+            opt.midiOut = 5;
         } else if (!strcmp(a, "--midi-out") && hasArg) {
             platform::Settings tmp;
             if (platform::applySetting(tmp, "midi_out", argv[++i]) != platform::SettingResult::OK) {
-                fprintf(stderr, "--midi-out: want sf2, mt32, sc55, uart or none: %s\n", argv[i]);
+                fprintf(stderr, "--midi-out: want sf2, mt32, sc55, host, uart or none: %s\n", argv[i]);
                 return 2;
             }
             opt.midiOut = tmp.midiOut;
