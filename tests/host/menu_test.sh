@@ -29,7 +29,7 @@ want() { grep -qF -- "$1" out.txt || { echo "NG: $1"; exit 1; }; }
 wantre() { grep -qE -- "$1" out.txt || { echo "NG: $1"; exit 1; }; }
 
 # 68000 の項目: FD0 FD1 HD0 CD-ROM CPU Clock RAM Max-speed State-slot Save-state Load-state Reset Save-settings Restart Close
-run 200 menu,down,down,down,down,down,right,end,up,up,enter,esc
+run 200 menu,down,down,down,down,down,left,end,up,up,enter,esc
 wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^# メニューの試験$' images/pix68k.cfg || { echo "NG: comment lost"; exit 1; }
 grep -q '^mystery = 1   # 知らないキー$' images/pix68k.cfg || { echo "NG: unknown key lost"; exit 1; }

@@ -357,6 +357,11 @@ target_include_directories(host_fuk_test PRIVATE host src tests/unit)
 target_link_libraries(host_fuk_test x68k Threads::Threads)
 target_compile_options(host_fuk_test PRIVATE -Wall -Wextra)
 add_test(NAME host_fuk_test COMMAND host_fuk_test)
+# USB の CYBER STICK (platform/cyber_usb.h。#591)
+add_executable(cyber_usb_test tests/unit/cyber_usb_test.cpp)
+target_include_directories(cyber_usb_test PRIVATE src tests/unit)
+target_compile_options(cyber_usb_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME cyber_usb_test COMMAND cyber_usb_test)
 add_executable(input_map_test tests/unit/input_map_test.cpp)
 target_include_directories(input_map_test PRIVATE src)
 target_compile_options(input_map_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
@@ -462,6 +467,11 @@ add_executable(fan_curve_test tests/unit/fan_curve_test.cpp)
 target_include_directories(fan_curve_test PRIVATE src)
 target_compile_options(fan_curve_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME fan_curve_test COMMAND fan_curve_test)
+# カウンタの us への換算 (#571): Circle の元の式があふれる約 95 時間 (54MHz) を過ぎても正しく、単調に増えること
+add_executable(counter_ticks_test tests/unit/counter_ticks_test.cpp)
+target_include_directories(counter_ticks_test PRIVATE src)
+target_compile_options(counter_ticks_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME counter_ticks_test COMMAND counter_ticks_test)
 add_executable(event_stream_test tests/unit/event_stream_test.cpp)
 target_include_directories(event_stream_test PRIVATE src)
 target_compile_options(event_stream_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
@@ -518,6 +528,9 @@ add_test(NAME circle_hotplug_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/too
 add_test(NAME circle_genet_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_genet_patch_test.sh ${CMAKE_SOURCE_DIR})
 # ZUIKI X68000 Z のキーボード (#565): Circle の書き換え (tools/circle_kbd_patch.sh) が、つないだときの SetLEDs() を Z にだけ送らないこと
 add_test(NAME circle_kbd_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_kbd_patch_test.sh ${CMAKE_SOURCE_DIR})
+# 起動から約 95 時間で時刻が戻る (#571): Circle の書き換え (tools/circle_timer_patch.sh) が、AArch64 の時刻の換算を
+# src/platform/counter_ticks.h に置き換えること。換算そのものは counter_ticks_test で確かめる
+add_test(NAME circle_timer_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_timer_patch_test.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME circle_wlan_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_wlan_patch_test.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(circle_wlan_patch_test PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME circle_xhci_cmd_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_xhci_cmd_patch_test.sh ${CMAKE_SOURCE_DIR})
@@ -731,6 +744,12 @@ add_test(NAME x68k_boot_sasi
   COMMAND sh -c
   "test -f '${HUMAN68K_DISK}' || exit 77; python3 -I '${CMAKE_SOURCE_DIR}/tools/make_sasi_hdf.py' '${HUMAN68K_DISK}' '${CMAKE_BINARY_DIR}/human302.hdf' || exit 1; '${CMAKE_BINARY_DIR}/x68k_boot' -f 900 -o '' -h '${CMAKE_BINARY_DIR}/human302.hdf' --expect 'A>'")
 set_property(TEST x68k_boot_sasi PROPERTY SKIP_RETURN_CODE 77) # ディスクがないときは 77
+# SxSI で、SASI ポートにつないだ SCSI のハードディスク (HDS) を初期化し、SRAM の起動プログラムで起動する (#589)。
+# 起動ディスク (SXSI_DISK。SxSI の入った Human68k のディスク) か ROM がなければ飛ばす。手順は tests/x68k/sxsi.sh
+set(SXSI_DISK "$ENV{HOME}/.cache/pix68k/disk/MasterDisk_V3.xdf" CACHE FILEPATH "SxSI の入った Human68k の起動ディスク")
+add_test(NAME x68k_boot_sxsi_sasi COMMAND sh ${CMAKE_SOURCE_DIR}/tests/x68k/sxsi.sh $<TARGET_FILE:x68k_boot>
+  ${SXSI_DISK} ${CMAKE_BINARY_DIR}/sxsi-test)
+set_tests_properties(x68k_boot_sxsi_sasi PROPERTIES SKIP_RETURN_CODE 77)
 # キー入力の確認プログラム KEYCHK.R (#491、tools/keycheck)。組み直したものがコミットしてある KEYCHK.R と同じか
 # (m68k の GNU as がなければ飛ばす) と、Human68k の上で動かしてキーを送り、スキャンコードと文字コードが出るか
 add_test(NAME keycheck_build COMMAND sh ${CMAKE_SOURCE_DIR}/tools/keycheck/build.sh ${CMAKE_BINARY_DIR}/keycheck)
@@ -930,7 +949,7 @@ if(PIX68K_HOST)
     find_package(SDL2 CONFIG)
   endif()
   if(SDL2_FOUND)
-    add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_serial.cpp host/host_fuk.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
+    add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_file.cpp host/host_serial.cpp host/host_fuk.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
     target_include_directories(pix68k PRIVATE src)
     target_compile_options(pix68k PRIVATE -Wall -Wextra)
     if(WIN32 AND TARGET SDL2::SDL2main)

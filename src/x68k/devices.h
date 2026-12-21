@@ -29,7 +29,7 @@ public:
     uint8_t stereo() const { return tvctrl_ & 0x03; }
     // $E8E001 のコントラスト (0..15)
     uint8_t contrast() const { return contrast_; }
-    // $E8E00B が返す値: 0xFF = 68000 10MHz、0xFE = 68000 16MHz (XVI)、0xDC = 68030 25MHz
+    // $E8E00B が返す値: 0xFF = 68000 10MHz、0xFE = 68000 16MHz (XVI。24MHz にクロックアップしたものも同じ)、0xDC = 68030 25MHz
     uint8_t cpuInfo = 0xfe;
 
 private:

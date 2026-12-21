@@ -20,7 +20,7 @@ The documentation is in Japanese. License: GPLv3.
   - Raspberry Pi 400 (日本語版と英語 (US) 版に対応。ほかの国の配列の Pi 400 は US 版として扱う。Raspberry Pi 4 Model B と同じカーネルで動かす。実機では、起動、HDMI の画面、Ethernet を確かめた。ゲームの動作は一部しか確かめていない)
   - Raspberry Pi 5 (実機で確かめている)
   - QEMU の raspi3b でも動く (試験用)
-- 機種: X68000 (68000、10MHz / 16MHz)、X68030 (68030 25MHz と 68882)、060turbo (X68030 に 68060 50MHz / 75MHz / 100MHz を載せた構成。100MHz は実機にない速さ)
+- 機種: X68000 (68000、10MHz / 16MHz / 24MHz。24MHz は XVI をクロックアップした実機に当たる)、X68030 (68030 25MHz と 68882)、060turbo (X68030 に 68060 50MHz / 75MHz / 100MHz を載せた構成。100MHz は実機にない速さ)
 - 周辺機器: FD、SASI と SCSI のハードディスク、CD-ROM、OPM と ADPCM の音、マウス、ジョイスティック、数値演算プロセッサボード、
   まーきゅりーゆにっと、ネットワークボード Neptune-X、RS-232C、MIDI ボード CZ-6BM1 (SoundFont、MT-32、SC-55mkII、実機の音源。MIDI は動作を保証しない試験的な機能)
 - ホスト版: macOS と Linux で SDL2 を使って動く版。開発と試験に使う ([ソースからビルドする](#ソースからビルドする))
@@ -94,9 +94,9 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | キー | 値 | 既定 | 内容 | ホスト版 |
 | --- | --- | --- | --- | --- |
 | `fd0`、`fd1` | ファイル名 | ベアメタル版は `fd0.xdf` などを探す。ホスト版はなし | フロッピーディスクのイメージ。空で書くとドライブを空にする。USB-FDD の実物のディスクを読むには、ベアメタル版は `usb-fdd:` (2 台あれば `usb-fdd:0` と `usb-fdd:1`) と書く。ホスト版は `usb-fdd:` を使わず、Linux に限り `-0 /dev/sda` のようにデバイスを渡す ([docs/disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
-| `hd0` | ファイル名 | ベアメタル版は `hd0.hdf`。ホスト版はなし | SASI ID 0 のハードディスク (ベアメタル版は 48MB まで) ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
+| `hd0` | ファイル名 | ベアメタル版は `hd0.hdf`。ホスト版はなし | SASI ID 0 のハードディスク (ベアメタル版は 48MB まで)。`.hds` なら SASI ポートにつないだ SCSI のハードディスク (SxSI で使う) ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
 | `cpu` | `68000`、`68030`、`68060` | `68000` | 機種。68030 は X68030、68060 は 060turbo | ○ |
-| `clock` | `10`、`16` / `50`、`75`、`100` | `16` / `50` | CPU のクロック (MHz)。68000 は 10 か 16、68060 は 50、75、100 のどれか。68030 は 25 で固定 | ○ |
+| `clock` | `10`、`16`、`24` / `50`、`75`、`100` | `16` / `50` | CPU のクロック (MHz)。68000 は 10、16、24 (XVI を 24MHz にクロックアップしたもの) のどれか、68060 は 50、75、100 のどれか。68030 は 25 で固定 | ○ |
 | `ram` | `1`〜`12` | `4` | 本体のメモリ (MB) | ○ |
 | `high_mem` | `0`〜`16` | `0` | X68030 のハイメモリ (MB) ([x68030.md](docs/x68030.md)) | ○ |
 | `fpu030` | `on`、`off` | `on` | X68030 の 68882。`off` で外す (68030 の MMU はそのまま。[m68030-pmmu.md](docs/m68030-pmmu.md)) | ○ |
@@ -384,7 +384,7 @@ SDL2 は不要。出力は macOS では `pix68k_libretro.dylib`、Linux では `
 `PIX68K_HOST=ON` と併用すれば SDL2 版も作れる。RetroArch の「コアをロード」から読み込むか、
 `retroarch -L build/libretro/pix68k_libretro.so disk.xdf` で起動する (macOS では `.dylib`)。
 一緒にできる `pix68k_libretro.info` を RetroArch の「コア情報」のディレクトリに置くと、名前と必要な ROM が表示される。
-Core Options で 2MB / 12MB、16MHz / 10MHz、RTC の開始時刻を選ぶ。変更はコンテンツの再ロードで反映する。
+Core Options で 2MB / 12MB、16MHz / 10MHz / 24MHz、RTC の開始時刻を選ぶ。変更はコンテンツの再ロードで反映する。
 RTC の `fixed` は地方時 2023-11-14 22:13:20 (1700000000 秒) から始める。既定の `host` は現在の地方時。
 音量は Core Options の `OPM volume (dB)`、`ADPCM volume (dB)`、`Master volume (dB)` (`pix68k_vol_opm`、`pix68k_vol_adpcm`、
 `pix68k_vol_master`) で、-40〜+12 dB と off から選ぶ。既定は 0 dB で、変えるとすぐに反映する。設定ファイルの `vol_*` と同じ値。

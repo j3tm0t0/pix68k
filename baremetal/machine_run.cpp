@@ -9,7 +9,8 @@
 //                         fd0=HUMAN302.XDF  ドライブ 0 のイメージ (/ で始まらなければ /pix68k から)
 //                         fd1=...           ドライブ 1
 //                         hd0=HUMAN.HDF     SASI ID 0 のハードディスクのイメージ (HDF、256 バイト / レコード)
-//                         clock=16          CPU のクロック (MHz): 10 (初代〜SUPER) か 16 (XVI、既定)。cpu=68060 では
+//                         clock=16          CPU のクロック (MHz): 10 (初代〜SUPER)、16 (XVI、既定)、24 (XVI を
+//                                           24MHz にクロックアップしたもの)。cpu=68060 では
 //                                           50 (実機の 060turbo、既定)、75 (実機の 060turbo をオーバークロックした構成)、
 //                                           100 (実機にはない速さ)。
 //                                           CPU に合わない値は使わない (その CPU の既定にする。platform::Settings::clockFor())
@@ -112,7 +113,8 @@
 //                         profile_wait=5    起動の組み合わせのメニューで待つ秒数 (0 ならメニューを出さない)
 //   /pix68k/pix68k-<名前>.cfg  起動の組み合わせ。1 つでもあれば起動時にメニューで選ぶ (boot_menu.cpp、platform/boot_profile.h)
 //   /pix68k/profile.sel 前回選んだ起動の組み合わせの名前
-//   /pix68k/hd0.hdf     hd0= がないときの SASI ID 0 のイメージ。kMaxHardDiskBytes まで
+//   /pix68k/hd0.hdf     hd0= がないときの SASI ID 0 のイメージ。kMaxHardDiskBytes まで (hd0= の名前が .hds なら、
+//                       SASI ポートにつないだ SCSI のハードディスク。大きさは sc0= と同じく制限しない)
 //   /pix68k/SRAM.DAT    SRAM (16KB)。起動時に読み、書き換えられたら書き戻す (5 秒に 1 回まで)。
 //   /pix68k/SRAM.BAK    電源が切れても前の内容が残るよう、SRAM.DAT と交互に書く (x68k/sram_file.h)
 // ディスクの書き戻し (platform/disk_sync.h): 書き込みが 2 秒止んだとき (書き続けていても 30 秒ごと)、FD の入れ替えと
@@ -1644,7 +1646,10 @@ int CKernel::OpenHardDiskImage(int disk, const char* name, bool cdrom, x68k::Har
         m_Logger.Write(FromMachine, LogWarning, "%s: %s is empty; ignored", label, (const char*)path);
         return 0;
     }
-    if (sasi && fileSize > kMaxHardDiskBytes) {
+    // SASI でも名前が .hds なら、SASI ポートにつないだ SCSI のハードディスク (x68k/sasi.h)。大きさは SCSI のイメージと同じく
+    // 制限しない (使うチャンクだけを読む)
+    const uint32_t sasiBlockSize = sasi ? x68k::Sasi::blockSizeForFile(path) : 0;
+    if (sasi && sasiBlockSize == x68k::Sasi::BLOCK_SIZE && fileSize > kMaxHardDiskBytes) {
         m_Logger.Write(FromMachine, LogWarning, "%s: %s is too large (%u bytes; the limit is %u bytes); ignored", label,
                        (const char*)path, (unsigned)fileSize, kMaxHardDiskBytes);
         return 0;
@@ -1689,7 +1694,7 @@ int CKernel::OpenHardDiskImage(int disk, const char* name, bool cdrom, x68k::Har
         return 0;
     }
     if (writeBack || stream) SetupFastSeek(f, label);
-    const uint32_t blockSize = sasi ? x68k::Sasi::BLOCK_SIZE : cdrom ? cdBlockSize : 512;
+    const uint32_t blockSize = sasi ? sasiBlockSize : cdrom ? cdBlockSize : 512;
     if (stream) {
         x68k::DiskCache* cache = new x68k::DiskCache;
         image = new x68k::HardDiskImage;
@@ -5567,9 +5572,14 @@ void CKernel::ReleaseAnalogStick(int slot) {
     // タッチパッドは離したものとして扱う (指を置いたままでも、戻ったあとの最初の動きは、そこからの分だけ動く。
     // 変わったときしかレポートを送らないゲームパッドでは、止めている間に「離した」が届かない)
     m_CyberTouch[slot].release();
-    // スロットルは、タッチパッドで動かした位置のまま (レバーは動かない)
-    const platform::InputSink::AnalogStick rest =
-        m_CyberHold[slot].update(true, platform::InputSink::AnalogStick(), m_CyberTouch[slot].value());
+    // スロットルは、タッチパッドで動かした位置のまま (レバーは動かない)。USB の CYBER STICK (#591) は、最後に読んだレバーの位置
+    int throttle = m_CyberTouch[slot].value();
+    if (m_PadCyberUsb[slot] && m_PadRawValid[slot]) throttle = CyberUsbThrottle(slot);
+    platform::InputSink::AnalogStick released;
+    released.ch[2] = (uint8_t)throttle;
+    const platform::InputSink::AnalogStick rest = m_PadCyberUsb[slot]
+                                                      ? platform::cyberUsbHold(m_CyberHold[slot], true, released)
+                                                      : m_CyberHold[slot].update(true, platform::InputSink::AnalogStick(), throttle);
     if (m_pEmulator != nullptr) m_pEmulator->setAnalogStick(slot, rest, 0, true);
 }
 
@@ -5579,7 +5589,8 @@ void CKernel::ServicePadOffer() {
     bool unknown[2], watch = false;
     for (int s = 0; s < 2; s++) {
         CUSBGamePadDevice* pad = m_pGamePad[s];
-        unknown[s] = pad != nullptr && m_PadMap[s] == nullptr && !m_PadKnown[s] && m_PadLayout[s] == nullptr;
+        unknown[s] = pad != nullptr && m_PadMap[s] == nullptr && !m_PadKnown[s] && m_PadLayout[s] == nullptr &&
+                     !m_PadCyberUsb[s]; // USB の CYBER STICK は並びが分かっている (#591)
         watch = watch || (unknown[s] && m_PadOffer.wants(s, (uint32_t)m_PadAttachTicks[s] | 1u));
     }
     const u64 ticks = CTimer::GetClockTicks64();

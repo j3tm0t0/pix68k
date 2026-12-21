@@ -3,6 +3,7 @@
 //   -r DIR           IPLROM.DAT と CGROM.DAT の場所 (既定 ~/.cache/pix68k/rom)
 //   -0 / -1 FILE     フロッピーディスクのイメージ (XDF / DIM / D88)。書き込めるが、既定ではファイルに書き戻さない
 //   -h FILE          SASI のハードディスクのイメージ (HDF、256 バイト / レコード) を ID 0 につなぐ
+//                    (名前が .hds なら、SASI ポートにつないだ SCSI のハードディスク。512 バイト / ブロック)
 //   --write-back     ディスク (FD、HD) に書き込まれていたら、終了時にイメージのファイルを書き換える
 //   --read-only      ディスク (FD、HD) を書き込み禁止にする
 //   --frames N       X68000 の N フレーム分動かしたら終わる (CI 用。SDL_VIDEODRIVER=dummy と組み合わせる)
@@ -24,7 +25,8 @@
 //                    4 行目の終わりを「…」にする。--message-sec N 秒 (既定 10、0 なら出したまま) で消える
 //   --message-dump F 試験用。--message の字の絵 (1 倍) を PPM で書き出す (CGROM の全角の字を確かめる)
 //   --test-pattern   X68000 を動かさず、M0 のテストパターンを出す (キーを押すと色が変わる)
-//   --clock 10|16    X68000 の CPU のクロック (MHz)。10 は初代〜SUPER、16 は XVI (既定)
+//   --clock 10|16|24 X68000 の CPU のクロック (MHz)。10 は初代〜SUPER、16 は XVI (既定)、24 は XVI を 24MHz に
+//                    クロックアップしたもの
 //   --clock 50|75|100  --cpu 68060 のときの 68060 のクロック (MHz)。50 は実機の 060turbo (既定)、75 は実機の 060turbo を
 //                    オーバークロックして使う構成、100 は実機にはない速さ。CPU に合わないクロックは使わない
 //                    (警告を出して、その CPU の既定にする)
@@ -185,11 +187,13 @@ static inline char* realpath(const char* p, char* out) {
 
 #include "host_ether.h"
 #include "fuk_read.h"
+#include "host_file.h"
 #include "host_fuk.h"
 #include "host_serial.h"
 #include "real_floppy_dev.h"
 
 #include "platform/crt_effect.h"
+#include "platform/cyber_usb.h"
 #include "platform/input_map.h"
 #include "platform/boot_profile.h"
 #include "platform/cue_sheet.h"
@@ -613,15 +617,39 @@ public:
                 if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) setCapture(false);
                 break;
             case SDL_CONTROLLERDEVICEADDED: openPad(e.cdevice.which); break;
+            // SDL の表にないジョイスティックは SDL_CONTROLLERDEVICEADDED が来ないので、USB の CYBER STICK はこちらで開く
+            // (openPad() が割り当てを足す。ゲームコントローラは上と両方来るが、開いているものは開き直さない)
+            case SDL_JOYDEVICEADDED: openPad(e.jdevice.which); break;
             case SDL_CONTROLLERDEVICEREMOVED: closePad(e.cdevice.which); break;
             case SDL_CONTROLLERBUTTONDOWN:
                 // 押したボタンは、次のフレームが終わるまで覚えておく (padTap_)。押して離すのが同じ poll() に収まっても、
                 // 1 フレームは押したことになる (ボタンはいまの状態を読むので、覚えておかないと見えない)
+                // USB の CYBER STICK は覚えない (まれに送る中身の違うレポートで、START + SELECT を押したことにしないため)
                 for (int i = 0; i < 2; i++)
                     if (pads_[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) == e.cbutton.which &&
-                        e.cbutton.button < 32)
+                        e.cbutton.button < 32 && !cyberUsb_[i])
                         padTap_[i] |= 1u << e.cbutton.button;
                 updateJoysticks();
+                break;
+            case SDL_JOYBUTTONDOWN:
+                // USB の CYBER STICK の A〜E2 (ボタン 1〜6) を押したことを、次のフレームが終わるまで覚えておく (padTap_ と同じ。
+                // START / SELECT は覚えない: まれに来る中身の違うレポートで、リセットにしないため)
+                // 製品ページにないボタン (9〜13) は、中身の違うレポート (platform::cyberUsbReportValid()) から来たもの。
+                // 覚えた押下は、この poll() のイベントを処理し終えてから使う (commitCyberUsbTaps())。それまでに
+                // 9〜13 のイベントが来たら、この poll() で覚えた分を捨てる
+                for (int i = 0; i < 2; i++) {
+                    if (!cyberUsb_[i] || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) != e.jbutton.which)
+                        continue;
+                    if (e.jbutton.button >= 8) {
+                        cyberUsbOdd_[i] = true;
+                    } else if (e.jbutton.button < 6) {
+                        // 押したときの行き先 (X68000 かメニュー / ミキサーか) を覚える。確定するときに変わっていたら捨てる
+                        // (ゲーム中に押した A が、同じ poll() で開いたメニューの決定にならないように)
+                        if (!cyberUsbPending_[i]) cyberUsbPendingMenu_[i] = inputToMenu();
+                        else if (cyberUsbPendingMenu_[i] != inputToMenu()) cyberUsbOdd_[i] = true;
+                        cyberUsbPending_[i] |= 1u << e.jbutton.button;
+                    }
+                }
                 break;
             case SDL_CONTROLLERAXISMOTION:
                 // LT / RT (サイバースティックのトリガ A / B) を引いたことも、同じように覚えておく (軸はいまの値を読むので、
@@ -656,6 +684,7 @@ public:
             default: break;
             }
         }
+        commitCyberUsbTaps();
         repeatPadMenuKey();
         return quit;
     }
@@ -733,17 +762,21 @@ public:
         } next{cyberFrame_, frame + 1};
         cyberFrame_ = frame;
         // 押して離すのがフレームの間に収まったボタン (padTap_) は、このフレームの間だけ押したことにし、次のフレームで離す
-        const bool tapped = padTap_[0] != 0 || padTap_[1] != 0;
+        const bool tapped = padTap_[0] != 0 || padTap_[1] != 0 || cyberUsbTap_[0] != 0 || cyberUsbTap_[1] != 0;
         struct Taps {
             HostInput& in;
             bool tapped;
             ~Taps() {
                 in.padTap_[0] = in.padTap_[1] = 0;
+                in.cyberUsbTap_[0] = in.cyberUsbTap_[1] = 0;
                 in.padTapRelease_ = tapped;
             }
         } taps{*this, tapped};
         // (前のフレームで押したことにしたボタンは、ここで離したことを渡す)
-        if (!cyber_[0] && !cyber_[1] && !joyTurbo_[0] && !joyTurbo_[1] && !tapped && !padTapRelease_) return;
+        // USB の CYBER STICK をつないでいる間は、毎フレーム読む (ハットだけの変化などで、イベントが来ないことがあるため)
+        if (!cyber_[0] && !cyber_[1] && !cyberUsb_[0] && !cyberUsb_[1] && !joyTurbo_[0] && !joyTurbo_[1] && !tapped &&
+            !padTapRelease_)
+            return;
         // フレームごとに軸を読む: 連射の押す / 離すを切り替える。スティックが止まっていれば中央を覚えるが、数えるのは
         // 実時間の 14 ミリ秒に 1 回まで (最高速モードではフレームが速く進むので、フレームの数では 1 秒にならない。
         // 60Hz のフレームの間隔が 15 ミリ秒と読める回も数えるよう、16 ではなく 14)
@@ -754,6 +787,7 @@ public:
         cyberLearn_ = false;
     }
     void setCyberFlags(unsigned flags) { cyberFlags_ = flags; } // platform::CyberFlag (cyber_swap= / cyber_invert_y=)
+    void setCyberUsbDeadzone(int percent) { cyberUsbDeadzone_ = percent; } // cyber_usb_deadzone=
     // ゲームコントローラの Start + Select (Back) を押したときに呼ぶもの (X68000 のリセット)
     void setPadReset(std::function<void()> onReset) { onPadReset_ = onReset; }
 
@@ -853,6 +887,18 @@ private:
 
     // slot が 0 か 1 なら、そのポートが空いているときだけ、そこに開く
     void openPad(int index, int slot = -1) {
+        // USB の CYBER STICK (#591) は SDL のゲームコントローラの表にないので、ボタンと軸の割り当てを足してから開く。
+        // 値は生のボタン、ハット、軸から読む (cyberUsbState())。割り当ては、動かしたときに SDL がイベントを出すためのもの。
+        // SDL の表の割り当ては置き換える。利用者が SDL_GAMECONTROLLERCONFIG で入れた割り当ては残ることがあるが、値は生の
+        // ボタンと軸を毎フレーム読み直すので、動きは変わらない
+        if (platform::isCyberUsb(SDL_JoystickGetDeviceVendor(index), SDL_JoystickGetDeviceProduct(index))) {
+            char guid[33];
+            SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(index), guid, sizeof guid);
+            std::string mapping = guid;
+            mapping += platform::kCyberUsbSdlMapping;
+            if (SDL_GameControllerAddMapping(mapping.c_str()) < 0)
+                fprintf(stderr, "CYBER STICK: cannot add the mapping: %s\n", SDL_GetError());
+        }
         if (!SDL_IsGameController(index)) return;
         // 開いているパッドは開き直さない (openConnectedPads() で開いたあとに、同じパッドの追加イベントが来る)
         const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(index);
@@ -861,6 +907,10 @@ private:
         for (int i = 0; i < 2; i++) {
             if (pads_[i] || (slot >= 0 && i != slot)) continue;
             pads_[i] = SDL_GameControllerOpen(index);
+            cyberUsb_[i] = pads_[i] && platform::isCyberUsb(SDL_GameControllerGetVendor(pads_[i]),
+                                                            SDL_GameControllerGetProduct(pads_[i]));
+            cyberUsbLast_[i] = platform::CyberUsbReport();
+            cyberUsbTap_[i] = cyberUsbPending_[i] = 0;
             padInput_.reset(i);
             if (pads_[i]) printf("joystick %d: %s\n", i + 1, SDL_GameControllerName(pads_[i]));
             updateJoysticks();
@@ -873,6 +923,8 @@ private:
             if (!pads_[i] || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) != id) continue;
             SDL_GameControllerClose(pads_[i]);
             pads_[i] = nullptr;
+            cyberUsb_[i] = false;
+            cyberUsbTap_[i] = cyberUsbPending_[i] = 0;
             touchThrottle_[i].reset();
             cyberCenter_[i].forget();
             padInput_.reset(i);
@@ -962,6 +1014,22 @@ private:
         cyberTurbo_[slot] = 0;
         cyberBusy_[slot] = false;
         if (!p) return Sink::AnalogStick();
+        if (cyberUsb_[slot]) {
+            // USB の CYBER STICK (#591): 軸とボタンをそのまま渡す (中央の補正、タッチパッド、連射は使わない。本体にある)
+            const platform::CyberUsbReport r = cyberUsbState(slot);
+            const Sink::AnalogStick st = platform::cyberUsbAnalog(r, cyberUsbDeadzone_);
+            if (cyberDebug_) {
+                const Uint32 now = SDL_GetTicks();
+                if (now - cyberDebugAt_[slot] >= 250) {
+                    cyberDebugAt_[slot] = now;
+                    snprintf(cyberDebugLine_[slot], sizeof cyberDebugLine_[slot],
+                             "cyber%d raw buttons=%04x axes=%d,%d,%d,%d", slot + 1, r.buttons, r.axis[0], r.axis[1],
+                             r.axis[2], r.axis[3]);
+                    cyberDebugDue_[slot] = true;
+                }
+            }
+            return st;
+        }
         const uint32_t tap = padTap_[slot];
         auto btn = [p, tap](SDL_GameControllerButton b) { return padPressed(p, tap, b); };
         unsigned b = 0;
@@ -1032,6 +1100,14 @@ private:
             // 上が残らないように)
             const bool back = pads_[i] && SDL_GameControllerGetButton(pads_[i], SDL_CONTROLLER_BUTTON_BACK);
             in[i].bits = padBits(pads_[i], back ? 0 : padTap_[i], &joyTurbo_[i]);
+            // USB の CYBER STICK は、ベアメタル版と同じ割り当て (platform::cyberUsbPadInput()。スティックの遊びが広い)
+            // (メニューを開く SELECT とリセットの START + SELECT も、同じ割り当てのボタンで決める)
+            if (cyberUsb_[i]) {
+                const platform::GamePadInput pin = platform::cyberUsbPadInput(cyberUsbState(i));
+                in[i].bits = platform::joystickBits(pin);
+                in[i].buttons = pin.buttons;
+                joyTurbo_[i] = 0;
+            }
         }
         const platform::PadPairInput::Result r = padInput_.update(in, wasOpen);
         // 1 台目でメニューを閉じたら、2 台目のキーは渡さない
@@ -1081,7 +1157,14 @@ private:
                 // 連射のボタン: 押している間は押したものとして抑えの判定に入れ、渡すときに 2 フレームごとに押す / 離す
                 const uint16_t plain = st.buttons;
                 st.buttons |= cyberTurbo_[i];
-                st = cyberHold_[i].update(inputToMenu(), st, touchThrottle_[i].value(), cyberBusy_[i]);
+                // USB の CYBER STICK のスロットルはレバーなので、抑えの判定では、いまの位置を中央とみなす
+                if (cyberUsb_[i]) {
+                    // メニューを開いている間も、スロットルはレバーの位置のまま
+                    if (inputToMenu()) st.ch[2] = platform::cyberUsbAnalog(cyberUsbState(i)).ch[2];
+                    st = platform::cyberUsbHold(cyberHold_[i], inputToMenu(), st);
+                } else {
+                    st = cyberHold_[i].update(inputToMenu(), st, touchThrottle_[i].value(), cyberBusy_[i]);
+                }
                 // (押したフレームから「押す」で始める。抑えている間は、ボタンは 0 のまま)
                 const uint16_t pressed = cyberPhase_[i].on(cyberTurbo_[i], cyberFrame_);
                 if (st.buttons) st.buttons = (uint16_t)((plain | pressed) & st.buttons);
@@ -1102,6 +1185,56 @@ private:
         const char* name = p && SDL_GameControllerName(p) ? SDL_GameControllerName(p) : "?";
         fprintf(stderr, "%s | touch=%02x | out ch0(Y)=%02x ch1(X)=%02x ch2(T)=%02x ch3=%02x btn=%03x | %s\n",
                 cyberDebugLine_[slot], touchThrottle_[slot].value(), st.ch[0], st.ch[1], st.ch[2], st.ch[3], st.buttons, name);
+    }
+    // USB の CYBER STICK の、いま SDL が持っている値 (ボタン、軸。ハットは SDL が直したものなので使わない)
+    platform::CyberUsbReport cyberUsbReport(int slot) const {
+        SDL_Joystick* j = SDL_GameControllerGetJoystick(pads_[slot]);
+        platform::CyberUsbReport r;
+        const int nb = SDL_JoystickNumButtons(j);
+        for (int i = 0; i < nb && i < 32; i++)
+            if (SDL_JoystickGetButton(j, i)) r.buttons |= 1u << i;
+        r.naxes = SDL_JoystickNumAxes(j) < 4 ? SDL_JoystickNumAxes(j) : 4;
+        for (int i = 0; i < r.naxes; i++) r.axis[i] = platform::cyberUsbAxis8(SDL_JoystickGetAxis(j, i));
+        return r;
+    }
+    // poll() のイベントを処理し終えたら、USB の CYBER STICK の短い押下 (cyberUsbPending_) を、次のフレームまで押したことに
+    // する (cyberUsbTap_)。この poll() で中身の違うレポートのボタンが来たか、いまもそのレポートなら、捨てる
+    // (同じ poll() に正しい短い押下があっても捨てるが、中身の違うレポートはまれなので、それでよいとする)。
+    // 押したあとにメニューかミキサーを開いた / 閉じたときも捨てる
+    void commitCyberUsbTaps() {
+        bool changed = false;
+        for (int i = 0; i < 2; i++) {
+            if (cyberUsb_[i] && cyberUsbPending_[i] && !cyberUsbOdd_[i] && cyberUsbPendingMenu_[i] == inputToMenu() &&
+                cyberUsbValid(i)) {
+                cyberUsbTap_[i] |= cyberUsbPending_[i];
+                changed = true;
+            }
+            cyberUsbPending_[i] = 0;
+            cyberUsbOdd_[i] = false;
+        }
+        if (changed) updateJoysticks();
+    }
+    bool cyberUsbValid(int slot) const { return platform::cyberUsbReportValid(cyberUsbReport(slot).buttons); }
+    // X68000 とメニューに渡す値: 中身の違うレポート (platform::cyberUsbReportValid()) なら、最後に受け取った正しいレポートを
+    // 使う。ハットは SDL が直した値から読み、前のフレームのあとに押した A〜E2 (cyberUsbTap_) は押したことにする
+    platform::CyberUsbReport cyberUsbState(int slot) {
+        platform::CyberUsbReport r = cyberUsbReport(slot);
+        if (platform::cyberUsbReportValid(r.buttons)) {
+            SDL_Joystick* j = SDL_GameControllerGetJoystick(pads_[slot]);
+            const Uint8 h = SDL_JoystickNumHats(j) > 0 ? SDL_JoystickGetHat(j, 0) : SDL_HAT_CENTERED;
+            static const struct {
+                Uint8 sdl;
+                int hat;
+            } kHat[] = {{SDL_HAT_UP, 0},   {SDL_HAT_RIGHTUP, 1},  {SDL_HAT_RIGHT, 2}, {SDL_HAT_RIGHTDOWN, 3},
+                        {SDL_HAT_DOWN, 4}, {SDL_HAT_LEFTDOWN, 5}, {SDL_HAT_LEFT, 6},  {SDL_HAT_LEFTUP, 7}};
+            for (const auto& k : kHat)
+                if (h == k.sdl) r.hat = k.hat;
+            cyberUsbLast_[slot] = r;
+        } else {
+            r = cyberUsbLast_[slot];
+        }
+        r.buttons |= cyberUsbTap_[slot];
+        return r;
     }
     // メニューの中で、ゲームコントローラの上下左右を押し続けたら繰り返す (キーボードは OS のキーリピートを渡している)
     void repeatPadMenuKey() {
@@ -1156,6 +1289,13 @@ private:
     platform::CyberTouchThrottle touchThrottle_[2]; // タッチパッドで決めたスロットルの位置
     uint8_t sent_[32] = {}; // X68000 に押したと送ったキー (ジョイスティックにしたキーを含む)
     SDL_GameController* pads_[2] = {nullptr, nullptr};
+    bool cyberUsb_[2] = {false, false}; // USB の CYBER STICK (platform::isCyberUsb())
+    platform::CyberUsbReport cyberUsbLast_[2]; // 最後に受け取った正しいレポート
+    int cyberUsbDeadzone_ = 12;                 // スティックの遊び (cyber_usb_deadzone=、%)
+    uint32_t cyberUsbTap_[2] = {0, 0};          // 前のフレームのあとに押した A〜E2 (USB のボタンの番号のビット)
+    uint32_t cyberUsbPending_[2] = {0, 0};      // この poll() で押した A〜E2 (commitCyberUsbTaps() が cyberUsbTap_ に移す)
+    bool cyberUsbOdd_[2] = {false, false};      // この poll() で、製品ページにないボタンのイベントが来た (捨てる)
+    bool cyberUsbPendingMenu_[2] = {false, false}; // cyberUsbPending_ を押したとき、入力をメニューかミキサーに渡していた
 };
 
 // ウィンドウのタイトル: キーボードの LED (点灯しているもの) とマウスの状態
@@ -1422,6 +1562,7 @@ struct Options {
     bool cyberDebug = false; // --cyber-debug
     bool cyberSwap = false;    // --cyber-swap (設定ファイルの cyber_swap=)
     bool cyberInvertY = false; // --cyber-invert-y (設定ファイルの cyber_invert_y=)
+    int cyberUsbDeadzone = 12; // 設定ファイルの cyber_usb_deadzone= (USB の CYBER STICK のスティックの遊び、%)
     int cyberTest[2][4] = {{-1, 0, 0, 0}, {-1, 0, 0, 0}}; // --cyber-test (先頭が -1 なら使わない)
     bool joyCyber[2] = {false, false}; // ジョイスティックのポートをサイバースティック (アナログモード) にする (joy1= / joy2=)
     char neptuneMac[platform::Settings::PATH_SIZE] = {0};  // その MAC アドレス (空なら既定)
@@ -1700,6 +1841,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     for (int i = 0; i < 2; i++) opt.joyCyber[i] = s.joy[i] != 0;
     opt.cyberSwap = s.cyberSwap != 0;
     opt.cyberInvertY = s.cyberInvertY != 0;
+    opt.cyberUsbDeadzone = s.cyberUsbDeadzone;
     platform::copyString(opt.neptuneMac, sizeof opt.neptuneMac, s.neptuneMac);
     platform::copyString(opt.neptuneLink, sizeof opt.neptuneLink, s.neptuneLink);
     platform::copyString(opt.rs232c, sizeof opt.rs232c, s.rs232c);
@@ -1876,6 +2018,7 @@ platform::Settings runningSettings(const Options& opt) {
     for (int i = 0; i < 2; i++) s.joy[i] = opt.joyCyber[i];
     s.cyberSwap = opt.cyberSwap;
     s.cyberInvertY = opt.cyberInvertY;
+    s.cyberUsbDeadzone = opt.cyberUsbDeadzone;
     platform::copyString(s.neptuneMac, sizeof s.neptuneMac, opt.neptuneMac);
     platform::copyString(s.neptuneLink, sizeof s.neptuneLink, opt.neptuneLink);
     platform::copyString(s.rs232c, sizeof s.rs232c, opt.rs232c);
@@ -2854,15 +2997,25 @@ int runMachine(Options& opt) {
     uint8_t* hdData = nullptr;
     size_t hdSize = 0;
     if (opt.hdfPath[0]) {
+        // SCSI にも同じファイルをつないでいれば、SASI のほう (あとに読むほう) を書き込み禁止にする (別々のバッファに読むので、
+        // 両方に書くと書き戻すときにどちらかの書き込みを失う。ベアメタル版の DiskReadOnly() と同じ扱い)
+        int sameId = -1;
+        for (int id = 0; id < 8 && sameId < 0; id++) {
+            if (opt.sc[id][0] && !(opt.cd[0] && id == opt.cdId) && host::sameFile(opt.hdfPath, opt.sc[id])) sameId = id;
+        }
+        if (sameId >= 0 && !opt.readOnly) {
+            fprintf(stderr, "hard disk image %s is also SCSI ID %d; SASI ID 0 is write-protected\n", opt.hdfPath, sameId);
+        }
         hdData = loadWhole(opt.hdfPath, hdSize);
-        if (!hdData || !hd.load(hdData, hdSize, x68k::Sasi::BLOCK_SIZE, opt.readOnly)) {
+        if (!hdData || !hd.load(hdData, hdSize, x68k::Sasi::blockSizeForFile(opt.hdfPath), opt.readOnly || sameId >= 0)) {
             fprintf(stderr, "cannot load hard disk image %s\n", opt.hdfPath);
             free(hdData);
             delete m;
             return 1;
         }
         m->attachSasi(0, &hd);
-        printf("SASI ID 0: %s (%u records)\n", opt.hdfPath, hd.blocks());
+        printf("SASI ID 0: %s (%u records%s)\n", opt.hdfPath, hd.blocks(),
+               hd.blockSize() != x68k::Sasi::BLOCK_SIZE ? ", SCSI hard disk on the SASI port" : "");
     }
 
     bool sramBootWarn = false;
@@ -3050,6 +3203,7 @@ int runMachine(Options& opt) {
     // --cyber-test で値を固定したポートには、ゲームコントローラの値を渡さない
     for (int i = 0; i < 2; i++) input.setCyber(i, opt.joyCyber[i] && opt.cyberTest[i][0] < 0);
     input.setCyberFlags(cyberFlagsOf(opt));
+    input.setCyberUsbDeadzone(opt.cyberUsbDeadzone);
     input.setCyberDebug(opt.cyberDebug || getenv("PIX68K_CYBER_DEBUG") != nullptr);
     input.openConnectedPads();
     input.setPadReset([&]() {
@@ -3396,7 +3550,7 @@ void usage(const char* argv0) {
     fprintf(stderr,
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
             "          [--sram file | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
-            "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|50|75|100]\n"
+            "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|50|75|100]\n"
             "          [--sram-memsize fix|keep] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
@@ -3771,8 +3925,8 @@ int main(int argc, char** argv) {
             }
         } else if (!strcmp(a, "--clock") && hasArg) {
             opt.clockMHz = atoi(argv[++i]);
-            if (opt.clockMHz != 10 && opt.clockMHz != 16 && !x68k::Config::valid060MHz(opt.clockMHz)) {
-                fprintf(stderr, "--clock: must be 10, 16 (68000) or 50, 75, 100 (68060): %s\n", argv[i]);
+            if (!x68k::Config::valid000MHz(opt.clockMHz) && !x68k::Config::valid060MHz(opt.clockMHz)) {
+                fprintf(stderr, "--clock: must be 10, 16, 24 (68000) or 50, 75, 100 (68060): %s\n", argv[i]);
                 return 2;
             }
             clockGiven = true;
@@ -3796,7 +3950,7 @@ int main(int argc, char** argv) {
     // ハイメモリは X68030 だけ (68000 のアドレスバスは 24 ビットで $01000000 から上を区別できない。060turbo は
     // ローカルメモリを使う)
     if (opt.highMemMB && opt.cpu != 68030) fprintf(stderr, "warning: --high-mem is for --cpu 68030 only; ignored\n");
-    // クロックは CPU ごとに選べる値が違う (68000 は 10 と 16、68060 は 50、75、100、68030 は 25 だけ)
+    // クロックは CPU ごとに選べる値が違う (68000 は 10、16、24、68060 は 50、75、100、68030 は 25 だけ)
     if (clockGiven && platform::Settings::clockFor(opt.cpu, opt.clockMHz) != opt.clockMHz)
         fprintf(stderr, "warning: --clock %d is not for --cpu %d; using %d MHz\n", opt.clockMHz, opt.cpu,
                 platform::Settings::clockFor(opt.cpu, opt.clockMHz));

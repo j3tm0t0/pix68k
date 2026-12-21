@@ -6,7 +6,7 @@
 //
 //   --cpu 68030      X68030 (68030 25MHz)。IPL ROM の既定は IPLROM30.DAT
 //   --cpu 68060      060turbo (68060 50MHz)。IPL ROM の既定は IPLROM060.DAT、なければ IPLROM30.DAT
-//   --clock MHz      CPU のクロック。68000 は 10 か 16 (既定)、68060 は 50 (既定)、75、100
+//   --clock MHz      CPU のクロック。68000 は 10、16 (既定)、24、68060 は 50 (既定)、75、100
 //   --speed percent  CPU (68000 / 68030 / 68060) の命令の速さ (既定 100。Machine::setCpuSpeed)。200 ならクロックを 2 倍にしたのと同じ。
 //                    060turbo では、選んだクロックの実機の 68060 を 100 とした % (5 から 6400。100 より小さくもできる)
 //                    speed が 1.00 以上なら、その速さで実時間に間に合う (最高速モードの上限の目安になる)
@@ -429,7 +429,7 @@ int main(int argc, char** argv) {
             pinSound = atoi(argv[++i]);
         }
         else {
-            fprintf(stderr, "usage: %s [-r romdir] [-0 bootdisk] [-s seconds] [--clock 10|16] [--no-render] "
+            fprintf(stderr, "usage: %s [-r romdir] [-0 bootdisk] [-s seconds] [--clock 10|16|24] [--no-render] "
                             "[--no-sound] [--cpu 68000|68030|68060] [--ipl file] [--speed percent] [--bus-wait N] [--profile] [--render-thread] [--sound-thread] [--ring log2] "
                             "[--pin cpu cpu cpu] "
                             "[boot|idle|cpu|user|gfx ...]\n",
@@ -468,7 +468,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (clock && !config.setClockMHz((int)clock)) {
-        fprintf(stderr, "--clock: 10 or 16 (68000), 50, 75 or 100 (68060)\n");
+        fprintf(stderr, "--clock: 10, 16 or 24 (68000), 50, 75 or 100 (68060)\n");
         return 2;
     }
     if (busWait >= 0) config.busWait060 = busWait; // setCpu() と setClockMHz() がクロックから決めた値を書き換える

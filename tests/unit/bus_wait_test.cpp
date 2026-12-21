@@ -1,5 +1,5 @@
 // 68000 の機種のバスのウェイトと DRAM リフレッシュの遅れ (Machine::setupBusWaits()、refreshWait()) のテスト。
-// - 領域ごとのウェイト (10MHz と 16MHz、読みと書き、1/4 クロックの端数の持ち越し)
+// - 領域ごとのウェイト (10MHz、16MHz、24MHz、読みと書き、1/4 クロックの端数の持ち越し)
 // - Config::busWait68000 = false と 68030 ではウェイトを入れない
 // - CPU を動かす区切りの外の読み書き (Machine を直接呼ぶ) のウェイトを、次の区切りのリフレッシュの計算から引かない
 //   (速さ 100 と、最高速モードの runCpu000Scaled())
@@ -73,34 +73,36 @@ uint64_t wait4(x68k::Machine& m, uint32_t addr, bool write, bool word = false) {
 }
 
 void testRegions() {
-    printf("wait cycles per region (10MHz / 16MHz)\n");
+    printf("wait cycles per region (10MHz / 16MHz / 24MHz)\n");
     struct Case {
         uint32_t addr;
         bool write;
-        uint64_t w10, w16; // 4 回の合計 (クロック)
+        uint64_t w10, w16, w24; // 4 回の合計 (クロック)
     };
     const Case cases[] = {
-        {0x001000, false, 0, 0},    // メインメモリ
-        {0x001000, true, 0, 0},
-        {0xc00000, false, 4, 8},    // グラフィック VRAM 1 / 2
-        {0xc00000, true, 4, 8},
-        {0xe00000, false, 6, 9},    // テキスト VRAM 1.5 / 2.25
-        {0xe00000, true, 6, 9},
-        {0xe8a001, false, 8, 28},   // RTC 2 / 7
-        {0xe88001, false, 16, 60},  // MFP 4 / 15
-        {0xe92001, false, 8, 28},   // ADPCM 読み 2 / 7
-        {0xe92001, true, 15, 28},   // ADPCM 書き 3.75 / 7
-        {0xeb0000, false, 16, 28},  // スプライト 4 / 7
-        {0xeb8000, false, 15, 28},  // PCG 3.75 / 7
-        {0xed0000, false, 4, 4},    // SRAM 1
-        {0xf00000, false, 4, 4},    // CGROM 1
-        {0xff0000, false, 4, 4},    // IPL ROM 1
+        {0x001000, false, 0, 0, 0},     // メインメモリ
+        {0x001000, true, 0, 0, 0},
+        {0xc00000, false, 4, 8, 8},     // グラフィック VRAM 1 / 2 / 2
+        {0xc00000, true, 4, 8, 8},
+        {0xe00000, false, 6, 9, 8},     // テキスト VRAM 1.5 / 2.25 / 2
+        {0xe00000, true, 6, 9, 8},
+        {0xe8a001, false, 8, 28, 43},   // RTC 2 / 7 / 10.75
+        {0xe88001, false, 16, 60, 92},  // MFP 4 / 15 / 23
+        {0xe92001, false, 8, 28, 43},   // ADPCM 読み 2 / 7 / 10.75
+        {0xe92001, true, 15, 28, 43},   // ADPCM 書き 3.75 / 7 / 10.75
+        {0xeb0000, false, 16, 28, 43},  // スプライト 4 / 7 / 10.75
+        {0xeb8000, false, 15, 28, 43},  // PCG 3.75 / 7 / 10.75
+        {0xed0000, false, 4, 4, 4},     // SRAM 1
+        {0xf00000, false, 4, 4, 4},     // CGROM 1
+        {0xff0000, false, 4, 4, 4},     // IPL ROM 1
     };
     x68k::Machine* m10 = make(10);
     x68k::Machine* m16 = make(16);
+    x68k::Machine* m24 = make(24);
     for (const Case& c : cases) {
         CHECK_EQ(wait4(*m10, c.addr, c.write), c.w10);
         CHECK_EQ(wait4(*m16, c.addr, c.write), c.w16);
+        CHECK_EQ(wait4(*m24, c.addr, c.write), c.w24);
     }
     // 語の読み書きも 1 回分 (read16 の、ROM、CGROM、テキスト VRAM を直接読む経路も)
     CHECK_EQ(wait4(*m10, 0xe00000, false, true), 6);
@@ -119,6 +121,7 @@ void testRegions() {
     CHECK_EQ(m10->read16(0xe00010, SD), 0x1234);
     delete m10;
     delete m16;
+    delete m24;
 }
 
 void testDisabled() {
@@ -195,20 +198,23 @@ void testState() {
 void testRefresh() {
     printf("DRAM refresh slows a loop in main memory by about 2.2%%\n");
     const uint16_t loop[] = {0x5280, 0x60fc}; // addq.l #1,d0 (8); bra.s (10)
-    uint32_t count[2];
-    for (int w = 0; w < 2; w++) {
-        x68k::Machine* m = make(10, w == 1);
-        jumpToRam(*m, loop, 2);
-        m->run(10000000);
-        m68k::Registers r;
-        m->getRegisters(r);
-        count[w] = r.d[0];
-        delete m;
+    // リフレッシュの遅れはクロック数で決まるので、24MHz でも同じ割合
+    for (int mhz : {10, 24}) {
+        uint32_t count[2];
+        for (int w = 0; w < 2; w++) {
+            x68k::Machine* m = make(mhz, w == 1);
+            jumpToRam(*m, loop, 2);
+            m->run(10000000);
+            m68k::Registers r;
+            m->getRegisters(r);
+            count[w] = r.d[0];
+            delete m;
+        }
+        // ウェイトなしでは 18 クロックで 1 回。リフレッシュで 18 x 46/45 クロックになる
+        const double ratio = (double)count[0] / count[1];
+        CHECK_EQ(ratio > 1.018 && ratio < 1.026, true);
+        if (!(ratio > 1.018 && ratio < 1.026)) printf("  %dMHz ratio %f\n", mhz, ratio);
     }
-    // ウェイトなしでは 18 クロックで 1 回。リフレッシュで 18 x 46/45 クロックになる
-    const double ratio = (double)count[0] / count[1];
-    CHECK_EQ(ratio > 1.018 && ratio < 1.026, true);
-    if (!(ratio > 1.018 && ratio < 1.026)) printf("  ratio %f\n", ratio);
 }
 
 // ---- 060turbo ----

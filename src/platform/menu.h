@@ -297,7 +297,7 @@ public:
     // 名前がこの種類のイメージの拡張子か (大文字と小文字は区別しない)
     static bool matches(const char* name, MenuFileKind kind) {
         static const char* const kFloppy[] = {".xdf", ".dim", ".d88", ".hdm", ".2hd", nullptr};
-        static const char* const kHard[] = {".hdf", nullptr};
+        static const char* const kHard[] = {".hdf", ".hds", nullptr}; // .hds は SASI ポートにつなぐ SCSI のハードディスク (x68k/sasi.h)
         static const char* const kCd[] = {".iso", ".cue", nullptr};
         static const char* const kScsi[] = {".hds", nullptr};
         const char* const* exts = kind == MenuFileKind::FLOPPY      ? kFloppy
@@ -1086,7 +1086,9 @@ private:
             break;
         case I_CLOCK:
             t.add((long)pending_.effectiveClockMHz()).add(" MHz");
-            if (pending_.cpu == 68060 && pending_.effectiveClockMHz() > 50) t.add(" (overclock)");
+            if ((pending_.cpu == 68060 && pending_.effectiveClockMHz() > 50) ||
+                (pending_.cpu == 68000 && pending_.effectiveClockMHz() > 16))
+                t.add(" (overclock)");
             break;
         case I_RAM:
             t.add((long)pending_.ramMB).add(" MB");
@@ -1372,16 +1374,17 @@ private:
             break;
         }
         case I_CLOCK:
-            // 68000 は 10 と 16 を切り替え、68060 は 50、75、100 を順に回る (clock= は CPU ごとに読み替える。
+            // 68000 は 10、16、24、68060 は 50、75、100 を順に回る (clock= は CPU ごとに読み替える。
             // Settings::clockFor())
-            if (pending_.cpu == 68060) {
+            if (pending_.cpu == 68060 || pending_.cpu == 68000) {
+                static const int kClocks000[] = {10, 16, 24};
                 static const int kClocks060[] = {50, 75, 100};
-                const int count = (int)(sizeof kClocks060 / sizeof kClocks060[0]);
+                static_assert(sizeof kClocks000 == sizeof kClocks060, "both clock lists have the same length");
+                const int* clocks = pending_.cpu == 68060 ? kClocks060 : kClocks000;
+                const int count = (int)(sizeof kClocks000 / sizeof kClocks000[0]);
                 int i = 0;
-                while (i < count - 1 && kClocks060[i] != pending_.effectiveClockMHz()) i++;
-                pending_.clockMHz = kClocks060[(i + dir + count) % count];
-            } else {
-                pending_.clockMHz = pending_.effectiveClockMHz() == 10 ? 16 : 10;
+                while (i < count - 1 && clocks[i] != pending_.effectiveClockMHz()) i++;
+                pending_.clockMHz = clocks[(i + dir + count) % count];
             }
             break;
         case I_RAM:

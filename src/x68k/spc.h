@@ -194,8 +194,7 @@ private:
     void executeCd();
     void requestSense();
     void inquiry();
-    void modeSense(bool cd);
-    void readWrite(bool write, uint32_t lba, uint32_t count);
+    void cdModeSense();
     void cdRead(uint32_t lba, uint32_t count);
     void cdReadToc();
     void cdSubChannel();

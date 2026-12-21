@@ -492,8 +492,9 @@ const char* CKernel::SavePadMap(const platform::PadMap& map, int slot) {
         m_PadMap[s] = found;
         m_PadLayout[s] = nullptr;
         // pads.txt の割り当てがあるゲームパッドは、サイバースティックに使わない。次のレポートで決め直すまで、
-        // 前の判定でアナログの値を渡さないようにする (メニューを閉じたときの ResumeCyberStick())
-        m_CyberEligible[s] = false;
+        // 前の判定でアナログの値を渡さないようにする (メニューを閉じたときの ResumeCyberStick())。
+        // USB の CYBER STICK (#591) は、割り当てがあってもサイバースティックに使う
+        m_CyberEligible[s] = m_Settings.joy[s] && m_PadCyberUsb[s];
         m_CyberLive[s] = false;
         ReleaseAnalogStick(s);
         m_PadReset[s].reset();

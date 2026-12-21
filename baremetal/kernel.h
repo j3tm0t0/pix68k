@@ -41,6 +41,7 @@
 #include "platform/hdmi_rate.h"
 #include "platform/vsync_lock.h"
 #include "platform/snapshot_wait.h"
+#include "platform/cyber_usb.h"
 #include "platform/input_map.h"
 #include "platform/pad_map.h"
 #include "platform/pad_setup.h"
@@ -658,6 +659,7 @@ private:
     void ResumeCyberStick(int slot); // メニューや FUK の読み出しのあと、最後に受け取った値から見直す (割り込みを止めて呼ぶ)
     void ReleaseAnalogStick(int slot);
     void UpdateCyberStick(int slot, bool learn);
+    int CyberUsbThrottle(int slot) const; // USB の CYBER STICK の、最後に読んだスロットル
     void ServiceCyberStick();
     void ResetFromGamePad();
     void ClosedPadMenu();
@@ -841,6 +843,9 @@ private:
     unsigned m_PadIndex[2] = {0, 0};     // 状態の通知の nDeviceIndex (upadN の N - 1)
     bool m_PadKnown[2] = {false, false}; // Circle が配置を知っているゲームパッドか
     bool m_PadNintendo[2] = {false, false}; // 任天堂の並び (上が X、左が Y)。platform::padButtonsByPosition()
+    bool m_PadCyberUsb[2] = {false, false}; // USB の CYBER STICK (XE1AJ-USB。platform::isCyberUsb())
+    unsigned m_CyberUsbDropped[2] = {0, 0};  // USB の CYBER STICK の、捨てたレポートの数
+    u64 m_CyberUsbDropLogTicks[2] = {0, 0};  // 捨てたことを最後にログに出した時刻
     bool m_PadSony[2] = {false, false};  // ソニーのゲームパッド (VID 054C か、Bluetooth の DualShock 4)。○ が決定、× が戻る
     const platform::PadLayout* m_PadLayout[2] = {nullptr, nullptr}; // VID:PID で並びの分かるゲームパッド (platform::findPadLayout())
     platform::PadMapTable m_PadMaps;     // pads.txt (LoadPadMaps()。USB のゲームパッドを探す前に読む。そのあと変えるのは SavePadMap() だけ)

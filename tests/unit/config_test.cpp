@@ -187,6 +187,14 @@ void testSettings() {
     CHECK_EQ(s.clockMHz, 10);
     CHECK_EQ((int)applySetting(s, "clock", "12"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ(s.clockMHz, 10);
+    CHECK_EQ((int)applySetting(s, "clock", "24"), (int)SettingResult::OK);
+    CHECK_EQ(s.clockMHz, 24);
+    CHECK_EQ(s.effectiveClockMHz(), 24);
+    { x68k::Config c24; s.toConfig(c24); CHECK_EQ(c24.cpuHz, 24000000); }
+    CHECK_EQ(Settings::clockFor(68060, 24), 50); // 24 は 68000 だけ
+    CHECK_EQ(Settings::clockFor(68030, 24), 25);
+    CHECK_EQ(Settings::clockFor(68000, 50), 16); // 68060 のクロックは 68000 では既定の 16
+    CHECK_EQ((int)applySetting(s, "clock", "10"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(s, "cpu", "68020"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ((int)applySetting(s, "cpu", "68060"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(s, "ram", "13"), (int)SettingResult::BAD_VALUE);
@@ -534,6 +542,13 @@ void testSettings() {
         CHECK_EQ(sp.cyberInvertY, 0);
         CHECK_EQ((int)applySetting(sp, "cyber_invert_y", "on"), (int)SettingResult::OK);
         CHECK_EQ(sp.cyberInvertY, 1);
+        // cyber_usb_deadzone=: USB の CYBER STICK のスティックの遊び (0〜50 %、既定 12)
+        CHECK_EQ(sp.cyberUsbDeadzone, 12);
+        CHECK_EQ((int)applySetting(sp, "cyber_usb_deadzone", "20"), (int)SettingResult::OK);
+        CHECK_EQ(sp.cyberUsbDeadzone, 20);
+        CHECK_EQ((int)applySetting(sp, "cyber_usb_deadzone", "0"), (int)SettingResult::OK);
+        CHECK_EQ(sp.cyberUsbDeadzone, 0);
+        CHECK_EQ(applySetting(sp, "cyber_usb_deadzone", "51") == SettingResult::OK, false);
         CHECK_EQ((int)applySetting(sp, "cyber_swap", "modern"), (int)SettingResult::BAD_VALUE);
         CHECK_EQ((int)applySetting(sp, "cyber_swap", "off"), (int)SettingResult::OK);
         CHECK_EQ(sp.cyberSwap, 0);
@@ -710,7 +725,7 @@ void testSettings() {
     CHECK_EQ(cfg2.cpuHz, 10000000u);
     CHECK_EQ(cfg2.localMemSize, 0u);
 
-    // clock= は CPU ごとに読む: 68060 は 50 (既定)、75、100、68000 は 10 か 16 (既定)。合わない値はその CPU の既定
+    // clock= は CPU ごとに読む: 68060 は 50 (既定)、75、100、68000 は 10、16 (既定)、24。合わない値はその CPU の既定
     Settings e;
     CHECK_EQ((int)applySetting(e, "clock", "75"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(e, "clock", "100"), (int)SettingResult::OK);

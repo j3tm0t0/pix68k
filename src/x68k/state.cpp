@@ -991,36 +991,66 @@ void Sasi::state(StateIO& s) {
     s.loc(stage);
     if (!s.saving() && stage >= STAGE_COUNT) s.fail();
     if (s.applying() && s.ok()) stage_ = (Stage)stage;
+    const bool scsiLayout = s.version() >= STATE_SASI_SCSI;
+    bool scsi = false;
+    if (scsiLayout) {
+        uint8_t scsiByte = scsi_;
+        scsi = s.range(scsiByte, (uint8_t)0, (uint8_t)1) != 0;
+    }
     s.io(interrupt_);
     uint8_t fromDiskByte = fromDisk_;
     const bool fromDisk = s.range(fromDiskByte, (uint8_t)0, (uint8_t)1) != 0;
     s.range(id_, (uint8_t)0, (uint8_t)7);
-    s.io(cmd_);
-    // コマンドフェーズでは cmd_[cmdLen_] に入れてから数を比べる
-    s.range(cmdLen_, (uint8_t)0, (uint8_t)(stage == COMMAND ? sizeof cmd_ - 1 : sizeof cmd_));
+    // 版 26 までは SASI のコマンド (6 バイト) とバッファ (16 バイト) だけ。SCSI のハードディスクとやりとりしている途中は
+    // その並びに入らないので、古い版では保存しない (試験で古い版を指定したとき)
+    if (s.saving() && !scsiLayout && scsi_ && stage_ != BUS_FREE) s.fail("SCSI hard disk on the SASI port requires version 27");
+    const size_t cmdBytes = scsiLayout ? sizeof cmd_ : 6, bufBytes = scsiLayout ? sizeof buf_ : 16;
+    if (s.applying() && !scsiLayout) {
+        memset(cmd_, 0, sizeof cmd_);
+        memset(buf_, 0, sizeof buf_);
+    }
+    s.bytes(cmd_, cmdBytes);
+    // コマンドフェーズでは cmd_[cmdLen_] に入れてから数を比べる (SASI は 6 バイト、SCSI は最長 12 バイト)
+    const size_t cmdMax = scsi ? cmdBytes : 6;
+    s.range(cmdLen_, (uint8_t)0, (uint8_t)(stage == COMMAND ? cmdMax - 1 : cmdMax));
     s.io(status_);
     s.io(sense_);
-    s.io(buf_);
+    if (scsiLayout) s.io(scsiSense_);
+    else if (s.applying()) memset(scsiSense_, 0, sizeof scsiSense_);
+    s.bytes(buf_, bufBytes);
     const uint32_t len = s.range(len_, 0u, 0xffffffffu);
     const uint32_t pos = s.range(pos_, 0u, 0xffffffffu);
     const bool data = stage == DATA_IN || stage == DATA_OUT || stage == WORKING;
-    // buf_ を相手にするデータは、buf_ に収まること (FORMAT の間はいつもイメージが相手)
-    if (!s.saving() && data && (pos >= len || (!fromDisk && (len > sizeof buf_ || stage == WORKING)))) s.fail();
+    // buf_ を相手にするデータは、buf_ に収まること (FORMAT の間はいつもイメージが相手)。SCSI のハードディスクの
+    // データアウト (MODE SELECT のパラメータ) は、入らない分を捨てるので 65535 バイトまで。SCSI に FORMAT の段階はない
+    const uint32_t bufMax = scsi && stage == DATA_OUT ? 0xffffu : (uint32_t)bufBytes; // 版 26 までは 16 バイト
+    if (!s.saving() && data && (pos >= len || (!fromDisk && (len > bufMax || stage == WORKING)))) s.fail();
+    if (!s.saving() && scsi && stage == WORKING) s.fail();
     uint64_t base = 0, imageBytes = 0;
     if (s.saving() && data && fromDisk_) {
         base = cursor_.base();
-        const HardDiskImage* img = image_[id_ * 2 + lun()];
+        const HardDiskImage* img = drive();
         imageBytes = img ? img->bytes() : 0;
     }
     s.loc(base);
     s.loc(imageBytes);
     if (!s.applying() || !s.ok()) return;
     fromDisk_ = fromDisk;
+    scsi_ = scsi;
     cursor_.stop();
+    // バスを使っている間に、相手の種類 (SASI のコントローラか SCSI のハードディスクか) が保存したときと違えば捨てる
+    if (stage_ != BUS_FREE && scsi_ != scsiTarget(id_)) {
+        busFree();
+        interrupt_ = false;
+        return;
+    }
     if (data && fromDisk_) {
         HardDiskImage* img = drive();
-        if (!img || img->bytes() != imageBytes || base > imageBytes || len_ > imageBytes - base) {
-            busFree(); // 保存したときと違うイメージ
+        // 保存したときと違うイメージか、書き込みの途中 (WRITE のデータアウト、FORMAT) なのに書き込み禁止になったイメージ
+        const bool writing = stage_ == DATA_OUT || stage_ == WORKING;
+        if (!img || img->bytes() != imageBytes || base > imageBytes || len_ > imageBytes - base ||
+            (writing && img->writeProtected())) {
+            busFree();
             interrupt_ = false;
         } else {
             cursor_.start(img, base, len_);
@@ -1162,8 +1192,8 @@ void Spc::state(StateIO& s) {
                 // DiskCursor は 16 ビットで持つ
                 const bool layoutOk = stride == 0 ? payload == 0 : payload == 2048 && stride > 2048 && stride <= 0xffff && !writing_;
                 if (!img || !layoutOk || writing_ != (tphase_ == PH_DATA_OUT) || img->bytes() != imageBytes ||
-                    base >= imageBytes || last >= imageBytes - base) {
-                    keep = false; // 保存したときと違うイメージ
+                    base >= imageBytes || last >= imageBytes - base || (writing_ && img->writeProtected())) {
+                    keep = false; // 保存したときと違うイメージか、書き込みの途中なのに書き込み禁止になったイメージ
                 } else {
                     cursor_.start(img, base, len_, stride, payload);
                 }
@@ -1443,6 +1473,9 @@ void Machine::state(StateIO& s) {
         // 音源の中の状態はステートに入れない。鳴っている音を止め、ステートに入っている音源の設定 (MIDI ボードの
         // MidiShadow。プログラム、コントロールチェンジ、ランニングステータスなど) を音源に送り直す
         if (midi_) resyncMidi(midiOut());
+        // 割り込みの線を、読んだ周辺機器から決め直す。周辺機器の state() が読んだ状態を捨てて割り込みを下げても
+        // (SASI が保存したときと違う相手のコマンドを捨てたときなど)、IOC と CPU に古い要求を残さない
+        updateIrq();
     }
 }
 

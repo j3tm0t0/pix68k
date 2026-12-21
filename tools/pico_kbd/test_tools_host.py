@@ -28,6 +28,24 @@ def run(script, *args):
     return r.returncode, r.stdout, r.stderr
 
 
+# socket.create_connection が ConnectionResetError を出すようにして picocmd.py を走らせる
+# (つなぎ終わる前に RST が届いた場合。実際のソケットでは、起きるかどうかが競合で決まる)
+RESET_ON_CONNECT = """
+import runpy, socket, sys
+def create_connection(*a, **k):
+    raise ConnectionResetError(104, "Connection reset by peer")
+socket.create_connection = create_connection
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+def run_reset_on_connect(*args):
+    r = subprocess.run([sys.executable, "-c", RESET_ON_CONNECT, os.path.join(HERE, "picocmd.py")] + list(args),
+                       capture_output=True, text=True, timeout=30)
+    return r.returncode, r.stdout, r.stderr
+
+
 def serve(handler):
     """1 回だけ接続を受ける偽の Pico。ポートを返す"""
     s = socket.socket()
@@ -70,6 +88,11 @@ def reset(c):  # つないですぐ、RST で切る (受け付けを断るとき
     c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 
 
+def reset_after_token(c):  # トークンを読んでから RST で切る (つないだあとに切られる)
+    read_line(c)
+    c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+
 def close_after_token(c):  # 違うトークン: 何も返さずに閉じる
     read_line(c)
 
@@ -93,6 +116,13 @@ def test_picocmd(tmp):
 
     rc, out, err = run("picocmd.py", "--token-file", tok, "--port", str(serve(reset)), "127.0.0.1", "P")
     check(rc == 1 and ("接続が切れた" in err or "相手が切った" in err) and no_trace(err), "picocmd: すぐ切られる (%r %r)" % (rc, err))
+
+    # すぐ切られたときは、RST がつなぐ途中に届いても、つないだあとに届いても、同じ文にする (#561)
+    rc, out, err = run_reset_on_connect("--token-file", tok, "--port", "1", "127.0.0.1", "P")
+    check(rc == 1 and "接続が切れた" in err and "つなげなかった" not in err and no_trace(err),
+          "picocmd: つなぐ途中で切られる (%r %r)" % (rc, err))
+    rc, out, err = run("picocmd.py", "--token-file", tok, "--port", str(serve(reset_after_token)), "127.0.0.1", "P")
+    check(rc == 1 and "接続が切れた" in err and no_trace(err), "picocmd: つないだあとに切られる (%r %r)" % (rc, err))
 
     rc, out, err = run("picocmd.py", "--token-file", tok, "--port", str(serve(close_after_token)), "127.0.0.1", "P")
     check(rc == 1 and "相手が切った" in err and no_trace(err), "picocmd: トークンのあと閉じられる (%r %r)" % (rc, err))

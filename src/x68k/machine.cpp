@@ -93,6 +93,13 @@ Machine::Machine(const Config& config)
 //   ウェイトは 10MHz モードで RTC 約 1.94、グラフィック VRAM 約 0.94、テキスト VRAM 約 1.44、16MHz モードで約 7.03、2.03、
 //   2.18 クロック。それぞれ 1/4 クロック単位で一番近い値 (2、1、1.5、7、2、2.25) を入れた。
 //   I/O は「クロックによらず約 1us」と説明書にあるが、これは命令全体の長さで、ウェイトのクロック数は 16MHz モードで増える。
+//   説明書には XVI を 24.00MHz にクロックアップした実機 (16MHz モード) の値もあり (CPU 246.55%、RTC 128.57%、
+//   グラフィック VRAM 214.71%、テキスト VRAM 225.87%)、同じ計算で命令 1 回が RTC 約 18.85、グラフィック VRAM 約 10.17、
+//   テキスト VRAM 約 10.20 クロック、ウェイトが約 10.67、1.99、2.02 クロックになる。1/4 クロック単位で 10.75、2、2 を入れた。
+//   クロックアップした実機では本体のバスも同じクロックで動くので、VRAM のウェイトはクロック数でほぼ変わらず、
+//   I/O のウェイトは時間 (約 0.44us) でほぼ変わらない。CPU の 246.55% は、クロックの比 (240%) より 2.7% 大きい。
+//   pix68k の cpupower.r は 242.37% で、この差は合わせていない (説明書に CPU の値は「結構誤差が出ます」とある。
+//   16.67MHz の 168.24% もクロックの比より 0.9% 大きい)。
 // - MFP: X68000 XVI の 10MHz で約 4 クロック、16.7MHz で約 15 クロック (Makoto Kamada 氏、2015-09-29 の投稿。
 //   GPIP の読み出しの平均。posfie「X68000 の挙動いろいろ」にまとめられている)
 // - ADPCM: 読み出し 2、書き込み約 3.8 クロック。スプライト (CYNTHIA): $EB0000-$EB03FF 約 3.9、$EB8000-$EBFFFF は
@@ -100,15 +107,20 @@ Machine::Machine(const Config& config)
 // - SRAM と ROM: 1 クロック (XEiJ の説明書の更新履歴「X68000 で SRAM にアクセスするときウェイトが 1 サイクル入ります」と、
 //   si-ee の si_mpuclk.s の注釈「12 は dbra + メモリアクセスウェイトの動作クロック数」「ROM と同じウェイトの SRAM」)
 // 16MHz モードでの ADPCM とスプライトの値は見つからなかったので、ほかの I/O と同じ 7 クロックとした (見積もり)。
-// SRAM と ROM の 16MHz での値も見つからなかったので 1 クロックのまま (si-ee はどのクロックでも 12 クロックとして計算する)。
+// 24MHz でも同じく I/O と同じ 10.75 クロックとした。MFP の 24MHz の値も見つからなかったので、16MHz の 15 クロックを
+// RTC と同じ割合 (10.75 / 7) で増やした 23 クロックとした (見積もり)。時間で変わらないとして 15 / 16.67MHz x 24MHz
+// とすると約 21.6 クロックになるが、RTC の測定値は時間で変わらないとした値 (7 x 24 / 16.67 = 10.1) より少し長いので、
+// RTC の割合のほうを採った。
+// SRAM と ROM の 16MHz と 24MHz での値も見つからなかったので 1 クロックのまま (si-ee はどのクロックでも 12 クロックとして計算する)。
 // 拡張スロットのボードとそのほかの I/O は RTC と同じ値にした。
 // pix68k の 16MHz は 16.0MHz (実機の XVI は 16.67MHz) なので、ウェイトはクロック数で合わせている。
-// 10MHz の表と 16MHz の表は Config::cpuHz (クロックの設定。XVI の 10MHz / 16MHz モードに当たる) で選ぶ。
+// 10MHz、16MHz、24MHz の表は Config::cpuHz (クロックの設定。XVI の 10MHz / 16MHz モードと、16MHz モードのまま
+// 24MHz にクロックアップした実機に当たる) で選ぶ。DRAM リフレッシュの遅れ (REFRESH_PERIOD) はどのクロックでも同じクロック数。
 //
 // 最高速モード (setCpuSpeed() で 100 以外。runCpu000Scaled()) では、ウェイトとリフレッシュの遅れも命令のサイクル数と
 // 同じく CPU のサイクル数として足すので、速さを上げるとその時間も同じ割合で縮む (表は Config::cpuHz のまま変えない)。
 // 実機をクロックアップしたときとは違う (cpupower.r の説明書の例では、16MHz モードで 24MHz にすると I/O は 128.57% で、
-// クロックほどは速くならない) が、そのままにする。最高速モードはホストが間に合う範囲で CPU を速く動かすためのもので、
+// クロックほどは速くならない。clock=24 はこの値に合わせた表を使う) が、そのままにする。最高速モードはホストが間に合う範囲で CPU を速く動かすためのもので、
 // クロックアップした実機の速さを再現するものではない。I/O のウェイトを実時間のまま残すと、I/O を多く読み書きする
 // プログラムほど速さが上がらなくなる。68030 / 68060 の setSpeed() も、命令のサイクル数をまとめて減らしている
 void Machine::setupBusWaits() {
@@ -143,12 +155,14 @@ void Machine::setupBusWaits() {
     }
 #endif
     if (!busWaits_) return;
-    const bool xvi16 = config_.cpuHz >= 16000000; // XVI の 16MHz モード
-    // 1/4 クロック単位
-    const uint8_t gvram = xvi16 ? 8 : 4;  // 2 / 1
-    const uint8_t tvram = xvi16 ? 9 : 6;  // 2.25 / 1.5
-    const uint8_t io = xvi16 ? 28 : 8;    // 7 / 2
-    const uint8_t mfp = xvi16 ? 60 : 16;  // 15 / 4
+    // 0 = XVI の 10MHz モード、1 = 16MHz モード、2 = 16MHz モードのまま 24MHz にクロックアップした実機
+    const int t = config_.cpuHz >= 24000000 ? 2 : config_.cpuHz >= 16000000 ? 1 : 0;
+    // 1/4 クロック単位 (10MHz / 16MHz / 24MHz)
+    static const uint8_t kGvram[] = {4, 8, 8};   // 1 / 2 / 2
+    static const uint8_t kTvram[] = {6, 9, 8};   // 1.5 / 2.25 / 2
+    static const uint8_t kIo[] = {8, 28, 43};    // 2 / 7 / 10.75
+    static const uint8_t kMfp[] = {16, 60, 92};  // 4 / 15 / 23
+    const uint8_t gvram = kGvram[t], tvram = kTvram[t], io = kIo[t], mfp = kMfp[t];
     const uint8_t rom = 4;                // 1 (SRAM も)
     auto fill = [&](uint32_t start, uint32_t end, uint8_t r, uint8_t w) {
         for (uint32_t a = start; a < end; a += 0x2000) {
@@ -160,7 +174,7 @@ void Machine::setupBusWaits() {
     fill(0xe00000, 0xe80000, tvram, tvram);
     fill(0xe80000, 0xf00000, io, io);
     fill(0xe88000, 0xe8a000, mfp, mfp);
-    if (!xvi16) {
+    if (t == 0) {
         fill(0xe92000, 0xe94000, 8, 15); // ADPCM
         fill(0xeb0000, 0xeb8000, 16, 16); // スプライトのスクロールレジスタと制御レジスタ
         fill(0xeb8000, 0xec0000, 15, 15); // PCG とテキストエリア (BG)
@@ -904,10 +918,11 @@ void Machine::advanceDevices(uint64_t now) {
             const uint32_t acc = (uint32_t)mfpAcc_;
 #if defined(__arm__) && !defined(__ARM_FEATURE_IDIV)
             // Cortex-A9 has no integer divide instruction. The 68000's
-            // 16/10MHz ratios use 4/5 here; constant divisors compile to a
+            // 16/10/24MHz ratios use 4/5/6 here; constant divisors compile to a
             // shift or multiply instead of a software divide on every sync.
             if (mfpDiv_ == 4) clocks4M = acc / 4;
             else if (mfpDiv_ == 5) clocks4M = acc / 5;
+            else if (mfpDiv_ == 6) clocks4M = acc / 6;
             else clocks4M = acc / mfpDiv_;
 #else
             clocks4M = acc / mfpDiv_;
@@ -1125,6 +1140,7 @@ void Machine::ejectDisk(int drive, bool user) {
 // SASI のディスクをつなぐ / 外す。範囲の外の unit と、転送の途中のつなぎ直しは Sasi::attach() が扱う
 void Machine::attachSasi(int unit, HardDiskImage* image) {
     sasi_.attach(unit, image);
+    updateIrq(); // 捨てたコマンドの割り込みの要求を下げる
 }
 
 // メインメモリの DRAM リフレッシュで遅れる分 (68000 の機種でウェイトを入れるとき。runCpu() から呼ぶ)。

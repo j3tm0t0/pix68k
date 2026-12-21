@@ -262,7 +262,7 @@ int main(int argc, char** argv) {
     for (int pass = 0; pass < (real ? 2 : 3); pass++) {
         padInputs = pass ? "disabled" : "enabled";
         memory = pass ? "12MB" : "2MB";
-        clockOption = pass == 1 ? "16MHz" : "10MHz";
+        clockOption = pass == 1 ? "16MHz" : pass == 2 ? "24MHz" : "10MHz";
         frameskip = pass == 1 ? "1" : "0";
         renderThread = pass == 1 ? "disabled" : "enabled";
         audioThread = renderThread;
@@ -283,7 +283,7 @@ int main(int argc, char** argv) {
         CHECK_EQ(api.retro_get_memory_size(RETRO_MEMORY_SAVE_RAM), 16384);
         x68k::Config config;
         config.ramSize = (pass ? 12u : 2u) << 20;
-        config.setClockMHz(pass == 1 ? 16 : 10);
+        config.setClockMHz(pass == 1 ? 16 : pass == 2 ? 24 : 10);
         auto reference = std::make_unique<x68k::Machine>(config);
 #ifdef PIX68K_NO_CPU020
         CHECK_EQ(x68k::Config::has020(), false);

@@ -188,7 +188,7 @@ GPU の拡大の補間は `config.txt` の `scaling_kernel` で決まり、何�
 
 ```
 RPi5 2.4GHz    Raspberry Pi のモデルと ARM のクロック (10 秒ごとのログの cpu: の行で測った値。測れなければ要求した値)
-68030 25MHz    MPU とクロック (68000 10MHz / 16MHz、68030 25MHz、68060 50MHz など。pix68k.cfg の cpu= と clock= で決まる値)
+68030 25MHz    MPU とクロック (68000 10MHz / 16MHz / 24MHz、68030 25MHz、68060 50MHz など。pix68k.cfg の cpu= と clock= で決まる値)
 55.5/55.4/0    直近 1 秒に合成したフレームの fps / 画面に写したフレームの fps (0.1 まで) / 写す前に次のフレームに置き換わった数
        100%    X68000 の速さ (実時間の何 %)
    HEAP 52M    1GB より下のヒープの使った量 (MB。上の cpu: の行の説明の heap low と同じ値で、一度でも切り出した量)
@@ -479,7 +479,7 @@ tools/build_baremetal.sh 2          # → build/baremetal-raspi2/app/kernel7.img
 
 Raspberry Pi 3 / Raspberry Pi 4 / Raspberry Pi 5 版と違うところ:
 
-- 機種は X68000 (68000、10MHz / 16MHz) だけ。X68030 と 060turbo (68030 / 68060 のコア) と、数値演算プロセッサボード (`fpu_board=on`) は入っていない。FPU の計算が 128 ビットの整数 (`unsigned __int128`) を使い、32 ビットの ARM の GCC にはないため。`fpu_board=on` と書くと、ログに `FPU board ...: not in this build` と出て、ボードなしで動く
+- 機種は X68000 (68000、10MHz / 16MHz / 24MHz) だけ。X68030 と 060turbo (68030 / 68060 のコア) と、数値演算プロセッサボード (`fpu_board=on`) は入っていない。FPU の計算が 128 ビットの整数 (`unsigned __int128`) を使い、32 ビットの ARM の GCC にはないため。`fpu_board=on` と書くと、ログに `FPU board ...: not in this build` と出て、ボードなしで動く
 - コンパイラは arm-none-eabi-gcc (接頭辞は `PREFIX32` で変えられる)。Linux 向けの GCC (arm-linux-gnueabihf-gcc) ではビルドできない
 - 確かめたコンパイラは Homebrew の 16.2.0 (実機で起動) と Arm GNU Toolchain 15.2.Rel1。Ubuntu のパッケージの arm-none-eabi-gcc 14.2.1 は使えない: 64 ビットの値を読むところで `ldrd r2, [r2, r3]` のような、Cortex-A7 では未定義命令の例外になる命令を出し、できたカーネルは X68000 を動かし始めた直後に止まった。ビルドの最後に `tools/baremetal_arm32_check.sh` がこの形の命令を探し、あれば失敗にする
 - QEMU 用のビルド (`--qemu`) はなく、QEMU の raspi2b では起動を確かめていない (UART に何も出なかった。原因は調べていない)
@@ -527,7 +527,7 @@ tools/build_baremetal.sh 1          # → build/baremetal-raspi1/app/kernel.img
 
 Raspberry Pi 2 版 (上の節) と同じところ:
 
-- 32 ビットのカーネルで、コンパイラは arm-none-eabi-gcc。機種は X68000 (68000、10MHz / 16MHz) だけ
+- 32 ビットのカーネルで、コンパイラは arm-none-eabi-gcc。機種は X68000 (68000、10MHz / 16MHz / 24MHz) だけ
 - `cmdline.txt` に `pix68k_gpu_scale=` がなければ `pix68k_gpu_scale=2` として動き、`video_scale=` の既定は `integer`
 
 違うところ:

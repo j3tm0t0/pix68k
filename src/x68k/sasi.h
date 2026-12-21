@@ -26,12 +26,23 @@
 //
 // ドライブは ID (0..7) ごとに論理ユニット 0 と 1 の 2 台まで (Inside X68000: 使われる論理ユニット番号は 0 と 1 だけ)。
 // 1 ブロックは 256 バイト。イメージの読み込みを待つ間 (x68k/hdd.h の DiskCursor) は REQ を出さない。
+//
+// SASI ポートにつないだ SCSI のハードディスク: 論理ユニット 0 のイメージのブロックが 256 バイトでなければ (HDS の 512 バイトなど)、
+// その ID は SASI のコントローラではなく SCSI のハードディスクとして答える。SxSI の SASIIOCS.SYS のような、
+// SASI ポートで SCSI のコマンドを出す SCSI IOCS のため。SASI ポートには ATN がないのでメッセージアウトはなく、
+// セレクションのあとすぐにコマンドフェーズに入る (SASI と同じ)。コマンドの長さはグループで決め (6、10、12 バイト)、
+// 中身は SPC の先のハードディスクと同じ (x68k/scsi_disk.h)。論理ユニット番号 (2 バイト目の上位 3 ビット) は 0 だけで、
+// その ID の論理ユニット 1 にイメージをつないでいても見えない (設定でつなげるのは hd0= の 1 台だけなので、今は起きない)。
+// ステータスは GOOD ($00) か CHECK CONDITION ($02)、REQUEST SENSE は拡張センスデータ (割り当て長 0 は 4 バイト。ID ごとに持つ)。
+// SASI のコマンドのうち、SCSI に同じ番号がないもの (ASSIGN DRIVE $C2 など) は ILLEGAL REQUEST で断る。
 // ベアメタルでも使えるよう、例外、RTTI、STL、stdio は使わない。
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "x68k/hdd.h"
+#include "x68k/scsi_disk.h"
 
 namespace x68k {
 
@@ -42,6 +53,18 @@ public:
     void state(StateIO& s); // 状態の保存と復元 (x68k/state.h、state.cpp)
 
     static constexpr uint32_t BLOCK_SIZE = 256;    // 1 ブロックのバイト数
+    static constexpr uint32_t SCSI_BLOCK_SIZE = 512; // SASI ポートにつなぐ SCSI のハードディスク (HDS) の 1 ブロック
+
+    // SASI ポートにつなぐイメージのファイルの 1 ブロックのバイト数: 名前が .hds (大文字小文字は問わない) で終われば
+    // SCSI のハードディスク (512)、ほかは SASI のハードディスク (HDF。256)
+    static uint32_t blockSizeForFile(const char* name) {
+        size_t n = 0;
+        while (name && name[n]) n++;
+        if (n < 4 || name[n - 4] != '.') return BLOCK_SIZE;
+        const char* ext = name + n - 3;
+        const bool hds = (ext[0] | 0x20) == 'h' && (ext[1] | 0x20) == 'd' && (ext[2] | 0x20) == 's';
+        return hds ? SCSI_BLOCK_SIZE : BLOCK_SIZE;
+    }
     static constexpr int UNITS = 16;               // ID x 2 + 論理ユニット番号
     static constexpr uint32_t TRACK_BLOCKS = 33;   // 1 トラックのブロック数 (FORMAT TRACK の単位)
 
@@ -93,8 +116,12 @@ public:
     // 写したバイト数を返す
     int readData(uint8_t* dst, int n);
 
-    // コマンドが終わる (ステータスフェーズに入る) たびに呼ぶ。cmd は 6 バイト、sense はセンスデータの 1 バイト目
-    using TraceHook = void (*)(void* user, const uint8_t* cmd, uint8_t status, uint8_t sense);
+    // ID の論理ユニット 0 のイメージを SCSI のハードディスクとして扱うか (ブロックが 256 バイトでない)
+    bool scsiTarget(int id) const;
+
+    // コマンドが終わる (ステータスフェーズに入る) たびに呼ぶ。cmd は cmdLen バイト (SASI は 6、SCSI は 6、10、12)。
+    // sense は、SASI ならセンスデータの 1 バイト目、SCSI ならセンスキー
+    using TraceHook = void (*)(void* user, const uint8_t* cmd, int cmdLen, uint8_t status, uint8_t sense);
     void setTrace(TraceHook hook, void* user) {
         traceHook_ = hook;
         traceUser_ = user;
@@ -119,12 +146,16 @@ private:
     void putByte(uint8_t v);
     void select(uint8_t idBits);
     void busFree(); // バスフリーに戻る (転送の途中なら捨てる)
-    void execute(); // 6 バイトそろったコマンドを実行する
+    void execute(); // コマンドがそろったら実行する
+    void executeScsi();
+    void scsiCheck(uint8_t key, uint8_t asc);
+    unsigned commandSize() const { return scsi_ ? scsi::cdbSize(cmd_[0]) : 6; }
     void startDisk(Stage stage, uint32_t block, uint32_t count);
     void startBuffer(Stage stage, uint32_t len);
     void dataOutDone();
     void work();
     void finish(uint8_t sense, bool addressValid = false);
+    void toStatus(uint8_t status, uint8_t traceSense);
     HardDiskImage* drive() const;
     uint32_t address() const { return (uint32_t)(cmd_[1] & 0x1f) << 16 | (uint32_t)cmd_[2] << 8 | cmd_[3]; }
     int lun() const { return cmd_[1] >> 5; }
@@ -134,11 +165,16 @@ private:
     bool interrupt_ = false;
     bool fromDisk_ = false; // データの相手がイメージ (cursor_) か、buf_ か
     uint8_t id_ = 0;        // セレクションで選ばれたコントローラ
-    uint8_t cmd_[6] = {};   // 受け取ったコマンド
+    bool scsi_ = false;     // 選ばれた ID が SCSI のハードディスク (セレクションで決める)
+    uint8_t cmd_[12] = {};  // 受け取ったコマンド (SASI は 6 バイト。SCSI は 6、10、12 バイト)
     uint8_t cmdLen_ = 0;
     uint8_t status_ = 0;    // ステータスフェーズで返すバイト
-    uint8_t sense_[4] = {}; // REQUEST SENSE STATUS で返す 4 バイト
-    uint8_t buf_[16] = {};  // センスデータ、ドライブのパラメータ
+    uint8_t sense_[4] = {}; // SASI のコントローラが REQUEST SENSE STATUS で返す 4 バイト
+    // SCSI のハードディスクの拡張センスデータのもと (エラーコード、センスキー、追加センスコード、そのクオリファイア)。ID ごと
+    uint8_t scsiSense_[8][4] = {};
+    // センスデータ、ドライブのパラメータ、SCSI の INQUIRY や MODE SENSE の答え、MODE SELECT のパラメータ (使わない。
+    // 入らない分は捨てる)
+    uint8_t buf_[scsi::MODE_SENSE_MAX] = {};
     uint32_t pos_ = 0, len_ = 0; // データの中の位置と長さ (バイト)
     DiskCursor cursor_;
     TraceHook traceHook_ = nullptr;

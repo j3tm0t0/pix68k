@@ -4,28 +4,16 @@
 // (フェーズの進め方、メッセージ、ハードディスクと CD-ROM 装置のコマンド)。
 #include "x68k/spc.h"
 
+#include "x68k/scsi_disk.h"
+
 #include <string.h>
 
 namespace x68k {
 
-namespace {
+// 共通の部品 (be16 など、cdbSize()、追加センスコード ASC_*、操作コード OP_*)。センスキーとステータスは Spc のものを使う
+using namespace scsi;
 
-uint32_t be16(const uint8_t* p) { return (uint32_t)p[0] << 8 | p[1]; }
-uint32_t be24(const uint8_t* p) { return (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2]; }
-uint32_t be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
-void put16(uint8_t* p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 8);
-    p[1] = (uint8_t)v;
-}
-void put24(uint8_t* p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 16);
-    p[1] = (uint8_t)(v >> 8);
-    p[2] = (uint8_t)v;
-}
-void put32(uint8_t* p, uint32_t v) {
-    put16(p, v >> 16);
-    put16(p + 2, v & 0xffff);
-}
+namespace {
 
 // CD の番地: 論理ブロックのまま (4 バイト) か、分・秒・フレーム (0、M、S、F)。1 秒は 75 フレーム
 void putMsf(uint8_t* p, uint32_t frames) {
@@ -39,67 +27,6 @@ void putAddress(uint8_t* p, uint32_t lba, bool msf) {
     if (msf) putMsf(p, lba + 150);
     else put32(p, lba);
 }
-
-// コマンドの長さ: 1 バイト目の上位 3 ビット (グループ) で決まる (SCSI-2 の 7.2.1)
-unsigned cdbSize(uint8_t op) {
-    switch (op >> 5) {
-    case 1:
-    case 2: return 10;
-    case 5: return 12;
-    default: return 6;
-    }
-}
-
-// 追加センスコード (SCSI-2 の表 71)
-enum AdditionalSense : uint8_t {
-    ASC_WRITE_ERROR = 0x0c,
-    ASC_READ_ERROR = 0x11,
-    ASC_INVALID_COMMAND = 0x20, // INVALID COMMAND OPERATION CODE
-    ASC_LBA_RANGE = 0x21,
-    ASC_BAD_CDB_FIELD = 0x24,   // INVALID FIELD IN CDB
-    ASC_NO_LUN = 0x25,
-    ASC_PROTECTED = 0x27,       // WRITE PROTECTED
-    ASC_MEDIUM_CHANGED = 0x28,
-    ASC_SEQUENCE = 0x2c,
-    ASC_NO_SAVING = 0x39,
-    ASC_NO_MEDIUM = 0x3a,
-    ASC_REMOVAL_PREVENTED = 0x53, // クオリファイア 02h
-    ASC_ILLEGAL_MODE_FOR_TRACK = 0x64,
-};
-
-// コマンドの操作コード。名前は T10 の操作コードの一覧 (https://www.t10.org/lists/op-num.htm) のもの。
-// 48h (PLAY AUDIO TRACK INDEX) と A5h (PLAY AUDIO(12)) は SCSI-2 の CD-ROM 装置のコマンド (14 章)
-enum : uint8_t {
-    OP_TEST_UNIT_READY = 0x00,
-    OP_REZERO_UNIT = 0x01,
-    OP_REQUEST_SENSE = 0x03,
-    OP_FORMAT_UNIT = 0x04,
-    OP_READ6 = 0x08,
-    OP_WRITE6 = 0x0a,
-    OP_SEEK6 = 0x0b,
-    OP_INQUIRY = 0x12,
-    OP_MODE_SELECT6 = 0x15,
-    OP_MODE_SENSE6 = 0x1a,
-    OP_START_STOP_UNIT = 0x1b,
-    OP_SEND_DIAGNOSTIC = 0x1d,
-    OP_PREVENT_ALLOW = 0x1e,
-    OP_READ_CAPACITY = 0x25,
-    OP_READ10 = 0x28,
-    OP_WRITE10 = 0x2a,
-    OP_SEEK10 = 0x2b,
-    OP_WRITE_VERIFY = 0x2e,
-    OP_VERIFY = 0x2f,
-    OP_SYNCHRONIZE_CACHE = 0x35,
-    OP_READ_SUB_CHANNEL = 0x42,
-    OP_READ_TOC = 0x43,
-    OP_PLAY_AUDIO10 = 0x45,
-    OP_PLAY_AUDIO_MSF = 0x47,
-    OP_PLAY_TRACK_INDEX = 0x48,
-    OP_PAUSE_RESUME = 0x4b,
-    OP_MODE_SELECT10 = 0x55,
-    OP_MODE_SENSE10 = 0x5a,
-    OP_PLAY_AUDIO12 = 0xa5,
-};
 
 } // namespace
 
@@ -717,13 +644,14 @@ void Spc::execute() {
         requestSense();
         return;
     }
-    memset(sense_[target_], 0, sizeof sense_[target_]);
+    // ない論理ユニットへのコマンドは、論理ユニット 0 のセンスデータを変えない (REQUEST SENSE は LOGICAL UNIT NOT SUPPORTED を作って返す)
+    if (lunZero()) memset(sense_[target_], 0, sizeof sense_[target_]);
     if (op == OP_INQUIRY) {
         inquiry();
         return;
     }
     if (!lunZero()) {
-        check(KEY_ILLEGAL, ASC_NO_LUN);
+        toStatus(ST_CHECK);
         return;
     }
     if (isCdrom(target_)) executeCd();
@@ -751,183 +679,48 @@ void Spc::requestSense() {
             ascq = cd_->audioStatus();
         }
     }
-    memset(buf_, 0, 18);
-    buf_[0] = code ? code : 0x70;
-    buf_[2] = key;
-    buf_[7] = 10;
-    buf_[12] = asc;
-    buf_[13] = ascq;
-    memset(s, 0, sizeof sense_[target_]);
+    senseData(buf_, code, key, asc, ascq);
+    if (lunZero()) memset(s, 0, sizeof sense_[target_]);
     const uint32_t alloc = cdb_[4] ? cdb_[4] : 4;
     dataIn(SRC_BUF, alloc < 18 ? alloc : 18);
 }
 
-// INQUIRY (Inside X68000 の図 26、SCSI-2 の表 45): 装置の種類 ($00 ダイレクトアクセス、$05 CD-ROM)、取り外しできるか、
-// 準拠する規格、ベンダと製品の名前。論理ユニットがなければ、種類は $7F
+// INQUIRY (x68k/scsi_disk.h の inquiryData())
 void Spc::inquiry() {
-    const bool cd = isCdrom(target_);
-    memset(buf_, 0, 36);
-    if (!lunZero()) {
-        buf_[0] = 0x7f;
-    } else {
-        buf_[0] = cd ? 0x05 : 0x00;
-        buf_[1] = cd ? 0x80 : 0x00;
-    }
-    buf_[2] = 2; // ANSI の版: SCSI-2 (コマンドとセンスデータを SCSI-2 に沿って作っている)
-    buf_[3] = 2; // 応答データの形式: SCSI-2
-    buf_[4] = 31;
-    memcpy(buf_ + 8, "PIX68K  ", 8);
-    memcpy(buf_ + 16, cd ? "CD-ROM DRIVE    " : "HARD DISK       ", 16);
-    memcpy(buf_ + 32, "1.00", 4);
-    dataIn(SRC_BUF, cdb_[4] < 36 ? cdb_[4] : 36);
+    inquiryData(buf_, isCdrom(target_), lunZero());
+    dataIn(SRC_BUF, cdb_[4] < INQUIRY_BYTES ? cdb_[4] : INQUIRY_BYTES);
 }
 
-// MODE SENSE(6) / (10) (Inside X68000 の図 27、28。SCSI-2 の 8.2.10、8.2.11)。
-// ヘッダ、ブロックディスクリプタ (DBD = 1 なら省く)、ページ。CD-ROM 装置は、ページ 01h (読み出しのエラー回復)、
-// 0Dh (CD-ROM のパラメータ)、0Eh (オーディオの制御) を持つ (SCSI-2 の 14.3.3、表 268、271、273)。
-// ハードディスクは、ページ 03h (フォーマットのパラメータ。SCSI-2 の 9.3.3.3、表 163) と 04h (ドライブの形。9.3.3.7、表 171) を持つ。
-// イメージに形はないので、1 シリンダを 8 ヘッド × 32 セクタとして、シリンダ数をブロック数から決める (端数は切り捨て)。
-// PC = 1 (変えられるビット) は全部 0、PC = 2 (既定の値) は今の値と同じ、PC = 3 (保存した値) はない
-void Spc::modeSense(bool cd) {
-    const bool ten = cdb_[0] == OP_MODE_SENSE10;
-    const uint8_t pc = cdb_[2] >> 6, page = cdb_[2] & 0x3f;
-    const bool dbd = (cdb_[1] & 0x08) != 0;
-    const uint32_t alloc = ten ? be16(cdb_ + 7) : cdb_[4];
-    if (pc == 3) {
-        check(KEY_ILLEGAL, ASC_NO_SAVING);
-        return;
-    }
-    static const uint8_t kCdPages[][16] = {
+// CD-ROM 装置の MODE SENSE(6) / (10) (x68k/scsi_disk.h の modeSenseData())。ページ 01h (読み出しのエラー回復)、
+// 0Dh (CD-ROM のパラメータ)、0Eh (オーディオの制御) を持つ (SCSI-2 の 14.3.3、表 268、271、273)
+void Spc::cdModeSense() {
+    static const uint8_t kCdPages[][MODE_PAGE_BYTES] = {
         {0x01, 0x06, 0, 0, 0, 0, 0, 0},
         {0x0d, 0x06, 0, 0x0d, 0, 60, 0, 75},                               // 1 分 = 60 秒、1 秒 = 75 フレーム
         {0x0e, 0x0e, 0x04, 0, 0, 0, 0, 0, 0x01, 0xff, 0x02, 0xff, 0, 0, 0, 0}, // Immed、出力 0 / 1 はチャネル 0 / 1、音量は最大
     };
-    HardDiskImage* img = disk_[target_];
-    uint8_t diskPages[2][24] = {};
-    if (!cd) {
-        const uint32_t kHeads = 8, kSectors = 32;
-        const uint32_t cylinders = img->blocks() / (kHeads * kSectors);
-        uint8_t* f = diskPages[0];
-        f[0] = 0x03;
-        f[1] = 0x16;
-        put16(f + 2, kHeads);            // 1 ゾーンのトラック数 (1 シリンダ)
-        put16(f + 10, kSectors);         // 1 トラックのセクタ数
-        put16(f + 12, img->blockSize()); // 物理セクタのバイト数
-        put16(f + 14, 1);                // インタリーブ
-        f[20] = 0x40;                    // HSEC: ハードセクタ
-        uint8_t* g = diskPages[1];
-        g[0] = 0x04;
-        g[1] = 0x16;
-        put24(g + 2, cylinders > 0xffffff ? 0xffffff : cylinders ? cylinders : 1);
-        g[5] = (uint8_t)kHeads;
-        put16(g + 20, 3600); // 回転数 (rpm)
-    }
-    const int pages = cd ? 3 : 2;
-    auto pageAt = [&](int i) { return cd ? kCdPages[i] : diskPages[i]; };
-    bool found = page == 0x3f || page == 0x00;
-    for (int i = 0; i < pages; i++) found = found || pageAt(i)[0] == page;
-    if (!found) {
-        check(KEY_ILLEGAL, ASC_BAD_CDB_FIELD);
-        return;
-    }
-    memset(buf_, 0, sizeof buf_);
-    uint32_t n = ten ? 8 : 4;
-    if (!dbd) {
-        uint8_t* b = buf_ + n;
-        const uint32_t blocks = cd ? cd_->blocks() : img->blocks();
-        b[0] = cd ? 0x01 : 0x00; // 密度コード
-        put24(b + 1, blocks > 0xffffff ? 0xffffff : blocks);
-        put24(b + 5, cd ? 2048 : img->blockSize());
-        n += 8;
-    }
-    for (int i = 0; i < pages; i++) {
-        const uint8_t* p = pageAt(i);
-        if (page != 0x3f && page != p[0]) continue;
-        const uint32_t size = 2u + p[1];
-        memcpy(buf_ + n, p, pc == 1 ? 2 : size);
-        n += size;
-    }
-    const uint8_t wp = !cd && img->writeProtected() ? 0x80 : 0x00;
-    if (ten) {
-        put16(buf_, n - 2);
-        buf_[3] = wp;
-        put16(buf_ + 6, dbd ? 0 : 8);
-    } else {
-        buf_[0] = (uint8_t)(n - 1);
-        buf_[2] = wp;
-        buf_[3] = dbd ? 0 : 8;
-    }
-    dataIn(SRC_BUF, alloc < n ? alloc : n);
+    const BlockDescriptor desc = {0x01, cd_->blocks(), 2048};
+    uint32_t len = 0;
+    uint8_t asc = 0;
+    if (!modeSenseData(buf_, cdb_, kCdPages, 3, desc, false, len, asc)) check(KEY_ILLEGAL, asc);
+    else dataIn(SRC_BUF, len);
 }
 
-void Spc::readWrite(bool write, uint32_t lba, uint32_t count) {
-    HardDiskImage* img = disk_[target_];
-    const uint32_t blocks = img->blocks(), size = img->blockSize();
-    if (lba > blocks || count > blocks - lba) {
-        check(KEY_ILLEGAL, ASC_LBA_RANGE);
-        return;
-    }
-    if (write && img->writeProtected()) {
-        check(KEY_PROTECT, ASC_PROTECTED);
-        return;
-    }
-    if (count == 0) {
-        good();
-        return;
-    }
-    cursor_.start(img, (uint64_t)lba * size, count * size);
-    if (write) dataOut(SRC_DISK, count * size);
-    else dataIn(SRC_DISK, count * size);
-}
-
-// ハードディスク (ダイレクトアクセス装置) のコマンド。Inside X68000 の図 24 の、SCSI のドライバが求める
-// コマンドと、X3.131-1986 / SCSI-2 のダイレクトアクセス装置のコマンドのうち、データを変えずに答えられるもの
+// ハードディスクのコマンド (x68k/scsi_disk.h の diskCommand())。結果どおりにフェーズを進める
 void Spc::executeDisk() {
     HardDiskImage* img = disk_[target_];
-    switch (cdb_[0]) {
-    case OP_TEST_UNIT_READY:
-    case OP_REZERO_UNIT:
-    case OP_START_STOP_UNIT:
-    case OP_SEND_DIAGNOSTIC: // SEND DIAGNOSTIC
-    case OP_PREVENT_ALLOW: // PREVENT ALLOW MEDIUM REMOVAL
-    case OP_SYNCHRONIZE_CACHE: // SYNCHRONIZE CACHE
-        good();
+    const DiskResult r = diskCommand(cdb_, *img, buf_);
+    switch (r.kind) {
+    case DiskResult::GOOD: good(); break;
+    case DiskResult::CHECK: check(r.key, r.asc); break;
+    case DiskResult::BUF_IN: dataIn(SRC_BUF, r.len); break;
+    case DiskResult::BUF_OUT: dataOut(SRC_BUF, r.len); break;
+    case DiskResult::DISK_IN:
+    case DiskResult::DISK_OUT:
+        cursor_.start(img, r.offset, r.len);
+        if (r.kind == DiskResult::DISK_OUT) dataOut(SRC_DISK, r.len);
+        else dataIn(SRC_DISK, r.len);
         break;
-    case OP_FORMAT_UNIT: // FORMAT UNIT: 中身はそのまま (初期化のあとの中身は決まっていない)
-        if (img->writeProtected()) check(KEY_PROTECT, ASC_PROTECTED);
-        else good();
-        break;
-    case OP_READ6: // READ(6): 番地は 21 ビット、ブロック数 0 は 256
-    case OP_WRITE6: // WRITE(6)
-        readWrite(cdb_[0] == OP_WRITE6, be24(cdb_ + 1) & 0x1fffff, cdb_[4] ? cdb_[4] : 256);
-        break;
-    case OP_READ10: // READ(10): ブロック数 0 は、何も転送しない
-    case OP_WRITE10: // WRITE(10)
-    case OP_WRITE_VERIFY: // WRITE AND VERIFY
-        readWrite(cdb_[0] != OP_READ10, be32(cdb_ + 2), be16(cdb_ + 7));
-        break;
-    case OP_SEEK6:
-    case OP_SEEK10:
-    case OP_VERIFY: {
-        // VERIFY: データは転送しない。長さ 0 はエラーではない (SCSI-2 の 9.2.19)。範囲の見方は READ(10) と同じ。
-        // SEEK は、ないブロックの番地ならエラー
-        const bool verify = cdb_[0] == OP_VERIFY;
-        const uint32_t lba = cdb_[0] == OP_SEEK6 ? be24(cdb_ + 1) & 0x1fffff : be32(cdb_ + 2);
-        const uint32_t count = verify ? be16(cdb_ + 7) : 1;
-        if (lba > img->blocks() || count > img->blocks() - lba) check(KEY_ILLEGAL, ASC_LBA_RANGE);
-        else good();
-        break;
-    }
-    case OP_MODE_SELECT6: dataOut(SRC_BUF, cdb_[4]); break;           // MODE SELECT(6): パラメータは受け取るだけ
-    case OP_MODE_SELECT10: dataOut(SRC_BUF, be16(cdb_ + 7)); break;    // MODE SELECT(10)
-    case OP_MODE_SENSE6:
-    case OP_MODE_SENSE10: modeSense(false); break;
-    case OP_READ_CAPACITY: // READ CAPACITY: 最後の論理ブロックの番地と、ブロックの長さ (Inside X68000 の図 31)
-        put32(buf_, img->blocks() - 1);
-        put32(buf_ + 4, img->blockSize());
-        dataIn(SRC_BUF, 8);
-        break;
-    default: check(KEY_ILLEGAL, ASC_INVALID_COMMAND); break;
     }
 }
 
@@ -1076,7 +869,7 @@ void Spc::executeCd() {
     // 媒体がなくても答えるコマンド
     switch (op) {
     case OP_MODE_SENSE6:
-    case OP_MODE_SENSE10: modeSense(true); return;
+    case OP_MODE_SENSE10: cdModeSense(); return;
     case OP_MODE_SELECT6: dataOut(SRC_BUF, cdb_[4]); return;        // MODE SELECT(6): パラメータは受け取るだけ
     case OP_MODE_SELECT10: dataOut(SRC_BUF, be16(cdb_ + 7)); return; // MODE SELECT(10)
     case OP_SEND_DIAGNOSTIC: good(); return;                           // SEND DIAGNOSTIC

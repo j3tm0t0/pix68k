@@ -5,8 +5,10 @@
 //   ROM のディレクトリの既定は ~/.cache/pix68k/rom (IPLROM.DAT と CGROM.DAT)
 //   -t: 1 秒ごとに PC を表示する
 //   -0 / -1: フロッピーディスクのイメージ (XDF / DIM / D88)。書き込みはファイルに戻さない
-//   -h: SASI のハードディスクのイメージ (HDF) を ID 0 につなぐ。書き込みはファイルに戻さない
-//   --sasi-trace: SASI のコマンドが終わるたびに、PC、コマンドの 6 バイト、ステータス、センスの 1 バイト目を表示する
+//   -h: SASI のハードディスクのイメージ (HDF) を ID 0 につなぐ。書き込みはファイルに戻さない。名前が .hds なら、
+//       SASI ポートにつないだ SCSI のハードディスク (512 バイト / ブロック。SxSI などの SASI ポート用 SCSI IOCS で使う) にする
+//   --sasi-trace: SASI のコマンドが終わるたびに、PC、コマンドのバイト (SASI は 6 バイト、SASI ポートの SCSI のハードディスクは
+//                 6 / 10 / 12 バイト)、ステータス、センス (SASI はセンスの 1 バイト目、SCSI はセンスキー) を表示する
 //   -s: SCSI のハードディスクのイメージ (HDS、512 バイト / ブロック) を内蔵 SCSI の ID 0 につなぐ。書き込みはファイルに戻さない
 //   --scsi-rom: 内蔵 SCSI の ROM のファイル。渡すと内蔵 SCSI の機種として動かす
 //   --scsi-trace: SCSI のコマンドが終わるたびに (内蔵と外付けの両方)、PC、ID、コマンド、ステータスを表示する
@@ -27,7 +29,7 @@
 //   --bus-area 名前=pre,period,post: 場所の種類ごとの待ち (ns。Config::busArea。--bus-sync と --bus-sync-areas のあとに
 //         当てる)。名前は Config::busAreaName() (gvram tvram crtc palette video mfp rtc opm io sprite bgctrl pcg bg ext など)。名前のあとに .r か .w を付けると
 //         読みか書きだけを変える。値は 0 から 1000000 (1 ミリ秒)。何回でも書ける (例: --bus-area pcg=750,0,0 --bus-area rtc.r=0,1600,0)
-//   --clock MHz: CPU のクロック (MHz)。68000 は 10 か 16 (既定、XVI)、68060 は 50 (既定)、75、100
+//   --clock MHz: CPU のクロック (MHz)。68000 は 10、16 (既定、XVI)、24 (XVI のクロックアップ)、68060 は 50 (既定)、75、100
 //   --cpu 68000|68030: 68030 なら X68030 (25MHz、68882)。IPL ROM の既定は IPLROM30.DAT になり、
 //                      --scsi-rom がなければ内蔵 SCSI の ROM を IPL ROM から作る
 //   --ipl ファイル: IPL ROM のファイル (既定は ROM のディレクトリの IPLROM.DAT / IPLROM30.DAT)
@@ -76,7 +78,10 @@
 //   --time N: RTC の時刻を、地方時の 1970-01-01 00:00:00 から N 秒の時刻から始める (ホストの時間帯は見ない。
 //     1700000000 はどこでも 2023-11-14 22:13:20)。既定はホストの今の時刻を UTC のまま入れたもの (地方時に直さない)。
 //             固定すると、同じ入力で同じ画面と音になる (実行ごとに比べられる)
-//   --type の文字列の \a は CTRL+G (Human68k のベル)、\n は改行
+//   --type の文字列の \a は CTRL+G (Human68k のベル)、\n は改行、\\ は \。\R は FD0 を取り出して電源を入れ直す (SRAM はそのまま。
+//                  BOOTSET.X のように SRAM に書いた起動の設定で起動しなおすとき)
+//   --sram-set 番地=値: SRAM の $ED0000 + 番地 (16 進) のバイトを値 (16 進) にする (何回でも書ける)。IPL ROM に空の SRAM の
+//         初期値を書かせてから書き換え、電源を入れ直す (--sram-cache と同じ)
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -254,6 +259,12 @@ static void unescape(const char* in, char* out, size_t size) {
         } else if (in[0] == '\\' && in[1] == 'z') {
             out[n++] = '\x10'; // 30 フレーム待つ
             in++;
+        } else if (in[0] == '\\' && in[1] == 'R') {
+            out[n++] = '\x11'; // FD0 を取り出して電源を入れ直す (SRAM はそのまま)
+            in++;
+        } else if (in[0] == '\\' && in[1] == '\\') {
+            out[n++] = '\\'; // \ そのもの (Human68k のパスの区切り)
+            in++;
         } else if (in[0] == '\\' && (in[1] == 'd' || in[1] == 'u' || in[1] == 'e')) {
             out[n++] = in[1] == 'd' ? '\x02' : in[1] == 'u' ? '\x03' : '\x04'; // ↓、↑、ESC
             in++;
@@ -274,9 +285,9 @@ static uint32_t tracePc(void* machine) {
     return regs.pc;
 }
 
-static void traceSasi(void* machine, const uint8_t* cmd, uint8_t status, uint8_t sense) {
+static void traceSasi(void* machine, const uint8_t* cmd, int cmdLen, uint8_t status, uint8_t sense) {
     printf("frame %d pc=%06x SASI", g_traceFrame, (unsigned)tracePc(machine));
-    for (int k = 0; k < 6; k++) printf(" %02x", cmd[k]);
+    for (int k = 0; k < cmdLen; k++) printf(" %02x", cmd[k]);
     printf(" -> status %x sense %02x\n", status, sense);
 }
 
@@ -343,6 +354,8 @@ int main(int argc, char** argv) {
     int cdId = 6;
     long bootRom = -1;
     long sramCache = -1;
+    uint32_t sramSet[16][2] = {};
+    int sramSetCount = 0;
     int localMemMB = -1;
     int clockMHz = 0; // --clock (0 は CPU の既定)
     int busSyncNs = -1, busSyncAreas = -1, busWaitCycles = -1; // --bus-sync、--bus-sync-areas、--bus-wait (負は既定)
@@ -431,6 +444,18 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(argv[i], "--boot-rom") && i + 1 < argc) bootRom = strtol(argv[++i], nullptr, 16);
         else if (!strcmp(argv[i], "--sram-cache") && i + 1 < argc) sramCache = strtol(argv[++i], nullptr, 0);
+        else if (!strcmp(argv[i], "--sram-set") && i + 1 < argc && sramSetCount < 16) {
+            const char* arg = argv[++i];
+            char *end = nullptr, *vend = nullptr;
+            const unsigned long off = strtoul(arg, &end, 16);
+            const unsigned long val = end && *end == '=' ? strtoul(end + 1, &vend, 16) : 0;
+            if (end == arg || *end != '=' || off >= 0x4000 || !vend || vend == end + 1 || *vend || val > 0xff) {
+                fprintf(stderr, "--sram-set needs OFFSET=VALUE (hex, offset below 4000, value up to ff): %s\n", arg);
+                return 2;
+            }
+            sramSet[sramSetCount][0] = (uint32_t)off;
+            sramSet[sramSetCount++][1] = (uint32_t)val;
+        }
         else if (!strcmp(argv[i], "--clock") && i + 1 < argc) clockMHz = atoi(argv[++i]); // --cpu のあとで選ぶ
         else if (!strcmp(argv[i], "--cpu") && i + 1 < argc && config.setCpu(atoi(argv[i + 1]))) i++;
         else if (!strcmp(argv[i], "--ipl") && i + 1 < argc) iplPath = argv[++i];
@@ -464,7 +489,7 @@ int main(int argc, char** argv) {
         }
     }
     if (clockMHz && !config.setClockMHz(clockMHz)) {
-        fprintf(stderr, "%s: --clock %d: not for this CPU (68000: 10, 16; 68060: 50, 75, 100)\n", argv[0], clockMHz);
+        fprintf(stderr, "%s: --clock %d: not for this CPU (68000: 10, 16, 24; 68060: 50, 75, 100)\n", argv[0], clockMHz);
         return 2;
     }
     static uint8_t ipl[x68k::Machine::IPL_SIZE], cg[x68k::Machine::CG_SIZE];
@@ -620,7 +645,7 @@ int main(int argc, char** argv) {
         }
         size_t bytes = 0;
         uint8_t* data = loadWhole(hdf, bytes);
-        if (!data || !hd.load(data, bytes, x68k::Sasi::BLOCK_SIZE, false)) {
+        if (!data || !hd.load(data, bytes, x68k::Sasi::blockSizeForFile(hdf), false)) {
             return cannotLoad("hard disk image", hdf);
         }
         m.attachSasi(0, &hd); // ID 0、論理ユニット 0
@@ -796,6 +821,12 @@ int main(int argc, char** argv) {
         s[0x19] = 0x00;
         m.powerOn();
     }
+    if (sramSetCount > 0) {
+        // IPL ROM に空の SRAM の初期値を書かせてから、指定のバイトを書き換えて電源を入れ直す
+        for (int f = 0; f < 120; f++) m.runFrame();
+        for (int i = 0; i < sramSetCount; i++) m.sram()[sramSet[i][0]] = (uint8_t)sramSet[i][1];
+        m.powerOn();
+    }
     if (sramCache >= 0) {
         // 同じように SRAM に初期値を書かせてから、キャッシュの設定 ($ED0090) を書き換えて電源を入れ直す
         for (int f = 0; f < 120; f++) m.runFrame();
@@ -839,6 +870,14 @@ int main(int argc, char** argv) {
                     m.keyboard().onKey(0x0a, true);
                     m.keyboard().onKey(0x0a, false);
                     m.keyboard().onKey(0xe0, false);
+                    p++;
+                    break;
+                } else if (*p == '\x11') {
+                    // \R: キューが空になってから、FD0 を取り出して電源を入れ直す (SRAM はそのまま。SRAM に書いた起動の
+                    // 設定で起動しなおすとき)
+                    if (m.keyboard().queued() > 0) break;
+                    m.ejectDisk(0);
+                    m.powerOn();
                     p++;
                     break;
                 } else if (*p == '\x10') {

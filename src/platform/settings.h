@@ -23,7 +23,7 @@ struct Settings {
     static constexpr size_t PATH_SIZE = 128;
     char fd[2][PATH_SIZE] = {}; // fd0= / fd1= (空なら、ベアメタル版は /pix68k/fd<N>.{xdf,dim,d88} を探す)
     char hd0[PATH_SIZE] = {};   // hd0= (SASI ID 0)
-    int clockMHz = 16;          // clock= (68000 では 10 か 16、68060 では 50、75、100。clockFor() が CPU に合わせて読む)
+    int clockMHz = 16;          // clock= (68000 では 10、16、24、68060 では 50、75、100。clockFor() が CPU に合わせて読む)
     int fpu030 = 1;             // fpu030= (off なら X68030 から 68882 を外す。68030 の MMU はそのまま)
     int cpu = 68000;            // cpu= (68000、68030、68060)
     int ramMB = 4;              // ram= (本体のメモリ、1..12)
@@ -40,6 +40,7 @@ struct Settings {
     int joy[2] = {0, 0};        // joy1= / joy2= (ジョイスティックのポートにつなぐもの。digital なら 0、cyber なら 1 (サイバースティックのアナログモード))
     int cyberSwap = 0;          // cyber_swap= (サイバースティックにしたポート: on なら左スティックがスティック、右スティックの上下がスロットル。platform::CYBER_SWAP)
     int cyberInvertY = 0;       // cyber_invert_y= (サイバースティックにしたポート: on ならスティックの上下を反転する。platform::CYBER_INVERT_Y)
+    int cyberUsbDeadzone = 12;  // cyber_usb_deadzone= (USB の CYBER STICK のスティックの遊び。中央から振れ幅の何 % か。platform::cyberUsbAnalog())
     int padLog = 0;             // pad_log= (ベアメタル版だけ。ゲームパッドのボタンとハットの生の値が変わったらログに出す)
     int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp、4 zuiki)
     int fixSramMemsize = 1;     // sram_memsize= (1 fix、0 keep)
@@ -129,7 +130,7 @@ struct Settings {
     static int clockFor(int cpu, int clockMHz) {
         if (cpu == 68030) return 25;
         if (cpu == 68060) return x68k::Config::valid060MHz(clockMHz) ? clockMHz : 50;
-        return clockMHz == 10 ? 10 : 16;
+        return x68k::Config::valid000MHz(clockMHz) ? clockMHz : 16;
     }
     int effectiveClockMHz() const { return clockFor(cpu, clockMHz); }
 
@@ -165,7 +166,7 @@ struct SettingKey {
 };
 
 namespace settings_detail {
-static const int kClockValues[] = {10, 16, 50, 75, 100, -1}; // 50、75、100 は cpu=68060 のとき
+static const int kClockValues[] = {10, 16, 24, 50, 75, 100, -1}; // 50、75、100 は cpu=68060 のとき
 static const int kCpuValues[] = {68000, 68030, 68060, -1};
 static const char* const kHatChoices[] = {"auto", "0", "1", nullptr};
 static const int kHatValues[] = {-1, 0, 1};
@@ -227,6 +228,7 @@ static const SettingKey kSettingKeys[] = {
     {"joy2",         SettingKey::CHOICE, PIX68K_OFF(joy[1]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
     {"cyber_swap",   SettingKey::ONOFF,  PIX68K_OFF(cyberSwap),       0, 1,   nullptr, nullptr, nullptr,                                                          false, true},
     {"cyber_invert_y", SettingKey::ONOFF, PIX68K_OFF(cyberInvertY),   0, 1,   nullptr, nullptr, nullptr,                                                          false, true},
+    {"cyber_usb_deadzone", SettingKey::INT, PIX68K_OFF(cyberUsbDeadzone), 0, 50, nullptr, nullptr, nullptr,                                                       true,  true},
     {"pad_log",      SettingKey::ONOFF,  PIX68K_OFF(padLog),          0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"keyboard",     SettingKey::CHOICE, PIX68K_OFF(keyboard),        0, 0,   nullptr, settings_detail::kKeyboardChoices, settings_detail::kKeyboardValues,       true,  false},
     {"scsi_ex",      SettingKey::ONOFF,  PIX68K_OFF(scsiEx),          0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},

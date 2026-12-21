@@ -122,7 +122,7 @@ constexpr const char* audioThreadDefault = "enabled";
 constexpr const char* audioThreadChoices = "enabled|disabled";
 constexpr const char* renderThreadDefault = "enabled";
 constexpr const char* renderThreadChoices = "enabled|disabled";
-constexpr const char* clockChoices = "10MHz|16MHz";
+constexpr const char* clockChoices = "10MHz|16MHz|24MHz";
 #else
 constexpr const char* padDefault = "disabled";
 constexpr const char* padChoices = "disabled|enabled";
@@ -131,7 +131,7 @@ constexpr const char* audioThreadDefault = "disabled";
 constexpr const char* audioThreadChoices = "disabled|enabled";
 constexpr const char* renderThreadDefault = "disabled";
 constexpr const char* renderThreadChoices = "disabled|enabled";
-constexpr const char* clockChoices = "16MHz|10MHz";
+constexpr const char* clockChoices = "16MHz|10MHz|24MHz";
 #endif
 
 struct Session : x68k::LineListener {
@@ -625,7 +625,10 @@ bool retro_load_game(const retro_game_info* game) {
     if (!next) return false;
     x68k::Config config;
     config.ramSize = std::strcmp(option("pix68k_memory", "2MB"), "12MB") == 0 ? 12u << 20 : 2u << 20;
-    config.setClockMHz(std::strcmp(option("pix68k_clock", clockDefault), "10MHz") == 0 ? 10 : 16);
+    {
+        const char* clock = option("pix68k_clock", clockDefault);
+        config.setClockMHz(std::strcmp(clock, "10MHz") == 0 ? 10 : std::strcmp(clock, "24MHz") == 0 ? 24 : 16);
+    }
     next->machine.reset(new (std::nothrow) x68k::Machine(config));
     if (!next->machine || !next->machine->ok()) { error("cannot allocate machine"); return false; }
     std::string romDir = std::string(systemDir) + "/pix68k/";

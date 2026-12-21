@@ -1580,6 +1580,9 @@ void CKernel::UpdateUsbDevices() {
         if (slot < 0) break;
         m_PadIndex[slot] = n - 1;
         m_PadKnown[slot] = (pad->GetProperties() & GamePadPropertyIsKnown) != 0;
+        m_PadCyberUsb[slot] = platform::isCyberUsb((uint16_t)vid, (uint16_t)pid); // USB の CYBER STICK (#591)
+        m_CyberUsbDropped[slot] = 0; // 捨てたレポートの数は、つないだ機器ごとに数える
+        m_CyberUsbDropLogTicks[slot] = 0;
         m_PadSony[slot] = vid == 0x054c && m_PadKnown[slot]; // ソニー (DualShock 3 / 4 など): ○ が決定、× が戻る
         // 任天堂 (Switch の Pro コントローラ) と、pix68k の表にある Switch 互換のゲームパッド: 上が X、左が Y
         m_PadNintendo[slot] = (vid == 0x057e && m_PadKnown[slot]) || platform::findPadLayout((uint16_t)vid, (uint16_t)pid) != nullptr;
@@ -1607,6 +1610,7 @@ void CKernel::UpdateUsbDevices() {
         m_Logger.Write(FromKernel, LogNotice, "gamepad attached (%s, %04x:%04x, joystick %d%s%s)", (const char*)name, vid,
                        pid, slot + 1,
                        mapping == platform::PadMapping::SAVED     ? ", layout from pads.txt"
+                       : m_PadCyberUsb[slot]                      ? ", CYBER STICK"
                        : mapping == platform::PadMapping::CIRCLE  ? ""
                        : mapping == platform::PadMapping::BUILTIN ? ", layout "
                                                                   : ", unknown layout",
@@ -1781,6 +1785,19 @@ void CKernel::GamePadStatusHandler(unsigned index, const TGamePadState* state) {
     k->HandlePadState(slot, index, state);
 }
 
+// USB の CYBER STICK (#591) の生の値 (Circle の CUSBGamePadStandardDevice が、レポート記述子のとおりに並べたもの)
+static platform::CyberUsbReport CyberUsbReportOf(const platform::PadRaw& raw, int hat) {
+    platform::CyberUsbReport r;
+    r.buttons = raw.buttons;
+    r.hat = hat;
+    r.naxes = raw.naxes < 4 ? raw.naxes : 4;
+    for (int i = 0; i < r.naxes; i++) {
+        const int v = raw.axes[i].value;
+        r.axis[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+    return r;
+}
+
 // ゲームパッドの状態を、スロットのジョイスティックに反映する。USB のゲームパッド (USB の割り込み) と、Bluetooth の
 // ゲームパッド (主ループ。割り込みを止めて呼ぶ) の両方が通る
 void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* state) {
@@ -1791,6 +1808,18 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
         k->m_LastPadButtons[slot] = state->buttons;
         k->m_LastPadHat[slot] = rawHat;
         k->m_Logger.Write(FromKernel, LogNotice, "gamepad %d: buttons=%X hat=%d", slot + 1, state->buttons, rawHat);
+    }
+    // USB の CYBER STICK (#591) がまれに送る、中身の違うレポートは捨てる (platform::cyberUsbReportValid())
+    if (k->m_PadCyberUsb[slot] && !platform::cyberUsbReportValid(state->buttons, rawHat < 0 ? 8 : rawHat)) {
+        // 捨てたことをログに出す (多くても 5 秒に 1 回。本体のスイッチなどで、ずっと捨て続けていないかを見るため)
+        const u64 now = CTimer::GetClockTicks64();
+        k->m_CyberUsbDropped[slot]++;
+        if (now - k->m_CyberUsbDropLogTicks[slot] >= 5 * CLOCKHZ) {
+            k->m_CyberUsbDropLogTicks[slot] = now;
+            k->m_Logger.Write(FromKernel, LogNotice, "CYBER STICK %d: report dropped (buttons=%X hat=%d, %u so far)", slot + 1,
+                              state->buttons, rawHat, k->m_CyberUsbDropped[slot]);
+        }
+        return;
     }
     // VID:PID で並びの分かるゲームパッド (platform::findPadLayout()) は、Circle が配置を知っているものと同じビットに並べ直す
     const platform::PadLayout* layout = k->m_PadLayout[slot];
@@ -1811,7 +1840,9 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     k->m_PadRawValid[slot] = true;
     // サイバースティックに使えるゲームパッドか (joy1= / joy2= が cyber で、Circle が配置を知っていて、pads.txt の割り当てが
     // ない)。レポートのたびに決める: 設定メニューを開いている間につないだゲームパッドも、閉じたときに見直せるように
-    k->m_CyberEligible[slot] = k->m_Settings.joy[slot] && k->m_PadKnown[slot] && map == nullptr;
+    // USB の CYBER STICK (#591) は、pads.txt の割り当てがあっても、軸とボタンをそのまま渡す
+    k->m_CyberEligible[slot] =
+        k->m_Settings.joy[slot] && ((k->m_PadKnown[slot] && map == nullptr) || k->m_PadCyberUsb[slot]);
     // タッチパッドを押し込むと、スロットルを中央に戻す (Circle の GamePadButtonTouchpad。DualShock 4)。押し込んだ瞬間だけ
     // 見る: 設定メニューやミキサーを開いている間や、入力を捨てている間に押し込んだまま戻ってきても、中央に戻さない
     {
@@ -1824,6 +1855,9 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     if (map != nullptr) {
         // pads.txt にあるゲームパッド: ボタン、ハット、軸の生の値から、割り当てたものだけを拾う
         in = platform::applyPadMap(*map, raw, hat0);
+    } else if (k->m_PadCyberUsb[slot]) {
+        // USB の CYBER STICK (#591): ボタンを Circle が配置を知っているゲームパッドと同じビットに並べ、スティックを方向にする
+        in = platform::cyberUsbPadInput(CyberUsbReportOf(raw, hat0));
     } else {
         in.known = k->m_PadKnown[slot] || layout != nullptr;
         in.sony = k->m_PadSony[slot]; // ○ が決定 (トリガ A)、× が戻る (トリガ B)
@@ -1899,6 +1933,10 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     k->m_Logger.Write(FromKernel, LogNotice, "gamepad %u: buttons=%X", index, state->buttons);
 }
 
+int CKernel::CyberUsbThrottle(int slot) const {
+    return platform::cyberUsbAnalog(CyberUsbReportOf(m_PadRaw[slot], 8)).ch[2];
+}
+
 // サイバースティックにしたポート: 最後に受け取ったゲームパッドの値 (m_PadRaw) から、X68000 に渡す軸とボタンを作る。
 // USB の割り込み (レポートを受け取ったとき) と、主ループ (ServiceCyberStick()。割り込みを止めて) から呼ぶ。
 // learn が true (主ループから、5 ミリ秒ごと) なら、スティックが止まっているかを数えて中央を覚える (200 回 = 1 秒)。
@@ -1908,6 +1946,15 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
 void CKernel::UpdateCyberStick(int slot, bool learn) {
     if (!m_CyberLive[slot] || !m_PadRawValid[slot] || m_pEmulator == nullptr || m_pEmulator->discardingInput()) return;
     const platform::PadRaw& raw = m_PadRaw[slot];
+    if (m_PadCyberUsb[slot]) {
+        // USB の CYBER STICK (#591): 軸とボタンをそのまま渡す。中央の補正、タッチパッド、連射は使わない (本体にある)。
+        // メニューを閉じたあとの抑えは、ボタンだけで解く (platform::cyberUsbHold())
+        platform::InputSink::AnalogStick st =
+            platform::cyberUsbAnalog(CyberUsbReportOf(raw, 8), m_Settings.cyberUsbDeadzone); // ハットは使わない
+        st = platform::cyberUsbHold(m_CyberHold[slot], false, st);
+        m_pEmulator->setAnalogStick(slot, st, 0);
+        return;
+    }
     platform::CyberPadAxis axes[6]; // 左 X、左 Y、右 X、右 Y、LT、RT (Circle の TGamePadAxis の順)
     const int n = raw.naxes < 6 ? raw.naxes : 6;
     for (int a = 0; a < n; a++) axes[a] = {raw.axes[a].value, raw.axes[a].minimum, raw.axes[a].maximum};
@@ -1961,6 +2008,10 @@ void CKernel::GamePadRemovedHandler(CDevice* device, void*) {
 
 // ゲームパッドが外れたスロットを片付ける
 void CKernel::ReleasePadSlot(int s) {
+    m_PadCyberUsb[s] = false;
+    m_PadRawValid[s] = false;
+    m_CyberUsbDropped[s] = 0;
+    m_CyberUsbDropLogTicks[s] = 0;
     m_PadReset[s].reset();
     m_PadMenu[s].reset();
     m_BootPadBits[s] = 0; // 起動の組み合わせのメニューで、離したことにする
@@ -2003,6 +2054,7 @@ void CKernel::BtPadHandler(void* context, int link, const platform::Ds4State* st
         if (slot < 0) return; // USB のゲームパッドで埋まっている
         k->m_PadIndex[slot] = 0;
         k->m_PadKnown[slot] = true;
+        k->m_PadCyberUsb[slot] = false;
         k->m_PadSony[slot] = true; // DualShock 4 か DualSense
         k->m_PadNintendo[slot] = false;
         k->m_PadMap[slot] = nullptr;

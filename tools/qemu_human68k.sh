@@ -564,8 +564,8 @@ print("%d pixels changed after clearing, %dx%d x%d" % (diff, w, h, k))
     keys scroll_lock
     wait_for 'menu: opened' "$MARK" || fail=1
     # 68000 の項目: FD0 FD1 HD0 CD-ROM CPU Clock RAM Max-speed State-slot Save-state Load-state Reset
-    # Save-settings Restart Close。Clock を 10MHz にして Save settings
-    keys down down down down down right end up up ret
+    # Save-settings Restart Close。Clock を 10MHz にして (16 から左) Save settings
+    keys down down down down down left end up up ret
     wait_for 'settings saved to' "$MARK" || fail=1
     if [ -n "${MENU_SHOT:-}" ]; then
       echo "screendump $WORK/menu.ppm" >&3 2>/dev/null || true

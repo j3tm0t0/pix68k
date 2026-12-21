@@ -479,9 +479,12 @@ void testMessages() {
     CHECK_EQ(r.out(Spc::PH_MSG_OUT, identify1, 1), Spc::INTS_COMPLETE);
     CHECK_EQ(r.out(Spc::PH_COMMAND, tur, 6), Spc::INTS_COMPLETE);
     CHECK_EQ(r.end(), 0x02);
-    // コマンドの 2 バイト目の論理ユニット番号でも同じ
+    // コマンドの 2 バイト目の論理ユニット番号でも同じ。センスデータは、その論理ユニットへの REQUEST SENSE が作って返し、
+    // 論理ユニット 0 のセンスデータは変えない (SCSI-2 の 7.5.3)
     CHECK_EQ(r.run({0x00, 0x20, 0, 0, 0, 0}), 0x02);
-    CHECK_EQ(r.sense(), 0x052500);
+    CHECK_EQ(r.run({0x03, 0x20, 0, 0, 18, 0}, 18), 0);
+    CHECK_EQ((uint32_t)r.buf[2] << 16 | (uint32_t)r.buf[12] << 8 | r.buf[13], 0x052500u);
+    CHECK_EQ(r.sense(), 0u);
     // IDENTIFY を受け取っていれば、コマンドの中の論理ユニット番号は見ない (SCSI-2 の 7.2.2)
     CHECK_EQ(r.select(2, true), Spc::INTS_COMPLETE);
     CHECK_EQ(r.out(Spc::PH_MSG_OUT, identify, 1), Spc::INTS_COMPLETE);
@@ -1031,6 +1034,22 @@ void testState() {
     diff = 0;
     for (uint32_t i = 0; i < kBlockSize; i++) diff += g_disk[9 * kBlockSize + i] != (uint8_t)(i + 1);
     CHECK_EQ(diff, 0);
+    // WRITE の途中のステートを、書き込み禁止にした同じ大きさのイメージの SPC に読むと、コマンドを捨ててバスフリーになる
+    CHECK_EQ(r.select(2), Spc::INTS_COMPLETE);
+    CHECK_EQ(r.out(Spc::PH_COMMAND, wr, 6), Spc::INTS_COMPLETE);
+    r.s.write(Spc::PCTL, Spc::PH_DATA_OUT);
+    r.tc(kBlockSize);
+    r.s.write(Spc::SCMD, Spc::CMD_TRANSFER | Spc::SCMD_PT);
+    for (uint32_t i = 0; i < 10; i++) r.s.write(Spc::DREG, 0x77);
+    n = save(r.s);
+    {
+        Rig ro(true);
+        CHECK_EQ(load(ro.s, n), true);
+        CHECK_EQ(ro.s.read(Spc::PSNS), 0);
+        CHECK_EQ(ro.img.dirtyMap().next(0) < 0, true);
+    }
+    fillDisk();
+    r.init();
     // 装置をつないでいない SPC に読むと、コマンドを捨ててバスフリーになる (レジスタは戻る)
     CHECK_EQ(r.select(2), Spc::INTS_COMPLETE);
     CHECK_EQ(r.out(Spc::PH_COMMAND, rd, 6), Spc::INTS_COMPLETE);

@@ -37,7 +37,7 @@ int16_t input(unsigned, unsigned, unsigned, unsigned) { return 0; }
 }
 int main(int argc, char** argv) {
     if (argc < 4 || argc > 7) {
-        std::fprintf(stderr, "usage: %s core.so system-directory disk [frames=6000] [2MB|12MB] [16MHz|10MHz]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s core.so system-directory disk [frames=6000] [2MB|12MB] [16MHz|10MHz|24MHz]\n", argv[0]);
         return 2;
     }
     char* end = nullptr;
@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
     clockMHz = argc > 6 ? argv[6] : "16MHz";
     if ((end && *end) || frames < 1 || frames > 1000000 ||
         (std::strcmp(memory, "2MB") && std::strcmp(memory, "12MB")) ||
-        (std::strcmp(clockMHz, "16MHz") && std::strcmp(clockMHz, "10MHz"))) {
+        (std::strcmp(clockMHz, "16MHz") && std::strcmp(clockMHz, "10MHz") && std::strcmp(clockMHz, "24MHz"))) {
         std::fprintf(stderr, "invalid frames, memory or clock argument\n"); return 2;
     }
     void* handle = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);

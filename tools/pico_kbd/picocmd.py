@@ -17,6 +17,9 @@ import sys
 import time
 import zlib
 
+# 受け付けを断られたとき (ほかの相手がつないでいる、違うトークンが来たあとの 1 秒の間) に出す文
+CUT = "picocmd: 接続が切れた (ほかの相手がつないでいるか、違うトークンのあとの 1 秒の間か、Pico が再起動した): %s"
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -46,6 +49,9 @@ def main():
 
     try:
         sock = socket.create_connection((args.host, args.port), timeout=args.timeout)
+    except ConnectionResetError as e:
+        # 断るときの Pico はつないですぐ RST を送る。つなぎ終わる前に届くと、ここに来る
+        sys.exit(CUT % e)
     except OSError as e:
         sys.exit("picocmd: つなげなかった (%s:%d): %s" % (args.host, args.port, e))
     pending = b""
@@ -142,8 +148,8 @@ def main():
     except EOFError:
         sys.exit("picocmd: 相手が切った (トークンが違うか、ほかの相手がつないでいる)")
     except OSError as e:
-        # 受け付けを断られたとき (ほかの相手がつないでいる、違うトークンが来たあとの 1 秒の間) は、ここに来ることが多い
-        sys.exit("picocmd: 接続が切れた (ほかの相手がつないでいるか、違うトークンのあとの 1 秒の間か、Pico が再起動した): %s" % e)
+        # 受け付けを断られたときは、ここに来ることが多い
+        sys.exit(CUT % e)
     finally:
         sock.close()
 

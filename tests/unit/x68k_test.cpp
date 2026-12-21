@@ -1305,6 +1305,52 @@ void testHrlDotClock() {
     CHECK_EQ(c >= 383000 && c <= 386500, true);
 }
 
+// 68000 のクロック (Config::setClockMHz の 10 / 16 / 24)。24MHz は XVI をクロックアップした実機で、システムポートは
+// 16MHz モードと同じ $FE。画面のタイミングは実時間で決まるので、1 フレームのサイクル数はクロックに比例する
+void testClock000() {
+    {
+        x68k::Config cfg;
+        CHECK_EQ(cfg.setClockMHz(24), true);
+        CHECK_EQ(cfg.cpuHz, 24000000);
+        CHECK_EQ(cfg.cpuInfo, 0xfe);
+        CHECK_EQ(cfg.setClockMHz(10), true);
+        CHECK_EQ(cfg.cpuInfo, 0xff);
+        CHECK_EQ(cfg.setClockMHz(20), false);
+        CHECK_EQ(cfg.setClockMHz(32), false);
+        CHECK_EQ(cfg.cpuHz, 10000000);
+        CHECK_EQ(cfg.setClockMHz(24), true);
+        CHECK_EQ(cfg.setCpu(68000), true); // 68000 のままなら選んだクロックを残す
+        CHECK_EQ(cfg.cpuHz, 24000000);
+        if (x68k::Config::has020()) {
+            x68k::Config c060 = cfg;
+            CHECK_EQ(c060.setCpu(68060), true);
+            CHECK_EQ(c060.setClockMHz(24), false); // 68060 では選べない
+            x68k::Config c030 = cfg;
+            CHECK_EQ(c030.setCpu(68030), true);
+            CHECK_EQ(c030.setClockMHz(24), false);
+        }
+    }
+    uint64_t perFrame[2] = {};
+    for (int k = 0; k < 2; k++) {
+        x68k::Config cfg;
+        cfg.setClockMHz(k ? 24 : 16);
+        x68k::Machine m(cfg);
+        Rom rom;
+        rom.code({0x60fe});
+        runRom(m, rom, 0);
+        m.runFrame();
+        m.runFrame();
+        const uint64_t c0 = m.cpu().cycles();
+        for (int i = 0; i < 10; i++) m.runFrame();
+        perFrame[k] = m.cpu().cycles() - c0;
+    }
+    // 24MHz の 1 フレームは 16MHz の 1.5 倍のサイクル数 (ラスタごとの端数の扱いで 0.01% 以内のずれがある)
+    const int64_t diff = (int64_t)perFrame[1] * 2 - (int64_t)perFrame[0] * 3;
+    const int64_t tol = (int64_t)perFrame[0] * 3 / 10000;
+    if (diff < -tol || diff > tol) printf("  cycles/10 frames %llu %llu\n", (unsigned long long)perFrame[0], (unsigned long long)perFrame[1]);
+    CHECK_EQ(diff >= -tol && diff <= tol, true);
+}
+
 // ---------------------------------------------------------------- FDC から RAM への DMA (Machine::dmaReadBlock())
 
 // XDF のイメージ: セクタごとに中身を変える (先頭のバイト = トラック、2 バイト目 = R、残りは位置)
@@ -2052,6 +2098,7 @@ int main() {
         {"raster copy loop (IOCS)", testRasterCopyLoop},
         {"H-SYNC across long instructions", testHsyncAcrossLongInstructions},
         {"HRL dot clock", testHrlDotClock},
+        {"68000 clock", testClock000},
         {"TVRAM simultaneous write", testTvramSimultaneousWrite},
         {"FDC to RAM DMA in blocks", testFdDmaBlock},
         {"FDC DMA to 68060 local memory", testFdDmaLocal},

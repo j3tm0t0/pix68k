@@ -352,7 +352,11 @@ struct Config {
         return true;
     }
 
-    // CPU のクロックを MHz で選ぶ。68000 では 10 (初代〜SUPER、68000 10MHz) か 16 (XVI)、68060 (060turbo) では
+    // 68000 で選べるクロック (MHz): 10 (初代〜SUPER)、16 (XVI)、24 (XVI を 24MHz にクロックアップしたもの)
+    static bool valid000MHz(int mhz) { return mhz == 10 || mhz == 16 || mhz == 24; }
+
+    // CPU のクロックを MHz で選ぶ。68000 では 10 (初代〜SUPER、68000 10MHz)、16 (XVI)、24 (XVI のクロックアップ。
+    // システムポートの値は XVI の 16MHz モードと同じ $FE)、68060 (060turbo) では
     // 50、75、100 のどれか (valid060MHz())。ほかの値なら false で、何も変えない (X68030 は setCpu(68030) で 25MHz のまま。
     // 68030 のときは false で、何も変えない)。CPU は先に setCpu() で選んでおく
     bool setClockMHz(int mhz) {
@@ -366,8 +370,8 @@ struct Config {
         if (mhz == 10) {
             cpuHz = 10000000;
             cpuInfo = 0xff;
-        } else if (mhz == 16) {
-            cpuHz = 16000000;
+        } else if (mhz == 16 || mhz == 24) {
+            cpuHz = (uint32_t)mhz * 1000000;
             cpuInfo = 0xfe;
         } else {
             return false;

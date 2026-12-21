@@ -1018,6 +1018,14 @@ void rejects() {
     d.m->setIplRom(rom.b, sizeof rom.b);
     CHECK_EQ(x68k::loadState(*d.m, good.data, good.size, err), false);
     CHECK_EQ(err && !strcmp(err, "CPU clock differs"), true);
+    // 16MHz と 24MHz はシステムポートの値 ($FE) が同じでも、クロックの違いで読まない
+    x68k::Config clk24 = config;
+    CHECK_EQ(clk24.setClockMHz(24), true);
+    Box d24(clk24);
+    d24.m->setIplRom(rom.b, sizeof rom.b);
+    CHECK_EQ(config.cpuHz, 16000000u);
+    CHECK_EQ(x68k::loadState(*d24.m, good.data, good.size, err), false);
+    CHECK_EQ(err && !strcmp(err, "CPU clock differs"), true);
     Box e(config);
     Rom other;
     other.put16(0x0106, 0x4e71);
@@ -2382,7 +2390,9 @@ void rejectsMore() {
     fixHeader(bad.data(), good.size);
     expectReject("SASI phase", good.size, kLayout);
     fresh();
-    bad[sasi + 4 + 4 + 6] = 7; // SASI のコマンドのバイト数 (0-6)。区切り 4、段階 / 割り込み / データの相手 / ID の 4、コマンド 6 の次
+    // SASI のコマンドのバイト数 (SASI のコントローラなら 0-6)。区切り 4、段階 / SCSI か / 割り込み / データの相手 / ID の 5、
+    // コマンド 12 の次
+    bad[sasi + 4 + 5 + 12] = 7;
     fixHeader(bad.data(), good.size);
     expectReject("SASI command length", good.size, kLayout);
     fresh();
@@ -3630,6 +3640,40 @@ int human68k(const char* romDir, const char* diskPath, const char* iplPath, int 
 
 } // namespace
 
+// SASI のステータスフェーズ (HDD の割り込みが立っている) で保存し、相手の種類 (SASI のコントローラか SCSI のハードディスクか)
+// を替えてから読む。SASI はコマンドを捨てて割り込みを下げるので、IOC の HDD の要求 ($E9C001 の bit4) も下がっていること
+void sasiIrqAfterLoad() {
+    printf("SASI: the interrupt line after a load that drops the command\n");
+    x68k::Config config;
+    Env e(config, false, false);
+    x68k::Machine& m = *e.box.m;
+    e.out(0xe9c001, 0x08); // IOC: HDD の割り込みを許す
+    // TEST UNIT READY を ID 0 に出し、ステータスフェーズにする
+    e.out(0xe96007, 0x01); // SELECT
+    e.out(0xe96003, 0x00); // SEL を戻す
+    for (int i = 0; i < 6; i++) e.out(0xe96001, 0x00);
+    CHECK_EQ(m.sasi().irq(), true);
+    CHECK_EQ(e.in(0xe9c001) & 0x10, 0x10); // IOC に HDD の要求が出ている
+    Blob saved;
+    save(m, saved);
+    // ID 0 を SCSI のハードディスク (512 バイト / ブロック) につなぎ替える。つなぎ替えで今のコマンドは捨てる
+    static uint8_t hds[512 * 64];
+    x68k::HardDiskImage scsiImg;
+    CHECK_EQ(scsiImg.load(hds, sizeof hds, x68k::Sasi::SCSI_BLOCK_SIZE, false), true);
+    m.attachSasi(0, &scsiImg);
+    CHECK_EQ(m.sasi().irq(), false);
+    // 保存したステートでは IOC の要求が立っている。読むと SASI は相手の種類が違うのでコマンドを捨て、要求は下がる
+    const char* err = nullptr;
+    CHECK_EQ(x68k::loadState(m, saved.data, saved.size, err), true);
+    CHECK_EQ(m.sasi().irq(), false);
+    CHECK_EQ(e.in(0xe9c001) & 0x10, 0);
+    // 元のディスクに戻して読むと、ステータスフェーズのまま続き、要求も立っている
+    m.attachSasi(0, &e.hdImg);
+    CHECK_EQ(x68k::loadState(m, saved.data, saved.size, err), true);
+    CHECK_EQ(m.sasi().irq(), true);
+    CHECK_EQ(e.in(0xe9c001) & 0x10, 0x10);
+}
+
 int main(int argc, char** argv) {
     const char* romDir = nullptr;
     const char* disk = nullptr;
@@ -3690,6 +3734,7 @@ int main(int argc, char** argv) {
     rejectsMore();
     scsiBoard();
     sasiScript();
+    sasiIrqAfterLoad();
     fdcScript();
     adpcmScript();
     midiScript();

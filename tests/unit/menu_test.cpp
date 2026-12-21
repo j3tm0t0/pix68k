@@ -476,9 +476,17 @@ void testNavigate() {
     CHECK_EQ(strcmp(m.currentLabel(), "Close"), 0);
     m.key(mk::DOWN);
     CHECK_EQ(strcmp(m.currentLabel(), "FD0"), 0);
-    // 68000 ではクロックがあり、ハイメモリとローカルメモリはない
+    // 68000 ではクロックがあり (10、16、24MHz を順に回る)、ハイメモリとローカルメモリはない
     moveTo(m, "Clock");
     m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().clockMHz, 24);
+    m.key(mk::RIGHT); // 24 の次は 10 に戻る
+    CHECK_EQ(m.pending().clockMHz, 10);
+    m.key(mk::LEFT); // 10 の前は 24
+    CHECK_EQ(m.pending().clockMHz, 24);
+    m.key(mk::LEFT);
+    CHECK_EQ(m.pending().clockMHz, 16);
+    m.key(mk::LEFT);
     CHECK_EQ(m.pending().clockMHz, 10);
     moveTo(m, "CPU");
     m.key(mk::RIGHT);
@@ -574,8 +582,10 @@ void testDisks() {
     CHECK_EQ(m.inFileList(), 0);
     CHECK_EQ(m.isOpen(), 1);
     // HD0 は一覧から選ぶと、次の起動からになる
+    // 一覧には HDS も出る (SASI ポートにつなぐ SCSI のハードディスク。x68k/sasi.h)。名前の順で big.hds の次
     moveTo(m, "HD0 (SASI)");
     m.key(mk::ENTER);
+    m.key(mk::DOWN);
     m.key(mk::DOWN);
     m.key(mk::ENTER);
     CHECK_EQ(strcmp(m.pending().hd0, "hd.hdf"), 0);
@@ -669,6 +679,7 @@ void testDisks() {
     // SCSI のハードディスク (SC0〜SC6) も一覧 (.hds) から選び、次の起動からになる
     CHECK_EQ(MenuFileList::matches("BIG.HDS", MenuFileKind::SCSI_DISK), 1);
     CHECK_EQ(MenuFileList::matches("hd.hdf", MenuFileKind::SCSI_DISK), 0);
+    CHECK_EQ(MenuFileList::matches("SXSI.HDS", MenuFileKind::HARD_DISK), 1);
     moveTo(m, "SC2");
     m.key(mk::ENTER);
     CHECK_EQ(m.inFileList(), 1);
@@ -720,7 +731,7 @@ void testActions() {
     CHECK_EQ(m.isOpen(), 1); // 読めなければ開いたまま
     // 設定を変えて保存する
     moveTo(m, "Clock");
-    m.key(mk::RIGHT);
+    m.key(mk::LEFT); // 16 の前は 10
     moveTo(m, "Save settings");
     m.key(mk::ENTER);
     CHECK_EQ(host.settingsSaves, 1);

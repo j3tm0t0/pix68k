@@ -50,7 +50,21 @@ if [ "${PIX68K_WIFI:-0}" = 1 ]; then
   [ -f "$ROOT/external/circle/addon/wlan/hostap/README" ] ||
     { echo "hostap がない (git -C external/circle submodule update --init --depth 1 addon/wlan/hostap)" >&2; exit 2; }
 fi
-OUT=$ROOT/build/baremetal-raspi$N${QEMU:+-qemu}
+# 試験用 (#571): PIX68K_TICK_WRAP_TEST=<秒> を付けると、Circle の時刻の換算 (CTimer::GetClockTicks64()) の前にカウンタに値を
+# 足し、Circle の元の式なら起動からその秒数であふれる時刻にする (理由は tools/circle_timer_patch.sh に書いた)。
+# 起動から約 95 時間たったときの動きを数分で確かめるためのもので、配るカーネルには付けない。付けたときは版の後ろに
+# -tickwrap<秒> を足し (起動時のログと GET /version に出る)、ふだんのビルドと別のフォルダ (build/baremetal-raspi<N>-tickwrap<秒>) に
+# 作る (ふだんのカーネルを上書きして、試験用のものを誤って配らないように)。AArch64 の Pi 3 / Pi 4 / Pi 5 版だけ。
+# 秒は 1〜86400 (1 日)。0 から始まる数も 10 進数として読む
+TICK_WRAP=${PIX68K_TICK_WRAP_TEST:-}
+if [ -n "$TICK_WRAP" ]; then
+  case $TICK_WRAP in *[!0-9]*) echo "PIX68K_TICK_WRAP_TEST は秒の数: $TICK_WRAP" >&2; exit 2 ;; esac
+  TICK_WRAP=$(printf %s "$TICK_WRAP" | sed 's/^0*//')
+  case $TICK_WRAP in ''|??????*) echo "PIX68K_TICK_WRAP_TEST は 1〜86400: ${PIX68K_TICK_WRAP_TEST}" >&2; exit 2 ;; esac
+  [ "$TICK_WRAP" -le 86400 ] || { echo "PIX68K_TICK_WRAP_TEST は 1〜86400: $TICK_WRAP" >&2; exit 2; }
+  case $N in 3|4|5) ;; *) echo "PIX68K_TICK_WRAP_TEST は Pi 3 / Pi 4 / Pi 5 版だけ" >&2; exit 2 ;; esac
+fi
+OUT=$ROOT/build/baremetal-raspi$N${QEMU:+-qemu}${TICK_WRAP:+-tickwrap$TICK_WRAP}
 mkdir -p "$OUT"
 # 前のビルドのイメージを先に消す。途中のどこで失敗しても (Circle の設定、ライブラリ、アプリ、最後の _end の検査)、
 # 古いイメージが残って、誤って SD カードに写すことがないようにする
@@ -68,6 +82,7 @@ rsync -a --delete --exclude .git \
   --exclude /lib/usb/xhcirootport.cpp --exclude /lib/usb/usbstandardhub.cpp --exclude /lib/usb/xhcicommandmanager.cpp \
   --exclude /include/circle/usb/xhcicommandmanager.h --exclude /lib/usb/xhciusbdevice.cpp --exclude /lib/usb/usbdevice.cpp \
   --exclude /lib/bcm54213.cpp --exclude /lib/usb/usbkeyboard.cpp --exclude /include/circle/usb/pix68k_ufi_gate.h \
+  --exclude /lib/timer.cpp --exclude /include/circle/pix68k_counter_ticks.h \
   "$ROOT/external/circle/" "$OUT/circle/"
 cd "$OUT/circle"
 if [ -n "$WIFI" ]; then sh "$ROOT/tools/circle_wlan_patch.sh" "$ROOT/external/circle" .; fi
@@ -200,6 +215,13 @@ if cmp -s "$GENET.tmp" "$GENET"; then rm "$GENET.tmp"; else mv "$GENET.tmp" "$GE
 USBKBD=lib/usb/usbkeyboard.cpp
 sh "$ROOT/tools/circle_kbd_patch.sh" "$ROOT/external/circle/$USBKBD" "$USBKBD.tmp"
 if cmp -s "$USBKBD.tmp" "$USBKBD"; then rm "$USBKBD.tmp"; else mv "$USBKBD.tmp" "$USBKBD"; fi
+# タイマ: AArch64 の CTimer::GetClockTicks() / GetClockTicks64() の us への換算が、Pi 4 / Pi 400 / Pi 5 では起動から約 95 時間で
+# あふれる (#571。理由は tools/circle_timer_patch.sh に書いた)。換算の関数 (src/platform/counter_ticks.h) を写し、それを使うように書き換える
+TICKH=include/circle/pix68k_counter_ticks.h
+cmp -s "$ROOT/src/platform/counter_ticks.h" "$TICKH" || cp "$ROOT/src/platform/counter_ticks.h" "$TICKH"
+TIMERCPP=lib/timer.cpp
+sh "$ROOT/tools/circle_timer_patch.sh" "$ROOT/external/circle/$TIMERCPP" "$TIMERCPP.tmp" ${TICK_WRAP:+"$TICK_WRAP"}
+if cmp -s "$TIMERCPP.tmp" "$TIMERCPP"; then rm "$TIMERCPP.tmp"; else mv "$TIMERCPP.tmp" "$TIMERCPP"; fi
 
 # カーネルの大きさの上限 (Circle の KERNEL_MAX_SIZE。MB の単位。既定は 2MB)。.bss を含めた終わり (_end) が
 # 読み込む番地 (64 ビットは 0x80000、32 ビットの Pi 2 は 0x8000) + この値を超えると、Circle の sysinit() が何も表示せずに止まる。Pi 3 / Pi 4 / Pi 5 は 68030 / 68060 の命令表
@@ -291,6 +313,7 @@ rsync -a --delete "$ROOT/baremetal/" "$OUT/app/"
 # 渡す)、なければ git describe。git が使えなければ unknown。文字列に書けない文字は _ にする
 VER=${PIX68K_VERSION:-$(git -C "$ROOT" describe --tags --match 'v[0-9]*' --always --dirty 2>/dev/null || echo unknown)}
 COMMIT=$(git -C "$ROOT" rev-parse --verify HEAD 2>/dev/null || echo unknown)
+VER=$VER${TICK_WRAP:+-tickwrap$TICK_WRAP}
 VER=$(printf %s "$VER" | tr -c 'A-Za-z0-9._+-' _)
 # コミットの時刻 (1970 年からの秒)。Pi だけで更新する機能 (#438) が、これより前の時刻を信じないために使う。分からなければ 0
 COMMIT_TIME=$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 0)
