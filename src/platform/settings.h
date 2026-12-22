@@ -202,6 +202,10 @@ struct Settings {
     // video_scale= (VideoScale。off: 1 倍、integer: 整数倍、aspect: 4:3 で高さいっぱい、full: 画面全体)。
     // 既定は aspect (ベアメタル版の Pi 2 だけ integer。crt_preset.h の kDefaultVideoScale)
     int videoScale = kDefaultVideoScale;
+    // scale_up= と scale_down= (ホスト版だけ。画面を拡大して出すとき、縮小して出すときの補間の仕方。ScaleUp、ScaleDown。
+    // 既定は sharp と area。ベアメタル版は読むだけで使わない)
+    int scaleUp = SCALE_UP_SHARP;
+    int scaleDown = SCALE_DOWN_AREA;
     // v0.1.0 の scale= と scanline= を読み替えるか。v0.1.0 ではどちらもベアメタル版だけの項目で、ホスト版は読まなかった
     // ので、ホスト版は 0 (hostDefaultSettings()。読んでも何もせず、保存でも行を書き直さない)
     int legacyVideo = 1;
@@ -316,6 +320,10 @@ static const char* const kSramChoices[] = {"fix", "keep", nullptr};
 static const int kSramValues[] = {1, 0};
 static const char* const kVideoScaleChoices[] = {"off", "integer", "aspect", "full", nullptr};
 static const int kVideoScaleValues[] = {VIDEO_SCALE_OFF, VIDEO_SCALE_INTEGER, VIDEO_SCALE_ASPECT, VIDEO_SCALE_FULL};
+static const char* const kScaleUpChoices[] = {"nearest", "linear", "sharp", nullptr};
+static const int kScaleUpValues[] = {SCALE_UP_NEAREST, SCALE_UP_LINEAR, SCALE_UP_SHARP};
+static const char* const kScaleDownChoices[] = {"nearest", "linear", "area", nullptr};
+static const int kScaleDownValues[] = {SCALE_DOWN_NEAREST, SCALE_DOWN_LINEAR, SCALE_DOWN_AREA};
 static const char* const kOsdChoices[] = {"off", "on", "fps", nullptr};
 static const int kOsdValues[] = {0, 2, 1};
 static const char* const kHdmiRateChoices[] = {"off", "auto", nullptr};
@@ -430,6 +438,8 @@ static const SettingKey kSettingKeys[] = {
     {"vnc",          SettingKey::ONOFF,  PIX68K_OFF(vnc),             0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"video_filter", SettingKey::FLAGS,  PIX68K_OFF(videoFilter),     0, 0,   nullptr, kVideoFilterNames, kVideoFilterBits, false, true, kVideoFilterExclusive},
     {"video_scale",  SettingKey::CHOICE, PIX68K_OFF(videoScale),      0, 0,   nullptr, settings_detail::kVideoScaleChoices, settings_detail::kVideoScaleValues,   false, true},
+    {"scale_up",     SettingKey::CHOICE, PIX68K_OFF(scaleUp),         0, 0,   nullptr, settings_detail::kScaleUpChoices,   settings_detail::kScaleUpValues,       false, true},
+    {"scale_down",   SettingKey::CHOICE, PIX68K_OFF(scaleDown),       0, 0,   nullptr, settings_detail::kScaleDownChoices, settings_detail::kScaleDownValues,     false, true},
     {"osd",          SettingKey::CHOICE, PIX68K_OFF(osd),             0, 0,   nullptr, settings_detail::kOsdChoices,   settings_detail::kOsdValues,               false, true},
     {"osd_bars",     SettingKey::ONOFF,  PIX68K_OFF(osdBars),         0, 1,   nullptr, nullptr, nullptr,                                                          false, false},
     {"vsync_lock",   SettingKey::ONOFF,  PIX68K_OFF(vsyncLock),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},

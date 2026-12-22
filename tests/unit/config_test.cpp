@@ -566,6 +566,29 @@ void testSettings() {
         CHECK_EQ((int)applySetting(st, "stereo", "off"), (int)SettingResult::OK);
         CHECK_EQ(st.stereo, 0);
     }
+    // 拡大と縮小の補間 (ホスト版だけ): scale_up= は nearest、linear、sharp (既定)、scale_down= は nearest、linear、area (既定)
+    {
+        Settings sc;
+        CHECK_EQ(sc.scaleUp, platform::SCALE_UP_SHARP);
+        CHECK_EQ(sc.scaleDown, platform::SCALE_DOWN_AREA);
+        CHECK_EQ((int)applySetting(sc, "scale_up", "linear"), (int)SettingResult::OK);
+        CHECK_EQ(sc.scaleUp, platform::SCALE_UP_LINEAR);
+        CHECK_EQ((int)applySetting(sc, "scale_up", "nearest"), (int)SettingResult::OK);
+        CHECK_EQ(sc.scaleUp, platform::SCALE_UP_NEAREST);
+        CHECK_EQ((int)applySetting(sc, "scale_up", "area"), (int)SettingResult::BAD_VALUE); // area は縮小だけ
+        CHECK_EQ(sc.scaleUp, platform::SCALE_UP_NEAREST);
+        CHECK_EQ((int)applySetting(sc, "scale_down", "linear"), (int)SettingResult::OK);
+        CHECK_EQ(sc.scaleDown, platform::SCALE_DOWN_LINEAR);
+        CHECK_EQ((int)applySetting(sc, "scale_down", "sharp"), (int)SettingResult::BAD_VALUE); // sharp は拡大だけ
+        CHECK_EQ(sc.scaleDown, platform::SCALE_DOWN_LINEAR);
+        char cv[16];
+        const platform::SettingKey* uk = platform::findSettingKey("scale_up");
+        CHECK_EQ(uk != nullptr && !uk->restart && uk->host, 1);
+        CHECK_EQ(formatSetting(sc, *uk, cv, sizeof cv), 1);
+        CHECK_EQ(strcmp(cv, "nearest"), 0);
+        const platform::SettingKey* dk = platform::findSettingKey("scale_down");
+        CHECK_EQ(dk != nullptr && !dk->restart && dk->host, 1);
+    }
     // スプライトのメモリの量 (#456): 32k (既定、改造なし) と 64k (増設した本体)。on / off は受け付けない
     {
         Settings sp;

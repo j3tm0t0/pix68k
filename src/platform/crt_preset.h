@@ -46,6 +46,20 @@ enum VideoScale : int {
     VIDEO_SCALE_FULL = 3,    // 画面全体に引き伸ばす
     VIDEO_SCALE_COUNT = 4,
 };
+// scale_up= と scale_down= の値 (ホスト版だけ。画面を拡大して出すときと、縮小して出すときの補間の仕方。ベアメタル版は読むだけで使わない)
+// 拡大: nearest は最近傍 (くっきり。倍率が整数でないと行や列の太さがばらつく)、linear はバイリニア (なめらかだがボケる)、
+//   sharp は最近傍で整数倍に広げてからバイリニア (画素の中はそのまま、境目だけ混ぜる。シャープバイリニア)
+// 縮小: nearest は最近傍 (画素が欠ける)、linear はバイリニア、area は CPU の面積平均 (欠けもむらもない)
+enum ScaleUp : int {
+    SCALE_UP_NEAREST = 0,
+    SCALE_UP_LINEAR = 1,
+    SCALE_UP_SHARP = 2,
+};
+enum ScaleDown : int {
+    SCALE_DOWN_NEAREST = 0,
+    SCALE_DOWN_LINEAR = 1,
+    SCALE_DOWN_AREA = 2,
+};
 // video_scale= を書いていないときの値。ベアメタル版の Pi 2 と Pi Zero / Pi 1 だけ integer (960x540 のフレームバッファを GPU が 2 倍するので、
 // 4:3 に伸ばすと写す量が増え、縦横比も整数倍でなくなる)。ほかは aspect (#365)
 #if defined(RASPPI) && RASPPI <= 2
