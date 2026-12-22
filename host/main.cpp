@@ -64,6 +64,9 @@
 //   --stereo S       立体視端子 (3D スコープ) を使うソフトの絵の出し方 (設定ファイルの stereo=)。off (既定) は今までどおり、
 //                    sbs は左右の目の絵を左右に並べて出す (Side by Side。platform/stereo_sbs.h)。--screenshot は、
 //                    並べて出していれば並べた絵を書く
+//   --video-scale S / --video-filter F / --osd M / --cyber-usb-deadzone N / --fuk-lead US
+//                    設定ファイルの video_scale= / video_filter= / osd= / cyber_usb_deadzone= / fuk_lead= と同じ値
+//   --boot-warn / --fpu  設定ファイルの boot_warn=off / fpu030=off を打ち消す (--no-boot-warn、--no-fpu の反対)
 //   --stereo-swap    左右の目を入れ替える (設定ファイルの stereo_swap=on。--no-stereo-swap で打ち消す)
 //   --neptune        ネットワークボード Neptune-X (NE2000 互換、$ECE000) をつなぐ (--no-neptune で外す)
 //   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME。host_ether.h)。--neptune も付けたことになる
@@ -3645,7 +3648,7 @@ void usage(const char* argv0) {
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--video-scale off|integer|aspect|full] [--video-filter none|scanline,curve,mask] [--osd on|fps|off] [--boot-warn | --no-boot-warn] [--fpu | --no-fpu] [--cyber-usb-deadzone percent] [--fuk-lead us] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|host|none] [--vol name=dB]...\n"
@@ -3696,7 +3699,7 @@ int main(int argc, char** argv) {
         "--sram-memsize", "--sram-boot", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
-        "--max-speed-limit", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
+        "--max-speed-limit", "--video-filter", "--video-scale", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
             i += 2;
@@ -3752,6 +3755,8 @@ int main(int argc, char** argv) {
             if (hasArg && (!strcmp(argv[i + 1], "1") || !strcmp(argv[i + 1], "2"))) opt.fpuBoard = argv[++i][0] - '0';
         } else if (!strcmp(a, "--no-fpu")) {
             opt.fpu030 = false;
+        } else if (!strcmp(a, "--fpu")) {
+            opt.fpu030 = true; // 設定ファイルの fpu030=off を打ち消す
         } else if (!strcmp(a, "--no-fpu-board")) {
             opt.fpuBoard = 0;
         } else if (!strcmp(a, "--mercury") || !strcmp(a, "--no-mercury")) {
@@ -3829,6 +3834,24 @@ int main(int argc, char** argv) {
             snprintf(opt.midiSc55, sizeof opt.midiSc55, "%s", argv[++i]);
             opt.midi = true;
             opt.midiOut = 4;
+        } else if ((!strcmp(a, "--video-filter") || !strcmp(a, "--video-scale") || !strcmp(a, "--osd") ||
+                    !strcmp(a, "--cyber-usb-deadzone") || !strcmp(a, "--fuk-lead")) &&
+                   hasArg) {
+            // 設定ファイルと同じ値。キーはオプション名の「-」を「_」にしたもの (video_filter、cyber_usb_deadzone など)
+            char key[32];
+            snprintf(key, sizeof key, "%s", a + 2);
+            for(char* p = key; *p; p++)
+                if(*p == '-') *p = '_';
+            platform::Settings tmp;
+            if (platform::applySetting(tmp, key, argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "%s: bad value (same values as %s= in the config file): %s\n", a, key, argv[i]);
+                return 2;
+            }
+            if(!strcmp(key, "video_filter")) opt.videoFilter = tmp.videoFilter;
+            else if(!strcmp(key, "video_scale")) opt.videoScale = tmp.videoScale;
+            else if(!strcmp(key, "osd")) opt.osd = tmp.osd;
+            else if(!strcmp(key, "cyber_usb_deadzone")) opt.cyberUsbDeadzone = tmp.cyberUsbDeadzone;
+            else opt.fukLead = tmp.fukLead;
         } else if (!strcmp(a, "--midi-host-port") && hasArg) {
             if (!strcmp(argv[i + 1], "list")) { // 出力デバイスの一覧を出して終わる
                 if (!listHostMidiPorts(stdout)) fprintf(stderr, "--midi-host-port list: not available in this build (no ALSA)\n");
@@ -3942,6 +3965,8 @@ int main(int argc, char** argv) {
             opt.sramGiven = true;
         } else if (!strcmp(a, "--no-boot-warn")) {
             opt.bootWarn = false;
+        } else if (!strcmp(a, "--boot-warn")) {
+            opt.bootWarn = true; // 設定ファイルの boot_warn=off を打ち消す
         } else if (!strcmp(a, "--no-sram")) {
             opt.useSram = false;
         } else if (!strcmp(a, "--screenshot") && hasArg) {
