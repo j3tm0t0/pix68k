@@ -64,6 +64,7 @@
 //   --stereo S       立体視端子 (3D スコープ) を使うソフトの絵の出し方 (設定ファイルの stereo=)。off (既定) は今までどおり、
 //                    sbs は左右の目の絵を左右に並べて出す (Side by Side。platform/stereo_sbs.h)。--screenshot は、
 //                    並べて出していれば並べた絵を書く
+//   --fullscreen     枠なしのフルスクリーンで起動する (Alt + Enter で切り替え)
 //   --stereo-swap    左右の目を入れ替える (設定ファイルの stereo_swap=on。--no-stereo-swap で打ち消す)
 //   --neptune        ネットワークボード Neptune-X (NE2000 互換、$ECE000) をつなぐ (--no-neptune で外す)
 //   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME。host_ether.h)。--neptune も付けたことになる
@@ -306,6 +307,13 @@ public:
     void setStereo(bool on) { stereo_ = on; }
     void setTitle(const char* title) {
         if (window_) SDL_SetWindowTitle(window_, title);
+    }
+    // 枠なしのフルスクリーン (モニタの解像度のまま)。戻すと init() のウィンドウの大きさに戻る
+    void setFullscreen(bool on) {
+        if (window_) SDL_SetWindowFullscreen(window_, (on) ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    }
+    void toggleFullscreen() {
+        if (window_) setFullscreen((SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN_DESKTOP) == 0);
     }
     // 画面の隅の数字 (osd=fps。platform/osd.h)。valid() でなければ出さない。次の present() から出す
     // overlay が false (osd=on) なら、X68000 の画面に重なるときは出さない
@@ -712,6 +720,11 @@ public:
             const uint8_t bit = sc == SDL_SCANCODE_LSHIFT ? 1 : 2;
             shift_ = (uint8_t)(down ? shift_ | bit : shift_ & ~bit);
         }
+        // Alt + Enter: フルスクリーンの切り替え (メニューを開いていても使う。Enter は X68000 にもメニューにも渡さない)
+        if(onFullscreen_ && sc == SDL_SCANCODE_RETURN && (SDL_GetModState() & KMOD_ALT)) {
+            if(down && !repeat) onFullscreen_();
+            return;
+        }
         if (menuOpen()) {
             // メニューには押したときと、上下左右の OS のキーリピートを渡す (↑↓ を押し続けて動かせるように)。ほかのキーの
             // 繰り返しは渡さない (F12 や Enter を押し続けて、閉じる前の確かめをそのまま通り抜けないように。#536)
@@ -807,6 +820,8 @@ public:
     void setCyberUsbDeadzone(int percent) { cyberUsbDeadzone_ = percent; } // cyber_usb_deadzone=
     // ゲームコントローラの Start + Select (Back) を押したときに呼ぶもの (X68000 のリセット)
     void setPadReset(std::function<void()> onReset) { onPadReset_ = onReset; }
+    // Alt + Enter を押したときに呼ぶもの (フルスクリーンの切り替え)。このキーは X68000 に送らない
+    void setFullscreenToggle(std::function<void()> onToggle) { onFullscreen_ = onToggle; }
 
 private:
     bool menuOpen() const { return menu_ && menu_->isOpen(); }
@@ -1271,6 +1286,7 @@ private:
     uint8_t shift_ = 0;        // 押している Shift (bit0 左、bit1 右)
     std::function<void()> onOpen_;
     std::function<void()> onPadReset_;
+    std::function<void()> onFullscreen_;
     platform::PadPairInput padInput_;
     platform::MenuKeyRepeat padRepeat_;
     uint8_t padLastKey_ = 0; // メニューに最後に渡した、ゲームコントローラのキー
@@ -1549,6 +1565,7 @@ struct Options {
     bool busSyncSprite = false; // --bus-sync-sprite (スプライトの読み書きも 1.6 マイクロ秒ごとにそろえる)
     bool cutFc2Pin = false;     // --fc2-cut (FC2 ピンをカットした本体にする)
     int osd = 2;                // osd= (画面の隅の数字。メニューで変えるとすぐに反映する)
+    bool fullscreen = false;    // --fullscreen (枠なしのフルスクリーンで起動する。Alt + Enter で切り替える)
     int videoScale = platform::VIDEO_SCALE_ASPECT; // video_scale= (メニューで変えるとすぐに反映する。既定は hostDefaultSettings())
     int videoFilter = 0;                            // video_filter= (同じ)
     bool sramGiven = false;
@@ -3152,6 +3169,7 @@ int runMachine(Options& opt) {
         delete m;
         return 1;
     }
+    if (opt.fullscreen) video->setFullscreen(true);
     x68k::Renderer renderer(m->video());
     renderer.setTarget(screen, x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_HEIGHT);
     if (stereoOn) {
@@ -3291,6 +3309,7 @@ int runMachine(Options& opt) {
     input.setCyberUsbDeadzone(opt.cyberUsbDeadzone);
     input.setCyberDebug(opt.cyberDebug || getenv("PIX68K_CYBER_DEBUG") != nullptr);
     input.openConnectedPads();
+    input.setFullscreenToggle([&]() { video->toggleFullscreen(); });
     input.setPadReset([&]() {
         m->powerOn();
         printf("gamepad Start+Select: reset\n");
@@ -3645,7 +3664,7 @@ void usage(const char* argv0) {
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--fullscreen] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|host|none] [--vol name=dB]...\n"
@@ -3829,6 +3848,8 @@ int main(int argc, char** argv) {
             snprintf(opt.midiSc55, sizeof opt.midiSc55, "%s", argv[++i]);
             opt.midi = true;
             opt.midiOut = 4;
+        } else if (!strcmp(a, "--fullscreen")) {
+            opt.fullscreen = true;
         } else if (!strcmp(a, "--midi-host-port") && hasArg) {
             if (!strcmp(argv[i + 1], "list")) { // 出力デバイスの一覧を出して終わる
                 if (!listHostMidiPorts(stdout)) fprintf(stderr, "--midi-host-port list: not available in this build (no ALSA)\n");
