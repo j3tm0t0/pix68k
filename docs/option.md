@@ -22,9 +22,10 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 6. [画面の出し方](#画面の出し方)
 7. [音と MIDI](#音と-midi)
 8. [入力 (ジョイスティック、キー)](#入力-ジョイスティックキー)
-9. [設定ファイルと起動の組み合わせ](#設定ファイルと起動の組み合わせ)
-10. [試験、診断用](#試験診断用)
-11. [画面のないところで使う (CI 用)](#画面のないところで使う-ci-用)
+9. [設定メニュー (F12)](#設定メニュー-f12)
+10. [設定ファイルと起動の組み合わせ](#設定ファイルと起動の組み合わせ)
+11. [試験、診断用](#試験診断用)
+12. [画面のないところで使う (CI 用)](#画面のないところで使う-ci-用)
 
 ## ROM とディスク
 
@@ -128,6 +129,54 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | `--cyber-swap` | `cyber_swap` | サイバースティックのポートで、左スティックをスティック、右スティックの上下をスロットルにする |
 | `--cyber-invert-y` | `cyber_invert_y` | サイバースティックのポートで、スティックの上下を反転する |
 | `--cyber-debug` | - | サイバースティックの軸の値を標準エラーに出す (環境変数 `PIX68K_CYBER_DEBUG` でも同じ) |
+
+## 設定メニュー (F12)
+
+実行中に F12 (か Scroll Lock、Application) を押すと、画面の上に設定メニューが開く。開いている間は X68000 を止め、キーも X68000 には送らない。ホスト版では F12 をメニューに使うので、X68000 の XF2 は F12 では打てない (JIS キーボードの無変換で打てる)。ウィンドウを左クリックするとマウスを X68000 のマウスにする (中ボタンのクリックか Ctrl + Alt で戻る)。
+
+| キー | 操作 |
+|---|---|
+| ↑ ↓ | 項目を選ぶ (押し続けると繰り返す) |
+| ← → | 値を変える |
+| Enter | 決める (値の項目は → と同じ) |
+| Esc、BS | 戻る、閉じる |
+| Shift + F12 | 音を鳴らしたまま音量を変えるミキサーを開く、閉じる |
+
+- 値を変えただけでは保存しない。**Save settings** で `--config` のファイルに書く。保存していない変更があるまま閉じようとすると、尋ねる。
+- 電源を入れ直さないと反映されない項目は、動いている値と違うとき項目の横に `*` が付く。**Restart** で反映する。
+- 画面の出し方、画面の隅の数字 (OSD)、音量、サイバースティックの設定は、変えるとすぐに反映する。
+
+### 主のページ
+
+| 項目 | 設定ファイルのキー | 内容 |
+|---|---|---|
+| FD0、FD1 | `fd0`、`fd1` | ディスクの入れ替えと取り出し (ファイルの一覧から選ぶ) |
+| HD0 (SASI)、CD-ROM | `hd0`、`cd` | ハードディスクと CD-ROM のイメージ |
+| CPU、Clock | `cpu`、`clock` | CPU の種類とクロック (Clock は 68000 と 68060 のとき) |
+| RAM、High memory、Local memory | `ram`、`high_mem`、`local_mem` | メモリの量 (High memory は 68030、Local memory は 68060 のとき) |
+| Max speed | `max_speed` | 実時間に間に合う範囲で一番速く動かす |
+| SCSI board、SC0〜SC6 | `scsi_ex`、`sc0`〜`sc6` | 外付け SCSI ボード (68000 のとき) と、SCSI のハードディスクのイメージ |
+| Joystick | - | ジョイスティックのページを開く |
+| Boards | - | 拡張ボードのページを開く |
+| Display | - | 画面の出し方のページを開く (値は「aspect + scanline,curve」のようにまとめて出す) |
+| Sound mixer | `vol_*` | ミキサーのページを開く |
+| OSD | `osd` | 画面の隅の数字。`off`、`fps`、`on` |
+| State slot、Save state、Load state | - | ステートの保存と読み込み (スロット 0〜9) |
+| Reset | - | X68000 をリセットする |
+| Save settings | - | 設定ファイルに保存する |
+| Restart | - | 電源を入れ直す |
+| Close | - | メニューを閉じる |
+
+### ページ
+
+| ページ | 項目 |
+|---|---|
+| Joystick | Joystick 1、Joystick 2 (`joy1`、`joy2`。`digital` か Cyber Stick)、Cyber Stick: swap sticks (`cyber_swap`)、Cyber Stick: invert Y (`cyber_invert_y`) |
+| Boards | FPU board (`fpu_board`)、Mercury Unit (`mercury`)、Neptune-X (`neptune`)、MIDI board (`midi`)、MIDI out (`midi_out`。MIDI board をつなぐときだけ)、Sprite RAM (`sprite_ram`) |
+| Display | Scale (`video_scale`。off、integer、aspect、full)、Scanlines、Curve、Mask (`video_filter`。それぞれ on / off) |
+| Sound mixer | OPM、ADPCM、Mercury PCM、YMF288、MIDI、CD、Master (`vol_*`。-40〜12dB、または off) |
+
+音源の ROM や SoundFont のファイル名は、メニューでは変えない (設定ファイルかオプションで指定する)。
 
 ## 設定ファイルと起動の組み合わせ
 
