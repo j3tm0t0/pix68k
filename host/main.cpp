@@ -64,6 +64,8 @@
 //   --stereo S       立体視端子 (3D スコープ) を使うソフトの絵の出し方 (設定ファイルの stereo=)。off (既定) は今までどおり、
 //                    sbs は左右の目の絵を左右に並べて出す (Side by Side。platform/stereo_sbs.h)。--screenshot は、
 //                    並べて出していれば並べた絵を書く
+//   --window-size WxH  起動時のウィンドウの大きさ (画素。例: 1280x960。既定は 768x512。320x240 から 7680x4320)。起動後は
+//                    ふつうに大きさを変えられる
 //   --stereo-swap    左右の目を入れ替える (設定ファイルの stereo_swap=on。--no-stereo-swap で打ち消す)
 //   --neptune        ネットワークボード Neptune-X (NE2000 互換、$ECE000) をつなぐ (--no-neptune で外す)
 //   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME。host_ether.h)。--neptune も付けたことになる
@@ -1549,6 +1551,7 @@ struct Options {
     bool busSyncSprite = false; // --bus-sync-sprite (スプライトの読み書きも 1.6 マイクロ秒ごとにそろえる)
     bool cutFc2Pin = false;     // --fc2-cut (FC2 ピンをカットした本体にする)
     int osd = 2;                // osd= (画面の隅の数字。メニューで変えるとすぐに反映する)
+    int windowW = 768, windowH = 512; // --window-size (起動時のウィンドウの大きさ)
     int videoScale = platform::VIDEO_SCALE_ASPECT; // video_scale= (メニューで変えるとすぐに反映する。既定は hostDefaultSettings())
     int videoFilter = 0;                            // video_filter= (同じ)
     bool sramGiven = false;
@@ -3141,7 +3144,7 @@ int runMachine(Options& opt) {
         }
         stereo.sbs.setSwap(opt.stereoSwap);
     }
-    if (!screen || !overlay || !video->init(768, 512, stereoOn ? kStereoPitch : x68k::Renderer::MAX_WIDTH)) {
+    if (!screen || !overlay || !video->init(opt.windowW, opt.windowH, stereoOn ? kStereoPitch : x68k::Renderer::MAX_WIDTH)) {
         fprintf(stderr, "video init: %s\n", SDL_GetError());
         delete video;
         free(screen);
@@ -3645,7 +3648,7 @@ void usage(const char* argv0) {
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--window-size WxH] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|host|none] [--vol name=dB]...\n"
@@ -3696,7 +3699,7 @@ int main(int argc, char** argv) {
         "--sram-memsize", "--sram-boot", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
-        "--max-speed-limit", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
+        "--max-speed-limit", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
             i += 2;
@@ -3829,6 +3832,15 @@ int main(int argc, char** argv) {
             snprintf(opt.midiSc55, sizeof opt.midiSc55, "%s", argv[++i]);
             opt.midi = true;
             opt.midiOut = 4;
+        } else if (!strcmp(a, "--window-size") && hasArg) {
+            int w = 0, h = 0;
+            char tail = 0;
+            if (sscanf(argv[++i], "%dx%d%c", &w, &h, &tail) != 2 || w < 320 || h < 240 || w > 7680 || h > 4320) {
+                fprintf(stderr, "--window-size: want WxH from 320x240 to 7680x4320, e.g. 1280x960: %s\n", argv[i]);
+                return 2;
+            }
+            opt.windowW = w;
+            opt.windowH = h;
         } else if (!strcmp(a, "--midi-host-port") && hasArg) {
             if (!strcmp(argv[i + 1], "list")) { // 出力デバイスの一覧を出して終わる
                 if (!listHostMidiPorts(stdout)) fprintf(stderr, "--midi-host-port list: not available in this build (no ALSA)\n");
