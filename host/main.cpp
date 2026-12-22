@@ -2793,6 +2793,11 @@ public:
         opt_.videoScale = scale;
         opt_.videoFilter = filter;
     }
+    bool hasScaleFilter() const override { return true; }
+    void scaleFilterChanged(int up, int down) override {
+        opt_.scaleUp = up;
+        opt_.scaleDown = down;
+    }
     // uart はベアメタル版の行き先。ホスト版は --midi-dump でバイト列をファイルに書くときだけ使える。
     // host (ホスト OS の MIDI デバイス) は、その API を使えるビルドだけ
     bool hasMidiOut(int out) const override {

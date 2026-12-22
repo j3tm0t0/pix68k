@@ -1047,6 +1047,75 @@ void testDiscardConfirm() {
 
 } // namespace
 
+// 拡大と縮小の補間 (Display のページの Scale up と Scale down。scale_up=、scale_down=)。hasScaleFilter() が true の
+// 環境 (ホスト版) だけに出す。変えたらすぐに知らせ、保存していない変更として閉じる前に尋ねる
+void testScaleFilter() {
+    printf("scale up / scale down\n");
+    using namespace platform;
+    char buf[64];
+    // hasVideo() だけの環境 (ベアメタル版) には出さない
+    {
+        struct VideoOnly : FakeHost {
+            bool hasVideo() const override { return true; }
+        } host;
+        Menu m(host);
+        Settings s;
+        m.open(s, s);
+        CHECK_EQ(moveTo(m, "Display"), true);
+        m.key(mk::ENTER);
+        for (int i = 0; i < 10; i++) {
+            CHECK_EQ(strcmp(m.currentLabel(), "Scale up") != 0, 1);
+            CHECK_EQ(strcmp(m.currentLabel(), "Scale down") != 0, 1);
+            m.key(mk::DOWN);
+        }
+    }
+    struct FilterHost : FakeHost {
+        int up = -1, down = -1, calls = 0;
+        bool hasVideo() const override { return true; }
+        bool hasScaleFilter() const override { return true; }
+        void scaleFilterChanged(int u, int d) override {
+            up = u;
+            down = d;
+            calls++;
+        }
+    } fh;
+    Menu m(fh);
+    Settings running, saved;
+    running.scaleUp = SCALE_UP_LINEAR; // メニューで linear にしたが、保存していない
+    running.scaleDown = SCALE_DOWN_NEAREST;
+    saved.scaleUp = SCALE_UP_SHARP;
+    saved.scaleDown = SCALE_DOWN_AREA;
+    m.open(running, saved);
+    CHECK_EQ(moveTo(m, "Display"), true);
+    m.key(mk::ENTER);
+    CHECK_EQ(moveTo(m, "Scale up"), true);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "linear"), 0); // 開いたときは、いま動いている値
+    // linear → sharp → nearest → linear。戻るキーは逆
+    static const char* const kUp[] = {"sharp", "nearest", "linear"};
+    for (int i = 0; i < 3; i++) {
+        m.key(mk::RIGHT);
+        CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), kUp[i]), 0);
+        CHECK_EQ(fh.up, ((int)SCALE_UP_LINEAR + 1 + i) % 3);
+    }
+    m.key(mk::LEFT);
+    CHECK_EQ(m.pending().scaleUp, (int)SCALE_UP_NEAREST);
+    CHECK_EQ(moveTo(m, "Scale down"), true);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "nearest"), 0);
+    m.key(mk::ENTER); // Enter は右と同じ
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "linear"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "area"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().scaleDown, (int)SCALE_DOWN_NEAREST);
+    CHECK_EQ(fh.up, (int)SCALE_UP_NEAREST); // 両方の値を知らせる
+    CHECK_EQ(fh.down, (int)SCALE_DOWN_NEAREST);
+    CHECK_EQ(fh.calls, 7);
+    // 保存していない変更なので、閉じる前に尋ねる
+    m.key(mk::ESC);
+    m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), true);
+}
+
 // 画面の出し方 (Display のページ)。hasVideo() が true の環境だけに出す。Scale (video_scale=) と、効果 (video_filter=) の
 // Scanlines、Curve、Mask。開いたときはいまの値を出し、変えたらすぐに知らせる。選べない組み合わせ (videoAllowed()) は選ばない
 void testScale() {
@@ -3628,6 +3697,7 @@ int main() {
     testFit();
     testFitPages();
     testScale();
+    testScaleFilter();
     testMixer();
     testSoundWindow();
     testOsdSound();

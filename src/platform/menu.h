@@ -22,6 +22,8 @@
 // Pi 3 の curve と、full と mask の組) は選ばない (Scale は飛ばし、効果は変えずに状態の行で知らせる)。
 // モニタの枠 (Bezel。video_filter= の cz-600de / cz-600db。platform/bezel.h) は、off → cz-600de → cz-600db の順に替える
 // (MenuHost::hasBezel() が true のときだけ出す。選べない枠 (絵のファイルがないなど) は飛ばす)。
+// ホスト版 (MenuHost::hasScaleFilter() が true) は、拡大して出すときの補間 (Scale up。scale_up=。nearest、linear、sharp) と、
+// 縮小して出すときの補間 (Scale down。scale_down=。nearest、linear、area) も出す。変えたときは MenuHost::scaleFilterChanged() を呼ぶ。
 // 変えたときは MenuHost::videoChanged() を呼び、すぐに反映する。
 // 画面の隅の数字 (OSD) も、変えたときに MenuHost::osdChanged() を呼び、すぐに反映する。
 //
@@ -494,6 +496,13 @@ public:
         (void)scale;
         (void)filter;
     }
+    // 拡大と縮小の補間 (scale_up=、scale_down=) をメニューで変えられるか (ホスト版だけ。ベアメタル版は使わない)
+    virtual bool hasScaleFilter() const { return false; }
+    // メニューで拡大と縮小の補間を変えた (すぐに反映する。呼ぶ時機は videoChanged() と同じ)
+    virtual void scaleFilterChanged(int up, int down) {
+        (void)up;
+        (void)down;
+    }
     // 音のミキサー (Sound mixer。#300) をメニューに出すか
     virtual bool hasMixer() const { return false; }
     // メニューで音量 (vol_*=) を変えた (すぐに反映する。group は Settings::volume の添字、dB は -40 から 12 か
@@ -634,6 +643,8 @@ public:
         // 画面の拡大もすぐに反映する項目なので、いまの値を出す (画面の隅の数字と右下のバーも同じ)
         pending_.videoScale = running.videoScale;
         pending_.videoFilter = running.videoFilter;
+        pending_.scaleUp = running.scaleUp;
+        pending_.scaleDown = running.scaleDown;
         pending_.osd = running.osd;
         pending_.osdBars = running.osdBars;
         pending_.cyberSwap = running.cyberSwap;
@@ -907,7 +918,7 @@ private:
         // ここからジョイスティックのページの項目
         I_JOY1, I_JOY2, I_CYBER_SWAP, I_CYBER_INVERT_Y, I_PAD_SETUP, I_JOY_BACK,
         // ここから画面の出し方のページの項目
-        I_SCALE, I_SCANLINE, I_CURVE, I_MASK, I_BEZEL, I_DISPLAY_BACK,
+        I_SCALE, I_SCANLINE, I_CURVE, I_MASK, I_BEZEL, I_SCALE_UP, I_SCALE_DOWN, I_DISPLAY_BACK,
         // ここから音のミキサーのページの項目 (I_VOL_OPM からの並びは Settings::volume と同じ)
         I_VOL_OPM, I_VOL_ADPCM, I_VOL_MERCURY, I_VOL_YMF288, I_VOL_MIDI, I_VOL_CD, I_VOL_MASTER, I_MIXER_BACK,
         // 前の版に戻してよいかを尋ねるページ (はじめは No)
@@ -946,6 +957,8 @@ private:
         case I_CURVE:
         case I_MASK: return host_.hasVideo();
         case I_BEZEL: return host_.hasVideo() && host_.hasBezel();
+        case I_SCALE_UP:
+        case I_SCALE_DOWN: return host_.hasVideo() && host_.hasScaleFilter();
         case I_OSD_BARS: return host_.hasOsdBars();
         case I_MIXER: return host_.hasMixer();
         case I_ROLLBACK: return host_.rollbackVersion() != nullptr;
@@ -982,7 +995,7 @@ private:
             "Wi-Fi", "Bluetooth", "State slot", "Save state", "Load state", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Restart", "Close",
             "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "Sprite RAM", "Back",
             "Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Gamepad setup", "Back",
-            "Scale", "Scanlines", "Curve", "Mask", "Bezel", "Back",
+            "Scale", "Scanlines", "Curve", "Mask", "Bezel", "Scale up", "Scale down", "Back",
             "OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back",
             "No", "Yes, roll back and restart",
             "No", "Yes, update and restart",
@@ -1023,6 +1036,8 @@ private:
         case I_CURVE:
         case I_MASK:
         case I_BEZEL: return "video_filter";
+        case I_SCALE_UP: return "scale_up";
+        case I_SCALE_DOWN: return "scale_down";
         case I_OSD: return "osd";
         case I_VOL_OPM: return "vol_opm";
         case I_VOL_ADPCM: return "vol_adpcm";
@@ -1201,6 +1216,12 @@ private:
             t.add(b != nullptr ? b : "off");
             break;
         }
+        case I_SCALE_UP:
+            t.add(scaleUpName(pending_.scaleUp));
+            break;
+        case I_SCALE_DOWN:
+            t.add(scaleDownName(pending_.scaleDown));
+            break;
         case I_MIXER: {
             // 0dB でない音量の数を出す (「default」か「3 changed」)
             int n = 0;
@@ -1513,6 +1534,16 @@ private:
             host_.videoChanged(pending_.videoScale, pending_.videoFilter);
             break;
         }
+        case I_SCALE_UP:
+            // nearest → linear → sharp の順 (戻るキーは逆)
+            pending_.scaleUp = (pending_.scaleUp + dir + 3) % 3;
+            host_.scaleFilterChanged(pending_.scaleUp, pending_.scaleDown);
+            break;
+        case I_SCALE_DOWN:
+            // nearest → linear → area の順 (戻るキーは逆)
+            pending_.scaleDown = (pending_.scaleDown + dir + 3) % 3;
+            host_.scaleFilterChanged(pending_.scaleUp, pending_.scaleDown);
+            break;
         case I_OSD:
             // off (0) → on (2) → fps (1) の順。戻るキーは逆の順
             pending_.osd = dir < 0 ? (pending_.osd == 0 ? 1 : pending_.osd == 1 ? 2 : 0)
@@ -1803,7 +1834,7 @@ private:
     //   (前に保存せずに閉じた分は、開くたびに尋ねない)
     // ディスクのイメージの入れ替え (FD、すぐ反映された CD。cdSwapped()) は数えない (入れ替えるたびに尋ねない)
     bool unsaved() const {
-        static const char* const kLive[] = {"osd", "osd_bars", "video_scale", "video_filter", "vol_opm", "vol_adpcm",
+        static const char* const kLive[] = {"osd", "osd_bars", "video_scale", "video_filter", "scale_up", "scale_down", "vol_opm", "vol_adpcm",
                                             "vol_mercury", "vol_ymf288", "vol_midi", "vol_cd", "vol_master",
                                             "cyber_swap", "cyber_invert_y"};
         for (int i = 0; i < kSettingKeyCount; i++) {

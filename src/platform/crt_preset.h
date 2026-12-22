@@ -99,6 +99,16 @@ inline const char* videoFilterName(int filter) {
     return names[videoBezel(filter)][filter & CRT_EFFECT_BITS];
 }
 
+// scale_up= と scale_down= に書く名前
+inline const char* scaleUpName(int v) {
+    static const char* const names[] = {"nearest", "linear", "sharp"};
+    return v >= 0 && v <= SCALE_UP_SHARP ? names[v] : "?";
+}
+inline const char* scaleDownName(int v) {
+    static const char* const names[] = {"nearest", "linear", "area"};
+    return v >= 0 && v <= SCALE_DOWN_AREA ? names[v] : "?";
+}
+
 // video_scale= に書く名前
 inline const char* videoScaleName(int scale) {
     static const char* const names[VIDEO_SCALE_COUNT] = {"off", "integer", "aspect", "full"};
