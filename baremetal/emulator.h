@@ -598,7 +598,7 @@ private:
     unsigned streamUs_ = 0; // コア 1 のイベントストリームの周期 (run() が決める)
     uint32_t streamProbeWakes_ = FrameTiming::NOT_PROBED; // run() の始めに確かめた結果 (FrameTiming::probeWakes)
     uint32_t streamProbeOnTime_ = 0;                      // 同じく (FrameTiming::probeOnTime)
-    int cpuSpeed_ = 100;
+    int cpuSpeed_ = 100; // Machine::cpuSpeed() の写し (init() で入れ、最高速モードではフレームごとに書く)
     unsigned pauseReq_ = 0;  // コア 0 が書く
     unsigned discardInput_ = 0; // コア 0 が書く (入力を送る側が読む)
     bool discard() const { return __atomic_load_n(&discardInput_, __ATOMIC_ACQUIRE) != 0; }

@@ -101,6 +101,9 @@ public:
     // (書き手が呼ぶ)。最初に鳴らし始める前に埋めた分は数えない
     unsigned takeMissing() { return __atomic_exchange_n(&missing_, 0u, __ATOMIC_RELAXED); }
 
+    // 書いたフレームの数 (32 ビットで一周する。clearStopped() で 0 に戻る)。書き手が呼ぶ
+    unsigned written() const { return __atomic_load_n(&head_, __ATOMIC_RELAXED); }
+
     // どちらからも呼べる
     unsigned fill() const {
         return __atomic_load_n(&head_, __ATOMIC_ACQUIRE) - __atomic_load_n(&tail_, __ATOMIC_ACQUIRE);

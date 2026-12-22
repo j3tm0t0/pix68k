@@ -255,6 +255,66 @@ void testSettings() {
     CHECK_EQ((int)applySetting(s, "pad_log", "on"), (int)SettingResult::OK);
     CHECK_EQ(s.padLog, 1);
     CHECK_EQ((int)applySetting(s, "sram_memsize", "keep"), (int)SettingResult::OK);
+    {
+        // 値は SWITCH.X が SRAM に書くものと同じ
+        struct Case {
+            const char* value;
+            bool scsiEx;
+            int32_t device;
+            uint32_t address;
+        };
+        static const Case kCases[] = {
+            {"keep", false, -1, 0},           {"STD", false, 0, 0},
+            {"hd0", false, 0x8000, 0},        {"HD15", false, 0x8f00, 0},
+            {"2hd0", false, 0x9070, 0},       {"2HD3", false, 0x9370, 0},
+            {"scsi0", true, 0xa000, 0xea0020}, {"SCSI1", true, 0xa000, 0xea0024},
+            {"scsi0", false, 0xa000, 0xfc0000}, {"scsi6", false, 0xa000, 0xfc0018},
+            {"rom$EA0020", false, 0xa000, 0xea0020}, {"RAM$ed0100", false, 0xb000, 0xed0100},
+        };
+        int32_t device;
+        uint32_t address;
+        for (const Case& c : kCases) {
+            CHECK_EQ(platform::parseSramBoot(c.value, c.scsiEx, device, address), true);
+            CHECK_EQ(device, c.device);
+            CHECK_EQ(address, c.address);
+        }
+        static const char* const kBad[] = {"rom", "rom$", "rom$EA0021", "rom$1000000", "ram$xyz", "hd", "hd16",
+                                           "2hd4", "scsi7", "scsi", "fd0"};
+        for (const char* v : kBad) CHECK_EQ(platform::parseSramBoot(v, false, device, address), false);
+        platform::Settings b;
+        CHECK_EQ((int)applySetting(b, "sram_boot", "rom$ea0020"), (int)SettingResult::OK);
+        CHECK_EQ((int)applySetting(b, "sram_boot", "typo"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ(strcmp(b.sramBoot, "rom$ea0020"), 0);
+        // scsiN は SCSI のない構成 (68000 で scsi_ex=off) では使えない (ホスト版は最初の起動で断る)
+        CHECK_EQ(platform::sramBootIsScsi("SCSI0"), true);
+        CHECK_EQ(platform::sramBootIsScsi("sc"), false);
+        CHECK_EQ(platform::sramBootIsScsi("std"), false);
+        CHECK_EQ(platform::sramBootUsable("scsi0", 68000, false), false);
+        CHECK_EQ(platform::sramBootUsable("scsi0", 68000, true), true);
+        CHECK_EQ(platform::sramBootUsable("scsi0", 68030, false), true);
+        CHECK_EQ(platform::sramBootUsable("scsi0", 68060, false), true);
+        CHECK_EQ(platform::sramBootUsable("rom$ea0020", 68000, false), true);
+        platform::Settings c;
+        x68k::Config cfg;
+        CHECK_EQ((int)applySetting(c, "sram_boot", "scsi0"), (int)SettingResult::OK);
+        // toConfig() は scsiN の N を渡し、番地は Machine がつながっている SCSI で決める (x68k_test)
+        c.toConfig(cfg);
+        CHECK_EQ(cfg.sramBootDevice, 0xa000);
+        CHECK_EQ(cfg.sramBootScsiId, 0);
+        CHECK_EQ((int)applySetting(c, "sram_boot", "SCSI3"), (int)SettingResult::OK);
+        c.toConfig(cfg);
+        CHECK_EQ(cfg.sramBootScsiId, 3);
+        CHECK_EQ((int)applySetting(c, "sram_boot", "rom$ea0020"), (int)SettingResult::OK);
+        c.toConfig(cfg);
+        CHECK_EQ(cfg.sramBootScsiId, -1);
+        CHECK_EQ(cfg.sramBootAddress, 0xea0020u);
+        // 書かなければ (既定) 変えない
+        platform::Settings d;
+        x68k::Config dcfg;
+        d.toConfig(dcfg);
+        CHECK_EQ(dcfg.sramBootDevice, -1);
+        CHECK_EQ(dcfg.sramBootScsiId, -1);
+    }
     CHECK_EQ(s.fixSramMemsize, 0);
     // video_scale= と video_filter= (画面の出し方)
     {
@@ -564,6 +624,17 @@ void testSettings() {
     CHECK_EQ(s.midi, 1);
     CHECK_EQ((int)applySetting(s, "midi_out", "uart"), (int)SettingResult::OK);
     CHECK_EQ(s.midiOut, 1);
+    CHECK_EQ((int)applySetting(s, "midi_out", "host"), (int)SettingResult::OK);
+    CHECK_EQ(s.midiOut, 5);
+    CHECK_EQ(s.midiHostPort[0], 0);
+    CHECK_EQ((int)applySetting(s, "midi_host_port", "Roland"), (int)SettingResult::OK);
+    CHECK_EQ(strcmp(s.midiHostPort, "Roland"), 0);
+    CHECK_EQ(s.midiHostDelay, 0);
+    CHECK_EQ((int)applySetting(s, "midi_host_delay", "25"), (int)SettingResult::OK);
+    CHECK_EQ(s.midiHostDelay, 25);
+    CHECK_EQ((int)applySetting(s, "midi_host_delay", "501"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "midi_host_delay", "-1"), (int)SettingResult::BAD_VALUE);
+    s.midiHostDelay = 0;
     CHECK_EQ((int)applySetting(s, "midi_out", "usb"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ((int)applySetting(s, "midi_sf2", "GeneralUser.sf2"), (int)SettingResult::OK);
     CHECK_EQ(strcmp(s.midiSf2, "GeneralUser.sf2"), 0);
@@ -713,11 +784,19 @@ void testSettings() {
         c.toConfig(cfg);
         CHECK_EQ(cfg.busArea[x68k::Config::BUS_AREA_SPRITE].write.period, 0);
     }
+    // 古い書き方の speed060= は clock= に読み替える (50MHz の 40% は 20MHz で、下限の 25MHz にする)。Config::speed060 は
+    // 100 のまま。max_speed_limit= は、上限の速さが同じになるよう limit × 100 / speed060 にする
     applySetting(c, "speed060", "40");
     applySetting(c, "max_speed_limit", "150");
     c.toConfig(cfg);
-    CHECK_EQ(cfg.speed060, 40);
-    CHECK_EQ(cfg.maxSpeedLimit060, 150);
+    CHECK_EQ(cfg.speed060, 100);
+    if (x68k::Config::has020()) CHECK_EQ(cfg.cpuHz, 25000000u);
+    CHECK_EQ(cfg.maxSpeedLimit060, 300); // 50MHz の 150% = 75MHz は、読み替えた 25MHz の 300%
+    CHECK_EQ(c.usesSpeed060(), true);
+    applySetting(c, "speed060", "100");
+    CHECK_EQ(c.usesSpeed060(), false);
+    CHECK_EQ(c.effectiveMaxSpeedLimit(), 150);
+    applySetting(c, "max_speed_limit", "0");
     Settings d;
     applySetting(d, "clock", "10");
     x68k::Config cfg2;
@@ -725,14 +804,47 @@ void testSettings() {
     CHECK_EQ(cfg2.cpuHz, 10000000u);
     CHECK_EQ(cfg2.localMemSize, 0u);
 
-    // clock= は CPU ごとに読む: 68060 は 50 (既定)、75、100、68000 は 10、16 (既定)、24。合わない値はその CPU の既定
+    // clock= は CPU ごとに読む: 68060 は 25 から 196 (既定 50)、68000 は 10、16 (既定)、24。合わない値はその CPU の既定
     Settings e;
     CHECK_EQ((int)applySetting(e, "clock", "75"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(e, "clock", "100"), (int)SettingResult::OK);
-    CHECK_EQ((int)applySetting(e, "clock", "125"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(e, "clock", "125"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(e, "clock", "50"), (int)SettingResult::OK);
-    CHECK_EQ((int)applySetting(e, "clock", "60"), (int)SettingResult::BAD_VALUE);
-    CHECK_EQ((int)applySetting(e, "clock", "25"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(e, "clock", "60"), (int)SettingResult::OK);
+    CHECK_EQ((int)applySetting(e, "clock", "25"), (int)SettingResult::OK);
+    CHECK_EQ((int)applySetting(e, "clock", "196"), (int)SettingResult::OK);
+    CHECK_EQ((int)applySetting(e, "clock", "197"), (int)SettingResult::BAD_VALUE); // $0CB8 が 16 ビットの符号付きに入らない
+    CHECK_EQ((int)applySetting(e, "clock", "9"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(e, "clock", "11"), (int)SettingResult::BAD_VALUE); // 10、16、24 の間は 68000 にも 68060 にもない
+    CHECK_EQ((int)applySetting(e, "clock", "23"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ(e.clockMHz, 196);
+    CHECK_EQ(Settings::clockFor(68060, 24), 50); // 68000 のクロックは 68060 では既定の 50
+    CHECK_EQ(Settings::clockFor(68060, 25), 25);
+    CHECK_EQ(Settings::clockFor(68060, 61), 61);
+    CHECK_EQ(Settings::clockFor(68060, 196), 196);
+    CHECK_EQ(Settings::clockFor(68000, 60), 16);
+    // speed060= の読み替え: clock × speed060 / 100 を四捨五入して 25 から 196 に収める
+    CHECK_EQ(Settings::clockWithSpeed060(68060, 50, 120), 60);
+    CHECK_EQ(Settings::clockWithSpeed060(68060, 75, 110), 83); // 82.5
+    CHECK_EQ(Settings::clockWithSpeed060(68060, 16, 120), 60); // clock=16 のままなら 50MHz の 120%
+    CHECK_EQ(Settings::clockWithSpeed060(68060, 100, 6400), 196);
+    CHECK_EQ(Settings::clockWithSpeed060(68060, 50, 5), 25);
+    CHECK_EQ(Settings::clockWithSpeed060(68060, 75, 100), 75);
+    CHECK_EQ(Settings::clockWithSpeed060(68000, 16, 200), 16); // 68060 だけ
+    // 範囲に収める前の値 (範囲の外ならログに出す)
+    CHECK_EQ(Settings::speed060ClockUnclamped(68060, 50, 20), 10);
+    CHECK_EQ(Settings::speed060ClockUnclamped(68060, 100, 400), 400);
+    CHECK_EQ(Settings::speed060ClockUnclamped(68060, 50, 120), 60);
+    CHECK_EQ(Settings::speed060ClockUnclamped(68060, 75, 100), 75);
+    // max_speed_limit= は上限の速さ (MHz) を変えない: clock × limit / 読み替えたクロック
+    CHECK_EQ(Settings::maxSpeedLimitWithSpeed060(68060, 50, 200, 120), 167);  // 100MHz / 60MHz
+    CHECK_EQ(Settings::maxSpeedLimitWithSpeed060(68060, 50, 150, 120), 125);  // 75MHz / 60MHz
+    CHECK_EQ(Settings::maxSpeedLimitWithSpeed060(68060, 50, 150, 40), 300);   // 75MHz / 25MHz (下限で丸めたクロック)
+    CHECK_EQ(Settings::maxSpeedLimitWithSpeed060(68060, 50, 800, 600), 204);  // 400MHz / 196MHz (上限で丸めたクロック)
+    CHECK_EQ(Settings::maxSpeedLimitWithSpeed060(68060, 75, 200, 110), 181);  // 150MHz / 83MHz (四捨五入したクロック)
+    CHECK_EQ(Settings::maxSpeedLimitWithSpeed060(68060, 50, 0, 120), 0);      // 上限なしのまま
+    CHECK_EQ(Settings::maxSpeedLimitWithSpeed060(68060, 100, 6400, 5), 6400); // 6400MHz / 25MHz は SPEED_MAX まで
+    CHECK_EQ(Settings::maxSpeedLimitWithSpeed060(68000, 16, 200, 120), 200);
     CHECK_EQ(Settings::clockFor(68000, 75), 16);
     CHECK_EQ(Settings::clockFor(68000, 10), 10);
     CHECK_EQ(Settings::clockFor(68030, 10), 25);
@@ -758,6 +870,25 @@ void testSettings() {
         f.toConfig(cfg100);
         CHECK_EQ(cfg100.cpuHz, 100000000u);
         CHECK_EQ(cfg100.busWait060, 12);
+        // 好きな MHz (オシレータを替えたのと同じ): 60MHz の 68060。本体のバスの 1 回は 120ns のまま (7.2 サイクル)
+        applySetting(f, "clock", "60");
+        x68k::Config cfg60;
+        f.toConfig(cfg60);
+        CHECK_EQ(cfg60.cpuHz, 60000000u);
+        CHECK_EQ(cfg60.busWait060, 7);
+        CHECK_EQ(cfg60.busWait060Sub, 72ull * m68k::Cpu020::SUB / 10);
+        CHECK_EQ(cfg60.speed060, 100);
+        // 古い書き方: clock=50 と speed060=120 は clock=60 と同じ Config
+        Settings g;
+        applySetting(g, "cpu", "68060");
+        applySetting(g, "clock", "50");
+        applySetting(g, "speed060", "120");
+        x68k::Config cfgOld;
+        g.toConfig(cfgOld);
+        CHECK_EQ(cfgOld.cpuHz, cfg60.cpuHz);
+        CHECK_EQ(cfgOld.busWait060Sub, cfg60.busWait060Sub);
+        CHECK_EQ(cfgOld.speed060, 100);
+        CHECK_EQ(g.effectiveClockMHz(), 60);
         applySetting(f, "cpu", "68000");
         x68k::Config cfg5;
         f.toConfig(cfg5);

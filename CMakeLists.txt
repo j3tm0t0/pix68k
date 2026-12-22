@@ -351,6 +351,29 @@ if(WIN32)
 endif()
 target_compile_options(host_serial_test PRIVATE -Wall -Wextra)
 add_test(NAME host_serial_test COMMAND host_serial_test)
+# ホスト版の MIDI の行き先 midi_out=host (host/host_midi.cpp) が使う OS の MIDI の API: Windows は WinMM (midiOut*、
+# timeBeginPeriod)、macOS は CoreMIDI、Linux は ALSA のシーケンサ (libasound がなければ、使えないと知らせるだけになる)
+if(NOT WIN32 AND NOT APPLE)
+  find_package(ALSA)
+endif()
+function(pix68k_host_midi target)
+  if(WIN32)
+    target_link_libraries(${target} winmm)
+  elseif(APPLE)
+    target_link_libraries(${target} "-framework CoreMIDI" "-framework CoreFoundation")
+  elseif(ALSA_FOUND)
+    target_compile_definitions(${target} PRIVATE PIX68K_HAVE_ALSA)
+    target_include_directories(${target} PRIVATE ${ALSA_INCLUDE_DIRS})
+    target_link_libraries(${target} ${ALSA_LIBRARIES})
+  endif()
+endfunction()
+# デバイスは偽物に差し替えて試す
+add_executable(host_midi_test tests/unit/host_midi_test.cpp host/host_midi.cpp)
+target_include_directories(host_midi_test PRIVATE host src tests/unit)
+target_link_libraries(host_midi_test Threads::Threads)
+pix68k_host_midi(host_midi_test)
+target_compile_options(host_midi_test PRIVATE -Wall -Wextra)
+add_test(NAME host_midi_test COMMAND host_midi_test)
 # ホスト版の FUK のシリアルポートの口 (pty、Windows では名前付きパイプの先に偽物の装置を置く) と、ベアメタル版のリング
 add_executable(host_fuk_test tests/unit/host_fuk_test.cpp host/host_fuk.cpp)
 target_include_directories(host_fuk_test PRIVATE host src tests/unit)
@@ -434,6 +457,11 @@ add_executable(bezel_test tests/unit/bezel_test.cpp)
 target_include_directories(bezel_test PRIVATE src)
 target_compile_options(bezel_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME bezel_test COMMAND bezel_test)
+
+# Linux のホスト版の midi_out=host の時刻の計算 (host/alsa_midi_clock.h)。ALSA は使わない
+add_executable(alsa_midi_clock_test tests/unit/alsa_midi_clock_test.cpp)
+target_compile_options(alsa_midi_clock_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME alsa_midi_clock_test COMMAND alsa_midi_clock_test)
 
 add_executable(osd_test tests/unit/osd_test.cpp)
 target_include_directories(osd_test PRIVATE src)
@@ -837,6 +865,16 @@ add_test(NAME x68k_iocs_wait060_75mhz COMMAND iocs_wait060 --ipl ${X68030_IPLROM
 set_tests_properties(x68k_iocs_wait060_75mhz PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME x68k_iocs_wait060_100mhz COMMAND iocs_wait060 --ipl ${X68030_IPLROM} --min 950 --max 1050 --clock 100)
 set_tests_properties(x68k_iocs_wait060_100mhz PROPERTIES SKIP_RETURN_CODE 77)
+# 好きなクロック (clock=60、clock=61) と下限の 25MHz でも同じ長さになる
+add_test(NAME x68k_iocs_wait060_25mhz COMMAND iocs_wait060 --ipl ${X68030_IPLROM} --min 950 --max 1050 --clock 25)
+set_tests_properties(x68k_iocs_wait060_25mhz PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME x68k_iocs_wait060_60mhz COMMAND iocs_wait060 --ipl ${X68030_IPLROM} --min 950 --max 1050 --clock 60)
+set_tests_properties(x68k_iocs_wait060_60mhz PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME x68k_iocs_wait060_61mhz COMMAND iocs_wait060 --ipl ${X68030_IPLROM} --min 950 --max 1050 --clock 61)
+set_tests_properties(x68k_iocs_wait060_61mhz PROPERTIES SKIP_RETURN_CODE 77)
+# 上限の 196MHz ($0CB8 = 32666。16 ビットの符号付きに入る最大のクロック。Config::CLOCK060_MAX)
+add_test(NAME x68k_iocs_wait060_196mhz COMMAND iocs_wait060 --ipl ${X68030_IPLROM} --min 950 --max 1050 --clock 196)
+set_tests_properties(x68k_iocs_wait060_196mhz PROPERTIES SKIP_RETURN_CODE 77)
 # 68060 で動く IPL ROM 1.6 は書き換えないので、1 単位は 1ms にならない (待ちのループの間はデータキャッシュが無効で、
 # 1 周に本体の RAM を 9 回読む。50MHz で 1000 単位 約 2171ms。docs/060turbo.md の「68060 のサイクル数」と #123)。
 # 本体のメモリの読み出しの時間 (Cpu020 の MISS060_MAIN) や、ループの間の CACR ($20808000。EDC が 0 でデータキャッシュは無効) が変わったら
@@ -846,6 +884,11 @@ set(ROM30_060 "$ENV{HOME}/.cache/pix68k/rom/ROM30_060.DAT" CACHE FILEPATH "IPL R
 add_test(NAME x68k_iocs_wait060_rom16 COMMAND iocs_wait060 --ipl ${IPLROM060} --rom30 ${ROM30_060} --any-rom
   --loop-cacr 20808000 --min 2050 --max 2300)
 set_tests_properties(x68k_iocs_wait060_rom16 PROPERTIES SKIP_RETURN_CODE 77)
+# IPL ROM 1.6 で上限の 196MHz: $0CB8 は 32653 で 16 ビットの符号付きに入る。待ちのループの回数は書き換えないので、1 単位は
+# クロックに比例して長くなる (1000 単位 約 7.69 秒)
+add_test(NAME x68k_iocs_wait060_rom16_196mhz COMMAND iocs_wait060 --ipl ${IPLROM060} --rom30 ${ROM30_060} --any-rom
+  --loop-cacr 20808000 --min 7300 --max 8100 --clock 196)
+set_tests_properties(x68k_iocs_wait060_rom16_196mhz PROPERTIES SKIP_RETURN_CODE 77)
 # 外付け SCSI のハードディスク (SCSI_EX_HDS。Human68k を入れた HDS) から、SASI の機種 (68000) が ROM 起動するか。
 # SRAM の起動デバイスを ROM 起動 ($EA0020、ID 0) にして起動し、プロンプトが出るかを見る。イメージか ROM がなければ飛ばす
 set(SCSI_EX_HDS "$ENV{HOME}/.cache/pix68k/disk/HUMAN302.HDS" CACHE FILEPATH "Human68k を入れた SCSI のハードディスクのイメージ")
@@ -949,7 +992,7 @@ if(PIX68K_HOST)
     find_package(SDL2 CONFIG)
   endif()
   if(SDL2_FOUND)
-    add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_file.cpp host/host_serial.cpp host/host_fuk.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
+    add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_file.cpp host/host_serial.cpp host/host_fuk.cpp host/host_midi.cpp host/alsa_midi.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
     target_include_directories(pix68k PRIVATE src)
     target_compile_options(pix68k PRIVATE -Wall -Wextra)
     if(WIN32 AND TARGET SDL2::SDL2main)
@@ -965,6 +1008,7 @@ if(PIX68K_HOST)
       # RS-232C の TCP は Winsock を使う
       target_link_libraries(pix68k ws2_32)
     endif()
+    pix68k_host_midi(pix68k)
     # Neptune-X の neptune_link=pcap:IF に使う。なければ pcap の口なしで作る
     # (Windows は Npcap の wpcap.dll を実行するときに読む (host/host_ether.cpp) ので、ここでは探さない。ビルドに
     # Npcap の SDK は要らない)
@@ -994,19 +1038,27 @@ if(PIX68K_HOST)
     # (ROM がなければテストパターンになるので飛ばす)
     add_test(NAME host_midi COMMAND sh -c
       "test -f \"$HOME/.cache/pix68k/rom/IPLROM.DAT\" || exit 77; '$<TARGET_FILE:pix68k>' --frames 3 --no-sram --wav host_midi.wav --midi --midi-sf2 /nonexistent.sf2")
-    set_tests_properties(host_midi PROPERTIES PASS_REGULAR_EXPRESSION "midi: cannot load the SoundFont /nonexistent.sf2"
+    # (Windows の sh は /nonexistent.sf2 を C:/.../nonexistent.sf2 にして渡すので、前に何が付いてもよい)
+    set_tests_properties(host_midi PROPERTIES PASS_REGULAR_EXPRESSION "midi: cannot load the SoundFont .*/nonexistent.sf2"
       SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
     # MT-32 の音源: 読めない ROM (ないファイル、大きさの違うファイル) は、知らせて音源なしで続ける
     add_test(NAME host_midi_mt32 COMMAND sh -c
       "test -f \"$HOME/.cache/pix68k/rom/IPLROM.DAT\" || exit 77; '$<TARGET_FILE:pix68k>' --frames 3 --no-sram --wav host_midi_mt32.wav --midi-mt32-ctrl /nonexistent.rom --midi-mt32-pcm '${CMAKE_SOURCE_DIR}/LICENSE'")
     set_tests_properties(host_midi_mt32 PROPERTIES
-      PASS_REGULAR_EXPRESSION "midi: cannot load the MT-32 ROMs /nonexistent.rom and .*LICENSE: the CONTROL ROM is not"
+      PASS_REGULAR_EXPRESSION "midi: cannot load the MT-32 ROMs .*/nonexistent.rom and .*LICENSE: the CONTROL ROM is not"
       SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
     # SC-55mkII の音源: ROM のないディレクトリは、知らせて音源なしで続ける
     add_test(NAME host_midi_sc55 COMMAND sh -c
       "test -f \"$HOME/.cache/pix68k/rom/IPLROM.DAT\" || exit 77; '$<TARGET_FILE:pix68k>' --frames 3 --no-sram --wav host_midi_sc55.wav --midi-sc55 '${CMAKE_SOURCE_DIR}/external'")
     set_tests_properties(host_midi_sc55 PROPERTIES
       PASS_REGULAR_EXPRESSION "midi: .*external: no rom1.bin \\(R15199858, 32768 bytes\\); MIDI is not played"
+      SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+    # ホスト OS の MIDI デバイス (midi_out=host): 開けないデバイスは、知らせて音源なしで続ける (ないデバイスの番号を断る。
+    # libasound なしでビルドした Linux 版は、使えないと知らせる)
+    add_test(NAME host_midi_host_bad_port COMMAND sh -c
+      "test -f \"$HOME/.cache/pix68k/rom/IPLROM.DAT\" || exit 77; '$<TARGET_FILE:pix68k>' --frames 3 --no-sram --no-audio --midi-host-port 9999")
+    set_tests_properties(host_midi_host_bad_port PROPERTIES
+      PASS_REGULAR_EXPRESSION "midi: .*; MIDI is not played"
       SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
     # UART の出力 (ホスト版はファイルに書く): 電源を入れたときのリセットで、16 のチャネルの音を止めるバイト (80 バイト) を書く
     add_test(NAME host_midi_uart COMMAND sh -c

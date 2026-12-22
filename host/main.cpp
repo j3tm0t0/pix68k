@@ -27,9 +27,9 @@
 //   --test-pattern   X68000 を動かさず、M0 のテストパターンを出す (キーを押すと色が変わる)
 //   --clock 10|16|24 X68000 の CPU のクロック (MHz)。10 は初代〜SUPER、16 は XVI (既定)、24 は XVI を 24MHz に
 //                    クロックアップしたもの
-//   --clock 50|75|100  --cpu 68060 のときの 68060 のクロック (MHz)。50 は実機の 060turbo (既定)、75 は実機の 060turbo を
-//                    オーバークロックして使う構成、100 は実機にはない速さ。CPU に合わないクロックは使わない
-//                    (警告を出して、その CPU の既定にする)
+//   --clock 25..196  --cpu 68060 のときの 68060 のクロック (MHz)。50 は実機の 060turbo (既定)。ほかの値は、ボードの
+//                    オシレータを替えたのと同じ扱いで、本体のバス (25MHz) の時間は変わらない。CPU に合わないクロックは
+//                    使わない (警告を出して、その CPU の既定にする)
 //   --cpu 68000|68030  68030 なら X68030 (68030 25MHz と 68882)。IPL ROM は IPLROM30.DAT を読み、
 //                    SRAM の既定は ~/.cache/pix68k/sram30.dat になる
 //   --ipl FILE       IPL ROM のファイル (既定は -r の場所の IPLROM.DAT / IPLROM30.DAT)
@@ -83,7 +83,14 @@
 //                    dB は -40 から 12 の整数か off (既定は 0)。何度でも書ける。設定ファイルでは vol_opm=-6 のように書く
 //   --midi-out OUT   MIDI の音源: sf2 (既定。--midi-sf2 の SoundFont)、mt32 (--midi-mt32-ctrl と --midi-mt32-pcm の
 //                    ROM で Munt を鳴らす)、sc55 (--midi-sc55 の ROM で Nuked-SC55 を鳴らす)、none (捨てる)。
+//                    host (ホスト OS の MIDI 出力デバイスに送る。--midi-host-port で選ぶ)、
 //                    uart (ベアメタル版で UART から実機の音源に送るバイト列を、--midi-dump のファイルに書く)
+//   --midi-host-port list|N|NAME  --midi-out host の出力デバイス。list は一覧を出して終わる。N は一覧の番号、NAME は名前の
+//                    一部 (大文字と小文字は区別しない)。指定しなければ OS の既定。--midi と --midi-out host も付けたことになる
+//                    (設定ファイルでは midi_host_port=)。--midi-uart-family で、止めるバイトと送り直しを MT-32 向けにできる。
+//                    Linux は ALSA のシーケンサのキューで、そのフレームが鳴る時刻に合わせて送る (host/alsa_midi.h)
+//   --midi-delay MS  Linux の --midi-out host で、MIDI をそのフレームが鳴る時刻より何 ms 遅らせるか
+//                    (既定 0。0-500。相手の音源の遅れの分を合わせる。設定ファイルでは midi_host_delay=)
 //   --midi-mt32-ctrl FILE  MT-32 / CM-32L の CONTROL の ROM。--midi と --midi-out mt32 も付けたことになる
 //   --midi-mt32-pcm FILE   MT-32 / CM-32L の PCM の ROM。--midi と --midi-out mt32 も付けたことになる
 //   --midi-sc55 DIR  SC-55mkII の 5 つの ROM を置いたディレクトリ (platform/sc55_synth.h)。--midi と --midi-out sc55 も
@@ -91,7 +98,7 @@
 //   --midi-dump FILE MIDI のバイト列をファイルに書く (試験用)。--midi-out uart なら、ベアメタル版が UART に送るバイト列
 //                    (リセットのときに止めるバイトを差し込んだもの。platform/uart_midi.h)。それ以外なら、音源に渡したバイト列
 //                    (音源が鳴らせなくても書く)
-//   --midi-uart-family gs|mt32  --midi-out uart の先の音源 (設定ファイルの midi_uart_family=)。止めるバイトが変わる
+//   --midi-uart-family gs|mt32  --midi-out uart と host の先の音源 (設定ファイルの midi_uart_family=)。止めるバイトが変わる
 //   --sc ID FILE     SCSI のハードディスクのイメージ (HDS、512 バイト / ブロック) を SCSI ID (0-6) につなぐ。
 //                    外付け SCSI ボードがあればそちら、なければ内蔵 SCSI (X68030 と 060turbo) につなぐ
 //   --cd FILE        CD-ROM のイメージ (ISO、2048 バイト / セクタ。または CUE シートと、そこに書かれた BIN / WAV) を
@@ -101,8 +108,8 @@
 //   --max-speed      CPU (68000 / 68030 / 68060) の命令を、実時間に間に合う範囲で一番速く動かす (x68k/max_speed.h。周辺機器と
 //                    画面は実時間のまま)。終わるときに、そのときの速さ (既定のクロックの何 % か。060turbo では
 //                    選んだクロック (--clock) の実機の 68060 の何 % か) を出す
-//   --speed060 N     060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %。5 から 6400、既定 100)。100 で命令の
-//                    サイクル数が MC68060UM の表どおりになる。小さくすると実機より遅くなり、ホストの負荷が下がる
+//   --speed060 N     古い書き方。060turbo のクロックを --clock × N / 100 (MHz。四捨五入して 25 から 196) に読み替える
+//                    (5 から 6400、既定 100)。--max-speed-limit も、上限の速さが同じになるよう読み替える
 //   --max-speed-limit N  060turbo で、--max-speed が上げる速さの上限 (同じ単位。既定の 0 は上限なし。100 で実機の速さまで)
 //   --bus-sync-sprite  X68030 と 060turbo で、スプライト ($EB0000-$EBFFFF) の読み書きも、I/O と同じ 1.6 マイクロ秒ごとの
 //                    区切りにそろえる (既定はそろえない。測っていない仮定の値。設定ファイルの bus_sync_sprite=on)
@@ -112,6 +119,9 @@
 //                    NetBSD/x68k の X サーバを動かすときの改造 (機種や CPU を問わない) で、ユーザプロセスがスーパーバイザ専用の I/O を mmap して直接使う OS では要る
 //   --sram-memsize fix|keep  fix (既定) なら起動のたびに、SRAM に書かれたメインメモリの容量をエミュレータの容量
 //                    (--ram、既定 4MB) に書き換える。keep なら SRAM の値をそのまま使う (設定ファイルの sram_memsize=)
+//   --sram-boot DEV  起動のたびに SRAM の起動装置を書き換える (SWITCH.X の BOOT= の書き方。std、hd0-hd15、scsi0-scsi6、
+//                    2hd0-2hd3、rom$XXXXXX、ram$XXXXXX。既定 keep は変えない)。SRAM のファイルにも保存される
+//                    (設定ファイルの sram_boot=)
 //   --joy-keys       カーソルキーと Z / X をジョイスティック 1 (上下左右とトリガ A / B) にする。
 //                    これらのキーは X68000 のキーボードには送らない (既定では送る)
 //   --config FILE    設定ファイル (ベアメタル版の pix68k.cfg と同じ形式と項目。platform/settings.h)。
@@ -189,8 +199,10 @@ static inline char* realpath(const char* p, char* out) {
 #include "fuk_read.h"
 #include "host_file.h"
 #include "host_fuk.h"
+#include "host_midi.h"
 #include "host_serial.h"
 #include "real_floppy_dev.h"
+#include "alsa_midi.h"
 
 #include "platform/crt_effect.h"
 #include "platform/cyber_usb.h"
@@ -272,6 +284,11 @@ public:
         window_ = SDL_CreateWindow("pix68k", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
                                    SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
         if (!window_) return false;
+#if defined(_WIN32) && SDL_VERSION_ATLEAST(2, 0, 16)
+        // Windows キー (X68000 の OPT.1 / OPT.2) を押しても、スタートメニューが開かないようにする。このウィンドウが
+        // 選ばれている間だけ効き、Alt + Tab は使える (SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED の既定)
+        SDL_SetWindowKeyboardGrab(window_, SDL_TRUE);
+#endif
         // 速さは X68000 の時間に合わせるので、ホストの垂直同期 (60Hz) は待たない
         renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_ACCELERATED);
         if (!renderer_) renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
@@ -1527,7 +1544,7 @@ struct Options {
     int localMemMB = 128;
     int ramMB = 4;
     bool maxSpeed = false;
-    int speed060 = 100;    // --speed060 (060turbo の命令の速さ。選んだクロックの実機の 68060 を 100 とした %)
+    int speed060 = 100;    // --speed060 (古い書き方。clock × speed060 / 100 の MHz に読み替える)
     int maxSpeedLimit = 0; // --max-speed-limit (060turbo の最高速モードの上限。0 は上限なし)
     bool busSyncSprite = false; // --bus-sync-sprite (スプライトの読み書きも 1.6 マイクロ秒ごとにそろえる)
     bool cutFc2Pin = false;     // --fc2-cut (FC2 ピンをカットした本体にする)
@@ -1537,6 +1554,8 @@ struct Options {
     bool sramGiven = false;
     bool bootWarn = true;          // --no-boot-warn (boot_warn=。platform/boot_warn.h)
     bool fixSramMemorySize = true; // --sram-memsize (false なら keep)
+    bool restarted = false;        // メニューの Restart で runMachine() を呼び直した (最初の起動ではない)
+    char sramBoot[platform::Settings::PATH_SIZE] = {0}; // --sram-boot (空か keep なら変えない)
     char config[1024] = {0};    // --config (空ならなし)
     char profile[64] = {0};     // --profile (空ならなし)
     char profilePath[1024] = {0}; // --profile のファイル (--config のディレクトリの pix68k-NAME.cfg)
@@ -1576,12 +1595,14 @@ struct Options {
     char midiSf2[1024] = {0};     // その音源の SoundFont (空なら鳴らさない)
     int midiVoices = 48;
     int volume[platform::Settings::VOLUMES] = {}; // --vol / vol_*= (音源ごとの音量と全体の音量。dB。x68k::Sound::Volume の順)
-    int midiOut = 0;              // MIDI の音源 (platform::Settings::midiOut と同じ値。0 sf2、1 uart、2 none、3 mt32)
+    int midiOut = 0;              // MIDI の音源 (platform::Settings::midiOut と同じ値。0 sf2、1 uart、2 none、3 mt32、4 sc55、5 host)
     char midiMt32Ctrl[1024] = {0}; // MT-32 の音源の ROM
     char midiMt32Pcm[1024] = {0};
     char midiSc55[1024] = {0};     // SC-55mkII の ROM のディレクトリ
+    char midiHostPort[1024] = {0}; // midi_out=host の出力デバイス (番号か名前の一部。空なら OS の既定)
     char midiDump[1024] = {0};     // --midi-dump のファイル (空なら書かない)
-    int midiUartFamily = 0;        // --midi-out uart の先の音源 (0 gs、1 mt32)
+    int midiUartFamily = 0;        // --midi-out uart と host の先の音源 (0 gs、1 mt32)
+    int midiDelay = 0;             // --midi-delay (Linux の --midi-out host で、フレームが鳴る時刻より遅らせる ms)
     char scsiExRom[1024] = {0};   // その ROM (空なら romDir/SCSIEXROM.DAT)
     char sc[8][1024] = {};        // SCSI ID ごとのハードディスクのイメージ
     char cd[1024] = {0};          // CD-ROM のイメージ
@@ -1811,7 +1832,8 @@ void applySettings(const platform::Settings& s, Options& opt) {
     for (int d = 0; d < 2; d++) configPath(opt.config, s.fd[d], opt.diskPath[d], sizeof opt.diskPath[d]);
     configPath(opt.config, s.hd0, opt.hdfPath, sizeof opt.hdfPath);
     opt.cpu = s.cpu;
-    opt.clockMHz = s.cpu == 68030 ? 16 : s.effectiveClockMHz(); // 68060 では 50、75、100
+    // 68060 では 25 から 196 (speed060= の読み替えは、Machine を作るときに clockWithSpeed060() で行う)
+    opt.clockMHz = s.cpu == 68030 ? 16 : platform::Settings::clockFor(s.cpu, s.clockMHz);
     opt.ramMB = s.ramMB;
     opt.highMemMB = s.highMemMB;
     opt.localMemMB = s.localMemMB >= 0 ? s.localMemMB : 128;
@@ -1824,6 +1846,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     opt.videoScale = s.videoScale;
     opt.videoFilter = s.videoFilter;
     opt.fixSramMemorySize = s.fixSramMemsize != 0;
+    platform::copyString(opt.sramBoot, sizeof opt.sramBoot, s.sramBoot);
     opt.bootWarn = s.bootWarn != 0;
     opt.scsiEx = s.scsiEx != 0;
     configPath(opt.config, s.scsiExRom, opt.scsiExRom, sizeof opt.scsiExRom);
@@ -1855,6 +1878,8 @@ void applySettings(const platform::Settings& s, Options& opt) {
     configPath(opt.config, s.midiMt32Ctrl, opt.midiMt32Ctrl, sizeof opt.midiMt32Ctrl);
     configPath(opt.config, s.midiMt32Pcm, opt.midiMt32Pcm, sizeof opt.midiMt32Pcm);
     configPath(opt.config, s.midiSc55, opt.midiSc55, sizeof opt.midiSc55);
+    platform::copyString(opt.midiHostPort, sizeof opt.midiHostPort, s.midiHostPort);
+    opt.midiDelay = s.midiHostDelay;
     opt.midiUartFamily = s.midiUartFamily;
 }
 
@@ -2001,6 +2026,7 @@ platform::Settings runningSettings(const Options& opt) {
     s.videoScale = opt.videoScale;
     s.videoFilter = opt.videoFilter;
     s.fixSramMemsize = opt.fixSramMemorySize;
+    platform::copyString(s.sramBoot, sizeof s.sramBoot, opt.sramBoot);
     s.bootWarn = opt.bootWarn ? 1 : 0;
     s.scsiEx = opt.scsiEx;
     platform::copyString(s.scsiExRom, sizeof s.scsiExRom, opt.scsiExRom);
@@ -2032,6 +2058,8 @@ platform::Settings runningSettings(const Options& opt) {
     platform::copyString(s.midiMt32Ctrl, sizeof s.midiMt32Ctrl, opt.midiMt32Ctrl);
     platform::copyString(s.midiMt32Pcm, sizeof s.midiMt32Pcm, opt.midiMt32Pcm);
     platform::copyString(s.midiSc55, sizeof s.midiSc55, opt.midiSc55);
+    platform::copyString(s.midiHostPort, sizeof s.midiHostPort, opt.midiHostPort);
+    s.midiHostDelay = opt.midiDelay;
     s.midiUartFamily = opt.midiUartFamily;
     // コマンドラインで今のディレクトリから渡したもの (-0、-h、--sc、--cd など) は絶対パスにする。相対パスの値は
     // メニューで選んだ --image-dir からのパスとみなすため (cfgValue())
@@ -2578,8 +2606,12 @@ public:
         opt_.videoScale = scale;
         opt_.videoFilter = filter;
     }
-    // uart はベアメタル版の行き先。ホスト版は --midi-dump でバイト列をファイルに書くときだけ使える
-    bool hasMidiOut(int out) const override { return out != 1 || opt_.midiDump[0] != 0; }
+    // uart はベアメタル版の行き先。ホスト版は --midi-dump でバイト列をファイルに書くときだけ使える。
+    // host (ホスト OS の MIDI デバイス) は、その API を使えるビルドだけ
+    bool hasMidiOut(int out) const override {
+        if (out == 5) return hostMidiSupported();
+        return out != 1 || opt_.midiDump[0] != 0;
+    }
 
 private:
     void statePath(int slot, char* out, size_t size) const { snprintf(out, size, "%s/state%d.p68", opt_.stateDir, slot); }
@@ -2824,15 +2856,38 @@ int runMachine(Options& opt) {
     x68k::Config config;
     config.setCpu(opt.cpu);
     config.fpu030 = opt.fpu030;
-    config.setClockMHz(platform::Settings::clockFor(opt.cpu, opt.clockMHz));
+    // 古い書き方の speed060 (--speed060、speed060=) は、クロックに読み替える (clock × speed060 / 100)
+    config.setClockMHz(platform::Settings::clockWithSpeed060(opt.cpu, opt.clockMHz, opt.speed060));
+    if (opt.cpu == 68060 && opt.speed060 != 100) {
+        // max_speed_limit も読み替えるので、書き直す値を一緒に出す (clock= だけ直すと上限の速さが変わる)
+        const unsigned mhz = (unsigned)(config.cpuHz / 1000000);
+        const int limit = platform::Settings::maxSpeedLimitWithSpeed060(opt.cpu, opt.clockMHz, opt.maxSpeedLimit, opt.speed060);
+        if (limit > 0)
+            fprintf(stderr, "speed060=%d is the old setting; using clock=%u max_speed_limit=%d (write them and remove speed060)\n",
+                    opt.speed060, mhz, limit);
+        else
+            fprintf(stderr, "speed060=%d is the old setting; using clock=%u (write clock=%u and remove speed060)\n", opt.speed060, mhz,
+                    mhz);
+        // 範囲 (25 から 196MHz) に収めたときは、そう出す (前と同じ速さにはならない)
+        const int raw = platform::Settings::speed060ClockUnclamped(opt.cpu, opt.clockMHz, opt.speed060);
+        if (raw != (int)mhz)
+            fprintf(stderr, "speed060=%d: %d MHz is outside %d..%d MHz, so the speed differs from before\n", opt.speed060, raw,
+                    x68k::Config::CLOCK060_MIN, x68k::Config::CLOCK060_MAX);
+    }
     config.setBusSyncSprite(opt.busSyncSprite);
     config.setCutFc2Pin(opt.cutFc2Pin);
     config.highMemSize = (uint32_t)opt.highMemMB << 20;
     config.localMemSize = (uint32_t)opt.localMemMB << 20;
     config.ramSize = (uint32_t)opt.ramMB << 20;
     if (!opt.fixSramMemorySize) config.fixSramMemorySize = false; // --sram-memsize keep
-    config.speed060 = opt.speed060;
-    config.maxSpeedLimit060 = opt.maxSpeedLimit;
+    platform::sramBootToConfig(opt.sramBoot, opt.scsiEx != 0, config); // 値は確かめてある
+    // SCSI のない構成の scsiN は、最初の起動なら断って終わる。メニューの Restart で構成が変わったときは、終わらずに
+    // SRAM を変えないで続ける (SCSI の ROM をつないだあとに知らせる。ベアメタル版と同じ)
+    if (!opt.restarted && !platform::sramBootUsable(opt.sramBoot, opt.cpu, opt.scsiEx != 0)) {
+        fprintf(stderr, "sram_boot=%s: no SCSI (use --scsi-ex or --cpu 68030)\n", opt.sramBoot);
+        return 2;
+    }
+    config.maxSpeedLimit060 = platform::Settings::maxSpeedLimitWithSpeed060(opt.cpu, opt.clockMHz, opt.maxSpeedLimit, opt.speed060);
     x68k::Machine* m = new x68k::Machine(config);
     if (!m || !m->ok()) {
         fprintf(stderr, "out of memory\n");
@@ -2862,6 +2917,8 @@ int runMachine(Options& opt) {
         free(rom);
         printf("SCSI board (CZ-6BS1): %s\n", path);
     }
+    if (m->sramBootScsiMissing())
+        fprintf(stderr, "sram_boot=%s: no SCSI (use --scsi-ex or --cpu 68030); ignored\n", opt.sramBoot);
     if ((opt.fpuBoard && !m->setFpuBoards(opt.fpuBoard)) || (opt.mercury && !m->setMercury(true))) {
         fprintf(stderr, "out of memory\n");
         delete m;
@@ -3029,11 +3086,6 @@ int runMachine(Options& opt) {
         if (data && x68k::SramSlots::parse(data, size, generation)) {
             memcpy(m->sram(), data, x68k::Machine::SRAM_SIZE);
             printf("SRAM: %s\n", opt.sram);
-            uint32_t address;
-            if (opt.bootWarn && platform::sramBootsFromSram(m->sram(), address)) {
-                sramBootWarn = true;
-                fprintf(stderr, "SRAM: the boot device is SRAM ($ED0018 = $B000, address $%08X) (boot_warn)\n", (unsigned)address);
-            }
         } else if (data) {
             fprintf(stderr, "SRAM: %s is not a valid SRAM file (%zu bytes); ignored\n", opt.sram, size);
         }
@@ -3042,7 +3094,14 @@ int runMachine(Options& opt) {
     if (opt.bootWarn) {
         // SCSI から起動する ID と、外付け SCSI ボードから起動しない SRAM (platform/boot_warn.h の 3 と 4)。SRAM のファイルが
         // ないときも見る (IPL ROM が初期値を書く)
-        const uint8_t* s = m->sram();
+        uint8_t s[x68k::Machine::SRAM_HEAD_SIZE];
+        m->sramHeadWithBootOverride(s); // --sram-boot で上書きしたあとの内容を見る
+        // 起動装置が SRAM (platform/boot_warn.h の 1)。SRAM のファイルがなくても、--sram-boot ram$... なら知らせる
+        uint32_t address;
+        if (platform::sramBootsFromSram(s, address)) {
+            sramBootWarn = true;
+            fprintf(stderr, "SRAM: the boot device is SRAM ($ED0018 = $B000, address $%08X) (boot_warn)\n", (unsigned)address);
+        }
         auto id0 = [](x68k::Spc& spc) { return spc.image(0) != nullptr || spc.isCdrom(0); };
         // FUK (実物の FDD) にディスクが入っているかは分からないので、FUK のときは FD があるとみる
         const bool otherBootDisk = m->fuk() != nullptr || m->fdc().image(0) != nullptr || m->fdc().image(1) != nullptr ||
@@ -3118,6 +3177,8 @@ int runMachine(Options& opt) {
     }
     // MIDI ボードの音源: 音を作る周波数が決まってから SoundFont か ROM を読む (音を出さないなら読まない)
     int midiFault = platform::OSD_MIDI_OK;
+    HostMidiOut* hostMidi = nullptr; // midi_out=host の行き先 (midiSynth が持つ)。メニューを開いたときに音を止める
+    x68k::MidiOut* alsaMidi = nullptr; // Linux の midi_out=host の行き先 (midiSynth が持つ。host/alsa_midi.h)
     if (opt.midi) {
         FILE* dump = nullptr;
         if (opt.midiDump[0] && !(dump = fopen(opt.midiDump, "wb"))) perror(opt.midiDump);
@@ -3130,6 +3191,30 @@ int runMachine(Options& opt) {
                 fprintf(stderr, "midi: --midi-out uart needs --midi-dump FILE on the host; MIDI is not played\n");
                 midiFault = platform::OSD_MIDI_FAILED;
             }
+        } else if (opt.midiOut == 5) { // host: ホスト OS の MIDI 出力デバイス
+            char err[256];
+#ifdef PIX68K_HAVE_ALSA
+            // Linux: ALSA のシーケンサのキューで、そのフレームが鳴る時刻に合わせて送る
+            const bool mt32 = opt.midiUartFamily == 1;
+            alsaMidi = host::openAlsaMidi(mt32 ? x68k::MidiOut::MT32 : x68k::MidiOut::GENERAL, m->sound().outputRate(),
+                                          audioDev ? &m->sound().ring() : nullptr, opt.midiHostPort, opt.midiDelay,
+                                          err, sizeof err);
+            if (alsaMidi) {
+                midiSynth.reset(alsaMidi);
+            } else {
+#else
+            if (HostMidiPort* port = openHostMidiPort(opt.midiHostPort, err, sizeof err)) {
+                const bool mt32 = opt.midiUartFamily == 1;
+                hostMidi = new HostMidiOut(port, mt32 ? x68k::MidiOut::MT32 : x68k::MidiOut::GENERAL);
+                midiSynth.reset(hostMidi);
+                printf("MIDI: host MIDI output device%s%s (%s)\n", opt.midiHostPort[0] ? " " : "", opt.midiHostPort,
+                       mt32 ? "mt32" : "gs");
+            } else {
+#endif
+                fprintf(stderr, "midi: %s; MIDI is not played\n", err);
+                midiFault = platform::OSD_MIDI_FAILED;
+            }
+            if (dump) midiTee.reset(new MidiDumpTee(dump, midiSynth.get()));
         } else {
             if (m->sound().outputRate() > 0) {
                 midiSynth.reset(loadMidiSynth(opt, m->sound().outputRate()));
@@ -3263,8 +3348,14 @@ int runMachine(Options& opt) {
         }
         // 効果は、メニューを開いている間も掛ける (メニューで変えると、すぐに見た目が変わる)
         video->setVideo(opt.videoScale, opt.videoFilter);
+        // Linux の midi_out=host: 出しきれずに残ったイベントを出し直す (X68000 を止めている間も。host/alsa_midi.cpp)
+        if (alsaMidi) alsaMidi->idleWork();
         if (menu.isOpen()) {
-            // メニューを開いている間は X68000 を止め、止めたときの画面にメニューを重ねて出す
+            // メニューを開いている間は X68000 を止め、止めたときの画面にメニューを重ねて出す。
+            // midi_out=host の外の音源は、止めた間も鳴り続けるので、開いたときに音を止める (ベアメタル版の uart と同じ)
+            if (!menuWasOpen && hostMidi) (void)hostMidi->requestSilence();
+            // Linux (host/alsa_midi.cpp) は音を作るのもこのスレッドなので、そのまま止めるバイトを送る
+            if (!menuWasOpen && alsaMidi) alsaMidi->midiReset();
             menuWasOpen = true;
             composeMenu(screen, renderer.width(), renderer.height(), overlay, menu, haveCg ? cg : nullptr,
                         haveCg ? sizeof cg : 0);
@@ -3550,15 +3641,16 @@ void usage(const char* argv0) {
     fprintf(stderr,
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
             "          [--sram file | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
-            "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|50|75|100]\n"
-            "          [--sram-memsize fix|keep] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
+            "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|25..196]\n"
+            "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
             "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
-            "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|none] [--vol name=dB]...\n"
-            "          [--midi-mt32-ctrl control.rom] [--midi-mt32-pcm pcm.rom] [--midi-sc55 dir]\n"
+            "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|host|none] [--vol name=dB]...\n"
+            "          [--midi-mt32-ctrl control.rom] [--midi-mt32-pcm pcm.rom] [--midi-sc55 dir] [--midi-host-port list|N|name]\n"
+            "          [--midi-uart-family gs|mt32] [--midi-delay ms] [--midi-dump file]\n"
             "          [--state-dir dir] [--press keys] [--press-after N]\n",
             argv0);
 }
@@ -3601,9 +3693,9 @@ int main(int argc, char** argv) {
     // 拾わないよう、値を取るオプションはその値を飛ばす
     static const char* const kTakesValue[] = {
         "--frames", "-r", "-0", "-1", "-h", "--sram", "--screenshot", "--type", "--type-after", "--wav", "--time",
-        "--sram-memsize", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
+        "--sram-memsize", "--sram-boot", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
-        "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--speed060",
+        "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
         "--max-speed-limit", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
@@ -3737,13 +3829,29 @@ int main(int argc, char** argv) {
             snprintf(opt.midiSc55, sizeof opt.midiSc55, "%s", argv[++i]);
             opt.midi = true;
             opt.midiOut = 4;
+        } else if (!strcmp(a, "--midi-host-port") && hasArg) {
+            if (!strcmp(argv[i + 1], "list")) { // 出力デバイスの一覧を出して終わる
+                if (!listHostMidiPorts(stdout)) fprintf(stderr, "--midi-host-port list: not available in this build (no ALSA)\n");
+                return 0;
+            }
+            snprintf(opt.midiHostPort, sizeof opt.midiHostPort, "%s", argv[++i]);
+            opt.midi = true;
+            opt.midiOut = 5;
         } else if (!strcmp(a, "--midi-out") && hasArg) {
             platform::Settings tmp;
             if (platform::applySetting(tmp, "midi_out", argv[++i]) != platform::SettingResult::OK) {
-                fprintf(stderr, "--midi-out: want sf2, mt32, sc55, uart or none: %s\n", argv[i]);
+                fprintf(stderr, "--midi-out: want sf2, mt32, sc55, host, uart or none: %s\n", argv[i]);
                 return 2;
             }
             opt.midiOut = tmp.midiOut;
+        } else if (!strcmp(a, "--midi-delay") && hasArg) {
+            char* end = nullptr;
+            const long v = strtol(argv[++i], &end, 10);
+            opt.midiDelay = (int)v;
+            if (end == argv[i] || *end != 0 || v < 0 || v > 500) {
+                fprintf(stderr, "--midi-delay: want 0-500 (ms): %s\n", argv[i]);
+                return 2;
+            }
         } else if (!strcmp(a, "--midi-dump") && hasArg) {
             snprintf(opt.midiDump, sizeof opt.midiDump, "%s", argv[++i]);
         } else if (!strcmp(a, "--midi-uart-family") && hasArg) {
@@ -3872,6 +3980,13 @@ int main(int argc, char** argv) {
             opt.testPattern = true;
         } else if (!strcmp(a, "--joy-keys")) {
             opt.joyKeys = true;
+        } else if (!strcmp(a, "--sram-boot") && hasArg) { // 設定ファイルの sram_boot= と同じ値
+            platform::Settings tmp;
+            if (platform::applySetting(tmp, "sram_boot", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "--sram-boot: must be keep, std, hdN, scsiN, 2hdN, rom$ADDR or ram$ADDR: %s\n", argv[i]);
+                return 2;
+            }
+            platform::copyString(opt.sramBoot, sizeof opt.sramBoot, tmp.sramBoot);
         } else if (!strcmp(a, "--sram-memsize") && hasArg) { // 設定ファイルの sram_memsize= と同じ値
             platform::Settings tmp;
             if (platform::applySetting(tmp, "sram_memsize", argv[++i]) != platform::SettingResult::OK) {
@@ -3926,7 +4041,8 @@ int main(int argc, char** argv) {
         } else if (!strcmp(a, "--clock") && hasArg) {
             opt.clockMHz = atoi(argv[++i]);
             if (!x68k::Config::valid000MHz(opt.clockMHz) && !x68k::Config::valid060MHz(opt.clockMHz)) {
-                fprintf(stderr, "--clock: must be 10, 16, 24 (68000) or 50, 75, 100 (68060): %s\n", argv[i]);
+                fprintf(stderr, "--clock: must be 10, 16, 24 (68000) or %d to %d (68060): %s\n", x68k::Config::CLOCK060_MIN,
+                        x68k::Config::CLOCK060_MAX, argv[i]);
                 return 2;
             }
             clockGiven = true;
@@ -3950,7 +4066,7 @@ int main(int argc, char** argv) {
     // ハイメモリは X68030 だけ (68000 のアドレスバスは 24 ビットで $01000000 から上を区別できない。060turbo は
     // ローカルメモリを使う)
     if (opt.highMemMB && opt.cpu != 68030) fprintf(stderr, "warning: --high-mem is for --cpu 68030 only; ignored\n");
-    // クロックは CPU ごとに選べる値が違う (68000 は 10、16、24、68060 は 50、75、100、68030 は 25 だけ)
+    // クロックは CPU ごとに選べる値が違う (68000 は 10、16、24、68060 は 25 から 196、68030 は 25 だけ)
     if (clockGiven && platform::Settings::clockFor(opt.cpu, opt.clockMHz) != opt.clockMHz)
         fprintf(stderr, "warning: --clock %d is not for --cpu %d; using %d MHz\n", opt.clockMHz, opt.cpu,
                 platform::Settings::clockFor(opt.cpu, opt.clockMHz));
@@ -4008,6 +4124,7 @@ int main(int argc, char** argv) {
                 snprintf(opt.sram, sizeof opt.sram, "%s/.cache/pix68k/%s", home ? home : ".",
                          opt.cpu == 68030 ? "sram30.dat" : opt.cpu == 68060 ? "sram060.dat" : "sram.dat");
             rc = runMachine(opt);
+            opt.restarted = true;
         } while (rc == kRestart);
     }
     SDL_Quit();

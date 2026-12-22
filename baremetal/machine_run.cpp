@@ -11,22 +11,21 @@
 //                         hd0=HUMAN.HDF     SASI ID 0 のハードディスクのイメージ (HDF、256 バイト / レコード)
 //                         clock=16          CPU のクロック (MHz): 10 (初代〜SUPER)、16 (XVI、既定)、24 (XVI を
 //                                           24MHz にクロックアップしたもの)。cpu=68060 では
-//                                           50 (実機の 060turbo、既定)、75 (実機の 060turbo をオーバークロックした構成)、
-//                                           100 (実機にはない速さ)。
+//                                           25 から 196 (50 が実機の 060turbo で既定。ほかの値はボードのオシレータを
+//                                           替えたのと同じで、本体のバスの時間は変わらない)。
 //                                           CPU に合わない値は使わない (その CPU の既定にする。platform::Settings::clockFor())
 //                         cpu=68000         CPU: 68000 (既定) か 68030 (X68030、25MHz。PIX68K_CPU020=0 のビルドを除く)。
 //                                           68030 なら IPL ROM は IPLROM30.DAT、SRAM は SRAM30.DAT / SRAM30.BAK
 //                         high_mem=0        X68030 のハイメモリ (MB、最大 16)
-//                         cpu=68060         060turbo (68060 50MHz、clock=75 で 75MHz、clock=100 で 100MHz。PIX68K_CPU020=0 のビルドを除く)。IPL ROM は IPLROM060.DAT (68060 で
+//                         cpu=68060         060turbo (68060 50MHz、clock=60 で 60MHz など。PIX68K_CPU020=0 のビルドを除く)。IPL ROM は IPLROM060.DAT (68060 で
 //                                           動く IPL ROM。ROM30_060.DAT があれば $FC0000 からの ROM)、なければ
 //                                           IPLROM30.DAT。SRAM は SRAM060.DAT / SRAM060.BAK
 //                         local_mem=128     060turbo のローカルメモリ (MB、0 から 256。cpu=68060 のときの既定は 128。ホスト版と同じ)
 //                         max_speed=off     on なら CPU (68000 / 68030 / 68060) の命令を、実時間に間に合う範囲で一番速く
 //                                           動かす (x68k/max_speed.h。周辺機器と画面は実時間のまま)。そのときの速さは
 //                                           2 秒ごとにログに出す
-//                         speed060=100      060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %。5 から 6400)。
-//                                           100 で命令のサイクル数が MC68060UM の表どおり。小さくすると実機より
-//                                           遅くなり、ホストの負荷が下がる
+//                         speed060=100      古い書き方。060turbo のクロックを clock × speed060 / 100 (MHz。四捨五入して
+//                                           25 から 196) に読み替え、ログに clock= に書き直すよう出す (5 から 6400)
 //                         max_speed_limit=0 060turbo で、max_speed=on が上げる速さの上限 (同じ単位。0 は上限なし)
 //                         bus_sync_sprite=off  on なら X68030 と 060turbo で、スプライト ($EB0000-$EBFFFF) の読み書きも I/O と同じ
 //                                           1.6 マイクロ秒ごとの区切りにそろえる (測っていない仮定の値。x68k/machine.h の setBusSync())
@@ -44,6 +43,8 @@
 //                                           USB キーボード)、pi400us / pi400jp (Pi 400 の英語版 / 日本語版。platform/key_remap.h)
 //                         sram_memsize=fix  fix (既定) なら電源投入のたびに、SRAM に書かれたメインメモリの容量を ram= の
 //                                           値に書き換える。keep なら SRAM の値をそのまま使う
+//                         sram_boot=keep    keep (既定) 以外なら電源投入のたびに、SRAM の起動装置を書き換える (SWITCH.X の
+//                                           BOOT= と同じ書き方。std、hdN、scsiN、2hdN、rom$ADDR、ram$ADDR。platform/settings.h)
 //                         ram=4             本体のメモリ (MB、1 から 12)
 //                         scsi_ex=off       on なら外付け SCSI ボード (CZ-6BS1 相当) をつなぐ。ROM は SCSIEXROM.DAT
 //                                           ($EA0000 からの 8192 バイトか $EA0020 からの 8160 バイト)
@@ -737,6 +738,23 @@ void CKernel::ReadConfig() {
     m_FileSettings = m_Settings;
     ApplySettings();
     ReapplyInputSettings(keyboard, hat);
+    // 古い書き方の speed060= は clock= に読み替える (Settings::effectiveClockMHz())。起動の組み合わせを重ねたあとの
+    // 設定で 1 回だけ出す (上の 1 回目の ApplySettings() は pix68k.cfg だけの値)
+    // max_speed_limit も読み替えるので、書き直す値を一緒に出す (clock= だけ直すと上限の速さが変わる)
+    if (m_Settings.usesSpeed060()) {
+        if (m_Settings.effectiveMaxSpeedLimit() > 0)
+            m_Logger.Write(FromMachine, LogWarning,
+                           "speed060=%d is the old setting; using clock=%d max_speed_limit=%d (write them and remove speed060)",
+                           m_Settings.speed060, m_Settings.effectiveClockMHz(), m_Settings.effectiveMaxSpeedLimit());
+        else
+            m_Logger.Write(FromMachine, LogWarning, "speed060=%d is the old setting; using clock=%d (write clock=%d and remove speed060)",
+                           m_Settings.speed060, m_Settings.effectiveClockMHz(), m_Settings.effectiveClockMHz());
+        // 範囲 (25 から 196MHz) に収めたときは、そう出す (前と同じ速さにはならない)
+        const int raw = platform::Settings::speed060ClockUnclamped(m_Settings.cpu, m_Settings.clockMHz, m_Settings.speed060);
+        if (raw != m_Settings.effectiveClockMHz())
+            m_Logger.Write(FromMachine, LogWarning, "speed060=%d: %d MHz is outside %d..%d MHz, so the speed differs from before",
+                           m_Settings.speed060, raw, x68k::Config::CLOCK060_MIN, x68k::Config::CLOCK060_MAX);
+    }
 }
 
 // experimental_usb_fdd_write=usb-fdd:N: そのドライブの書き込みの命令を許す (#386。既定では閉じている)。
@@ -2025,6 +2043,11 @@ void CKernel::LoadScsi() {
         }
         if (!ok) m_Logger.Write(FromMachine, LogWarning, "scsi_ex=on, but the SCSI ROM was not found; no SCSI board");
     }
+    // sram_boot=scsiN は、外付け SCSI ボードも内蔵 SCSI もなければ SRAM を変えない (x68k::Machine::sramBootScsiMissing())。
+    // scsi_ex=on でもボードの ROM が読めなければ、つながっていないものとして扱う
+    if (m.sramBootScsiMissing())
+        m_Logger.Write(FromMachine, LogWarning, "sram_boot=%s: no SCSI (needs scsi_ex=on or cpu=68030 / 68060); ignored",
+                       m_Settings.sramBoot);
     const bool builtIn = m_Config.cpuModel != m68k::CpuModel::M68000; // X68030 と 060turbo は内蔵 SCSI を持つ
     for (int id = 0; id < 7; id++) {
         const bool cd = m_Settings.cd[0] != 0 && id == m_Settings.cdId;
@@ -2178,12 +2201,6 @@ void CKernel::LoadSram() {
         memcpy(m_pEmulator->machine().sram(), data[n], x68k::Machine::SRAM_SIZE);
         m_Logger.Write(FromMachine, LogNotice, "SRAM: %s/pix68k/%s (generation %u)", m_BootDrive, SramName(m_Config, n),
                        (unsigned)(m_SramSlots.nextGeneration() - 1));
-        uint32_t address;
-        if (m_Settings.bootWarn && platform::sramBootsFromSram(data[n], address)) {
-            m_SramBootWarn = true;
-            m_Logger.Write(FromMachine, LogWarning, "SRAM: the boot device is SRAM ($ED0018 = $B000, address $%08X) (boot_warn)",
-                           (unsigned)address);
-        }
     } else {
         m_Logger.Write(FromMachine, LogNotice, "SRAM: no valid %s/pix68k/%s; it will be created when SRAM is written",
                        m_BootDrive, SramName(m_Config, 0));
@@ -2192,7 +2209,15 @@ void CKernel::LoadSram() {
     // LoadHardDisk()、LoadScsi() で装置をつないだあとに呼ぶ。SRAM のファイルがないときも見る (IPL ROM が初期値を書く)
     if (m_Settings.bootWarn) {
         x68k::Machine& m = m_pEmulator->machine();
-        const u8* s = m.sram();
+        u8 s[x68k::Machine::SRAM_HEAD_SIZE];
+        m.sramHeadWithBootOverride(s); // sram_boot= で上書きしたあとの内容を見る
+        // 起動装置が SRAM (platform/boot_warn.h の 1)。SRAM のファイルがなくても、sram_boot=ram$... なら知らせる
+        uint32_t address;
+        if (platform::sramBootsFromSram(s, address)) {
+            m_SramBootWarn = true;
+            m_Logger.Write(FromMachine, LogWarning, "SRAM: the boot device is SRAM ($ED0018 = $B000, address $%08X) (boot_warn)",
+                           (unsigned)address);
+        }
         auto id0 = [](x68k::Spc& spc) { return spc.image(0) != nullptr || spc.isCdrom(0); };
         // FUK (実物の FDD) にディスクが入っているかは分からないので、FUK のときは FD があるとみる
         const bool otherBootDisk = m.fuk() != nullptr || m.fdc().image(0) != nullptr || m.fdc().image(1) != nullptr ||
@@ -4387,6 +4412,11 @@ void CKernel::StartMidi() {
     m_Logger.Write(FromMidi, LogNotice, "MIDI board (CZ-6BM1, YM3802) at $EAFA00");
     if (m_Settings.midiOut == 2) {
         m_Logger.Write(FromMidi, LogNotice, "midi_out=none: MIDI is not played");
+        return;
+    }
+    if (m_Settings.midiOut == 5) {
+        m_Logger.Write(FromMidi, LogWarning, "midi_out=host is for the host build only: MIDI is not played");
+        m_MidiFault = platform::OSD_MIDI_FAILED;
         return;
     }
     if (m_Settings.midiOut == 1) {

@@ -41,7 +41,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   - CD-ROM: `.iso` と `.cue` の一覧から選ぶ。CD-ROM 装置をつないで起動していれば、すぐに媒体を入れ替える ((none) で取り出す。読めないイメージを選んだときは、入っている媒体はそのまま。ベアメタル版で、前の媒体を外したあとにメモリが足りなかったときは、装置は空になり、そう出す)。つないでいなければ次の起動から (外付け SCSI ボードか、X68030 / 060turbo の内蔵 SCSI が要る)
   - SCSI board (68000 のとき): 外付け SCSI ボード (`scsi_ex`)。次の起動から
   - SC0〜SC6: SCSI のハードディスクのイメージを `.hds` の一覧から選ぶ。次の起動から。CD-ROM と同じ ID ならそう出す (CD-ROM を使う)
-  - CPU、Clock (68000 のとき)、RAM、High memory (68030 のとき)、Local memory (68060 のとき)、Max speed: 次の起動から。動いている値と違う項目には「*」を付ける
+  - CPU、Clock (68000 と 68060 のとき。68000 は 10 / 16 / 24MHz、68060 は 25、33、40、50、60、66、75、80、100、120、150、196MHz を回る。`pix68k.cfg` の `clock=` に一覧にない値を書いたときは、そこから左右の向きの次の値に進む)、RAM、High memory (68030 のとき)、Local memory (68060 のとき)、Max speed: 次の起動から。動いている値と違う項目には「*」を付ける
   - Joystick: Enter でジョイスティックのページに入る (Esc か Back で戻る)。主のページには、ポート 1 / 2 につなぐものを出す
     - Joystick 1 / Joystick 2: ジョイスティックのポートにつなぐもの (`joy1` / `joy2`)。digital (ふつうのジョイスティック) か Cyber Stick (サイバースティックのアナログモード)。次の起動から ([cyberstick.md](cyberstick.md))
     - Cyber Stick: swap sticks: サイバースティックにしたポートで、左スティックをスティック、右スティックの上下をスロットルにする (`cyber_swap`。off なら右スティックがスティック)。すぐに反映する
@@ -49,8 +49,8 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     - Gamepad setup: ゲームパッドのボタンの並びを決める画面を開く (ベアメタル版だけ。下の「ゲームパッドのボタンの並びを決める」)
   - Boards: Enter で拡張ボードのページに入る (Esc か Back で戻る)。主のページには、つなぐボードの名前を出す
     - FPU board、Mercury Unit、Neptune-X、MIDI board: 拡張ボード (`fpu_board`、`mercury`、`neptune`、`midi`) の on / off (FPU board は off、on、2)。次の起動から。どの CPU でも出す
-    - MIDI out (MIDI board が on のとき): MIDI の行き先 (`midi_out`、SoundFont / UART / none / MT-32 / SC-55)。次の起動から。その環境で使えないもの
-      (Raspberry Pi 2 / 3 のビルドの SC-55、`--midi-dump` を付けていないホスト版の UART) は選べない。SoundFont や ROM のファイル名 (`midi_sf2` など)、
+    - MIDI out (MIDI board が on のとき): MIDI の行き先 (`midi_out`、SoundFont / UART / none / MT-32 / SC-55 / host)。次の起動から。その環境で使えないもの
+      (Raspberry Pi 2 / 3 のビルドの SC-55、`--midi-dump` を付けていないホスト版の UART、libasound なしの Linux 版とベアメタル版の host) は選べない。SoundFont や ROM のファイル名 (`midi_sf2` など)、
       Neptune-X の MAC アドレスと送受信の先はメニューでは変えられないので、pix68k.cfg に書く (ファイル名を書いていない行き先を選ぶと、要るキーを出す)
     - Sprite RAM: スプライトのメモリの量 (`sprite_ram`)。32KB (改造なし) か 64KB (増設した本体)。拡張ボードではなく本体の改造だが、このページに置いた。次の起動から ([video.md](video.md) の「スプライトのメモリの増設」)
   - Display: Enter で画面の出し方のページに入る (Esc か Back で戻る)。主のページには「aspect + scanline,curve」のようにまとめて出す。

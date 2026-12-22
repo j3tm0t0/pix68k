@@ -501,24 +501,26 @@ void testNavigate() {
     moveTo(m, "Local memory");
     m.key(mk::LEFT); // 既定の 128MB から 16MB ずつ
     CHECK_EQ(m.pending().localMemMB, 112);
-    // 060turbo のクロックは 50、75、100MHz を順に回る (68000 で選んだ 10 は 68060 では 50 と読む)
+    // 060turbo のクロックは Menu::kClocks060 (25 から 196) を順に回る (68000 で選んだ 10 は 68060 では 50 と読む)
     CHECK_EQ(m.pending().effectiveClockMHz(), 50);
     moveTo(m, "Clock");
     m.key(mk::RIGHT);
-    CHECK_EQ(m.pending().clockMHz, 75);
-    CHECK_EQ(m.pending().effectiveClockMHz(), 75);
+    CHECK_EQ(m.pending().clockMHz, 60);
+    CHECK_EQ(m.pending().effectiveClockMHz(), 60);
     m.key(mk::RIGHT);
-    CHECK_EQ(m.pending().clockMHz, 100);
-    CHECK_EQ(m.pending().effectiveClockMHz(), 100);
-    m.key(mk::RIGHT); // 100 の次は 50 に戻る
-    CHECK_EQ(m.pending().clockMHz, 50);
-    m.key(mk::LEFT); // 50 の前は 100
-    CHECK_EQ(m.pending().clockMHz, 100);
+    CHECK_EQ(m.pending().clockMHz, 66);
     m.key(mk::LEFT);
-    CHECK_EQ(m.pending().clockMHz, 75);
+    CHECK_EQ(m.pending().clockMHz, 60);
     m.key(mk::LEFT);
     CHECK_EQ(m.pending().clockMHz, 50);
-    m.key(mk::RIGHT);
+    for (int i = 0; i < 3; i++) m.key(mk::LEFT); // 40、33、25
+    CHECK_EQ(m.pending().clockMHz, 25);
+    m.key(mk::LEFT); // 25 の前は 196
+    CHECK_EQ(m.pending().clockMHz, 196);
+    m.key(mk::RIGHT); // 196 の次は 25
+    CHECK_EQ(m.pending().clockMHz, 25);
+    for (int i = 0; i < 6; i++) m.key(mk::RIGHT); // 33、40、50、60、66、75
+    CHECK_EQ(m.pending().clockMHz, 75);
     moveTo(m, "CPU");
     m.key(mk::RIGHT);
     CHECK_EQ(m.pending().cpu, 68000);
@@ -1855,13 +1857,18 @@ void testBoards() {
     CHECK_EQ(m.pending().mercury, 0);
     m.key(mk::LEFT);
     CHECK_EQ(m.pending().mercury, 1);
-    // MIDI の行き先は pix68k.cfg の選択肢の順 (sf2、uart、none、mt32、sc55) に回る
+    // MIDI の行き先は pix68k.cfg の選択肢の順 (sf2、uart、none、mt32、sc55、host) に回る
     if (!moveTo(m, "MIDI out")) return;
     CHECK_EQ(m.pending().midiOut, 0);
+    m.key(mk::LEFT);
+    CHECK_EQ(m.pending().midiOut, 5); // host (ホスト OS の MIDI デバイス) は要るファイルがない
+    CHECK_EQ(m.status()[0], 0);
     // ファイル名を書いていない行き先では、要るキーを知らせる
     m.key(mk::LEFT);
     CHECK_EQ(m.pending().midiOut, 4);
     CHECK_EQ(strcmp(m.status(), "SC-55 needs midi_sc55= in pix68k.cfg"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().midiOut, 5);
     m.key(mk::RIGHT);
     CHECK_EQ(m.pending().midiOut, 0);
     CHECK_EQ(strcmp(m.status(), "SoundFont needs midi_sf2= in pix68k.cfg"), 0);
@@ -1975,10 +1982,11 @@ void testBoards() {
     ms.key(mk::UP);
     CHECK_EQ(strcmp(ms.currentLabel(), "Save settings"), 0);
 
-    // この環境で選べない行き先 (Pi 3 の sc55、ホスト版の uart) は飛ばす。設定ファイルに書いてあった値は開いたときはそのまま
+    // この環境で選べない行き先 (Pi 3 の sc55、ホスト版の uart、ベアメタル版の host) は飛ばす。
+    // 設定ファイルに書いてあった値は開いたときはそのまま
     struct NoHost : FakeHost {
         bool none = false;
-        bool hasMidiOut(int out) const override { return !none && out != 1 && out != 4; }
+        bool hasMidiOut(int out) const override { return !none && out != 1 && out != 4 && out != 5; }
     } nh;
     Menu mn(nh);
     Settings saved = withSf2;
@@ -2081,6 +2089,80 @@ bool anyLineHas(Menu& m, const char* text) {
     for (int i = 0; i < n; i++)
         if (strstr(lines[i], text) != nullptr) return true;
     return false;
+}
+
+// 060turbo のクロックの項目: clock= の値をそのまま出す。一覧にない値 (clock=61) からは隣の一覧の値に進む。
+// 古い書き方の speed060= は clock= に読み替えて出し、クロックを変えたら speed060 を 100 に戻す (保存すると speed060 の行も直る)
+void testClock060() {
+    printf("clock 060\n");
+    const struct {
+        int clock, speed;
+        const char* value;
+        int right, left; // RIGHT / LEFT を 1 回押したあとの clock
+    } cases[] = {
+        {50, 100, "50 MHz", 60, 40},
+        {60, 100, "60 MHz (overclock)", 66, 50},
+        {61, 100, "61 MHz (overclock)", 66, 60},
+        {25, 100, "25 MHz", 33, 196},
+        {196, 100, "196 MHz (overclock)", 25, 150},
+        {50, 120, "60 MHz (overclock)", 66, 50},
+        {75, 110, "83 MHz (overclock)", 100, 80},
+    };
+    for (const auto& c : cases) {
+        for (int d = 0; d < 2; d++) {
+            FakeHost host;
+            Menu m(host);
+            Settings s;
+            s.cpu = 68060;
+            s.clockMHz = c.clock;
+            s.speed060 = c.speed;
+            m.open(s, s);
+            moveTo(m, "Clock");
+            char v[64];
+            CHECK_EQ(strcmp(m.currentValue(v, sizeof v), c.value), 0);
+            m.key(d == 0 ? mk::RIGHT : mk::LEFT);
+            CHECK_EQ(m.pending().clockMHz, d == 0 ? c.right : c.left);
+            CHECK_EQ(m.pending().speed060, 100);
+            CHECK_EQ(m.pending().effectiveClockMHz(), d == 0 ? c.right : c.left);
+        }
+    }
+    // speed060= と max_speed_limit= を書いた cfg: クロックを変えて戻しても、上限の速さ (MHz) は変わらない。
+    // 50MHz の speed060=120 (60MHz) の max_speed_limit=150 は 75MHz なので、60MHz の 125
+    {
+        FakeHost host;
+        Menu m(host);
+        Settings s;
+        s.cpu = 68060;
+        s.clockMHz = 50;
+        s.speed060 = 120;
+        s.maxSpeedLimit = 150;
+        m.open(s, s);
+        moveTo(m, "Clock");
+        m.key(mk::RIGHT);
+        CHECK_EQ(m.pending().clockMHz, 66);
+        CHECK_EQ(m.pending().speed060, 100);
+        CHECK_EQ(m.pending().maxSpeedLimit, 125);
+        m.key(mk::LEFT);
+        CHECK_EQ(m.pending().clockMHz, 60);
+        CHECK_EQ(m.pending().maxSpeedLimit, 125);
+        CHECK_EQ(m.pending().effectiveMaxSpeedLimit(), 125);
+    }
+    // 68000 のクロックを変えても speed060 と max_speed_limit はそのまま (68000 では使わない)
+    {
+        FakeHost host;
+        Menu m(host);
+        Settings s;
+        s.cpu = 68000;
+        s.clockMHz = 16;
+        s.speed060 = 120;
+        s.maxSpeedLimit = 150;
+        m.open(s, s);
+        moveTo(m, "Clock");
+        m.key(mk::RIGHT);
+        CHECK_EQ(m.pending().clockMHz, 24);
+        CHECK_EQ(m.pending().speed060, 120);
+        CHECK_EQ(m.pending().maxSpeedLimit, 150);
+    }
 }
 
 // 保存と再起動の確かめ (#536): 閉じようとしたとき、「*」の変更や保存していない変更が残っていれば尋ねる
@@ -3556,6 +3638,7 @@ int main() {
     testDiscardConfirm();
     testLeavePrompt();
     testNavigate();
+    testClock060();
     testFloppyWrite();
     testUpdateCheck();
     testUpdateApply();

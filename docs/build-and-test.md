@@ -26,7 +26,7 @@ Release のビルドは `-fomit-frame-pointer` を付ける (#224。aarch64 の 
 Linux (Ubuntu 26.04 の GCC 15 で確かめている) では、次のパッケージを入れると同じ手順でビルドできる。
 
 ```sh
-sudo apt install build-essential cmake ninja-build libsdl2-dev python3
+sudo apt install build-essential cmake ninja-build libsdl2-dev libasound2-dev python3
 ```
 
 Windows では MSYS2 の UCRT64 端末でビルドできる。手元でビルドする人向けで、Windows 版はリリースに含めず、動作も保証しない。
@@ -135,6 +135,7 @@ OPM の合成の速さは `./build/opm_bench` で測る (Raspberry Pi 3 Model B+
   si.r の processor performance は 239.71% (16MHz の 159.10% の 1.51 倍)、system performance は 182.93% (16MHz は 135.57%)。
   システムポート ($E8E00B) の値は 16MHz と同じ $FE。タイマー、OPM、ADPCM、画面のタイミングは実時間のまま
 - 既定 (`--sram-memsize fix`) では、起動するときに SRAM のメインメモリの容量をエミュレータの容量 (`--ram`、既定 4MB) に書き換える。`--sram-memsize keep` なら SRAM の値を変えない
+- `--sram-boot DEV` を付けると、起動するときに SRAM の起動装置を書き換える。値は実機の SWITCH.X の `BOOT=` と同じ書き方 (`std`、`hd0`-`hd15`、`scsi0`-`scsi6`、`2hd0`-`2hd3`、`rom$XXXXXX`、`ram$XXXXXX`。大文字でもよい) で、`keep` (既定) は変えない。`std` は起動装置だけを変え、ROM 起動の番地 ($ED000C) はそのままにする。標準の起動はフロッピーディスクなどで起動できなければこの番地を使うので、一度 `scsi0` で起動して SRAM のファイルに番地を残してから `std` にすると、フロッピーディスク、SCSI の順になる。外付け SCSI ボードの ID 0 のハードディスクから起動するなら `scsi0` (`rom$EA0020` と同じ)。`scsiN` の番地は、`--scsi-ex` があれば外付けボード、なければ内蔵 SCSI (X68030、060turbo) のものになる。SWITCH.X で変えた起動装置も、次の起動で指定の値に戻る。書き換えた値は SRAM のファイルに保存される。設定ファイルでは `sram_boot=scsi0`。`rom$` と `ram$` をシェルから指定するときは `$` を展開されないように引用する (バッチファイルではそのまま書ける)
 - キーボードの LED (CAPS、かな、INS など) は、点灯しているものをウィンドウのタイトルに出す
 - MIDI の音源を用意できないときは、ウィンドウのタイトルに理由を出す (`MT-32 (no ROM)`、`SF2 (no SF2)` など)
 

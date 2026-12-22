@@ -43,7 +43,7 @@ class Machine;
 class Sound;
 class Video;
 
-static constexpr uint32_t STATE_VERSION = 27; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
+static constexpr uint32_t STATE_VERSION = 28; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
                                              // 4: SPC の、TEMP に入れるバイトの読み込みを待っているか (Spc::tempPending_)
                                              // 5: 68000 の速さを変えて動かしたときの時間の端数 (Machine::speedFrac_)
                                              // 6: 68000 のバスのウェイトと DRAM リフレッシュの端数 (Machine の TIME の最後)
@@ -65,6 +65,11 @@ static constexpr uint32_t STATE_VERSION = 27; // 3: 拡張ボード (+60 と、�
                                              //     1/12800 サイクル (Cpu020::SUB) になった。14 までは読むときに 16 倍する
                                              // 16: 2 枚目の数値演算プロセッサボード ($E9E080)。+60 の bit4 と、中身の "FPU2"
                                              //     (1 枚目の "FPUB" の次。2 枚目があるときだけ)。0 枚か 1 枚なら並びは 15 と同じ
+// 28: sram_boot= で空の SRAM の初期化の書き込みを差し替えている間、まだ差し替えていない SRAM の番地のビット (2 バイト) と、
+//     電源を入れたときに書いた起動装置 (4 バイト) と番地 (4 バイト)。"MEM " の sramInitWritten_ の次 (Machine::sramBootPending_
+//     と sramBootWritten_)。読んだあとは版によらず Machine::sramBootAfterLoad() で今の設定に合わせる (読んだ SRAM が空なら今の
+//     設定の番地をすべて差し替える。初期化済みなら、版 28 を同じ番地に同じ値を書く設定で読んだときだけ保存した待ちの番地を
+//     使い、ほかは差し替えない)
 // 27: SASI ポートにつないだ SCSI のハードディスク ("SASI" の stage の次に、選ばれた ID が SCSI か (1 バイト)。
 //     コマンドは 12 バイト、SASI の 4 バイトのセンスデータの次に SCSI の ID ごとのセンスデータ、バッファは scsi::MODE_SENSE_MAX
 //     バイトになった。Sasi::state())。26 までは 6 バイトと 16 バイトを
@@ -92,6 +97,8 @@ static constexpr uint32_t STATE_REWRITTEN_SCSI = 12;
 static constexpr uint32_t STATE_CONTRAST = 22;
 static constexpr uint32_t STATE_SPRITE_RAM = 23;
 static constexpr uint32_t STATE_SASI_SCSI = 27; // Sasi: SASI ポートの SCSI のハードディスク
+static constexpr uint32_t STATE_SRAM_BOOT = 28; // Machine: sram_boot= の差し替えを待っている番地と、書いた起動装置と番地
+static constexpr size_t STATE_SRAM_BOOT_BYTES = 2 + 4 + 4; // 版 28 で増えた大きさ (Machine::sramBootPending_ と sramBootWritten_)
 static constexpr uint32_t STATE_CYBER_STICK = 26; // Ppi: サイバースティックの転送の状態
 static constexpr uint32_t STATE_DISK_SWAP = 25; // FDC: ディスクの出し入れの割り込みと、入れ替えの途中で隠しているラスタ数
 static constexpr size_t STATE_DISK_SWAP_BYTES = 1 + 4 * 2; // 版 25 で増えた大きさ (Fdc::state())
@@ -134,8 +141,9 @@ static constexpr uint64_t STATE_CPU_CYCLES_MAX = 1ull << 62;
 // (Config::busArea の period)。戻す量 (上限の半分の倍数 - 余裕) が 480 サイクル (40、80、120、160 の最小公倍数) の倍数なら、
 // 時刻を直しても余りは変わらず、続きは同じに動く (2^48 を 480 で割った余りは 256 なので、切り下げなければ区切りの位置がずれる)。
 // 100MHz を足す前 (#430 より前) は 240 サイクルだった。上限と余裕の値が少し変わっただけで、ステートの並びは変わらない
-// 区切りの位置が保たれるのは、既定の 1600ns (25 / 50 / 75 / 100MHz) のように、周期が 480 サイクルの約数の場合。ほかの値を
-// 入れたとき (x68k_boot の --bus-sync や --bus-area) は、約数とは限らないので、時刻を戻すと位置がずれることがある
+// 区切りの位置が保たれるのは、既定の 1600ns (25 / 50 / 75 / 100MHz) のように、周期が 480 サイクルの約数の場合。68060 の
+// clock= が 25、30、50、60、75、100、150 以外のとき (Config::valid060MHz()) と、ほかの値を入れたとき (x68k_boot の
+// --bus-sync や --bus-area) は、約数とは限らないので、時刻を戻すと位置がずれることがある
 // (Machine::busSyncKeepsPhase() で分かる)
 static constexpr uint64_t STATE_TIME_SHIFT_UNIT = 480;
 static constexpr uint64_t STATE_CPU020_CYCLES_MAX = (1ull << 49) / (2 * STATE_TIME_SHIFT_UNIT) * (2 * STATE_TIME_SHIFT_UNIT);

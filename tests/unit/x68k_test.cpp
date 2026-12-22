@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include <initializer_list>
+#include <vector>
 
 #include "x68k/machine.h"
 #include "x68k/max_speed.h"
@@ -539,6 +540,302 @@ void testSramMemorySize() {
         CHECK_EQ(runRom(m, rom).d7, 0);
         static const uint8_t kOneMB[4] = {0x00, 0x10, 0x00, 0x00};
         for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[8 + k], kOneMB[k]);
+    }
+    // sram_boot=rom$EA0020: 初期化済みの SRAM は、電源投入で起動装置と ROM の番地が変わる
+    x68k::Config romCfg;
+    romCfg.sramBootDevice = 0xa000;
+    romCfg.sramBootAddress = 0xea0020;
+    static const uint8_t kRomAddress[4] = {0x00, 0xea, 0x00, 0x20};
+    {
+        x68k::Machine m(romCfg);
+        static const uint8_t kInit[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+        memcpy(m.sram(), kInit, sizeof kInit);
+        Rom rom;
+        runRom(m, rom, 0);
+        for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[0x0c + k], kRomAddress[k]);
+        CHECK_EQ(m.sram()[0x18], 0xa0);
+        CHECK_EQ(m.sram()[0x19], 0x00);
+        CHECK_EQ(m.sramDirty(), true);
+    }
+    // 空の SRAM: IPL ROM が初期値を書くときに差し替える。そのあとの書き込みはそのまま
+    {
+        x68k::Machine m(romCfg);
+        Rom rom;
+        rom.code({0x13fc, 0x0031, 0x00e8, 0xe00d});         // move.b #$31,$e8e00d
+        rom.code({0x23fc, 0x8277, 0x3638, 0x00ed, 0x0000}); // move.l #$82773638,$ed0000
+        rom.code({0x23fc, 0x3030, 0x3057, 0x00ed, 0x0004}); // move.l #'000W',$ed0004
+        rom.code({0x23fc, 0x00bf, 0xfffc, 0x00ed, 0x000c}); // move.l #$00bffffc,$ed000c
+        rom.code({0x33fc, 0x0000, 0x00ed, 0x0018});         // move.w #0,$ed0018
+        rom.code({0x13fc, 0x0090, 0x00ed, 0x0018});         // move.b #$90,$ed0018 (SWITCH.X などで変える)
+        CHECK_EQ(runRom(m, rom).d7, 0);
+        for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[0x0c + k], kRomAddress[k]);
+        CHECK_EQ(m.sram()[0x18], 0x90);
+        CHECK_EQ(m.sram()[0x19], 0x00);
+    }
+    // sram_boot=ram$ED0100: SRAM 起動の番地 ($ED0010) を変え、ROM 起動の番地は変えない
+    {
+        x68k::Config ramCfg;
+        ramCfg.sramBootDevice = 0xb000;
+        ramCfg.sramBootAddress = 0xed0100;
+        x68k::Machine m(ramCfg);
+        static const uint8_t kInit[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+        memcpy(m.sram(), kInit, sizeof kInit);
+        Rom rom;
+        runRom(m, rom, 0);
+        CHECK_EQ(m.sram()[0x0d], 0x00);
+        CHECK_EQ(m.sram()[0x11], 0xed);
+        CHECK_EQ(m.sram()[0x12], 0x01);
+        CHECK_EQ(m.sram()[0x18], 0xb0);
+    }
+    // 起動の警告が見る内容は、powerOn() の前でも上書き後のもの。SRAM 自体は変えない
+    {
+        x68k::Machine m(romCfg); // 空の SRAM
+        uint8_t head[x68k::Machine::SRAM_HEAD_SIZE];
+        m.sramHeadWithBootOverride(head);
+        CHECK_EQ(head[0], 0x82);
+        for (int k = 0; k < 4; k++) CHECK_EQ(head[0x0c + k], kRomAddress[k]);
+        CHECK_EQ(head[0x18], 0xa0);
+        CHECK_EQ(m.sram()[0x18], 0x00);
+        CHECK_EQ(m.sramDirty(), false);
+    }
+    // sram_boot=std と空の SRAM: IPL ROM の初期値のままになるので、初期化されていない内容を返す
+    {
+        x68k::Config stdCfg;
+        stdCfg.sramBootDevice = 0;
+        x68k::Machine m(stdCfg);
+        uint8_t head[x68k::Machine::SRAM_HEAD_SIZE];
+        m.sramHeadWithBootOverride(head);
+        CHECK_EQ(memcmp(head, m.sram(), sizeof head), 0);
+    }
+    // 空の SRAM で電源を入れたあと (差し替えを待っている間) に、初期化済みの SRAM のステートを読むと、差し替えはやめる
+    // (SWITCH.X などのゲストの書き込みはそのまま)。差し替えの状態を持たない版 27 の空の SRAM のステートを読めば、
+    // 初期化の書き込みを差し替える。版 28 は、IPL ROM が識別子を書いたあと、起動の設定を書く前のステートでも差し替える
+    {
+        static const uint8_t kInit[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+        Rom rom; // 何もしない IPL ROM (ステートは同じ IPL ROM のものしか読まない)
+        rom.end();
+        x68k::Machine valid, empty;
+        valid.setIplRom(rom.b, sizeof rom.b);
+        empty.setIplRom(rom.b, sizeof rom.b);
+        memcpy(valid.sram(), kInit, sizeof kInit);
+        const size_t cap = x68k::stateSize(valid) + 4096;
+        uint8_t* bufValid = new uint8_t[cap];
+        uint8_t* bufEmpty = new uint8_t[cap];
+        size_t nValid = 0, nEmpty = 0;
+        CHECK_EQ(x68k::saveState(valid, bufValid, cap, nValid), true);
+        CHECK_EQ(x68k::saveState(empty, bufEmpty, cap, nEmpty, 27), true); // 版 27 は差し替えの状態を持たない
+        const char* err = nullptr;
+        {
+            x68k::Machine m(romCfg); // 空の SRAM
+            m.setIplRom(rom.b, sizeof rom.b);
+            m.powerOn();
+            CHECK_EQ(x68k::loadState(m, bufValid, nValid, err), true);
+            m.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA); // SRAM に書けるようにする
+            m.write16(0xed0018, 0x9070, m68k::FC_SUPER_DATA);
+            CHECK_EQ(m.sram()[0x18], 0x90);
+            CHECK_EQ(m.sram()[0x19], 0x70);
+        }
+        {
+            x68k::Machine m(romCfg);
+            memcpy(m.sram(), kInit, sizeof kInit);
+            m.setIplRom(rom.b, sizeof rom.b);
+            m.powerOn(); // 初期化済みなので差し替えは待たない
+            CHECK_EQ(x68k::loadState(m, bufEmpty, nEmpty, err), true);
+            m.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
+            m.write16(0xed0018, 0x0000, m68k::FC_SUPER_DATA); // IPL ROM が空の SRAM に初期値を書く
+            CHECK_EQ(m.sram()[0x18], 0xa0);
+        }
+        {
+            x68k::Machine src(romCfg); // 空の SRAM
+            src.setIplRom(rom.b, sizeof rom.b);
+            src.powerOn();
+            src.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
+            for (int k = 0; k < 8; k++) src.write8(0xed0000 + k, kInit[k], m68k::FC_SUPER_DATA); // 識別子だけ書いた
+            size_t nMid = 0;
+            uint8_t* bufMid = new uint8_t[cap];
+            CHECK_EQ(x68k::saveState(src, bufMid, cap, nMid), true);
+            x68k::Machine m(romCfg);
+            memcpy(m.sram(), kInit, sizeof kInit);
+            m.setIplRom(rom.b, sizeof rom.b);
+            m.powerOn();
+            CHECK_EQ(x68k::loadState(m, bufMid, nMid, err), true);
+            m.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
+            m.write16(0xed0018, 0x0000, m68k::FC_SUPER_DATA); // IPL ROM が初期値を書く
+            CHECK_EQ(m.sram()[0x18], 0xa0);
+            // 違う番地を書く sram_boot= (std。起動装置の 2 バイトだけ) で読むと、その起動では差し替えない
+            x68k::Config stdCfg;
+            stdCfg.sramBootDevice = 0;
+            x68k::Machine m2(stdCfg);
+            memcpy(m2.sram(), kInit, sizeof kInit);
+            m2.setIplRom(rom.b, sizeof rom.b);
+            m2.powerOn();
+            CHECK_EQ(x68k::loadState(m2, bufMid, nMid, err), true);
+            m2.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
+            m2.write16(0xed0018, 0x9070, m68k::FC_SUPER_DATA);
+            CHECK_EQ(m2.sram()[0x18], 0x90);
+            CHECK_EQ(m2.sram()[0x19], 0x70);
+            m2.write8(0xed000d, 0xbf, m68k::FC_SUPER_DATA);
+            CHECK_EQ(m2.sram()[0x0d], 0xbf);
+            delete[] bufMid;
+        }
+        // 初期化の途中のステートを、保存したときと同じ番地に同じ値を書く設定で読めば、待っていた番地だけを差し替える。違う番地か
+        // 違う値を書く設定 (rom$ と ram$、rom$EA0020 と rom$FC0000 など) で読めば、その起動では差し替えない (次に電源を入れたときに書く)。読んだ SRAM が空なら、
+        // 今の設定の番地をすべて差し替える
+        x68k::Config ramCfg2;
+        ramCfg2.sramBootDevice = 0xb000;
+        ramCfg2.sramBootAddress = 0xed0100;
+        x68k::Config stdCfg2;
+        stdCfg2.sramBootDevice = 0;
+        // 空の SRAM で電源を入れ、識別子と、wrote の番地 (IPL ROM が書き終えた番地) を書いたところで保存する
+        auto midState = [&](const x68k::Config& cfg, std::initializer_list<uint32_t> wrote, bool magic,
+                            std::vector<uint8_t>& out) {
+            x68k::Machine src(cfg); // 空の SRAM
+            src.setIplRom(rom.b, sizeof rom.b);
+            src.powerOn();
+            src.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
+            if (magic)
+                for (int k = 0; k < 8; k++) src.write8(0xed0000 + k, kInit[k], m68k::FC_SUPER_DATA);
+            for (uint32_t a : wrote) src.write8(0xed0000 + a, 0x55, m68k::FC_SUPER_DATA);
+            out.resize(cap);
+            size_t len = 0;
+            CHECK_EQ(x68k::saveState(src, out.data(), cap, len), true);
+            out.resize(len);
+        };
+        auto loadInto = [&](std::vector<uint8_t>& state, x68k::Machine& m) {
+            memcpy(m.sram(), kInit, sizeof kInit);
+            m.setIplRom(rom.b, sizeof rom.b);
+            m.powerOn();
+            CHECK_EQ(x68k::loadState(m, state.data(), state.size(), err), true);
+            m.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
+        };
+        // ゲストが offset に v を書いたあと、SRAM にある値
+        auto after = [](x68k::Machine& m, uint32_t offset, uint8_t v) {
+            m.write8(0xed0000 + offset, v, m68k::FC_SUPER_DATA);
+            return m.sram()[offset];
+        };
+        {
+            std::vector<uint8_t> st; // 同じ設定 (rom$) で、$ED000C と $ED000D を書き終えたところ
+            midState(romCfg, {0x0c, 0x0d}, true, st);
+            x68k::Machine m(romCfg);
+            loadInto(st, m);
+            CHECK_EQ(after(m, 0x0c, 0x77), 0x77); // 書き終えた番地は差し替えない
+            CHECK_EQ(after(m, 0x0d, 0x77), 0x77);
+            CHECK_EQ(after(m, 0x0e, 0x77), 0x00); // まだの番地は $EA0020 に
+            CHECK_EQ(after(m, 0x0f, 0x77), 0x20);
+            CHECK_EQ(after(m, 0x18, 0x77), 0xa0);
+        }
+        {
+            std::vector<uint8_t> st; // 同じ設定 (ram$) で、識別子だけを書いたところ
+            midState(ramCfg2, {}, true, st);
+            x68k::Machine m(ramCfg2);
+            loadInto(st, m);
+            CHECK_EQ(after(m, 0x11, 0x00), 0xed);
+            CHECK_EQ(after(m, 0x18, 0x00), 0xb0);
+        }
+        {
+            std::vector<uint8_t> st; // rom$ の途中 ($ED000C まで) を ram$ で読む: 差し替えない
+            midState(romCfg, {0x0c}, true, st);
+            x68k::Machine m(ramCfg2);
+            loadInto(st, m);
+            CHECK_EQ(after(m, 0x0d, 0x12), 0x12);
+            CHECK_EQ(after(m, 0x11, 0x34), 0x34);
+            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
+        }
+        {
+            std::vector<uint8_t> st; // ram$ の途中を rom$ で読む: 差し替えない
+            midState(ramCfg2, {}, true, st);
+            x68k::Machine m(romCfg);
+            loadInto(st, m);
+            CHECK_EQ(after(m, 0x0d, 0x12), 0x12);
+            CHECK_EQ(after(m, 0x10, 0x34), 0x34);
+            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
+        }
+        {
+            std::vector<uint8_t> st; // rom$EA0020 の途中を rom$FC0000 で読む: 書く番地は同じでも値が違うので差し替えない
+            midState(romCfg, {0x0c, 0x0d}, true, st);
+            x68k::Config romFcCfg;
+            romFcCfg.sramBootDevice = 0xa000;
+            romFcCfg.sramBootAddress = 0xfc0000;
+            x68k::Machine m(romFcCfg);
+            loadInto(st, m);
+            CHECK_EQ(after(m, 0x0e, 0x12), 0x12);
+            CHECK_EQ(after(m, 0x0f, 0x34), 0x34);
+            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
+        }
+        {
+            std::vector<uint8_t> st; // std の途中を rom$ で読む: 差し替えない
+            midState(stdCfg2, {}, true, st);
+            x68k::Machine m(romCfg);
+            loadInto(st, m);
+            CHECK_EQ(after(m, 0x0d, 0xbf), 0xbf);
+            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
+        }
+        {
+            std::vector<uint8_t> st; // 初期化を終えたステートは、同じ設定で読んでも差し替えない
+            x68k::Machine src(romCfg);
+            memcpy(src.sram(), kInit, sizeof kInit);
+            src.setIplRom(rom.b, sizeof rom.b);
+            src.powerOn();
+            st.resize(cap);
+            size_t len = 0;
+            CHECK_EQ(x68k::saveState(src, st.data(), cap, len), true);
+            st.resize(len);
+            x68k::Machine m(romCfg);
+            loadInto(st, m);
+            CHECK_EQ(after(m, 0x0d, 0x34), 0x34);
+            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
+        }
+        {
+            std::vector<uint8_t> st; // 空の SRAM のステート (版 28) は、違う設定で読んでも今の設定の番地をすべて差し替える
+            midState(romCfg, {}, false, st);
+            x68k::Machine m(ramCfg2);
+            loadInto(st, m);
+            CHECK_EQ(after(m, 0x11, 0x00), 0xed);
+            CHECK_EQ(after(m, 0x18, 0x00), 0xb0);
+        }
+        delete[] bufValid;
+        delete[] bufEmpty;
+    }
+    // sram_boot=scsi2: 番地はつながっている SCSI で決める。外付けボードがあれば $EA0028、内蔵 SCSI だけなら $FC0008、
+    // どちらもなければ (scsi_ex=on でボードの ROM が読めなかったときも) SRAM を変えない
+    {
+        x68k::Config scsiCfg;
+        scsiCfg.sramBootDevice = 0xa000;
+        scsiCfg.sramBootAddress = 0xea0028; // 使わない
+        scsiCfg.sramBootScsiId = 2;
+        static const uint8_t kInit[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+        static uint8_t rom[x68k::Machine::SCSI_ROM_SIZE];
+        memset(rom, 0x4e, sizeof rom);
+        uint8_t head[x68k::Machine::SRAM_HEAD_SIZE];
+        {
+            x68k::Machine m(scsiCfg);
+            memcpy(m.sram(), kInit, sizeof kInit);
+            CHECK_EQ(m.sramBootScsiMissing(), true);
+            m.sramHeadWithBootOverride(head);
+            CHECK_EQ(memcmp(head, m.sram(), sizeof head), 0);
+            m.powerOn();
+            CHECK_EQ(m.sram()[0x18], 0x00);
+            CHECK_EQ(m.sram()[0x0d], 0x00);
+        }
+        {
+            x68k::Machine m(scsiCfg);
+            memcpy(m.sram(), kInit, sizeof kInit);
+            CHECK_EQ(m.setScsiRom(rom, sizeof rom), true);
+            CHECK_EQ(m.sramBootScsiMissing(), false);
+            m.powerOn();
+            static const uint8_t kInternal[4] = {0x00, 0xfc, 0x00, 0x08};
+            for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[0x0c + k], kInternal[k]);
+            CHECK_EQ(m.sram()[0x18], 0xa0);
+        }
+        {
+            x68k::Machine m(scsiCfg);
+            memcpy(m.sram(), kInit, sizeof kInit);
+            CHECK_EQ(m.setScsiRom(rom, sizeof rom), true);
+            CHECK_EQ(m.setScsiExRom(rom, 8192), true);
+            m.powerOn();
+            static const uint8_t kExternal[4] = {0x00, 0xea, 0x00, 0x28};
+            for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[0x0c + k], kExternal[k]);
+        }
     }
 }
 
@@ -1893,7 +2190,7 @@ void testClock060() {
         CHECK_EQ(cfg.cpuHz, 50000000);
         CHECK_EQ(cfg.busWait060, 6);
         CHECK_EQ(cfg.setClockMHz(16), false);
-        CHECK_EQ(cfg.setClockMHz(60), false);
+        CHECK_EQ(cfg.setClockMHz(24), false); // 68000 のクロックとは重ならない (下限は 25)
         CHECK_EQ(cfg.setClockMHz(75), true);
         CHECK_EQ(cfg.cpuHz, 75000000);
         CHECK_EQ(cfg.busWait060, 9); // 本体のバスの 1 回 (25MHz の 3 クロック = 120ns) は 75MHz の 9 サイクル
@@ -1904,8 +2201,26 @@ void testClock060() {
         CHECK_EQ(cfg.setClockMHz(100), true);
         CHECK_EQ(cfg.cpuHz, 100000000);
         CHECK_EQ(cfg.busWait060, 12); // 120ns は 100MHz の 12 サイクル
-        CHECK_EQ(cfg.setClockMHz(125), false);
+        CHECK_EQ(cfg.setClockMHz(197), false);
         CHECK_EQ(cfg.cpuHz, 100000000);
+        // 好きな MHz: 60MHz。本体のバスの 1 回は 120ns のまま (60MHz の 7.2 サイクル。サイクル数は四捨五入した 7)
+        CHECK_EQ(cfg.setClockMHz(60), true);
+        CHECK_EQ(cfg.cpuHz, 60000000);
+        CHECK_EQ(cfg.busWait060, 7);
+        CHECK_EQ(cfg.busWait060Sub, x68k::Config::busNsToSub(60000000, 120));
+        CHECK_EQ(cfg.setClockMHz(25), true);
+        CHECK_EQ(cfg.busWait060, 3);
+        CHECK_EQ(cfg.setClockMHz(196), true);
+        CHECK_EQ(cfg.busWait060, 24); // 23.52 サイクル
+        CHECK_EQ(cfg.setClockMHz(197), false); // $0CB8 (cpuHz / 6000) が 16 ビットの符号付きに入らない
+        // 50 / 75 / 100MHz の 1/SUB サイクル単位の値は、整数のサイクル数と同じ (今までと変わらない)
+        for (int mhz : {50, 75, 100}) {
+            CHECK_EQ(cfg.setClockMHz(mhz), true);
+            CHECK_EQ(cfg.busWait060Sub, (uint64_t)cfg.busWait060 * m68k::Cpu020::SUB);
+        }
+        // 試験で変えるとき (setBusWait060()) は両方を変える
+        cfg.setBusWait060(4);
+        CHECK_EQ(cfg.busWait060Sub, 4ull * m68k::Cpu020::SUB);
         CHECK_EQ(cfg.setClockMHz(75), true);
         x68k::Config back = cfg;
         CHECK_EQ(back.setCpu(68000), true);
@@ -1913,6 +2228,21 @@ void testClock060() {
         x68k::Config c030 = cfg;
         CHECK_EQ(c030.setCpu(68030), true);
         CHECK_EQ(c030.cpuHz, 25000000);
+    }
+    // オシレータを替えたのと同じ: どのクロックでも、Machine が CPU に渡す本体のバスの 1 回は 120ns。
+    // 1.6 マイクロ秒の区切りの位置を時刻を戻しても保てるのは、周期のサイクル数が 480 の約数のクロック (60MHz は 96 サイクル)
+    for (int mhz : {25, 50, 60, 61, 75, 100, 133, 196}) {
+        x68k::Config cfg;
+        CHECK_EQ(cfg.setCpu(68060), true);
+        CHECK_EQ(cfg.setClockMHz(mhz), true);
+        x68k::Machine* m = new x68k::Machine(cfg);
+        CHECK_EQ(m->ok(), true);
+        CHECK_EQ(m->cpuHz(), (uint32_t)mhz * 1000000u);
+        const uint64_t sub = m->cpu020()->busWaitSub();
+        CHECK_EQ(sub * 1000000000ull, 120ull * mhz * 1000000ull * m68k::Cpu020::SUB);
+        CHECK_EQ(m->busSyncKeepsPhase(), 300 % mhz == 0);
+        CHECK_EQ(m->cpuSpeed(), 100);
+        delete m;
     }
     // k = 0 / 1 / 2: 50MHz / 75MHz / 100MHz、cache = 1 で命令キャッシュとデータキャッシュを有効にする
     for (int cache = 1; cache >= 0; cache--) {

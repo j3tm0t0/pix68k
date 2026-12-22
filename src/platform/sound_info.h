@@ -18,7 +18,7 @@ struct SoundSources {
     bool mercury = false; // まーきゅりーゆにっと (PCM と YMF288)
     bool cd = false;      // CD-ROM 装置
     bool midi = false;    // MIDI ボード
-    int midiOut = 0;      // Settings::midiOut (0 sf2、1 uart、2 none、3 mt32、4 sc55)
+    int midiOut = 0;      // Settings::midiOut (0 sf2、1 uart、2 none、3 mt32、4 sc55、5 host)
     int midiFault = OSD_MIDI_OK; // MIDI の音源を用意できなかったか (OsdMidiFault。#362)
 };
 
@@ -154,7 +154,7 @@ inline void fillSoundInfo(MenuHost::SoundInfo& info, const x68k::Sound::Levels& 
     info.peak[x68k::Sound::VOL_ADPCM] = soundPercent(lv.adpcm);
     info.peak[x68k::Sound::VOL_MERCURY] = src.mercury ? soundPercent(lv.mercury) : -1;
     info.peak[x68k::Sound::VOL_YMF288] = src.mercury ? soundPercent(lv.opn) : -1;
-    info.peak[x68k::Sound::VOL_MIDI] = src.midi && src.midiOut != 1 && src.midiOut != 2 ? soundPercent(lv.midiSrc) : -1;
+    info.peak[x68k::Sound::VOL_MIDI] = src.midi && !osdMidiOutIsExternal(src.midiOut) && src.midiOut != 2 ? soundPercent(lv.midiSrc) : -1;
     info.peak[x68k::Sound::VOL_CD] = src.cd ? soundPercent(lv.cd) : -1;
     info.peak[x68k::Sound::VOL_MASTER] = soundPercent(lv.out);
     info.clipped = lv.clipped;

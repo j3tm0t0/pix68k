@@ -41,7 +41,7 @@ Machine::Machine(const Config& config)
             if (cpu020_) {
                 // $10000000-$1FFFFFFF のうち SIMM のないところは何もつながっていない (Cpu020::setNoMemory)
                 cpu020_->setNoMemory(Config::LOCAL_MEM_BASE, 0x10000000);
-                cpu020_->setBusWait(config_.busWait060);
+                cpu020_->setBusWaitSub(config_.busWait060Sub);
                 cpu020_->setClock060(config_.cpuHz);
                 if (config_.speed060 < Config::SPEED060_MIN) config_.speed060 = Config::SPEED060_MIN;
                 if (config_.speed060 > SPEED_MAX) config_.speed060 = SPEED_MAX;
@@ -343,8 +343,8 @@ void Machine::patchIplFor060() {
     // 060turbo の ROM が入れた値と考えられる。IPL ROM 1.3 が測った値を $0CB8 / $0CBA に書くところ
     // ($FF0198: swap d2 / move.l d2,(a0)。a0 = $CB8) を、ROM の空き ($FF0830) に置いた次の処理の呼び出しにする:
     //   swap d2 / move.l d2,(a0) / move.w #8333,(a0) / rts   ($0CBA は測った値のまま)
-    // 8333 は 50MHz の値。ほかのクロック (75 / 100MHz) では cpuHz / 6000 (si.r の表示が選んだクロックになる値。75MHz で 12500、
-    // 100MHz で 16666。move.w の即値なので、65535 まで = 393MHz まで入る)
+    // 8333 は 50MHz の値。ほかのクロック (clock=) では cpuHz / 6000 (si.r の表示が選んだクロックになる値。60MHz で 10000、
+    // 75MHz で 12500、100MHz で 16666。clock= の上限の 196MHz は 32666。32767 を超えると、起動のあと $0CB8 が別の値になる。Config::CLOCK060_MAX)
     // にする。dbra の 1 周は 68060 の 6 サイクルとした値 (8333 と同じ) なので、クロックに比例させれば、IOCS の待ちの
     // ループの 1ms あたりの回数も同じ比で合う (下の divu.w #583 はクロックによらない)。75MHz の実機の 060turbo で
     // $0CB8 がいくつになるかは確かめていない (060turbo の ROM が決まった値を入れるなら、8333 のままの可能性もある)
@@ -661,10 +661,12 @@ void Machine::resetDevices() {
     updateIrq();
 }
 
-// SRAM が初期化済み ("\x82\x77" "68000W" で始まる) か
+// 初期化済みの SRAM の先頭 8 バイト ("\x82\x77" "68000W")
+static const uint8_t kSramMagic[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+
+// SRAM が初期化済み (kSramMagic で始まる) か
 static bool sramValid(const uint8_t* sram) {
-    static const uint8_t kMagic[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
-    return memcmp(sram, kMagic, sizeof kMagic) == 0;
+    return memcmp(sram, kSramMagic, sizeof kSramMagic) == 0;
 }
 
 // SRAM のメインメモリの容量: $ED0008 からの 4 バイトに、バイト数がビッグエンディアンで入る (IPL ROM の初期値は 1MB)
@@ -678,6 +680,79 @@ static bool isSramMemorySize(uint32_t offset) {
 static uint8_t memorySizeByte(uint32_t ramSize, uint32_t offset) {
     const uint8_t bytes[4] = {(uint8_t)(ramSize >> 24), (uint8_t)(ramSize >> 16), (uint8_t)(ramSize >> 8), (uint8_t)ramSize};
     return bytes[offset - kSramMemorySize];
+}
+
+Machine::SramBoot Machine::sramBoot() const {
+    if (config_.sramBootScsiId < 0) return {config_.sramBootDevice, config_.sramBootAddress};
+    if (sramBootScsiMissing()) return {-1, 0};
+    const uint32_t base = hasScsiEx() ? 0xea0020u : 0xfc0000u;
+    return {config_.sramBootDevice, base + (uint32_t)config_.sramBootScsiId * 4};
+}
+
+// sram_boot= で書き換えるのは、起動装置 ($ED0018 の 2 バイト) と、ROM 起動の番地 ($ED000C の 4 バイト) か
+// SRAM 起動の番地 ($ED0010 の 4 バイト)。n は 0、1 が起動装置、2 から 5 が番地
+static int sramBootBytes(int32_t device) {
+    return device < 0 ? 0 : device == 0xa000 || device == 0xb000 ? 6 : 2;
+}
+
+static uint32_t sramBootOffset(int32_t device, int n) {
+    if (n < 2) return 0x18 + (uint32_t)n;
+    return (device == 0xb000 ? 0x10u : 0x0cu) + (uint32_t)(n - 2);
+}
+
+static uint8_t sramBootByte(int32_t device, uint32_t address, int n) {
+    if (n < 2) return (uint8_t)((uint32_t)device >> (8 * (1 - n)));
+    return (uint8_t)(address >> (8 * (5 - n)));
+}
+
+// 差し替えを待っているバイト (Machine::sramBootPending_) のビット。SRAM の番地で決める: $ED000C-$ED0013 がビット 0-7、
+// $ED0018-$ED0019 がビット 8-9 (設定が変わっても、ビットの指す番地は変わらない)
+static uint16_t sramBootBit(uint32_t offset) {
+    if (offset >= 0x0c && offset <= 0x13) return (uint16_t)(1u << (offset - 0x0c));
+    if (offset == 0x18 || offset == 0x19) return (uint16_t)(1u << (offset - 0x18 + 8));
+    return 0;
+}
+
+// device の起動の設定で書く番地のビットをすべて立てたもの
+static uint16_t sramBootBits(int32_t device) {
+    uint16_t bits = 0;
+    for (int n = 0; n < sramBootBytes(device); n++) bits |= sramBootBit(sramBootOffset(device, n));
+    return bits;
+}
+
+void Machine::sramHeadWithBootOverride(uint8_t (&out)[SRAM_HEAD_SIZE]) const {
+    memcpy(out, sram_, SRAM_HEAD_SIZE);
+    const SramBoot b = sramBoot();
+    // 初期化されていない SRAM で起動装置が STD なら、ROM 起動の番地は IPL ROM の初期値のままなので、そのまま返す。
+    // ほかの起動装置は、IPL ROM が初期化したあとにその装置になるので、識別子を入れて初期化済みとして扱う
+    if (b.device < 0 || (b.device == 0 && !sramValid(sram_))) return;
+    memcpy(out, kSramMagic, sizeof kSramMagic);
+    for (int n = 0; n < sramBootBytes(b.device); n++) out[sramBootOffset(b.device, n)] = sramBootByte(b.device, b.address, n);
+}
+
+// ステートを読んだあと、差し替えを待っている番地 (sramBootPending_) を今の設定に合わせる。差し替えるのは IPL ROM が
+// 空の SRAM を初期化している間だけなので:
+// - 読んだ SRAM が空 (識別子がない) なら、今の設定が書く番地をすべて差し替える
+// - 初期化済みで、版 28 のステートを、保存したときと同じ番地に同じ値を書く設定で読んだなら、保存した待ちの番地をそのまま使う
+// - そのほか (違う番地か違う値を書く設定で読んだ、版 27 まで) は、その起動では差し替えない。同じ番地でも値が違えば
+//   (rom$EA0020 で途中まで書いて rom$FC0000 で読むなど)、残りの番地だけを今の値にすると混ざった番地になるため。違う設定で読んだ初期化の途中の
+//   ステートでは、IPL ROM がどこまで書いたかと今の設定の番地が合わず、IPL ROM がもう通り過ぎた番地を待ちにすると、
+//   ゲスト (SWITCH.X など) があとで書いた値を差し替えてしまうため。sram_boot= なし (keep) や SCSI がなくて書かない
+//   設定で保存したステートも、書く番地が 0 なので同じく差し替えない (std などで保存したものと同じ扱い)。
+//   どの場合も、次に電源を入れたとき、powerOn() が今の設定で書く
+void Machine::sramBootAfterLoad(bool havePending) {
+    const SramBoot b = sramBootToWrite();
+    const bool same = sramBootWritten_.device == b.device && sramBootWritten_.address == b.address;
+    if (!sramValid(sram_)) sramBootPending_ = sramBootBits(b.device);
+    else if (!havePending || !same) sramBootPending_ = 0;
+    sramBootWritten_ = b;
+}
+
+// sramBoot() の番地を、番地を書かない起動装置 (std、hdN、2hdN) では 0 にしたもの (書く値をそのまま比べられるように)
+Machine::SramBoot Machine::sramBootToWrite() const {
+    SramBoot b = sramBoot();
+    if (sramBootBytes(b.device) != 6) b.address = 0;
+    return b;
 }
 
 // SRAM の 1 バイトを書く。値が変わったときだけ、ファイルに書き戻す対象にする (sramDirty_)
@@ -697,6 +772,16 @@ void Machine::writeSram(uint32_t offset, uint8_t v) {
         if (sramValid(sram_)) {
             sramInitWritten_ |= (uint8_t)(1u << (offset - kSramMemorySize));
             sramInitPending_ = sramInitWritten_ != 0x0f;
+        }
+    }
+    // 起動装置と起動の番地も同じように差し替える
+    if (sramBootPending_) {
+        const SramBoot b = sramBoot();
+        for (int n = 0; n < sramBootBytes(b.device); n++) {
+            const uint16_t bit = sramBootBit(sramBootOffset(b.device, n));
+            if (offset != sramBootOffset(b.device, n) || !(sramBootPending_ & bit)) continue;
+            v = sramBootByte(b.device, b.address, n);
+            if (sramValid(sram_)) sramBootPending_ &= (uint16_t)~bit;
         }
     }
     // 060turbo で空の SRAM を IPL ROM が初期化している間 (先頭の識別子がまだない間) は、キャッシュの設定 ($ED0090) を
@@ -727,6 +812,15 @@ void Machine::powerOn() {
         } else {
             sramInitPending_ = true;
         }
+    }
+    sramBootPending_ = 0;
+    const SramBoot boot = sramBoot();
+    sramBootWritten_ = sramBootToWrite();
+    if (sramValid(sram_)) {
+        for (int n = 0; n < sramBootBytes(boot.device); n++)
+            storeSram(sramBootOffset(boot.device, n), sramBootByte(boot.device, boot.address, n));
+    } else {
+        sramBootPending_ = sramBootBits(boot.device);
     }
     video_->reset();
     rtc_.reset();

@@ -13,7 +13,7 @@
 // 1 単位を 1ms にする (ループの 1 周のサイクル数が違うため)。待ちの長さは表示し、--min / --max があれば範囲を確かめる
 // (ctest は 950 から 1050)。
 // IPL ROM がディスクを待っている間に、RAM に小さなプログラムを書いて CPU をそこに飛ばす。
-//   iocs_wait060 [--ipl IPLROM30.DAT] [--min ms] [--max ms] [--clock 50|75|100]
+//   iocs_wait060 [--ipl IPLROM30.DAT] [--min ms] [--max ms] [--clock 25..196]
 //                [--any-rom [--rom30 ROM30_060.DAT] [--loop-cacr hex]]
 // --any-rom: X68030 の IPL ROM 1.3 でなくても動かす (IPLROM060.DAT など。patchIplFor060 は何もしない)。CACR の読み替えと
 // $0CB8 の値は確かめず、$0CB8 と _MS_ONTM の待ちの長さと、待ちのループの間の CACR を出す (--min / --max は確かめる)。
@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--rom30") && i + 1 < argc) rom30Path = argv[++i];
         else {
             fprintf(stderr,
-                    "usage: %s [--ipl IPLROM30.DAT] [--min ms] [--max ms] [--clock 50|75|100] [--any-rom [--rom30 file] [--loop-cacr hex]]\n",
+                    "usage: %s [--ipl IPLROM30.DAT] [--min ms] [--max ms] [--clock 25..196] [--any-rom [--rom30 file] [--loop-cacr hex]]\n",
                     argv[0]);
             return 2;
         }
@@ -161,7 +161,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     if (!config.setClockMHz(clockMHz)) {
-        fprintf(stderr, "--clock: 50, 75 or 100\n");
+        fprintf(stderr, "--clock: 25 to 196\n");
         return 2;
     }
     config.localMemSize = 16u << 20;

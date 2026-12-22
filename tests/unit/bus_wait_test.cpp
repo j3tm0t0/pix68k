@@ -427,6 +427,18 @@ void testSiLoops060() {
         printf("  %s: system loop %u / 0.1 s (%.2f%%)\n", c.name, n, n * 10 / 351472.0 * 100);
         CHECK_EQ(n >= 62490 && n <= 62500, true);
     }
+    // 好きなクロック (clock=): 1.6 マイクロ秒の周期が整数のサイクルにならないもの (33MHz は 52.8、61MHz は 97.6、66MHz は
+    // 105.6、196MHz は 313.6 サイクル) でも、本体のバスの時間は同じで、system のループは 0.1 秒に 62500 周
+    for (int mhz : {25, 33, 60, 61, 66, 133, 196}) {
+        for (int cache = 1; cache >= 0; cache--) {
+            Opt060 o;
+            o.mhz = mhz;
+            o.cache = cache != 0;
+            const uint32_t n = loops060(o, sys, 1);
+            printf("  %dMHz, cache %s: system loop %u / 0.1 s\n", mhz, cache ? "on" : "off", n);
+            CHECK_EQ(n >= 62490 && n <= 62500, true);
+        }
+    }
     // そろえなければ CPU の側の時間で変わる (前の動き: 6 + 1 サイクルで 1 周)
     Opt060 off;
     off.syncNs = 0;

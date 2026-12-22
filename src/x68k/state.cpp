@@ -1362,6 +1362,13 @@ void Machine::state(StateIO& s) {
     s.io(sram_);
     s.io(sramInitPending_);
     s.io(sramInitWritten_);
+    const bool havePending = s.version() >= STATE_SRAM_BOOT;
+    if (havePending) {
+        s.io(sramBootPending_);
+        s.io(sramBootWritten_.device);
+        s.io(sramBootWritten_.address);
+    }
+    if (!s.saving()) sramBootAfterLoad(havePending);
     s.io(areaSet_);
     video_->state(s);
     mfp_.state(s);

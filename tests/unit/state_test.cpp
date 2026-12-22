@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "../bench/scene.h"
+#include "platform/settings.h"
 #include "test_check.h"
 #include "x68k/machine.h"
 #include "x68k/midi_out.h"
@@ -1073,6 +1074,35 @@ void rejects() {
         Box g100b(c100);
         g100b.m->setIplRom(rom.b, sizeof rom.b);
         CHECK_EQ(x68k::loadState(*g100b.m, s100.data, s100.size, err), true);
+        // 好きなクロック: 60MHz のステートは 60MHz で読め、61MHz では読まない。古い書き方の clock=50 と speed060=120 は
+        // clock=60 と同じ Config になるので、そのステートも読める
+        x68k::Config c60 = c50;
+        CHECK_EQ(c60.setClockMHz(60), true);
+        Box g60(c60);
+        g60.m->setIplRom(rom.b, sizeof rom.b);
+        g60.m->powerOn();
+        g60.m->runFrame();
+        Blob s60;
+        save(*g60.m, s60);
+        x68k::Config c61 = c50;
+        CHECK_EQ(c61.setClockMHz(61), true);
+        Box g61(c61);
+        g61.m->setIplRom(rom.b, sizeof rom.b);
+        CHECK_EQ(x68k::loadState(*g61.m, s60.data, s60.size, err), false);
+        CHECK_EQ(err && !strcmp(err, "CPU clock differs"), true);
+        platform::Settings legacy;
+        legacy.cpu = 68060;
+        legacy.clockMHz = 50;
+        legacy.speed060 = 120;
+        x68k::Config cOld;
+        legacy.toConfig(cOld);
+        CHECK_EQ(cOld.cpuHz, 60000000u);
+        cOld.localMemSize = c60.localMemSize; // Settings の既定 (128MB) ではなく、上の Config に合わせる
+        cOld.ramSize = c60.ramSize;
+        Box gOld(cOld);
+        gOld.m->setIplRom(rom.b, sizeof rom.b);
+        CHECK_EQ(x68k::loadState(*gOld.m, s60.data, s60.size, err), true);
+        if (err) printf("  legacy speed060 config: %s\n", err);
     }
 #endif
 }

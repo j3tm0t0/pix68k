@@ -20,7 +20,7 @@ The documentation is in Japanese. License: GPLv3.
   - Raspberry Pi 400 (日本語版と英語 (US) 版に対応。ほかの国の配列の Pi 400 は US 版として扱う。Raspberry Pi 4 Model B と同じカーネルで動かす。実機では、起動、HDMI の画面、Ethernet を確かめた。ゲームの動作は一部しか確かめていない)
   - Raspberry Pi 5 (実機で確かめている)
   - QEMU の raspi3b でも動く (試験用)
-- 機種: X68000 (68000、10MHz / 16MHz / 24MHz。24MHz は XVI をクロックアップした実機に当たる)、X68030 (68030 25MHz と 68882)、060turbo (X68030 に 68060 50MHz / 75MHz / 100MHz を載せた構成。100MHz は実機にない速さ)
+- 機種: X68000 (68000、10MHz / 16MHz / 24MHz。24MHz は XVI をクロックアップした実機に当たる)、X68030 (68030 25MHz と 68882)、060turbo (X68030 に 68060 を載せた構成。クロックは 25MHz から 196MHz、既定は実機と同じ 50MHz)
 - 周辺機器: FD、SASI と SCSI のハードディスク、CD-ROM、OPM と ADPCM の音、マウス、ジョイスティック、数値演算プロセッサボード、
   まーきゅりーゆにっと、ネットワークボード Neptune-X、RS-232C、MIDI ボード CZ-6BM1 (SoundFont、MT-32、SC-55mkII、実機の音源。MIDI は動作を保証しない試験的な機能)
 - ホスト版: macOS と Linux で SDL2 を使って動く版。開発と試験に使う ([ソースからビルドする](#ソースからビルドする))
@@ -96,17 +96,18 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `fd0`、`fd1` | ファイル名 | ベアメタル版は `fd0.xdf` などを探す。ホスト版はなし | フロッピーディスクのイメージ。空で書くとドライブを空にする。USB-FDD の実物のディスクを読むには、ベアメタル版は `usb-fdd:` (2 台あれば `usb-fdd:0` と `usb-fdd:1`) と書く。ホスト版は `usb-fdd:` を使わず、Linux に限り `-0 /dev/sda` のようにデバイスを渡す ([docs/disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
 | `hd0` | ファイル名 | ベアメタル版は `hd0.hdf`。ホスト版はなし | SASI ID 0 のハードディスク (ベアメタル版は 48MB まで)。`.hds` なら SASI ポートにつないだ SCSI のハードディスク (SxSI で使う) ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
 | `cpu` | `68000`、`68030`、`68060` | `68000` | 機種。68030 は X68030、68060 は 060turbo | ○ |
-| `clock` | `10`、`16`、`24` / `50`、`75`、`100` | `16` / `50` | CPU のクロック (MHz)。68000 は 10、16、24 (XVI を 24MHz にクロックアップしたもの) のどれか、68060 は 50、75、100 のどれか。68030 は 25 で固定 | ○ |
+| `clock` | `10`、`16`、`24` / `25`〜`196` | `16` / `50` | CPU のクロック (MHz)。68000 は 10、16、24 (XVI を 24MHz にクロックアップしたもの) のどれか、68060 は 25 から 196 (060turbo のオシレータを替えたのと同じで、本体のバスの時間は変わらない)。68030 は 25 で固定 | ○ |
 | `ram` | `1`〜`12` | `4` | 本体のメモリ (MB) | ○ |
 | `high_mem` | `0`〜`16` | `0` | X68030 のハイメモリ (MB) ([x68030.md](docs/x68030.md)) | ○ |
 | `fpu030` | `on`、`off` | `on` | X68030 の 68882。`off` で外す (68030 の MMU はそのまま。[m68030-pmmu.md](docs/m68030-pmmu.md)) | ○ |
 | `local_mem` | `0`〜`256` | `128` | 060turbo のローカルメモリ (MB) ([060turbo.md](docs/060turbo.md)) | ○ |
 | `max_speed` | `on`、`off` | `off` | 最高速モード。実時間に間に合う範囲で CPU をいちばん速く動かす ([060turbo.md](docs/060turbo.md)) | ○ |
-| `speed060` | `5`〜`6400` | `100` | 060turbo の命令の速さ (選んだクロックの実機の 68060 を 100 とした %) | ○ |
-| `max_speed_limit` | `0`〜`6400` | `0` (上限なし) | 060turbo の最高速モードの上限 (`speed060` と同じ単位) | ○ |
+| `speed060` | `5`〜`6400` | `100` | 古い書き方。`clock` × `speed060` / 100 MHz の `clock=` に読み替える (ログに書き直すよう出る) | ○ |
+| `max_speed_limit` | `0`〜`6400` | `0` (上限なし) | 060turbo の最高速モードの上限 (選んだクロックの実機の 68060 を 100 とした %) | ○ |
 | `bus_sync_sprite` | `on`、`off` | `off` | X68030 と 060turbo で、スプライト ($EB0000-$EBFFFF) の読み書きも I/O と同じ 1.6 マイクロ秒ごとの区切りにそろえる。測っていない仮定の値で、`on` にすると Outrun (CBX68) のスプライトが崩れる ([060turbo.md](docs/060turbo.md)) | ○ |
 | `cut_fc2_pin` | `on`、`off` | `off` | FC2 ピンをカットした本体にする。CPU のユーザモードのアクセスにも、I/O 領域とエリアセットの範囲の保護が働かなくなる (DMAC の転送には働く)。NetBSD/x68k の X サーバを動かすときに使う (設定は機種や CPU を問わず使える。[060turbo.md](docs/060turbo.md) の「NetBSD を動かすとき」) | ○ |
 | `sram_memsize` | `fix`、`keep` | `fix` | `fix` は起動のたびに SRAM のメインメモリの容量を `ram` に合わせる | ○ |
+| `sram_boot` | `keep`、`std`、`hd0`〜`hd15`、`scsi0`〜`scsi6`、`2hd0`〜`2hd3`、`rom$XXXXXX`、`ram$XXXXXX` | `keep` | 起動のたびに SRAM の起動装置を書き換える (`SWITCH.X` の `BOOT=` と同じ書き方)。`SWITCH.X` で変えた起動装置も次の起動で戻る ([disks-and-scsi.md](docs/disks-and-scsi.md) の「68000 の機種で SCSI から起動できないとき」) | ○ |
 | `scsi_ex` | `on`、`off` | `off` | 外付け SCSI ボード ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
 | `scsi_ex_rom` | ファイル名 | `SCSIEXROM.DAT` | 外付け SCSI ボードの ROM | ○ |
 | `sc0`〜`sc6` | ファイル名 | なし | SCSI のハードディスクのイメージ (HDS)。外付け SCSI ボードがなければ X68030 / 060turbo の内蔵 SCSI | ○ |
@@ -128,14 +129,16 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `fuk` | `off`、`on`、ホスト版は `PORT_A,PORT_B` も | `off` | USB につないだ FUK (ふろっぴU君。実物の FDC と FDD) を、内蔵の FDC の代わりに使う。ベアメタル版は Pi 4 と Pi 5 だけ。使っている間は `fd0`、`fd1` を使わず、ステートは保存できない ([fuk.md](docs/fuk.md)) | ○ |
 | `fuk_lead` | `0`〜`200000` | `0` | FUK の DMA の Read のデータを渡し始めるまでの遅れ (マイクロ秒)。`0` は 1 フレーム + その 1/8 を上限に自動で決める ([fuk.md](docs/fuk.md) の「Read のデータを渡す時刻」) | ○ |
 | `midi` | `on`、`off` | `off` | MIDI ボード CZ-6BM1。動作を保証しない試験的な機能 ([midi.md](docs/midi.md)) | ○ |
-| `midi_out` | `sf2`、`mt32`、`sc55`、`uart`、`none` | `sf2` | MIDI の行き先。UART への実際の出力はベアメタル版だけで、ホスト版の `uart` は `--midi-dump` のファイルに送るバイト列を書く。Raspberry Pi 2 / 3 では `sc55` は使えない | ○ |
+| `midi_out` | `sf2`、`mt32`、`sc55`、`host`、`uart`、`none` | `sf2` | MIDI の行き先。UART への実際の出力はベアメタル版だけで、ホスト版の `uart` は `--midi-dump` のファイルに送るバイト列を書く。`host` はホスト OS の MIDI 出力デバイスに送る (ホスト版だけ。Linux は ALSA のシーケンサのキューで、そのフレームが鳴る時刻に合わせて送り、`--midi-delay MS` で遅らせられる。macOS は実際のデバイスで確かめていない)。Raspberry Pi 2 / 3 では `sc55` は使えない | ○ |
 | `midi_sf2` | ファイル名 | なし | SoundFont (SF2) のファイル | ○ |
 | `midi_voices` | `4`〜`256` | `48` | SoundFont の音源の同時に鳴らすボイスの数 | ○ |
 | `vol_opm`、`vol_adpcm`、`vol_mercury`、`vol_ymf288`、`vol_midi`、`vol_cd`、`vol_master` | `-40`〜`12`、`off` | `0` | 音量 (dB)。OPM、ADPCM、まーきゅりーゆにっとの PCM、YMF288、MIDI の音源、CD-ROM 装置のオーディオと、全体。`off` は無音。ホスト版は `--vol opm=-6` のようにも書ける。上げると、足した音が 16 ビットを超えて止まり、歪むことがある。`vol_midi` は音を作る行き先 (SoundFont、MT-32、SC-55) だけで、`midi_out=uart` には掛からない。YMF288 は v0.2.2 までより 3.5dB 小さい (前に近づけるなら `vol_ymf288=4`。[expansion.md](docs/expansion.md)) | ○ |
 | `midi_mt32_ctrl`、`midi_mt32_pcm` | ファイル名 | なし | MT-32 / CM-32L の CONTROL と PCM の ROM | ○ |
 | `midi_sc55` | ディレクトリ名 | なし | SC-55mkII の ROM を置いたディレクトリ | ○ |
+| `midi_host_delay` | `0`〜`500` | `0` | Linux の `midi_out=host` で、MIDI をそのフレームが鳴る時刻より何 ms 遅らせるか (`--midi-delay`)。相手の音源の遅れの分を合わせる。Windows と macOS では使わない | ○ |
+| `midi_host_port` | 番号、名前の一部 | なし | `midi_out=host` の出力デバイス (`--midi-host-port list` で一覧)。なければ OS の既定 (Linux と macOS は最初の出力先) | ○ |
 | `midi_uart` | `0`〜`5`、`10` | `0` | `midi_out=uart` で使う UART の番号 (使える番号は機種で違う) | - |
-| `midi_uart_family` | `gs`、`mt32` | `gs` | UART の先の音源の種類 | ○ |
+| `midi_uart_family` | `gs`、`mt32` | `gs` | UART とホスト OS の MIDI デバイスの先の音源の種類 | ○ |
 | `net` | `on`、`off` | `off` | ネットワークの口 (HTTP と syslog) ([network-api.md](docs/network-api.md)) | - |
 | `bluetooth` | `on`、`off` | `off` | ベアメタル版の Pi 4 / Pi 400 / Pi 5 で、内蔵の Bluetooth でゲームパッド (DualShock 4) をつなぐ。試作。ファームウェアを別に置く ([bluetooth.md](docs/bluetooth.md)) | - |
 | `net_ip`、`net_gw`、`net_dns` | アドレス | DHCP | 固定のアドレス (`192.168.1.50/24`)、ゲートウェイ、DNS サーバ | - |
@@ -365,7 +368,7 @@ cmake --build build -j
 (cd build && ctest)                         # 試験 (68000 の SingleStepTests は tools/fetch_sst.sh で先に取得する)
 ```
 
-Linux (Ubuntu) では `sudo apt install build-essential cmake ninja-build libsdl2-dev python3` を入れると同じ手順でビルドできる。
+Linux (Ubuntu) では `sudo apt install build-essential cmake ninja-build libsdl2-dev libasound2-dev python3` を入れると同じ手順でビルドできる。
 ctest、速さの測り方 (`bench`、`machine_bench`)、CI は [build-and-test.md](docs/build-and-test.md) にある。
 
 ### RetroArch / libretro (開発中)

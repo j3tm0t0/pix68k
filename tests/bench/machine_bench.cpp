@@ -468,10 +468,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (clock && !config.setClockMHz((int)clock)) {
-        fprintf(stderr, "--clock: 10, 16 or 24 (68000), 50, 75 or 100 (68060)\n");
+        fprintf(stderr, "--clock: 10, 16 or 24 (68000), 25 to 196 (68060)\n");
         return 2;
     }
-    if (busWait >= 0) config.busWait060 = busWait; // setCpu() と setClockMHz() がクロックから決めた値を書き換える
+    if (busWait >= 0) config.setBusWait060(busWait); // setCpu() と setClockMHz() がクロックから決めた値を書き換える
     // 060turbo の --speed は実機の 68060 を 100 とした %。100 より小さい値は、設定の速さ (Config::speed060) として渡す
     if (cpuModel == 68060 && cpuSpeed < 100) config.speed060 = cpuSpeed;
     gm = new x68k::Machine(config);

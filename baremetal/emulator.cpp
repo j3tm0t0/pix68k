@@ -95,6 +95,8 @@ bool Emulator::init(const uint8_t* ipl, const uint8_t* cg, int64_t localSeconds,
     // このファイルは -fcheck-new でビルドするので、確保に失敗すれば nullptr になる
     machine_ = new x68k::Machine(config);
     if (machine_ == nullptr || !machine_->ok()) return false;
+    // OSD が読む速さ (cpuSpeed())。最高速モードでなければ run() の中では書かないので、Machine の値を入れておく
+    __atomic_store_n(&cpuSpeed_, machine_->cpuSpeed(), __ATOMIC_RELAXED);
     for (;;) {
         bool ok = true;
         for (Frame& f : frames_) {

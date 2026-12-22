@@ -605,7 +605,7 @@ public:
         (void)msg;
         return false;
     }
-    // MIDI の行き先 (Settings::midiOut の値) をこの環境で選べるか (Pi 3 の sc55、ホスト版の uart は選べない)
+    // MIDI の行き先 (Settings::midiOut の値) をこの環境で選べるか (Pi 3 の sc55、ホスト版の uart、ベアメタル版の host は選べない)
     virtual bool hasMidiOut(int out) const {
         (void)out;
         return true;
@@ -1064,6 +1064,20 @@ private:
         return pending_.cpu != running_.cpu;
     }
     static int localMem(const Settings& s) { return s.localMemMB >= 0 ? s.localMemMB : (s.cpu == 68060 ? 128 : 0); }
+    // メニューで回す 68060 のクロック (MHz。小さい順。どれも Config::valid060MHz() の範囲)。cfg の clock= にはこの間の値も書ける
+    static constexpr int kClocks060[] = {25, 33, 40, 50, 60, 66, 75, 80, 100, 120, 150, 196};
+    // clocks (小さい順、count 個) で、cur から dir (1 か -1) の向きにある次の値。cur が一覧にあれば隣の値 (端からは
+    // 反対の端に回る)、なければ cur より大きい (dir が -1 なら小さい) いちばん近い値 (なければ反対の端)
+    static int nextClock(const int* clocks, int count, int cur, int dir) {
+        if (dir > 0) {
+            for (int i = 0; i < count; i++)
+                if (clocks[i] > cur) return clocks[i];
+            return clocks[0];
+        }
+        for (int i = count - 1; i >= 0; i--)
+            if (clocks[i] < cur) return clocks[i];
+        return clocks[count - 1];
+    }
 
     void value(Item it, MenuText& t) const {
         switch (it) {
@@ -1374,17 +1388,22 @@ private:
             break;
         }
         case I_CLOCK:
-            // 68000 は 10、16、24、68060 は 50、75、100 を順に回る (clock= は CPU ごとに読み替える。
-            // Settings::clockFor())
+            // 68000 は 10、16、24、68060 は kClocks060 を順に回る (clock= は CPU ごとに読み替える。
+            // Settings::clockFor())。68060 で一覧にないクロック (cfg に clock=61 と書いたときなど) からは、
+            // 左右の向きにある次の値に進む。古い書き方の speed060= はやめて、clock= だけで決める
             if (pending_.cpu == 68060 || pending_.cpu == 68000) {
                 static const int kClocks000[] = {10, 16, 24};
-                static const int kClocks060[] = {50, 75, 100};
-                static_assert(sizeof kClocks000 == sizeof kClocks060, "both clock lists have the same length");
                 const int* clocks = pending_.cpu == 68060 ? kClocks060 : kClocks000;
-                const int count = (int)(sizeof kClocks000 / sizeof kClocks000[0]);
-                int i = 0;
-                while (i < count - 1 && clocks[i] != pending_.effectiveClockMHz()) i++;
-                pending_.clockMHz = clocks[(i + dir + count) % count];
+                const int count = pending_.cpu == 68060 ? (int)(sizeof kClocks060 / sizeof kClocks060[0])
+                                                        : (int)(sizeof kClocks000 / sizeof kClocks000[0]);
+                const int next = nextClock(clocks, count, pending_.effectiveClockMHz(), dir);
+                if (pending_.cpu == 68060) {
+                    // speed060 を 100 に戻す前に、max_speed_limit も読み替えた値にする (上限の速さ (MHz) を変えない)。
+                    // 68000 では speed060 を使わないので、残しておく (あとで 68060 に戻したときの速さを変えない)
+                    pending_.maxSpeedLimit = pending_.effectiveMaxSpeedLimit();
+                    pending_.speed060 = 100;
+                }
+                pending_.clockMHz = next;
             }
             break;
         case I_RAM:
@@ -1532,7 +1551,7 @@ private:
     }
     // MIDI の行き先の名前 (Settings::midiOut の値)
     static const char* midiOutName(int out) {
-        return out == 0 ? "SoundFont" : out == 1 ? "UART" : out == 2 ? "none" : out == 3 ? "MT-32" : out == 4 ? "SC-55" : "?";
+        return out == 0 ? "SoundFont" : out == 1 ? "UART" : out == 2 ? "none" : out == 3 ? "MT-32" : out == 4 ? "SC-55" : out == 5 ? "host" : "?";
     }
     // MIDI の行き先に要るファイル名 (メニューでは変えられない) を書いていなければ、そのキーを知らせる。
     // 知らせることがなければ状態の行は変えない (操作の説明や「settings saved」を残す)。前に出した案内だけは消す

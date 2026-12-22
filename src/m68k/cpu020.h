@@ -130,6 +130,9 @@ public:
     // 書き込みなど) 1 回 (16 ビット) ごとに、cycles サイクル (Machine のクロック) を足す。0 なら足さない (既定)。
     // setSpeed() の倍率は掛けない (CPU を速くしても、本体のバスの速さは変わらない)
     void setBusWait(int cycles) { busWait_ = (uint64_t)cycles * SUB; }
+    // setBusWait() を 1/SUB サイクル単位で (クロックが 120ns を整数のサイクル数で割り切れないときのため)
+    void setBusWaitSub(uint64_t sub) { busWait_ = sub; }
+    uint64_t busWaitSub() const { return busWait_; }
     // 68060 のクロック (Hz)。キャッシュを切ったときのメモリの読み書きの時間 (MISS060_MAIN / MISS060_LOCAL。50MHz の
     // サイクル数で決めた値) を、時間が同じになるようこのクロックのサイクル数に直す。既定は 50MHz (値はそのまま)
     void setClock060(uint32_t hz) {

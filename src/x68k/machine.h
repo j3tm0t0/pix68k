@@ -106,6 +106,15 @@ struct Config {
     // SRAM のメインメモリの容量 ($ED0008) を、ramSize にそろえるかどうか。そろえないと、IPL ROM の初期値 (1MB) や
     // SRAM のファイルに残っていた値のままになり、Human68k が使うメモリがつないだ容量と食い違う
     bool fixSramMemorySize = true;      // 既定ではそろえる
+    // SRAM の起動装置 ($ED0018 のワード) を、電源を入れるたびにこの値にする。-1 なら変えない。$A000 (ROM からの起動) の
+    // ときは ROM 起動の番地 ($ED000C の 4 バイト) を、$B000 (SRAM からの起動) のときは SRAM 起動の番地 ($ED0010 の 4 バイト)
+    // も sramBootAddress にする
+    int32_t sramBootDevice = -1;
+    uint32_t sramBootAddress = 0;
+    // sram_boot=scsiN の N (0 から 6)。-1 でなければ sramBootAddress は使わず、電源を入れたときにつながっている SCSI で
+    // 番地を決める: 外付け SCSI ボードがあれば $EA0020 + N x 4、なければ内蔵 SCSI の $FC0000 + N x 4。どちらもなければ
+    // SRAM を変えない (Machine::sramBootScsiMissing())。ボードの ROM が読めなかったときも、つながっていないものとして扱う
+    int sramBootScsiId = -1;
 
     // CPU。M68030 なら X68030 (68030 と 68882)
     m68k::CpuModel cpuModel = m68k::CpuModel::M68000;
@@ -121,19 +130,29 @@ struct Config {
     // 060turbo の 68060 は、ローカルメモリ以外 (本体の RAM、VRAM、I/O) を X68030 の本体のバス (25MHz) を通して読み書きする。
     // 68030 の非同期のバスサイクルは最短 3 クロック (25MHz で 120ns) なので、50MHz の 68060 では 6 サイクル、75MHz では
     // 9 サイクルになる。本体のバスは 68060 のクロックを上げても 25MHz のままなので、時間 (120ns) は変わらない。
-    // setCpu(68060) と setClockMHz() が busWait060For() の値にする (試験で変えるときは、そのあとに書く)。
+    // setCpu(68060) と setClockMHz() が busWait060For() の値にする (試験で変えるときは、そのあとに setBusWait060() で書く)。
     // 本体の RAM と ROM は、060turbo.sys がキャッシュを有効にしていれば (VRAM はキャッシュ禁止、I/O はシリアライズ。
     // 060turbo.sys の説明書のキャッシュモードの節)、このエミュレータはキャッシュに当たったものとしてサイクル数を足さない。
     // CACR でキャッシュを切っている間のメモリの読み書きは、ここの値ではなく Cpu020::updateCacheCosts() の値を足す。
     // サイクル数を足すのは Cpu020 の setFastPage() のメモリでないところ (I/O、グラフィック VRAM、テキスト VRAM への
     // 書き込み) だけ。I/O は、このあと busArea の表の区切りまで待つ (スプライトは bus_sync_sprite=on のときだけ)。VRAM は、本体のバスの側で延びる分が
     // 分からないので入れていない (最短の見積もり)
+    // Machine (Cpu020) が使うのは下の busWait060Sub だけで、この値はログと表示のためのもの。直接書いても待ちは変わらない。
+    // 変えるときは setBusWait060() か setBusWait060For() を使う
     int busWait060 = 6;
+    // busWait060 を 1/SUB サイクル単位で持ったもの (Cpu020 にはこちらを渡す)。クロックが 25MHz の 3 クロック (120ns) を
+    // 整数のサイクル数で割り切れないとき (60MHz で 7.2 サイクル) も、本体のバスの時間を 120ns のままにする
+    uint64_t busWait060Sub = 6 * (uint64_t)m68k::Cpu020::SUB;
+    // 本体のバスの読み書き 1 回のサイクル数を決める (試験やベンチマークで変えるとき)
+    void setBusWait060(int cycles) {
+        busWait060 = cycles;
+        busWait060Sub = (uint64_t)(cycles > 0 ? cycles : 0) * m68k::Cpu020::SUB;
+    }
     // X68030 と 060turbo の本体のバスの待ち。場所の種類 (BusArea) ごとに、読みと書きで別に 3 つの値 (ns) を持つ:
     //   終わる時刻 = (始まる時刻 + pre) を period の倍数に切り上げ + post
     // (period が 0 なら切り上げない。060turbo の「始まる時刻」は、Cpu020 が busWait060 を足したあと)。
     // pre だけなら長さの決まった待ち、period だけなら本体の側の決まった時刻で終わる待ちになる。3 つとも 0 なら待たない。
-    // 本体の側の時間なので、68060 のクロック (50 / 75 / 100MHz)、speed060、最高速モードでは変わらない。DMA の転送は待たせない。
+    // 本体の側の時間なので、68060 のクロック (clock=)、最高速モードでは変わらない。DMA の転送は待たせない。
     // period は、CPU のクロックで 480 サイクルを割り切る値にする (1600、800、400、200、100 など)。割り切れないと、
     // ステートを読んだときなどに時刻を直すと区切りの位置が動く (state.h の STATE_TIME_SHIFT_UNIT。
     // Machine::busSyncKeepsPhase())。
@@ -295,8 +314,9 @@ struct Config {
     void setCutFc2Pin(bool on) { cutFc2Pin = on; }
     // 060turbo の 68060 の命令の速さ (選んだクロック (cpuHz) の実機の 68060 を 100 とした %。SPEED060_MIN から
     // Machine::SPEED_MAX)。100 で、命令のサイクル数が MC68060UM 10 章の表どおりになる (m68k/cpu060_cycles.inc)。
-    // 75MHz の 100 は、50MHz の 150 と同じ命令の速さ (本体のバスの時間は除く)。100 より小さくすると、
-    // 実機より遅くなるかわりにホストの負荷が下がる。Machine::setCpuSpeed() の下限もこの値になる
+    // 75MHz の 100 は、50MHz の 150 と同じ命令の速さ (本体のバスの時間は除く)。Machine::setCpuSpeed() の下限もこの値になる。
+    // 設定 (pix68k.cfg の speed060=、ホスト版の --speed060) からは使わない: 古い書き方としてクロックに読み替え
+    // (platform::Settings::clockWithSpeed060())、ここは 100 のまま。100 以外にするのは machine_bench --speed と試験だけ
     int speed060 = 100;
     static constexpr int SPEED060_MIN = 5;
     // 060turbo で、Machine::setCpuSpeed() (最高速モード) が上げてよい速さの上限 (speed060 と同じ単位)。
@@ -315,14 +335,28 @@ struct Config {
 #endif
     }
 
-    // 060turbo の 68060 のクロック (MHz)。50 が実機の 060turbo、75 は実機の 060turbo をオーバークロックして使う構成。
-    // 100 は、実機にはない速さ (pix68k でだけ選べる。#430)。
-    // ほかのクロックを足すときは、ここに足す (時間で決まる値は cpuHz と busWait060For() から決まる)。I/O の区切りの
-    // 周期 (1.6 マイクロ秒) のサイクル数が state.h の STATE_TIME_SHIFT_UNIT の約数になるようにすること
-    static bool valid060MHz(int mhz) { return mhz == 50 || mhz == 75 || mhz == 100; }
-    // 本体のバスの読み書き 1 回 (25MHz の 3 クロック) を、cpuHz の 68060 のサイクルに直した数 (50MHz で 6、75MHz で 9、
-    // 100MHz で 12)
-    static int busWait060For(uint32_t hz) { return (int)((uint64_t)hz * 3 / 25000000); }
+    // 060turbo の 68060 のクロック (MHz)。CLOCK060_MIN から CLOCK060_MAX の整数。50 が実機の 060turbo で、ほかの値は
+    // ボードのオシレータを替えたのと同じ扱い (68060 だけがそのクロックで動き、本体のバス (25MHz) の時間は変わらない)。
+    // 下限は 68000 のクロック (10、16、24) と重ならないようにしてある (clock=16 のまま cpu=68060 にしたときは 50MHz にする。
+    // platform::Settings::clockFor())。上限は、IPL ROM に書く IOCS のワークの $0CB8 (cpuHz / 6000) が 16 ビットの
+    // 符号付きの数 (32767 まで) に入る値。196MHz で 32666、197MHz では 32833 になり、ホスト版の iocs_wait060 --clock 197 で
+    // 測ると、起動のあと $0CB8 は 4173 になり、IOCS の待ちの 1 単位が約 0.13ms になる (iocs_wait060 の 60MHz と 61MHz の
+    // 試験と同じ確かめ方で、196MHz までは 1 単位 1ms)。OSD の MPU の行 (8 ビット) にも入る。
+    // 時間で決まる値は cpuHz、busWait060For()、busWait060Sub から決まる。I/O の区切りの周期 (1.6 マイクロ秒) のサイクル数が
+    // state.h の STATE_TIME_SHIFT_UNIT (480) の約数になるのは 25、30、50、60、75、100、150、300MHz。ほかのクロックでは、
+    // 動かし続けて時刻を戻すとき (50MHz で 130 日ぶん。196MHz では約 33 日ぶん) と、それを超えたステートを読むときに、区切りの位置がずれる
+    // (Machine::busSyncKeepsPhase() が false)
+    static constexpr int CLOCK060_MIN = 25;
+    static constexpr int CLOCK060_MAX = 196;
+    static_assert((uint64_t)CLOCK060_MAX * 1000000 / 6000 <= 32767, "$0CB8 (cpuHz / 6000) must fit a signed word");
+    static bool valid060MHz(int mhz) { return mhz >= CLOCK060_MIN && mhz <= CLOCK060_MAX; }
+    // 本体のバスの読み書き 1 回 (25MHz の 3 クロック = 120ns) を、cpuHz の 68060 のサイクルに直した数 (四捨五入。
+    // 50MHz で 6、75MHz で 9、100MHz で 12。Cpu020 に渡すのは、端数も持った busWait060Sub)
+    static int busWait060For(uint32_t hz) { return (int)(((uint64_t)hz * 3 + 12500000) / 25000000); }
+    void setBusWait060For(uint32_t hz) {
+        busWait060 = busWait060For(hz);
+        busWait060Sub = busNsToSub(hz, 120);
+    }
 
     // CPU を選ぶ: 68000 か 68030 (X68030: 25MHz、システムポートの値は $DC) か 68060 (060turbo: 50MHz、
     // システムポートは X68030 と同じ $DC。75MHz と 100MHz は、そのあとに setClockMHz())。ほかの値や、
@@ -344,7 +378,7 @@ struct Config {
             if (cpuModel != m68k::CpuModel::M68060) cpuHz = 50000000; // 68060 のままなら setClockMHz() で選んだクロックを残す
             cpuModel = m68k::CpuModel::M68060;
             cpuInfo = 0xdc;
-            busWait060 = busWait060For(cpuHz);
+            setBusWait060For(cpuHz);
             setBusSync(BUS_SYNC_NS);
         } else {
             return false;
@@ -357,13 +391,13 @@ struct Config {
 
     // CPU のクロックを MHz で選ぶ。68000 では 10 (初代〜SUPER、68000 10MHz)、16 (XVI)、24 (XVI のクロックアップ。
     // システムポートの値は XVI の 16MHz モードと同じ $FE)、68060 (060turbo) では
-    // 50、75、100 のどれか (valid060MHz())。ほかの値なら false で、何も変えない (X68030 は setCpu(68030) で 25MHz のまま。
+    // CLOCK060_MIN から CLOCK060_MAX (valid060MHz())。ほかの値なら false で、何も変えない (X68030 は setCpu(68030) で 25MHz のまま。
     // 68030 のときは false で、何も変えない)。CPU は先に setCpu() で選んでおく
     bool setClockMHz(int mhz) {
         if (cpuModel == m68k::CpuModel::M68060) {
             if (!valid060MHz(mhz)) return false;
             cpuHz = (uint32_t)mhz * 1000000;
-            busWait060 = busWait060For(cpuHz);
+            setBusWait060For(cpuHz);
             return true;
         }
         if (cpuModel != m68k::CpuModel::M68000) return false;
@@ -420,6 +454,12 @@ public:
     // 設定で有効にしたときのメモリの容量の 4 バイトと、060turbo のキャッシュの設定の 1 バイトだけで、
     // メモリの容量を書き換えたときは sramDirty() が true になる (machine.cpp の powerOn() を参照)
     uint8_t* sram() { return sram_; }
+    // 起動の設定の警告 (platform/boot_warn.h) が見る SRAM の先頭。Config::sramBootDevice の上書きは powerOn() と
+    // IPL ROM の初期化で入るので、その前に、上書きしたあとの内容を out に作る。SRAM は変えない
+    static constexpr size_t SRAM_HEAD_SIZE = 0x20;
+    void sramHeadWithBootOverride(uint8_t (&out)[SRAM_HEAD_SIZE]) const;
+    // Config::sramBootScsiId を指定したのに、外付け SCSI ボードも内蔵 SCSI もつながっていない (SRAM を変えない)
+    bool sramBootScsiMissing() const { return config_.sramBootScsiId >= 0 && !hasScsiEx() && scsiRom_ == nullptr; }
     uint8_t* mainRam() { return ram_; }
     bool sramDirty() const { return sramDirty_; }
     void clearSramDirty() { sramDirty_ = false; }
@@ -753,6 +793,23 @@ private:
     bool sramInitPending_ = false;
     uint8_t sramInitWritten_ = 0;
     void storeSram(uint32_t offset, uint8_t v);
+    // Config::sramBootDevice で空の SRAM を差し替える間、まだ差し替えていないバイト (ステートの版 28 から入れる。
+    // 読んだあとは sramBootAfterLoad() で今の設定に合わせる)。ビットは SRAM の番地で決まる ($ED000C-$ED0013 が
+    // ビット 0-7、$ED0018-$ED0019 がビット 8-9。machine.cpp の sramBootBit())。書く値は今の設定 (sram_boot= と
+    // つながっている SCSI) で決める
+    uint16_t sramBootPending_ = 0;
+    void sramBootAfterLoad(bool havePending);
+    // Config::sramBootDevice と sramBootAddress に、scsiN の番地をつながっている SCSI で決めたもの (device < 0 なら変えない)
+    struct SramBoot {
+        int32_t device;
+        uint32_t address;
+    };
+    SramBoot sramBoot() const;
+    SramBoot sramBootToWrite() const;
+    // 電源を入れたときに書いた (書こうとした) 起動装置と番地 (sramBoot() の値。番地を書かない起動装置では番地は 0。
+    // ステートの版 28 から入れる)。ステートを読んだとき、保存したときと同じ番地に同じ値を書く設定かを見るのに使う
+    // (違えば、その起動では差し替えない。sramBootAfterLoad())
+    SramBoot sramBootWritten_ = {-1, 0};
     void writeSram(uint32_t offset, uint8_t v);
     void notifyRaster();
     uint8_t areaSet_ = 0;

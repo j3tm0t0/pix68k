@@ -584,12 +584,12 @@ private:
     }
     NetSerialLink* netSerialLink() override { return m_pSerialLink; }
     bool netMessage(const char* text, unsigned n, unsigned sec) override;
-    // Pi 3 では SC-55 の音源を使わない (StartMidiSc55())
+    // Pi 3 では SC-55 の音源を使わない (StartMidiSc55())。host (ホスト OS の MIDI デバイス) はホスト版だけ
     bool hasMidiOut(int out) const override {
+        if (out == 5) return false;
 #if RASPPI <= 3
         return out != 4;
 #else
-        (void)out;
         return true;
 #endif
     }

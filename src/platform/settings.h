@@ -3,7 +3,7 @@
 //
 // 項目を足すときは、Settings にメンバを足し、kSettingKeys に 1 行足す。値の読み方 (範囲、選択肢) は表の種類で決まる:
 //   PATH   ファイル名 (文字列)
-//   INT    lo..hi の整数。values があれば、その中の値だけ
+//   INT    lo..hi の整数。values があれば、その中の値だけ (-2 のあとの 2 つは範囲 (下限と上限))
 //   ONOFF  on / off
 //   CHOICE choices の文字列のどれか。Settings には choiceValues の同じ位置の整数を入れる
 // 読んだ値を x68k::Config などに写すのは、それぞれの環境が行う (toConfig())。
@@ -19,19 +19,120 @@
 
 namespace platform {
 
+// sram_boot= の値 (SRAM の起動装置の上書き)。実機の SWITCH.X の BOOT= の書き方に合わせる (大文字と小文字は区別しない)
+//   空、keep       変えない (device = -1)
+//   std            標準の起動 ($ED0018 = $0000)。FD などで起動できなければ ROM 起動の番地 ($ED000C) を使うので、
+//                  そこが外付け SCSI ボードを指していれば SCSI から起動する。std は $ED000C を変えない (SWITCH.X と同じ)
+//   hd0 - hd15     SASI のハードディスク ($8000 - $8F00)
+//   2hd0 - 2hd3    フロッピーディスク ($9070 - $9370)
+//   scsi0 - scsi6  SCSI の ID。ROM 起動 ($A000) で、番地は外付け SCSI ボード (scsiEx) があれば $EA0020 + ID x 4、
+//                  なければ内蔵 SCSI の $FC0000 + ID x 4
+//   rom$XXXXXX     ROM の XXXXXX 番地から起動 ($A000、番地は $ED000C)
+//   ram$XXXXXX     SRAM の XXXXXX 番地から起動 ($B000、番地は $ED0010)
+// SWITCH.X が書く値は、実際に動かして SRAM を読んで確かめた。番地は 16 進で 24 ビットまでの偶数。読めなければ false。
+// scsiId を渡せば、scsiN の N を入れる (scsiN でなければ -1)
+inline bool parseSramBoot(const char* s, bool scsiEx, int32_t& device, uint32_t& address, int* scsiId = nullptr) {
+    device = -1;
+    address = 0;
+    if (scsiId) *scsiId = -1;
+    if (*s == 0) return true;
+    char v[16]; // 小文字にした値
+    size_t len = 0;
+    for (; s[len]; len++) {
+        if (len + 1 >= sizeof v) return false;
+        v[len] = s[len] >= 'A' && s[len] <= 'Z' ? (char)(s[len] + 0x20) : s[len];
+    }
+    v[len] = 0;
+    if (strcmp(v, "keep") == 0) return true;
+    if (strcmp(v, "std") == 0) {
+        device = 0;
+        return true;
+    }
+    // 名前のあとの 10 進の番号 (0 から max)。読めなければ -1
+    auto number = [](const char* p, int max) {
+        int n = 0;
+        if (*p == 0) return -1;
+        for (; *p; p++) {
+            if (*p < '0' || *p > '9') return -1;
+            n = n * 10 + (*p - '0');
+            if (n > max) return -1;
+        }
+        return n;
+    };
+    if (strncmp(v, "hd", 2) == 0) {
+        const int n = number(v + 2, 15);
+        if (n < 0) return false;
+        device = 0x8000 + n * 0x100;
+        return true;
+    }
+    if (strncmp(v, "2hd", 3) == 0) {
+        const int n = number(v + 3, 3);
+        if (n < 0) return false;
+        device = 0x9070 + n * 0x100;
+        return true;
+    }
+    if (strncmp(v, "scsi", 4) == 0) {
+        const int n = number(v + 4, 6);
+        if (n < 0) return false;
+        device = 0xa000;
+        address = (scsiEx ? 0xea0020u : 0xfc0000u) + (uint32_t)n * 4;
+        if (scsiId) *scsiId = n;
+        return true;
+    }
+    const bool rom = strncmp(v, "rom$", 4) == 0;
+    if ((!rom && strncmp(v, "ram$", 4) != 0) || v[4] == 0) return false;
+    uint32_t a = 0;
+    for (const char* p = v + 4; *p; p++) {
+        int d;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (*p >= 'a' && *p <= 'f') d = *p - 'a' + 10;
+        else return false;
+        a = a * 16 + (uint32_t)d;
+        if (a > 0xffffff) return false;
+    }
+    if (a & 1) return false;
+    device = rom ? 0xa000 : 0xb000;
+    address = a;
+    return true;
+}
+
+// sram_boot= の値が scsiN か (大文字と小文字は区別しない)。scsiN は SCSI の装置から起動するので、外付け SCSI ボードも
+// 内蔵 SCSI (X68030、060turbo) もない構成 (68000 で scsi_ex=off) では使えない (sramBootUsable())
+inline bool sramBootIsScsi(const char* s) {
+    static const char kScsi[] = "scsi";
+    for (int i = 0; i < 4; i++)
+        if ((s[i] >= 'A' && s[i] <= 'Z' ? (char)(s[i] + 0x20) : s[i]) != kScsi[i]) return false;
+    return true;
+}
+
+// sram_boot= の値を、この構成 (cpu= と scsi_ex=) で使えるか。使えないのは、SCSI のない構成での scsiN だけ。
+// 設定だけで分かる範囲の判定で、SCSI の ROM が読めたかは見ない (x68k::Machine::sramBootScsiMissing() が見る)
+inline bool sramBootUsable(const char* s, int cpu, bool scsiEx) {
+    return !sramBootIsScsi(s) || scsiEx || cpu != 68000;
+}
+
+// sram_boot= の値を x68k::Config に写す。読めない値は書かなかったことにする (SRAM を変えない)。scsiN の番地は、電源を
+// 入れたときにつながっている SCSI で x68k::Machine が決める (つながっていなければ SRAM を変えない)
+inline void sramBootToConfig(const char* s, bool scsiEx, x68k::Config& c) {
+    if (!parseSramBoot(s, scsiEx, c.sramBootDevice, c.sramBootAddress, &c.sramBootScsiId)) {
+        c.sramBootDevice = -1;
+        c.sramBootScsiId = -1;
+    }
+}
+
 struct Settings {
     static constexpr size_t PATH_SIZE = 128;
     char fd[2][PATH_SIZE] = {}; // fd0= / fd1= (空なら、ベアメタル版は /pix68k/fd<N>.{xdf,dim,d88} を探す)
     char hd0[PATH_SIZE] = {};   // hd0= (SASI ID 0)
-    int clockMHz = 16;          // clock= (68000 では 10、16、24、68060 では 50、75、100。clockFor() が CPU に合わせて読む)
+    int clockMHz = 16;          // clock= (68000 では 10、16、24、68060 では 25 から 196。clockFor() が CPU に合わせて読む)
     int fpu030 = 1;             // fpu030= (off なら X68030 から 68882 を外す。68030 の MMU はそのまま)
     int cpu = 68000;            // cpu= (68000、68030、68060)
     int ramMB = 4;              // ram= (本体のメモリ、1..12)
     int highMemMB = 0;          // high_mem= (X68030 のハイメモリ)
     int localMemMB = -1;        // local_mem= (060turbo のローカルメモリ。-1 は書いていない: 060turbo では 128)
     int maxSpeed = 0;           // max_speed=
-    int speed060 = 100;         // speed060= (060turbo の命令の速さ。選んだクロックの実機の 68060 を 100 とした %)
-    int maxSpeedLimit = 0;      // max_speed_limit= (060turbo の最高速モードの上限。同じ単位。0 は上限なし)
+    int speed060 = 100;         // speed060= (古い書き方。060turbo のクロックを clock × speed060 / 100 に読み替える。effectiveClockMHz())
+    int maxSpeedLimit = 0;      // max_speed_limit= (060turbo の最高速モードの上限。クロックの実機の 68060 を 100 とした %。0 は上限なし)
     int busSyncSprite = 0;      // bus_sync_sprite= (X68030 と 060turbo で、スプライトの読み書きも 1.6 マイクロ秒ごとにそろえる)
     int cutFc2Pin = 0;          // cut_fc2_pin= (FC2 ピンをカットした本体にする。CPU のアクセスにスーパーバイザ保護が働かなくなる)
     int renderCore = 1;         // render_core= (ベアメタル版だけ)
@@ -44,6 +145,7 @@ struct Settings {
     int padLog = 0;             // pad_log= (ベアメタル版だけ。ゲームパッドのボタンとハットの生の値が変わったらログに出す)
     int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp、4 zuiki)
     int fixSramMemsize = 1;     // sram_memsize= (1 fix、0 keep)
+    char sramBoot[PATH_SIZE] = {}; // sram_boot= (SRAM の起動装置の上書き。空か keep なら変えない。parseSramBoot())
     int scsiEx = 0;             // scsi_ex= (外付け SCSI ボード)
     char scsiExRom[PATH_SIZE] = {}; // scsi_ex_rom= (外付け SCSI ボードの ROM。空なら SCSIEXROM.DAT)
     char sc[7][PATH_SIZE] = {}; // sc0= から sc6= (SCSI のハードディスクのイメージ)
@@ -62,7 +164,7 @@ struct Settings {
     char fuk[PATH_SIZE] = {};         // fuk= (FUK を内蔵の FDC の代わりに使う。空か off なら使わない。parseFuk())
     int fukLead = 0;                  // fuk_lead= (FUK から届いた Read のデータを DMAC に渡すまでの遅れ (us)。0 なら自動 (1 フレーム + 1/8 を上限に決める)。遅れなしは指定できない (1 で代用)。x68k::Fuk::setLeadUs())
     int midi = 0;               // midi= (MIDI ボード CZ-6BM1)
-    int midiOut = 0;            // midi_out= (MIDI の行き先: 0 sf2、1 uart (ベアメタル版だけ)、2 none、3 mt32、4 sc55)
+    int midiOut = 0;            // midi_out= (MIDI の行き先: 0 sf2、1 uart (ベアメタル版だけ)、2 none、3 mt32、4 sc55、5 host (ホスト版だけ。ホスト OS の MIDI 出力デバイス))
     char midiSf2[PATH_SIZE] = {}; // midi_sf2= (SoundFont のファイル。空なら鳴らさない)
     int midiVoices = 48;        // midi_voices= (SoundFont の音源の同時に鳴らすボイスの数)
     // vol_opm=、vol_adpcm=、vol_mercury=、vol_ymf288=、vol_midi=、vol_cd=、vol_master= (音源ごとの音量と全体の音量。dB で
@@ -72,8 +174,10 @@ struct Settings {
     char midiMt32Ctrl[PATH_SIZE] = {}; // midi_mt32_ctrl= (MT-32 / CM-32L の CONTROL の ROM)
     char midiMt32Pcm[PATH_SIZE] = {};  // midi_mt32_pcm= (MT-32 / CM-32L の PCM の ROM)
     char midiSc55[PATH_SIZE] = {};     // midi_sc55= (SC-55mkII の ROM を置いたディレクトリ)
+    char midiHostPort[PATH_SIZE] = {}; // midi_host_port= (midi_out=host の出力デバイス。番号か名前の一部。空なら OS ごとの既定。host/host_midi.h)
+    int midiHostDelay = 0;      // midi_host_delay= (Linux の midi_out=host で、MIDI をフレームが鳴る時刻より遅らせる ms。0-500。host/alsa_midi.h)
     int midiUart = 0;           // midi_uart= (ベアメタル版だけ。midi_out=uart で使う UART。Circle の CSerialDevice の番号)
-    int midiUartFamily = 0;     // midi_uart_family= (midi_out=uart の先の音源: 0 gs、1 mt32。送り直しと音の止め方を決める)
+    int midiUartFamily = 0;     // midi_uart_family= (midi_out=uart と midi_out=host の先の音源: 0 gs、1 mt32。送り直しと音の止め方を決める)
     int writeBack = 1;          // write_back= (ベアメタル版だけ。X68000 が書いた内容をイメージのファイルに書き戻す)
     int bootWarn = 1;           // boot_warn= (SRAM からの起動と、FD のブートセクタの書き換えを知らせる。platform/boot_warn.h)
     char usbFddWrite[PATH_SIZE] = {}; // experimental_usb_fdd_write= (#386)。知らないキーとして警告しないためだけにあり、読まない (決めるのは platform/ufd_write_config.h)
@@ -132,9 +236,41 @@ struct Settings {
         if (cpu == 68060) return x68k::Config::valid060MHz(clockMHz) ? clockMHz : 50;
         return x68k::Config::valid000MHz(clockMHz) ? clockMHz : 16;
     }
-    int effectiveClockMHz() const { return clockFor(cpu, clockMHz); }
+    // 古い書き方の speed060= (選んだクロックの実機の 68060 を 100 とした %) を、clock= に読み替えたクロック (MHz)。
+    // clock × speed060 / 100 を四捨五入して、68060 のクロックの範囲 (Config::CLOCK060_MIN から CLOCK060_MAX) に収める。
+    // 68060 でないときと speed060 が 100 のときは clockFor() と同じ
+    static int clockWithSpeed060(int cpu, int clockMHz, int speed060) {
+        const int r = speed060ClockUnclamped(cpu, clockMHz, speed060);
+        if (cpu != 68060) return r; // 68000 と 68030 は clockFor() のまま
+        return r < x68k::Config::CLOCK060_MIN   ? x68k::Config::CLOCK060_MIN
+               : r > x68k::Config::CLOCK060_MAX ? x68k::Config::CLOCK060_MAX
+                                                : r;
+    }
+    // clockWithSpeed060() の、範囲に収める前の値 (clock × speed060 / 100 の四捨五入)。範囲の外なら、ログにそう出す
+    // (speed060=20 は前は 10MHz 相当の軽さだったが、読み替えると下限の 25MHz になり、ホストの負荷が上がる)
+    static int speed060ClockUnclamped(int cpu, int clockMHz, int speed060) {
+        const int c = clockFor(cpu, clockMHz);
+        if (cpu != 68060 || speed060 == 100 || speed060 <= 0) return c;
+        return (int)(((long)c * speed060 + 50) / 100);
+    }
+    // 実際に使うクロック (MHz。speed060= を読み替えたもの)。設定メニューと toConfig() はこの値を使う
+    int effectiveClockMHz() const { return clockWithSpeed060(cpu, clockMHz, speed060); }
+    // speed060= を clock= に読み替えたか (読み替えたら、ログに clock= に書き直すよう出す)
+    bool usesSpeed060() const { return cpu == 68060 && speed060 != 100; }
+    // max_speed_limit= (クロックの実機の 68060 を 100 とした %) を、speed060= を読み替えたあとのクロックに合わせた値。
+    // 上限の速さ (clock × limit / 100 MHz) が読み替える前と同じになるよう、clock × limit / 読み替えたクロック にする
+    // (四捨五入して 1 から Machine::SPEED_MAX。読み替えたクロックは丸めと範囲で clock × speed060 / 100 と違うことがある。
+    // 0 は上限なしのまま)
+    static int maxSpeedLimitWithSpeed060(int cpu, int clockMHz, int limit, int speed060) {
+        if (cpu != 68060 || speed060 == 100 || limit <= 0 || speed060 <= 0) return limit;
+        const long from = clockFor(cpu, clockMHz), to = clockWithSpeed060(cpu, clockMHz, speed060);
+        const long r = (from * limit + to / 2) / to;
+        return r < 1 ? 1 : r > x68k::Machine::SPEED_MAX ? x68k::Machine::SPEED_MAX : (int)r;
+    }
+    int effectiveMaxSpeedLimit() const { return maxSpeedLimitWithSpeed060(cpu, clockMHz, maxSpeedLimit, speed060); }
 
-    // x68k::Config に写す。cpu と clock の組み合わせが合わなければ (68030 で clock=10 など) clock は使わない
+    // x68k::Config に写す。cpu と clock の組み合わせが合わなければ (68030 で clock=10 など) clock は使わない。
+    // speed060= はクロックに読み替えるので、Config::speed060 は既定の 100 のまま
     void toConfig(x68k::Config& c) const {
         c.setCpu(cpu);
         c.fpu030 = fpu030 != 0;
@@ -145,8 +281,9 @@ struct Settings {
         c.highMemSize = (uint32_t)highMemMB << 20;
         c.localMemSize = (uint32_t)(localMemMB >= 0 ? localMemMB : (cpu == 68060 ? 128 : 0)) << 20;
         c.fixSramMemorySize = fixSramMemsize != 0;
-        c.speed060 = speed060;
-        c.maxSpeedLimit060 = maxSpeedLimit;
+        sramBootToConfig(sramBoot, scsiEx != 0, c);
+        c.speed060 = 100;
+        c.maxSpeedLimit060 = effectiveMaxSpeedLimit();
     }
 };
 
@@ -166,7 +303,8 @@ struct SettingKey {
 };
 
 namespace settings_detail {
-static const int kClockValues[] = {10, 16, 24, 50, 75, 100, -1}; // 50、75、100 は cpu=68060 のとき
+// 10、16、24 は cpu=68000、25 から 196 は cpu=68060 のとき (Config::CLOCK060_MIN、CLOCK060_MAX)
+static const int kClockValues[] = {10, 16, 24, -2, x68k::Config::CLOCK060_MIN, x68k::Config::CLOCK060_MAX, -1};
 static const int kCpuValues[] = {68000, 68030, 68060, -1};
 static const char* const kHatChoices[] = {"auto", "0", "1", nullptr};
 static const int kHatValues[] = {-1, 0, 1};
@@ -185,8 +323,8 @@ static const int kHdmiRateValues[] = {0, 1};
 // fpu_board= は on / off のほか、2 で 2 枚目のボード ($E9E080) もつなぐ。1 と 0 も受け付ける (書くときは on / off)
 static const char* const kFpuBoardChoices[] = {"off", "on", "2", "0", "1", nullptr};
 static const int kFpuBoardValues[] = {0, 1, 2, 0, 1};
-static const char* const kMidiOutChoices[] = {"sf2", "uart", "none", "mt32", "sc55", nullptr};
-static const int kMidiOutValues[] = {0, 1, 2, 3, 4};
+static const char* const kMidiOutChoices[] = {"sf2", "uart", "none", "mt32", "sc55", "host", nullptr};
+static const int kMidiOutValues[] = {0, 1, 2, 3, 4, 5};
 // 使えるかは機種で違う (Pi 3 は 0、Pi 4 は 0 と 2-5、Pi 5 は 0-4 と 10。ベアメタル版の StartMidiUart() が確かめる)
 static const int kMidiUartValues[] = {0, 1, 2, 3, 4, 5, 10, -1};
 // vol_*= は dB の整数 (-40 から 12。+6 のように + を付けてもよい) か off。書くときは + を付けない
@@ -210,7 +348,7 @@ static const SettingKey kSettingKeys[] = {
     {"fd0",          SettingKey::PATH,   PIX68K_OFF(fd[0]),           0, 0,   nullptr, nullptr, nullptr,                                                          false, true},
     {"fd1",          SettingKey::PATH,   PIX68K_OFF(fd[1]),           0, 0,   nullptr, nullptr, nullptr,                                                          false, true},
     {"hd0",          SettingKey::PATH,   PIX68K_OFF(hd0),             0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
-    {"clock",        SettingKey::INT,    PIX68K_OFF(clockMHz),        10, 100, settings_detail::kClockValues, nullptr, nullptr,                                    true,  true},
+    {"clock",        SettingKey::INT,    PIX68K_OFF(clockMHz),        10, x68k::Config::CLOCK060_MAX, settings_detail::kClockValues, nullptr, nullptr,                                    true,  true},
     {"cpu",          SettingKey::INT,    PIX68K_OFF(cpu),             68000, 68060, settings_detail::kCpuValues, nullptr, nullptr,                                true,  true},
     {"ram",          SettingKey::INT,    PIX68K_OFF(ramMB),           1, 12,  nullptr, nullptr, nullptr,                                                          true,  true},
     {"high_mem",     SettingKey::INT,    PIX68K_OFF(highMemMB),       0, 16,  nullptr, nullptr, nullptr,                                                          true,  true},
@@ -223,6 +361,7 @@ static const SettingKey kSettingKeys[] = {
     {"render_core",  SettingKey::ONOFF,  PIX68K_OFF(renderCore),      0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sound_core",   SettingKey::ONOFF,  PIX68K_OFF(soundCore),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sram_memsize", SettingKey::CHOICE, PIX68K_OFF(fixSramMemsize),  0, 0,   nullptr, settings_detail::kSramChoices, settings_detail::kSramValues,               true,  true},
+    {"sram_boot",    SettingKey::PATH,   PIX68K_OFF(sramBoot),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"hat",          SettingKey::CHOICE, PIX68K_OFF(hat),             0, 0,   nullptr, settings_detail::kHatChoices, settings_detail::kHatValues,                 true,  false},
     {"joy1",         SettingKey::CHOICE, PIX68K_OFF(joy[0]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
     {"joy2",         SettingKey::CHOICE, PIX68K_OFF(joy[1]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
@@ -269,6 +408,8 @@ static const SettingKey kSettingKeys[] = {
     {"midi_mt32_ctrl", SettingKey::PATH, PIX68K_OFF(midiMt32Ctrl),    0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"midi_mt32_pcm", SettingKey::PATH,  PIX68K_OFF(midiMt32Pcm),     0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"midi_sc55",    SettingKey::PATH,   PIX68K_OFF(midiSc55),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"midi_host_port", SettingKey::PATH, PIX68K_OFF(midiHostPort),    0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"midi_host_delay", SettingKey::INT, PIX68K_OFF(midiHostDelay),   0, 500, nullptr, nullptr, nullptr,                                                          true,  true},
     {"midi_uart",    SettingKey::INT,    PIX68K_OFF(midiUart),        0, 10,  settings_detail::kMidiUartValues, nullptr, nullptr,                                 true,  false},
     {"midi_uart_family", SettingKey::CHOICE, PIX68K_OFF(midiUartFamily), 0, 0, nullptr, settings_detail::kMidiUartFamilyChoices, settings_detail::kMidiUartFamilyValues, true, true},
     {"write_back",   SettingKey::ONOFF,  PIX68K_OFF(writeBack),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
@@ -526,6 +667,9 @@ inline SettingResult applyKnownSetting(Settings& s, const char* key, const char*
         char* p = settingPath(s, *k);
         size_t n = strlen(value);
         if (n >= Settings::PATH_SIZE) return SettingResult::BAD_VALUE;
+        int32_t device;
+        uint32_t address;
+        if (strcmp(key, "sram_boot") == 0 && !parseSramBoot(value, false, device, address)) return SettingResult::BAD_VALUE;
         memcpy(p, value, n + 1);
         return SettingResult::OK;
     }
@@ -534,7 +678,14 @@ inline SettingResult applyKnownSetting(Settings& s, const char* key, const char*
         if (!parseDecimal(value, v) || v < k->lo || v > k->hi) return SettingResult::BAD_VALUE;
         if (k->values) {
             bool ok = false;
-            for (const int* p = k->values; *p >= 0; p++) ok = ok || *p == v;
+            for (const int* p = k->values; *p != -1; p++) {
+                if (*p == -2) {
+                    ok = ok || (v >= p[1] && v <= p[2]);
+                    p += 2;
+                } else {
+                    ok = ok || *p == v;
+                }
+            }
             if (!ok) return SettingResult::BAD_VALUE;
         }
         *settingInt(s, *k) = (int)v;
