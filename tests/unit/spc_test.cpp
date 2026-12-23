@@ -648,10 +648,13 @@ void testDiskCommands() {
     CHECK_EQ(r.buf[13], 0x16);
     CHECK_EQ(be32(r.buf + 12 + 1) & 0xffffff, 1);
     CHECK_EQ(r.buf[12 + 5], 8);
-    // PC = 1 (変えられるビット): ページの中身は全部 0
+    // PC = 1 (変えられるビット): ページコードと長さはそのままで、ページの中身は全部 0
     CHECK_EQ(r.run({0x1a, 0, 0x44, 0, 255, 0}, 255), 0);
+    CHECK_EQ(r.got, 36);
     CHECK_EQ(r.buf[12], 0x04);
+    CHECK_EQ(r.buf[13], 0x16);
     CHECK_EQ(r.buf[12 + 5], 0);
+    CHECK_EQ(r.buf[12 + 20], 0);
     // DBD = 1 ならブロックディスクリプタを省く。MODE SENSE(10) はヘッダが 8 バイト
     CHECK_EQ(r.run({0x1a, 0x08, 0x03, 0, 255, 0}, 255), 0);
     CHECK_EQ(r.got, 28);

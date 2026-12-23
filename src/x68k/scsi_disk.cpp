@@ -60,7 +60,13 @@ bool modeSenseData(uint8_t* buf, const uint8_t* cdb, const uint8_t (*pages)[MODE
         const uint8_t* p = pages[i];
         if (page != 0x3f && page != p[0]) continue;
         const uint32_t size = 2u + p[1];
-        memcpy(buf + n, p, pc == 1 ? 2 : size);
+        // PC=1 (変えられるビット) は、ページコードと長さの 2 バイトだけを写す (残りは上の memset() の 0)。
+        // 2 バイトの写しを大きさが変数の memcpy() と分けて書くのは、GCC 13 が memcpy(buf + n, p, pc == 1 ? 2 : size) を
+        // 1 つの memcpy() の呼び出しにまとめ、PC=1 の分岐では大きさ 2 の定数で呼んでいたため。tools/baremetal_hot_mem.sh が
+        // これを小さい定数の memcpy() の呼び出しとして見つけた
+        buf[n] = p[0];
+        buf[n + 1] = p[1];
+        if (pc != 1) memcpy(buf + n + 2, p + 2, size - 2);
         n += size;
     }
     const uint8_t wp = writeProtected ? 0x80 : 0x00;
