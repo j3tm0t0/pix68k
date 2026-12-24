@@ -202,6 +202,8 @@ struct Settings {
     // video_scale= (VideoScale。off: 1 倍、integer: 整数倍、aspect: 4:3 で高さいっぱい、full: 画面全体)。
     // 既定は aspect (ベアメタル版の Pi 2 だけ integer。crt_preset.h の kDefaultVideoScale)
     int videoScale = kDefaultVideoScale;
+    // scale_up= と scale_down= (Resample。ホスト版だけ。効果なしで拡大 / 縮小して出すときの補間)。既定は sharp と area
+    int scaleUp = RESAMPLE_BEST, scaleDown = RESAMPLE_BEST;
     // v0.1.0 の scale= と scanline= を読み替えるか。v0.1.0 ではどちらもベアメタル版だけの項目で、ホスト版は読まなかった
     // ので、ホスト版は 0 (hostDefaultSettings()。読んでも何もせず、保存でも行を書き直さない)
     int legacyVideo = 1;
@@ -430,6 +432,8 @@ static const SettingKey kSettingKeys[] = {
     {"vnc",          SettingKey::ONOFF,  PIX68K_OFF(vnc),             0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"video_filter", SettingKey::FLAGS,  PIX68K_OFF(videoFilter),     0, 0,   nullptr, kVideoFilterNames, kVideoFilterBits, false, true, kVideoFilterExclusive},
     {"video_scale",  SettingKey::CHOICE, PIX68K_OFF(videoScale),      0, 0,   nullptr, settings_detail::kVideoScaleChoices, settings_detail::kVideoScaleValues,   false, true},
+    {"scale_up",     SettingKey::CHOICE, PIX68K_OFF(scaleUp),         0, 0,   nullptr, kScaleUpNames,   kResampleValues,                                          false, true},
+    {"scale_down",   SettingKey::CHOICE, PIX68K_OFF(scaleDown),       0, 0,   nullptr, kScaleDownNames, kResampleValues,                                          false, true},
     {"osd",          SettingKey::CHOICE, PIX68K_OFF(osd),             0, 0,   nullptr, settings_detail::kOsdChoices,   settings_detail::kOsdValues,               false, true},
     {"osd_bars",     SettingKey::ONOFF,  PIX68K_OFF(osdBars),         0, 1,   nullptr, nullptr, nullptr,                                                          false, false},
     {"vsync_lock",   SettingKey::ONOFF,  PIX68K_OFF(vsyncLock),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},

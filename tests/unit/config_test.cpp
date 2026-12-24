@@ -330,6 +330,50 @@ void testSettings() {
         }
         CHECK_EQ((int)applySetting(v, "video_scale", "auto"), (int)SettingResult::BAD_VALUE);
         CHECK_EQ(v.videoScale, VIDEO_SCALE_FULL); // 変えない
+        // scale_up= と scale_down= (ホスト版の補間)。片方を変えても、もう片方は変わらない
+        CHECK_EQ(v.scaleUp, (int)RESAMPLE_BEST); // 既定は sharp と area
+        CHECK_EQ(v.scaleDown, (int)RESAMPLE_BEST);
+        static const char* const kUps[] = {"nearest", "linear", "sharp"};
+        static const char* const kDowns[] = {"nearest", "linear", "area"};
+        for (int i = 0; i < 3; i++) {
+            CHECK_EQ((int)applySetting(v, "scale_up", kUps[i]), (int)SettingResult::OK);
+            CHECK_EQ(v.scaleUp, i);
+            CHECK_EQ(v.scaleDown, i == 0 ? 2 : i - 1);
+            CHECK_EQ((int)applySetting(v, "scale_down", kDowns[i]), (int)SettingResult::OK);
+            CHECK_EQ(v.scaleDown, i);
+            CHECK_EQ(strcmp(scaleUpName(i), kUps[i]), 0);
+            CHECK_EQ(strcmp(scaleDownName(i), kDowns[i]), 0);
+        }
+        // もう片方にだけある値は受け付けない
+        CHECK_EQ((int)applySetting(v, "scale_up", "area"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ((int)applySetting(v, "scale_down", "sharp"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ(v.scaleUp, (int)RESAMPLE_BEST);
+        CHECK_EQ(v.scaleDown, (int)RESAMPLE_BEST);
+        CHECK_EQ(strcmp(scaleUpName(3), "?"), 0);
+        CHECK_EQ(strcmp(scaleDownName(-1), "?"), 0);
+        {
+            const SettingKey* up = findSettingKey("scale_up");
+            const SettingKey* down = findSettingKey("scale_down");
+            CHECK_EQ(up != nullptr && up->host && !up->restart, 1);
+            CHECK_EQ(down != nullptr && down->host && !down->restart, 1);
+        }
+        // 縦か横のどちらかでも縮むなら scale_down=、等倍なら補間しない、ほかは scale_up=
+        static const struct {
+            int sw, sh, dw, dh, mode;
+            bool shrink;
+        } kPicks[] = {
+            {768, 512, 768, 512, RESAMPLE_NEAREST, false}, // 等倍
+            {768, 512, 1440, 1080, RESAMPLE_LINEAR, false}, // 両方とも拡大
+            {768, 512, 768, 1024, RESAMPLE_LINEAR, false},  // 横は等倍、縦は拡大
+            {768, 512, 682, 512, RESAMPLE_BEST, true},      // 横だけ縮む
+            {1024, 424, 1000, 750, RESAMPLE_BEST, true},    // 横は縮み、縦は拡大
+            {768, 512, 384, 256, RESAMPLE_BEST, true},      // 両方とも縮む
+        };
+        for (const auto& c : kPicks) {
+            const ResamplePick p = pickResample(RESAMPLE_LINEAR, RESAMPLE_BEST, c.sw, c.sh, c.dw, c.dh);
+            CHECK_EQ(p.mode, c.mode);
+            CHECK_EQ(p.shrink, c.shrink);
+        }
         // video_filter= は , で並べる。順番は問わず、前後の空白と空の項目は無視する。「none」か空なら効果なし。
         // 知らない名前 (後の版で増える名前) は飛ばして、知っている名前だけを使い、IGNORED_NAME を返す。
         // 枠 (cz-600de、cz-600db) はどちらか 1 つで、両方を書いたらあとのものを使い、EXCLUSIVE_NAME を返す

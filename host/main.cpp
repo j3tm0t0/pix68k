@@ -64,6 +64,15 @@
 //   --stereo S       立体視端子 (3D スコープ) を使うソフトの絵の出し方 (設定ファイルの stereo=)。off (既定) は今までどおり、
 //                    sbs は左右の目の絵を左右に並べて出す (Side by Side。platform/stereo_sbs.h)。--screenshot は、
 //                    並べて出していれば並べた絵を書く
+//   --window-size WxH  起動時のウィンドウの大きさ (画素。例: 1280x960。既定は 768x512。320x240 から 7680x4320)。起動後は
+//                    ふつうに大きさを変えられる
+//   --fullscreen     枠なしのフルスクリーンで起動する (Alt + Enter で切り替え)
+//   --video-scale S / --video-filter F / --osd M / --cyber-usb-deadzone N / --fuk-lead US
+//                    設定ファイルの video_scale= / video_filter= / osd= / cyber_usb_deadzone= / fuk_lead= と同じ値
+//   --boot-warn / --fpu  設定ファイルの boot_warn=off / fpu030=off を打ち消す (--no-boot-warn、--no-fpu の反対)
+//   --scale-up F     画面を拡大して出すときの補間 (設定ファイルの scale_up=)。nearest (最近傍)、linear (バイリニア)、
+//                    sharp (最近傍で整数倍に広げてからバイリニア。既定)
+//   --scale-down F   画面を縮小して出すときの補間 (設定ファイルの scale_down=)。nearest、linear、area (CPU の面積平均。既定)
 //   --stereo-swap    左右の目を入れ替える (設定ファイルの stereo_swap=on。--no-stereo-swap で打ち消す)
 //   --neptune        ネットワークボード Neptune-X (NE2000 互換、$ECE000) をつなぐ (--no-neptune で外す)
 //   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME。host_ether.h)。--neptune も付けたことになる
@@ -136,7 +145,7 @@
 //   --state-dir DIR  ステートのファイル (state0.p68 から state9.p68) の場所 (既定 ~/.cache/pix68k)
 //   --press KEYS     試験用。--press-after 回 (既定 60) 回ってから、KEYS (コンマで区切ったキーの名前か usage の
 //                    16 進: menu f12 up down left right enter esc home end pgup pgdn、例 menu,down,enter) を
-//                    2 回に 1 つずつ押して離す。shift+ を前に付けると、左 Shift を押しながら押す (例 shift+f12)。
+//                    2 回に 1 つずつ押して離す。shift+ か alt+ を前に付けると、左 Shift か左 Alt を押しながら押す (例 shift+f12)。
 //                    メニューを開いている間も数える
 // 設定メニュー: F12 (か Scroll Lock、Application) で開く (platform/menu.h)。開いている間は X68000 を止める。
 // 音を鳴らしたまま変えるミキサー (#364): Shift + F12 (か Scroll Lock、Application) で開く / 閉じる (platform/mixer.h)。
@@ -295,7 +304,15 @@ public:
         if (!renderer_) return false;
         texture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING,
                                      texW_, x68k::Renderer::MAX_HEIGHT);
-        return texture_ != nullptr;
+        if (!texture_) return false;
+        // テクスチャの大きさの上限 (分からなければ、どの GPU でも使える大きさ)
+        SDL_RendererInfo info;
+        if (SDL_GetRendererInfo(renderer_, &info) == 0) {
+            // 0 は上限なし (SDL のソフトウェアの描画)
+            maxTexW_ = info.max_texture_width > 0 ? info.max_texture_width : 8192;
+            maxTexH_ = info.max_texture_height > 0 ? info.max_texture_height : 8192;
+        }
+        return true;
     }
     // ウィンドウの中の描く範囲の大きさ (画素)。取れなければ false
     bool outputSize(int& w, int& h) const {
@@ -307,6 +324,12 @@ public:
     void setTitle(const char* title) {
         if (window_) SDL_SetWindowTitle(window_, title);
     }
+    // 枠なしのフルスクリーン (モニタの解像度のまま)。戻すと、フルスクリーンにする前のウィンドウの大きさに戻る
+    void setFullscreen(bool on) {
+        if (window_ && SDL_SetWindowFullscreen(window_, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0)
+            fprintf(stderr, "cannot change the fullscreen mode: %s\n", SDL_GetError());
+    }
+    bool fullscreen() const { return window_ && (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0; }
     // 画面の隅の数字 (osd=fps。platform/osd.h)。valid() でなければ出さない。次の present() から出す
     // overlay が false (osd=on) なら、X68000 の画面に重なるときは出さない
     void setOsd(const platform::OsdValue& packed, bool overlay = true) {
@@ -326,8 +349,17 @@ public:
         scale_ = scale;
         crt_ = filter & platform::CRT_EFFECT_BITS;
     }
+    // 拡大と縮小の補間の仕方 (scale_up= と scale_down= の platform::Resample)。次の present() から使う
+    void setScaleFilter(int up, int down) {
+        scaleUp_ = up;
+        scaleDown_ = down;
+    }
     ~SdlVideo() override {
         if (crtTexture_) SDL_DestroyTexture(crtTexture_);
+        for (Part& p : parts_) {
+            if (p.shrink) SDL_DestroyTexture(p.shrink);
+            if (p.enlarge) SDL_DestroyTexture(p.enlarge);
+        }
         if (mixerTexture_) SDL_DestroyTexture(mixerTexture_);
         if (msgTexture_) SDL_DestroyTexture(msgTexture_);
         if (osdTexture_) SDL_DestroyTexture(osdTexture_);
@@ -343,6 +375,10 @@ public:
         if (height > x68k::Renderer::MAX_HEIGHT) height = x68k::Renderer::MAX_HEIGHT;
         width_ = width;
         height_ = height;
+        // 前のフレームで中間のテクスチャからウィンドウに戻せなかったら、戻せるまで何も描かない
+        if (SDL_GetRenderTarget(renderer_) != nullptr) targetLost_ = true;
+        if (targetLost_ && SDL_SetRenderTarget(renderer_, nullptr) != 0) return;
+        targetLost_ = false;
         SDL_RenderClear(renderer_);
         int ow = 0, oh = 0;
         if (SDL_GetRendererOutputSize(renderer_, &ow, &oh) != 0 || ow <= 0 || oh <= 0) ow = oh = 0;
@@ -359,13 +395,25 @@ public:
         }
         const platform::FrameScale& fs = frame_.s;
         if (fs.dstW > 0 && !presentCrt(pixels, pitch)) {
-            // 効果がなければ SDL に拡大させる (整数倍でない枠も、いちばん近い画素を取る)
-            SDL_Rect r = {0, 0, width, height};
-            SDL_UpdateTexture(texture_, &r, pixels, pitch * 4);
+            // 効果がなければ、scale_up= / scale_down= の補間で写す (SDL_HINT_RENDER_SCALE_QUALITY には左右されない)
             const SDL_Rect src = {fs.srcX, fs.srcY, fs.srcW, fs.srcH};
             const SDL_Rect dst = {fs.dstX, fs.dstY, fs.dstW, fs.dstH};
-            SDL_RenderCopy(renderer_, texture_, &src, &dst);
+            const platform::ResamplePick pick = platform::pickResample(scaleUp_, scaleDown_, src.w, src.h, dst.w, dst.h);
+            const bool area = pick.mode == platform::RESAMPLE_BEST && pick.shrink;
+            if (!area) uploadFrame(pixels, width, height, pitch, pick.mode != platform::RESAMPLE_NEAREST);
+            if (pick.mode == platform::RESAMPLE_NEAREST) {
+                copyFrame(SDL_ScaleModeNearest, src, dst);
+            } else if (stereo_ && src.w % 2 == 0 && dst.w >= 2) {
+                // 左右の目の絵を並べた絵は、真ん中で反対の目の絵が混ざらないように、半分ずつ写す
+                const int sw = src.w / 2, dw = dst.w / 2;
+                resample(parts_[0], pick, pixels, pitch, {src.x, src.y, sw, src.h}, {dst.x, dst.y, dw, dst.h}, true);
+                if (!targetLost_)
+                    resample(parts_[1], pick, pixels, pitch, {src.x + sw, src.y, sw, src.h}, {dst.x + dw, dst.y, dst.w - dw, dst.h}, true);
+            } else {
+                resample(parts_[0], pick, pixels, pitch, src, dst, false);
+            }
         }
+        if (targetLost_) return;
         osdRect_ = platform::OsdRect();
         // 隅の表示を置く範囲。並べた絵を出しているときは、ウィンドウの左半分に置き、右半分の同じ位置にも描く
         // (左右の目の両方に見えるように。ベアメタル版と同じ platform::osdStereoHalf())
@@ -383,6 +431,205 @@ public:
     }
 
 private:
+    // 1 つの軸の、縮小の重みの表。出力の画素 o ごとに、元の画素 start[o] から cnt[o] 個を、w (合計 kWeightOne) で混ぜる
+    struct AxisWeights {
+        int srcN = 0, dstN = 0;
+        std::vector<int> start, cnt, off; // off[o] は w の中の位置
+        std::vector<uint32_t> w;
+    };
+    // 1 枚の絵 (立体視なら片目の絵) を写すのに使うもの
+    struct Part {
+        SDL_Texture* shrink = nullptr; // 縮小して出すときの、CPU で面積平均した絵 (dst の大きさ)
+        int shrinkW = 0, shrinkH = 0;
+        AxisWeights x, y;
+        SDL_Texture* enlarge = nullptr; // 拡大して出すときの、整数倍に広げた絵 (presentEnlarged())
+        int enlargeW = 0, enlargeH = 0;
+    };
+    static constexpr int kWeightOne = 4096;
+    static constexpr uint64_t kHalf = kWeightOne / 2; // 四捨五入に足す
+    // XRGB の 3 色を、64 ビットの数の 42、21、0 ビット目からに置く
+    static uint64_t spreadRgb(uint32_t c) {
+        return (uint64_t)(c & 0xff0000) << 26 | (uint64_t)(c & 0xff00) << 13 | (c & 0xff);
+    }
+
+    // 元の n 画素を m 画素に出す表を作る。出力 1 画素が覆う範囲の、元の画素との重なりの長さで混ぜる (面積平均)。
+    // 等倍ならそのまま。拡大の軸 (縮小の軸と一緒に出すとき) は、画素の中は元の 1 画素で、境目の画素だけ 2 画素を混ぜる
+    static void buildAxis(AxisWeights& a, int n, int m) {
+        a.srcN = n;
+        a.dstN = m;
+        a.start.assign((size_t)m, 0);
+        a.cnt.assign((size_t)m, 1);
+        a.off.assign((size_t)m, 0);
+        a.w.clear();
+        for (int o = 0; o < m; o++) {
+            a.off[(size_t)o] = (int)a.w.size();
+            // 元の画素 i は [i * m, (i + 1) * m)、出力の画素 o は [o * n, (o + 1) * n) (どちらも m * n を n、m 個に割った単位)
+            const int64_t lo = (int64_t)o * n, hi = lo + n;
+            const int i0 = (int)(lo / m);
+            int i1 = (int)((hi - 1) / m);
+            if (i1 >= n) i1 = n - 1;
+            a.start[(size_t)o] = i0;
+            a.cnt[(size_t)o] = i1 - i0 + 1;
+            // 端からの累計を丸めて差を取る (合計がちょうど kWeightOne になり、丸めの誤差が 1 つの画素に集まらない)
+            int before = 0;
+            for (int i = i0; i <= i1; i++) {
+                const int64_t e = (int64_t)(i + 1) * m < hi ? (int64_t)(i + 1) * m : hi;
+                const int upTo = (int)(((e - lo) * kWeightOne + n / 2) / n);
+                a.w.push_back((uint32_t)(upTo - before));
+                before = upTo;
+            }
+        }
+    }
+
+    // 絵 (か片目の絵) を、scale_up= / scale_down= の補間で写す。alone なら、src の外の画素を混ぜない
+    void resample(Part& p, const platform::ResamplePick& pick, const uint32_t* pixels, int pitch, const SDL_Rect& src,
+                  const SDL_Rect& dst, bool alone) {
+        const bool best = pick.mode == platform::RESAMPLE_BEST;
+        if (best && pick.shrink) {
+            if (presentShrunk(p, pixels, pitch, src, dst)) return;
+            uploadFrame(pixels, src.x + src.w, src.y + src.h, pitch, false);
+            copyFrame(SDL_ScaleModeNearest, src, dst);
+        } else if (best || alone) {
+            presentEnlarged(p, src, dst, best, alone);
+        } else {
+            copyFrame(SDL_ScaleModeLinear, src, dst);
+        }
+    }
+
+    // X68000 の画面を texture_ に写す。edge なら、右と下の隣の 1 画素に端の画素を写しておく。texture_ は画面より大きく、
+    // バイリニアは端の画素を描くときに隣の画素も読むので、写しておかないと前の画面モードの絵が端に混ざる
+    void uploadFrame(const uint32_t* pixels, int width, int height, int pitch, bool edge) {
+        const SDL_Rect r = {0, 0, width, height};
+        SDL_UpdateTexture(texture_, &r, pixels, pitch * 4);
+        if (!edge) return;
+        const bool right = width < texW_, below = height < x68k::Renderer::MAX_HEIGHT;
+        if (right) {
+            edge_.resize((size_t)height);
+            for (int y = 0; y < height; y++) edge_[(size_t)y] = pixels[(size_t)y * pitch + width - 1];
+            const SDL_Rect c = {width, 0, 1, height};
+            SDL_UpdateTexture(texture_, &c, edge_.data(), 4);
+        }
+        if (below) {
+            const uint32_t* last = pixels + (size_t)(height - 1) * pitch;
+            edge_.assign(last, last + width);
+            edge_.push_back(last[width - 1]);
+            const SDL_Rect c = {0, height, width + (right ? 1 : 0), 1};
+            SDL_UpdateTexture(texture_, &c, edge_.data(), (width + 1) * 4);
+        }
+    }
+    void copyFrame(SDL_ScaleMode mode, const SDL_Rect& src, const SDL_Rect& dst) {
+        SDL_SetTextureScaleMode(texture_, mode);
+        SDL_RenderCopy(renderer_, texture_, &src, &dst);
+    }
+
+    // scale_up=sharp: 最近傍で整数倍に広げた中間のテクスチャを作り、それをバイリニアで dst の大きさにする (シャープバイリニア)。
+    // 素のバイリニアは画素の境目を広く混ぜてぼけ、最近傍は倍率が整数でないと行や列の太さがばらつく。dst 以上になる最小の
+    // 整数倍に広げれば、あとの縮小率は 2 倍未満なので、バイリニアが読む 2 画素で足り、画素の真ん中はそのままで、境目だけが混ざる。
+    // 倍率が縦も横も整数なら、最近傍と同じ絵になるので、最近傍で写す。中間のテクスチャがレンダラーの上限を超えるときは倍率を
+    // 下げ、作れないときは素のバイリニアで写す。
+    // sharp が false なら広げない (素のバイリニア。中間のテクスチャには src の範囲だけが入るので、外の画素を混ぜない)。
+    // alone なら、作れないときに、外の画素を混ぜない最近傍で写す
+    void presentEnlarged(Part& p, const SDL_Rect& src, const SDL_Rect& dst, bool sharp, bool alone) {
+        if (sharp && dst.w % src.w == 0 && dst.h % src.h == 0) {
+            copyFrame(SDL_ScaleModeNearest, src, dst);
+            return;
+        }
+        int kx = sharp ? (dst.w + src.w - 1) / src.w : 1, ky = sharp ? (dst.h + src.h - 1) / src.h : 1;
+        while (kx > 1 && src.w * kx > maxTexW_) kx--;
+        while (ky > 1 && src.h * ky > maxTexH_) ky--;
+        const int tw = src.w * kx, th = src.h * ky;
+        if (!p.enlarge || p.enlargeW != tw || p.enlargeH != th) {
+            if (p.enlarge) SDL_DestroyTexture(p.enlarge);
+            p.enlarge = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_TARGET, tw, th);
+            p.enlargeW = tw;
+            p.enlargeH = th;
+            if (p.enlarge) SDL_SetTextureScaleMode(p.enlarge, SDL_ScaleModeLinear);
+        }
+        if (!p.enlarge || SDL_SetRenderTarget(renderer_, p.enlarge) != 0) {
+            copyFrame(alone ? SDL_ScaleModeNearest : SDL_ScaleModeLinear, src, dst);
+            return;
+        }
+        SDL_SetTextureScaleMode(texture_, SDL_ScaleModeNearest);
+        SDL_RenderCopy(renderer_, texture_, &src, nullptr);
+        if (SDL_SetRenderTarget(renderer_, nullptr) != 0) {
+            targetLost_ = true; // このフレームはもう描かない (present())
+            return;
+        }
+        SDL_RenderCopy(renderer_, p.enlarge, nullptr, &dst);
+    }
+
+    // 縮小して出すとき (dst が src より小さい。aspect で 768x512 を 682 の幅に出すなど) だけ、CPU で面積平均して
+    // dst の大きさの絵を作り、そのまま (1 画素が 1 画素で) 描く。最近傍で縮めると画素が欠け、線形は近い 2 画素しか
+    // 混ぜないので、縮める範囲が広いと読み飛ばした行や列が細く見える。面積平均なら、元の画素を重なる分だけ漏れなく混ぜる。
+    // 横と縦に分けて計算する (横を済ませた 16 ビットの値を tmp に持つ)。作れないときは false を返す
+    // (texture_ には写していないので、呼び出し側が写してから描く)
+    bool presentShrunk(Part& p, const uint32_t* pixels, int pitch, const SDL_Rect& src, const SDL_Rect& dst) {
+        if (src.w <= 0 || src.h <= 0 || dst.w <= 0 || dst.h <= 0) return false;
+        if (!p.shrink || p.shrinkW != dst.w || p.shrinkH != dst.h) {
+            if (p.shrink) SDL_DestroyTexture(p.shrink);
+            p.shrink = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, dst.w, dst.h);
+            p.shrinkW = p.shrinkH = 0;
+            if (!p.shrink) return false;
+            SDL_SetTextureScaleMode(p.shrink, SDL_ScaleModeNearest); // 1 画素が 1 画素に出る
+            p.shrinkW = dst.w;
+            p.shrinkH = dst.h;
+        }
+        if (p.x.srcN != src.w || p.x.dstN != dst.w) buildAxis(p.x, src.w, dst.w);
+        if (p.y.srcN != src.h || p.y.dstN != dst.h) buildAxis(p.y, src.h, dst.h);
+        void* tex = nullptr;
+        int texPitch = 0;
+        if (SDL_LockTexture(p.shrink, nullptr, &tex, &texPitch) != 0) return false;
+        const uint32_t* base = pixels + (size_t)src.y * pitch + src.x;
+        // 縦が等倍なら (既定のウィンドウの 768x512 など)、横だけを混ぜて、そのまま書く
+        const bool rowsOnly = src.h == dst.h;
+        const size_t vals = (size_t)dst.w * 3;
+        if (!rowsOnly) {
+            shrinkTmp_.resize(vals * src.h);
+            shrinkSum_.resize(vals);
+        }
+        for (int y = 0; y < src.h; y++) {
+            const uint32_t* row = base + (size_t)y * pitch;
+            const uint32_t* w = p.x.w.data();
+            uint32_t* line = rowsOnly ? (uint32_t*)((uint8_t*)tex + (size_t)y * texPitch) : nullptr;
+            uint16_t* out = rowsOnly ? nullptr : &shrinkTmp_[(size_t)y * vals];
+            for (int x = 0; x < dst.w; x++) {
+                const uint32_t* c = row + p.x.start[(size_t)x];
+                const int n = p.x.cnt[(size_t)x];
+                // 3 色を 1 つの 64 ビットの数に 21 ビットずつ並べて、まとめて混ぜる (1 色は 255 * kWeightOne で 20 ビット)
+                uint64_t sum = spreadRgb(c[0]) * w[0];
+                for (int i = 1; i < n; i++) sum += spreadRgb(c[i]) * w[i];
+                w += n;
+                if (rowsOnly) {
+                    sum += kHalf << 42 | kHalf << 21 | kHalf;
+                    line[x] = 0xff000000u | (uint32_t)(sum >> 54 & 0xff) << 16 | (uint32_t)(sum >> 33 & 0xff) << 8 |
+                              (uint32_t)(sum >> 12 & 0xff);
+                } else { // 色ごとに 0..255 * kWeightOne / 16 = 0..65280
+                    out[x * 3] = (uint16_t)(sum >> 46);
+                    out[x * 3 + 1] = (uint16_t)(sum >> 25);
+                    out[x * 3 + 2] = (uint16_t)(sum >> 4 & 0xffff);
+                }
+            }
+        }
+        // 縦: dst.h 行にする (65280 * kWeightOne >> 20 = 255)。行ごとに足すので、コンパイラが SIMD にできる
+        for (int y = 0; !rowsOnly && y < dst.h; y++) {
+            const uint32_t* w = &p.y.w[(size_t)p.y.off[(size_t)y]];
+            const uint16_t* in = &shrinkTmp_[(size_t)p.y.start[(size_t)y] * vals];
+            uint32_t* sum = shrinkSum_.data();
+            for (size_t i = 0; i < vals; i++) sum[i] = in[i] * w[0] + (1u << 19);
+            for (int k = 1; k < p.y.cnt[(size_t)y]; k++) {
+                const uint16_t* q = in + (size_t)k * vals;
+                const uint32_t wk = w[k];
+                for (size_t i = 0; i < vals; i++) sum[i] += q[i] * wk;
+            }
+            uint32_t* line = (uint32_t*)((uint8_t*)tex + (size_t)y * texPitch);
+            for (int x = 0; x < dst.w; x++)
+                line[x] = 0xff000000u | sum[x * 3] >> 20 << 16 | sum[x * 3 + 1] >> 20 << 8 | sum[x * 3 + 2] >> 20;
+        }
+        SDL_UnlockTexture(p.shrink);
+        SDL_RenderCopy(renderer_, p.shrink, nullptr, &dst);
+        return true;
+    }
+
     // テクスチャ tex の src を dst に描く。r.mirror があれば (並べた絵を出しているとき)、右半分の同じ位置にも描く
     void copyOverlay(SDL_Texture* tex, const SDL_Rect* src, const platform::OsdRect& r) {
         for (int c = 0; c < (r.mirror != 0 ? 2 : 1); c++) {
@@ -537,6 +784,13 @@ private:
     platform::CrtWindowFrame frame_; // 最後の present() の置き方
     SDL_Texture* crtTexture_ = nullptr;
     int crtTexW_ = 0, crtTexH_ = 0;
+    Part parts_[2]; // [1] は、左右の目の絵を並べて出すときの右の絵
+    bool targetLost_ = false; // 描く先を、中間のテクスチャからウィンドウに戻せなかった
+    int scaleUp_ = platform::RESAMPLE_BEST, scaleDown_ = platform::RESAMPLE_BEST;
+    int maxTexW_ = 2048, maxTexH_ = 2048;
+    std::vector<uint32_t> edge_; // uploadFrame() が使う
+    std::vector<uint16_t> shrinkTmp_;
+    std::vector<uint32_t> shrinkSum_;
     platform::CrtMap crtMap_;
     std::vector<uint32_t> crtMem_, crtLine_[2];
     platform::OsdRect osdRect_; // 最後に描いた右上の数字の場所 (描かなければ w = 0)
@@ -712,6 +966,24 @@ public:
             const uint8_t bit = sc == SDL_SCANCODE_LSHIFT ? 1 : 2;
             shift_ = (uint8_t)(down ? shift_ | bit : shift_ & ~bit);
         }
+        if (sc == SDL_SCANCODE_LALT || sc == SDL_SCANCODE_RALT) {
+            const uint8_t bit = sc == SDL_SCANCODE_LALT ? 1 : 2;
+            alt_ = (uint8_t)(down ? alt_ | bit : alt_ & ~bit);
+        }
+        // Alt + Enter: フルスクリーンの切り替え (メニューを開いていても使う)。この Enter は、離すまで (Alt を先に離しても)
+        // X68000 にもメニューにも渡さない。Alt より先に押した Enter は X68000 に渡してあるので、離したことも渡す
+        if (sc == SDL_SCANCODE_RETURN && onFullscreen_) {
+            if (down && !repeat && alt_) {
+                altEnter_ = true;
+                onFullscreen_();
+                return;
+            }
+            if (down && !repeat) altEnter_ = false; // 離したことが届いていなくても、次に押した Enter は渡す
+            if (altEnter_) {
+                if (!down) altEnter_ = false;
+                return;
+            }
+        }
         if (menuOpen()) {
             // メニューには押したときと、上下左右の OS のキーリピートを渡す (↑↓ を押し続けて動かせるように)。ほかのキーの
             // 繰り返しは渡さない (F12 や Enter を押し続けて、閉じる前の確かめをそのまま通り抜けないように。#536)
@@ -807,6 +1079,8 @@ public:
     void setCyberUsbDeadzone(int percent) { cyberUsbDeadzone_ = percent; } // cyber_usb_deadzone=
     // ゲームコントローラの Start + Select (Back) を押したときに呼ぶもの (X68000 のリセット)
     void setPadReset(std::function<void()> onReset) { onPadReset_ = onReset; }
+    // Alt + Enter を押したときに呼ぶもの (フルスクリーンの切り替え)。このキーは X68000 に送らない
+    void setFullscreenToggle(std::function<void()> onToggle) { onFullscreen_ = onToggle; }
 
 private:
     bool menuOpen() const { return menu_ && menu_->isOpen(); }
@@ -1269,8 +1543,11 @@ private:
     platform::MouseButtonMask mouseMask_;
     uint8_t mixerLastKey_ = 0; // ミキサーに最後に渡した、キーボードのキー
     uint8_t shift_ = 0;        // 押している Shift (bit0 左、bit1 右)
+    uint8_t alt_ = 0;          // 押している Alt (同じ)
+    bool altEnter_ = false;    // フルスクリーンを切り替えた Enter を押したまま (離すまで、どこにも渡さない)
     std::function<void()> onOpen_;
     std::function<void()> onPadReset_;
+    std::function<void()> onFullscreen_;
     platform::PadPairInput padInput_;
     platform::MenuKeyRepeat padRepeat_;
     uint8_t padLastKey_ = 0; // メニューに最後に渡した、ゲームコントローラのキー
@@ -1338,14 +1615,16 @@ void makeTitle(uint8_t leds, bool captured, char* out, size_t size, const char* 
                  captured ? " - mouse captured (middle click or Ctrl+Alt to release)" : " - click to use the mouse");
 }
 
-int runTestPattern(long maxFrames) {
+int runTestPattern(long maxFrames, int windowW, int windowH, bool fullscreen, int scaleUp, int scaleDown) {
     static platform::TestPattern pattern;
     SdlVideo video;
     KeyLogger input;
-    if (!video.init(platform::TestPattern::kWidth, platform::TestPattern::kHeight)) {
+    if (!video.init(windowW, windowH)) {
         fprintf(stderr, "video init: %s\n", SDL_GetError());
         return 1;
     }
+    if (fullscreen) video.setFullscreen(true);
+    video.setScaleFilter(scaleUp, scaleDown);
     bool quit = false;
     for (long frame = 0; !quit && (maxFrames < 0 || frame < maxFrames); frame++) {
         quit = pollEvents(input);
@@ -1549,6 +1828,10 @@ struct Options {
     bool busSyncSprite = false; // --bus-sync-sprite (スプライトの読み書きも 1.6 マイクロ秒ごとにそろえる)
     bool cutFc2Pin = false;     // --fc2-cut (FC2 ピンをカットした本体にする)
     int osd = 2;                // osd= (画面の隅の数字。メニューで変えるとすぐに反映する)
+    int windowW = 768, windowH = 512; // --window-size (起動時のウィンドウの大きさ)
+    bool fullscreen = false;    // --fullscreen (枠なしのフルスクリーンで起動する。Alt + Enter で切り替える)
+    int scaleUp = platform::RESAMPLE_BEST;     // scale_up= / --scale-up (拡大して出すときの補間)
+    int scaleDown = platform::RESAMPLE_BEST;  // scale_down= / --scale-down (縮小して出すときの補間)
     int videoScale = platform::VIDEO_SCALE_ASPECT; // video_scale= (メニューで変えるとすぐに反映する。既定は hostDefaultSettings())
     int videoFilter = 0;                            // video_filter= (同じ)
     bool sramGiven = false;
@@ -1844,6 +2127,8 @@ void applySettings(const platform::Settings& s, Options& opt) {
     opt.cutFc2Pin = s.cutFc2Pin != 0;
     opt.osd = s.osd;
     opt.videoScale = s.videoScale;
+    opt.scaleUp = s.scaleUp;
+    opt.scaleDown = s.scaleDown;
     opt.videoFilter = s.videoFilter;
     opt.fixSramMemorySize = s.fixSramMemsize != 0;
     platform::copyString(opt.sramBoot, sizeof opt.sramBoot, s.sramBoot);
@@ -2024,6 +2309,8 @@ platform::Settings runningSettings(const Options& opt) {
     s.cutFc2Pin = opt.cutFc2Pin ? 1 : 0;
     s.osd = opt.osd;
     s.videoScale = opt.videoScale;
+    s.scaleUp = opt.scaleUp;
+    s.scaleDown = opt.scaleDown;
     s.videoFilter = opt.videoFilter;
     s.fixSramMemsize = opt.fixSramMemorySize;
     platform::copyString(s.sramBoot, sizeof s.sramBoot, opt.sramBoot);
@@ -2178,10 +2465,12 @@ public:
             int u = -1;
             const bool shift = strncmp(tok, "shift+", 6) == 0;
             if (shift) tok += 6;
+            const bool alt = !shift && strncmp(tok, "alt+", 4) == 0;
+            if (alt) tok += 4;
             for (const auto& n : kNames)
                 if (!strcmp(tok, n.name)) u = n.usage;
             if (u < 0) u = (int)strtol(tok, nullptr, 16);
-            if (u > 0 && u < 256) keys_[count_++] = (uint16_t)(u | (shift ? SHIFT : 0));
+            if (u > 0 && u < 256) keys_[count_++] = (uint16_t)(u | (shift ? SHIFT : 0) | (alt ? ALT : 0));
             else fprintf(stderr, "--press: unknown key: %s\n", tok);
         }
     }
@@ -2191,13 +2480,15 @@ public:
         const uint16_t k = keys_[i / 2];
         const bool down = (i & 1) == 0;
         if ((k & SHIFT) && down) input.key(SDL_SCANCODE_LSHIFT, true);
+        if ((k & ALT) && down) input.key(SDL_SCANCODE_LALT, true);
         input.key((uint8_t)k, down);
         if ((k & SHIFT) && !down) input.key(SDL_SCANCODE_LSHIFT, false);
+        if ((k & ALT) && !down) input.key(SDL_SCANCODE_LALT, false);
     }
 
 private:
     long after_;
-    static constexpr uint16_t SHIFT = 0x100;
+    static constexpr uint16_t SHIFT = 0x100, ALT = 0x200;
     uint16_t keys_[4096];
     int count_ = 0;
 };
@@ -2606,6 +2897,11 @@ public:
         opt_.videoScale = scale;
         opt_.videoFilter = filter;
     }
+    bool hasResample() const override { return true; }
+    void resampleChanged(int up, int down) override {
+        opt_.scaleUp = up;
+        opt_.scaleDown = down;
+    }
     // uart はベアメタル版の行き先。ホスト版は --midi-dump でバイト列をファイルに書くときだけ使える。
     // host (ホスト OS の MIDI デバイス) は、その API を使えるビルドだけ
     bool hasMidiOut(int out) const override {
@@ -2846,7 +3142,7 @@ int runMachine(Options& opt) {
     }
     if (!loadFile(path, ipl, sizeof ipl)) {
         fprintf(stderr, "cannot read %s (128KB); showing the test pattern instead (see -r)\n", path);
-        return runTestPattern(opt.maxFrames);
+        return runTestPattern(opt.maxFrames, opt.windowW, opt.windowH, opt.fullscreen, opt.scaleUp, opt.scaleDown);
     }
     snprintf(path, sizeof path, "%s/CGROM.DAT", opt.romDir);
     bool haveCg = loadFile(path, cg, sizeof cg);
@@ -3141,7 +3437,7 @@ int runMachine(Options& opt) {
         }
         stereo.sbs.setSwap(opt.stereoSwap);
     }
-    if (!screen || !overlay || !video->init(768, 512, stereoOn ? kStereoPitch : x68k::Renderer::MAX_WIDTH)) {
+    if (!screen || !overlay || !video->init(opt.windowW, opt.windowH, stereoOn ? kStereoPitch : x68k::Renderer::MAX_WIDTH)) {
         fprintf(stderr, "video init: %s\n", SDL_GetError());
         delete video;
         free(screen);
@@ -3152,6 +3448,7 @@ int runMachine(Options& opt) {
         delete m;
         return 1;
     }
+    if (opt.fullscreen) video->setFullscreen(true);
     x68k::Renderer renderer(m->video());
     renderer.setTarget(screen, x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_HEIGHT);
     if (stereoOn) {
@@ -3291,6 +3588,10 @@ int runMachine(Options& opt) {
     input.setCyberUsbDeadzone(opt.cyberUsbDeadzone);
     input.setCyberDebug(opt.cyberDebug || getenv("PIX68K_CYBER_DEBUG") != nullptr);
     input.openConnectedPads();
+    input.setFullscreenToggle([&]() {
+        video->setFullscreen(!video->fullscreen());
+        printf("fullscreen: %s\n", video->fullscreen() ? "on" : "off");
+    });
     input.setPadReset([&]() {
         m->powerOn();
         printf("gamepad Start+Select: reset\n");
@@ -3348,6 +3649,7 @@ int runMachine(Options& opt) {
         }
         // 効果は、メニューを開いている間も掛ける (メニューで変えると、すぐに見た目が変わる)
         video->setVideo(opt.videoScale, opt.videoFilter);
+        video->setScaleFilter(opt.scaleUp, opt.scaleDown);
         // Linux の midi_out=host: 出しきれずに残ったイベントを出し直す (X68000 を止めている間も。host/alsa_midi.cpp)
         if (alsaMidi) alsaMidi->idleWork();
         if (menu.isOpen()) {
@@ -3620,6 +3922,7 @@ int runMachine(Options& opt) {
         u.data = nullptr;
     }
     m->setLineListener(nullptr);
+    opt.fullscreen = video->fullscreen(); // メニューの Restart で作り直したウィンドウも、同じ状態で開く
     delete video;
     free(stereoScreen);
     free(stereoEyes[0]);
@@ -3642,10 +3945,10 @@ void usage(const char* argv0) {
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
             "          [--sram file | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
             "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|25..196]\n"
-            "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--no-fpu] [--ipl file] [--high-mem MB]\n"
+            "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--window-size WxH] [--fullscreen] [--video-scale off|integer|aspect|full] [--video-filter none|scanline,curve,mask] [--osd on|fps|off] [--boot-warn | --no-boot-warn] [--fpu | --no-fpu] [--cyber-usb-deadzone percent] [--fuk-lead us] [--scale-up nearest|linear|sharp] [--scale-down nearest|linear|area] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|host|none] [--vol name=dB]...\n"
@@ -3696,7 +3999,7 @@ int main(int argc, char** argv) {
         "--sram-memsize", "--sram-boot", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
-        "--max-speed-limit", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
+        "--max-speed-limit", "--scale-up", "--scale-down", "--video-filter", "--video-scale", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
             i += 2;
@@ -3752,6 +4055,8 @@ int main(int argc, char** argv) {
             if (hasArg && (!strcmp(argv[i + 1], "1") || !strcmp(argv[i + 1], "2"))) opt.fpuBoard = argv[++i][0] - '0';
         } else if (!strcmp(a, "--no-fpu")) {
             opt.fpu030 = false;
+        } else if (!strcmp(a, "--fpu")) {
+            opt.fpu030 = true; // 設定ファイルの fpu030=off を打ち消す
         } else if (!strcmp(a, "--no-fpu-board")) {
             opt.fpuBoard = 0;
         } else if (!strcmp(a, "--mercury") || !strcmp(a, "--no-mercury")) {
@@ -3829,6 +4134,44 @@ int main(int argc, char** argv) {
             snprintf(opt.midiSc55, sizeof opt.midiSc55, "%s", argv[++i]);
             opt.midi = true;
             opt.midiOut = 4;
+        } else if (!strcmp(a, "--window-size") && hasArg) {
+            int w = 0, h = 0;
+            char tail = 0;
+            if (sscanf(argv[++i], "%5dx%5d%c", &w, &h, &tail) != 2 || w < 320 || h < 240 || w > 7680 || h > 4320) {
+                fprintf(stderr, "--window-size: want WxH from 320x240 to 7680x4320, e.g. 1280x960: %s\n", argv[i]);
+                return 2;
+            }
+            opt.windowW = w;
+            opt.windowH = h;
+        } else if (!strcmp(a, "--fullscreen")) {
+            opt.fullscreen = true;
+        } else if ((!strcmp(a, "--video-filter") || !strcmp(a, "--video-scale") || !strcmp(a, "--osd") ||
+                    !strcmp(a, "--cyber-usb-deadzone") || !strcmp(a, "--fuk-lead")) &&
+                   hasArg) {
+            // 設定ファイルと同じ値。キーはオプション名の「-」を「_」にしたもの (video_filter、cyber_usb_deadzone など)
+            char key[32];
+            snprintf(key, sizeof key, "%s", a + 2);
+            for (char* p = key; *p; p++)
+                if (*p == '-') *p = '_';
+            platform::Settings tmp;
+            if (platform::applySetting(tmp, key, argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "%s: bad value (same values as %s= in the config file): %s\n", a, key, argv[i]);
+                return 2;
+            }
+            if (!strcmp(key, "video_filter")) opt.videoFilter = tmp.videoFilter;
+            else if (!strcmp(key, "video_scale")) opt.videoScale = tmp.videoScale;
+            else if (!strcmp(key, "osd")) opt.osd = tmp.osd;
+            else if (!strcmp(key, "cyber_usb_deadzone")) opt.cyberUsbDeadzone = tmp.cyberUsbDeadzone;
+            else opt.fukLead = tmp.fukLead;
+        } else if ((!strcmp(a, "--scale-up") || !strcmp(a, "--scale-down")) && hasArg) {
+            const bool up = a[8] == 'u';
+            platform::Settings tmp;
+            if (platform::applySetting(tmp, up ? "scale_up" : "scale_down", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "%s: want %s: %s\n", a, up ? "nearest, linear or sharp" : "nearest, linear or area", argv[i]);
+                return 2;
+            }
+            if (up) opt.scaleUp = tmp.scaleUp;
+            else opt.scaleDown = tmp.scaleDown;
         } else if (!strcmp(a, "--midi-host-port") && hasArg) {
             if (!strcmp(argv[i + 1], "list")) { // 出力デバイスの一覧を出して終わる
                 if (!listHostMidiPorts(stdout)) fprintf(stderr, "--midi-host-port list: not available in this build (no ALSA)\n");
@@ -3942,6 +4285,8 @@ int main(int argc, char** argv) {
             opt.sramGiven = true;
         } else if (!strcmp(a, "--no-boot-warn")) {
             opt.bootWarn = false;
+        } else if (!strcmp(a, "--boot-warn")) {
+            opt.bootWarn = true; // 設定ファイルの boot_warn=off を打ち消す
         } else if (!strcmp(a, "--no-sram")) {
             opt.useSram = false;
         } else if (!strcmp(a, "--screenshot") && hasArg) {
@@ -4116,7 +4461,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "warning: game controllers are not available: %s\n", SDL_GetError());
     int rc;
     if (opt.testPattern) {
-        rc = runTestPattern(opt.maxFrames);
+        rc = runTestPattern(opt.maxFrames, opt.windowW, opt.windowH, opt.fullscreen, opt.scaleUp, opt.scaleDown);
     } else {
         do {
             // X68030 と 060turbo の SRAM は X68000 のものと分ける (メモリの容量などが違う)

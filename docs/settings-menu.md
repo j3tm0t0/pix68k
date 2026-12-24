@@ -56,6 +56,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   - Display: Enter で画面の出し方のページに入る (Esc か Back で戻る)。主のページには「aspect + scanline,curve」のようにまとめて出す。
     どの項目も変えるとすぐに反映する (保存するには Save settings)
     - Scale: 画面の拡大の仕方 (`video_scale`、off / integer / aspect / full)
+    - Scale up、Scale down: 拡大 / 縮小して出すときの補間 (`scale_up`、nearest / linear / sharp と、`scale_down`、nearest / linear / area)。ホスト版だけに出す (README の「画面の出し方」)
     - Scanlines、Curve、Mask: ブラウン管のように見せる効果 (`video_filter` の `scanline`、`curve`、`mask`) の on / off。自由に組み合わせられる。
       その機種で選べない組み合わせ (Raspberry Pi 3 の Curve など) は選ばない。Scale はその値を飛ばし、効果は変えずに
       「not available on this machine」と出す (README の「画面の出し方」)

@@ -54,6 +54,33 @@ inline constexpr int kDefaultVideoScale = VIDEO_SCALE_INTEGER;
 inline constexpr int kDefaultVideoScale = VIDEO_SCALE_ASPECT;
 #endif
 
+// scale_up= と scale_down= の値 (ホスト版だけ)。video_scale= で決めた枠に、効果 (video_filter=) なしで写すときの補間。
+// 縦か横のどちらかでも縮むなら scale_down=、そうでなければ scale_up= を使い、等倍なら補間しない (pickResample())。
+// 先頭の 2 つ (nearest と linear) は、どちらのキーでも同じ番号にする
+enum Resample : int {
+    RESAMPLE_NEAREST = 0, // いちばん近い画素
+    RESAMPLE_LINEAR = 1,  // 双線形
+    RESAMPLE_BEST = 2,    // 拡大は sharp (整数倍に広げてから双線形)、縮小は area (面積平均)。どちらも既定
+    RESAMPLE_COUNT = 3,
+};
+static const char* const kScaleUpNames[] = {"nearest", "linear", "sharp", nullptr};
+static const char* const kScaleDownNames[] = {"nearest", "linear", "area", nullptr};
+static const int kResampleValues[] = {RESAMPLE_NEAREST, RESAMPLE_LINEAR, RESAMPLE_BEST};
+
+inline const char* scaleUpName(int v) { return v >= 0 && v < RESAMPLE_COUNT ? kScaleUpNames[v] : "?"; }
+inline const char* scaleDownName(int v) { return v >= 0 && v < RESAMPLE_COUNT ? kScaleDownNames[v] : "?"; }
+
+// sw x sh の絵を dw x dh に写すときの補間。shrink は縮小か (RESAMPLE_BEST が area か sharp か)
+struct ResamplePick {
+    int mode;
+    bool shrink;
+};
+inline ResamplePick pickResample(int up, int down, int sw, int sh, int dw, int dh) {
+    if (dw < sw || dh < sh) return {down, true};
+    if (dw == sw && dh == sh) return {RESAMPLE_NEAREST, false};
+    return {up, false};
+}
+
 // 表を作って写す効果か (ゆがみかマスクがある。スキャンラインだけなら、整数倍では表を使わない)
 inline bool crtNeedsMap(int preset) { return (preset & (CRT_CURVE | CRT_MASK)) != 0; }
 

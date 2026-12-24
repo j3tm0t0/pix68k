@@ -5,7 +5,7 @@
 #   3. メニューを続けて開いたり閉じたりしても止まらない
 #   4. 設定ファイルの中のディレクトリ (images/) に置いたイメージを選んで保存すると、設定ファイルからの相対パスで書く
 #   5. 拡張ボード (FPU board、Mercury Unit、MIDI board、MIDI out) を変えて保存し、Restart でつないで作り直す
-#   6. 画面の出し方 (Display のページの Scale、Scanlines、Mask) を変えて保存する。ホスト版では、前の crt= も scanline= も
+#   6. 画面の出し方 (Display のページの Scale、Scale up、Scale down、Scanlines、Mask) を変えて保存する。ホスト版では、前の crt= も scanline= も
 #      保存時に残す (crt= は知らせて無視し、scanline= は v0.1.0 のホスト版と同じく読まない)
 #   7. 音を鳴らしたまま変えるミキサー (Shift + F12): 開閉、音量だけの保存、X68000 が止まらないこと
 # 使い方: menu_test.sh <pix68k> 。ROM がなければ 77 (ctest の SKIP_RETURN_CODE)
@@ -90,12 +90,16 @@ grep -q '^vol_adpcm=' images/pix68k.cfg && { echo "NG: vol_adpcm written though 
 "$PIX68K" -r "$ROM_DIR" --config images/pix68k.cfg --no-sram --no-wait --frames 3 > out.txt 2>&1 || { cat out.txt; echo "NG: run with vol_ settings"; exit 1; }
 grep -qi 'bad value\|unknown key: vol' out.txt && { cat out.txt; echo "NG: vol_ settings not read"; exit 1; }
 
-# 画面の出し方: 主のページの Display (下から 10 個目。OSD の上に Sound mixer がある) で Enter。そのページは Scale Scanlines Curve Mask Back。
-# Scale を full に (ホスト版の既定の aspect の次)、Scanlines と Mask を on にし、Esc で戻って保存する。
+# 画面の出し方: 主のページの Display (下から 10 個目。OSD の上に Sound mixer がある) で Enter。そのページは Scale
+# Scale-up Scale-down Scanlines Curve Mask Back。Scale を full に (ホスト版の既定の aspect の次)、Scale up を linear に (sharp の前)、
+# Scale down を nearest に (area の次。最初に戻る)、Scanlines と Mask を on にし、Esc で戻って保存する。
 # 次の起動でも設定ファイルから読む (読めない値なら bad value と出る)
-run 200 menu,end,up,up,up,up,up,up,up,up,up,enter,right,down,right,down,down,right,esc,end,up,up,enter,esc
+run 200 menu,end,up,up,up,up,up,up,up,up,up,enter,right,down,left,down,right,down,right,down,down,right,esc,end,up,up,enter,esc
 wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^video_scale=full$' images/pix68k.cfg || { echo "NG: video_scale=full not written"; cat images/pix68k.cfg; exit 1; }
+for line in scale_up=linear scale_down=nearest; do
+  grep -q "^$line\$" images/pix68k.cfg || { echo "NG: $line not written"; cat images/pix68k.cfg; exit 1; }
+done
 grep -q '^video_filter=scanline,mask$' images/pix68k.cfg || { echo "NG: video_filter not written"; cat images/pix68k.cfg; exit 1; }
 "$PIX68K" -r "$ROM_DIR" --config images/pix68k.cfg --no-sram --no-wait --frames 3 > out.txt 2>&1 || { cat out.txt; echo "NG: fourth run"; exit 1; }
 grep -qF 'bad value' out.txt && { cat out.txt; echo "NG: video settings not read"; exit 1; }
@@ -129,4 +133,35 @@ run 200 shift+f12
 want 'mixer: opened'
 grep -qF 'mixer: closed' out.txt && { echo "NG: mixer closed by itself"; exit 1; }
 sed -n 's/^200 frames: emulated \([0-9.]*\) s.*/\1/p' out.txt | awk '$1 > 3 { ok = 1 } END { exit !ok }' || { echo "NG: the X68000 stopped"; exit 1; }
+# Alt + Enter (フルスクリーンの切り替え): メニューを開いていないときも、開いているときも切り替わる。メニューでは、その Enter で
+# 選んでいる項目 (Close) を決めない。--fullscreen で始めれば、最初の Alt + Enter で戻る
+"$PIX68K" -r "$ROM_DIR" --no-sram --no-wait --frames 120 --press-after 60 --press alt+enter,menu,end,alt+enter,enter --state-dir . \
+  > out.txt 2>&1 || { cat out.txt; echo "NG: alt+enter run"; exit 1; }
+cat out.txt
+[ "$(grep -E '^(fullscreen|menu): ' out.txt | tr '\n' ',' | cut -d'(' -f1)" = "fullscreen: on,menu: opened,fullscreen: off,menu: closed " ] || { echo "NG: alt+enter"; exit 1; }
+"$PIX68K" -r "$ROM_DIR" --no-sram --no-wait --frames 80 --press-after 60 --press alt+enter --fullscreen > out.txt 2>&1 || { cat out.txt; echo "NG: --fullscreen run"; exit 1; }
+want 'fullscreen: off'
+
+# コマンドラインの値の検査。設定ファイルと同じ値で、間違いは終了コード 2
+bad() {
+  rc=0
+  "$PIX68K" -r "$ROM_DIR" --no-sram --no-wait --no-audio --frames 2 "$@" > out.txt 2>&1 || rc=$?
+  [ $rc = 2 ] || { cat out.txt; echo "NG: $* returned $rc, not 2"; exit 1; }
+}
+for v in 100x100 7681x4320 640 640x480x1 x; do bad --window-size "$v"; done
+bad --scale-up area
+bad --scale-down sharp
+bad --video-scale big
+bad --video-filter foo
+bad --osd maybe
+bad --cyber-usb-deadzone 51
+bad --fuk-lead -1
+# 設定ファイルの値より優先することは、メニューで変えられる項目だけ、Save settings でコマンドラインの値が書かれることで確かめる
+printf 'fpu030=off\nboot_warn=off\nscale_up=nearest\n' > cli.cfg
+"$PIX68K" -r "$ROM_DIR" --config cli.cfg --no-sram --no-wait --no-audio --frames 200 --window-size 320x240 --scale-up linear --scale-down nearest \
+  --video-scale full --video-filter mask --osd off --cyber-usb-deadzone 5 --fuk-lead 100 --boot-warn --fpu \
+  --press-after 60 --press menu,end,up,up,enter,esc > out.txt 2>&1 || { cat out.txt; echo "NG: command line settings"; exit 1; }
+for line in scale_up=linear scale_down=nearest video_scale=full video_filter=mask osd=off; do
+  grep -q "^$line\$" cli.cfg || { echo "NG: $line not taken from the command line"; cat out.txt cli.cfg; exit 1; }
+done
 echo OK

@@ -1047,6 +1047,59 @@ void testDiscardConfirm() {
 
 } // namespace
 
+// 拡大と縮小の補間 (Scale up と Scale down)。hasResample() が true の環境 (ホスト版) だけ、Display のページの Scale の下に出す。
+// hasResample() が false のとき (ベアメタル版) に出さないことは、testScale() の行の並びで確かめている
+void testResample() {
+    printf("scale up and scale down\n");
+    using namespace platform;
+    struct ResampleHost : FakeHost {
+        int up = -1, down = -1, calls = 0;
+        bool hasVideo() const override { return true; }
+        bool hasResample() const override { return true; }
+        void resampleChanged(int u, int d) override {
+            up = u;
+            down = d;
+            calls++;
+        }
+    } host;
+    Menu m(host);
+    Settings running, saved;
+    running.scaleDown = RESAMPLE_LINEAR; // いまの値は linear、保存してある値は既定の area
+    m.open(running, saved);
+    // 開いただけでは、いまの値と保存してある値が違っていても尋ねない
+    m.key(mk::ESC);
+    CHECK_EQ(m.isOpen(), 0);
+    m.open(running, saved);
+    if (!moveTo(m, "Display")) return;
+    m.key(mk::ENTER);
+    static const char* const kRows[] = {"Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", "Back"};
+    for (const char* row : kRows) {
+        CHECK_EQ(strcmp(m.currentLabel(), row), 0);
+        m.key(mk::DOWN);
+    }
+    char buf[64];
+    if (!moveTo(m, "Scale down")) return;
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "linear"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "area"), 0);
+    CHECK_EQ(host.down, (int)RESAMPLE_BEST);
+    m.key(mk::ENTER); // Enter は右と同じで、最後の値の次は最初に戻る
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "nearest"), 0);
+    CHECK_EQ(host.down, (int)RESAMPLE_NEAREST);
+    CHECK_EQ(host.up, (int)RESAMPLE_BEST); // もう片方はそのまま
+    if (!moveTo(m, "Scale up")) return;
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "sharp"), 0);
+    m.key(mk::LEFT);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "linear"), 0);
+    CHECK_EQ(host.up, (int)RESAMPLE_LINEAR);
+    CHECK_EQ(host.down, (int)RESAMPLE_NEAREST);
+    CHECK_EQ(host.calls, 3);
+    // 保存していないので、閉じる前に尋ねる
+    m.key(mk::ESC);
+    m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), true);
+}
+
 // 画面の出し方 (Display のページ)。hasVideo() が true の環境だけに出す。Scale (video_scale=) と、効果 (video_filter=) の
 // Scanlines、Curve、Mask。開いたときはいまの値を出し、変えたらすぐに知らせる。選べない組み合わせ (videoAllowed()) は選ばない
 void testScale() {
@@ -3628,6 +3681,7 @@ int main() {
     testFit();
     testFitPages();
     testScale();
+    testResample();
     testMixer();
     testSoundWindow();
     testOsdSound();

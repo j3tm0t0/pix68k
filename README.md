@@ -150,6 +150,8 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `hat` | `auto`、`0`、`1` | `auto` | ゲームパッドのハットの値の範囲を 0-7 / 1-8 に固定する | - |
 | `pad_log` | `on`、`off` | `off` | ゲームパッドのボタンとハットの生の値が変わるたびにログに出す (配置の分からないゲームパッドの並びを調べるため。調べ終えたら `off` に戻す) | - |
 | `video_scale` | `off`、`integer`、`aspect`、`full` | `aspect` (Raspberry Pi 2 は `integer`) | 画面の拡大の仕方 (下の「画面の出し方」) | ○ |
+| `scale_up` | `nearest`、`linear`、`sharp` | `sharp` | ホスト版だけ。画面を拡大して出すときの補間の仕方 (下の「画面の出し方」) | ○ |
+| `scale_down` | `nearest`、`linear`、`area` | `area` | ホスト版だけ。画面を縮小して出すときの補間の仕方 (下の「画面の出し方」) | ○ |
 | `video_filter` | `scanline`、`curve`、`mask`、`cz-600de`、`cz-600db` を `,` で並べる。`none` | `none` | ブラウン管のように見せる効果と、モニタの枠 (同上) | ○ |
 | `osd` | `on`、`fps`、`off` | `on` | 画面の右上に fps、速さ、温度、IP アドレスなどを出す。ベアメタル版は余白が足りなければ `on` でも画面に重ねる。ホスト版は `fps` のときだけ重ねる | ○ |
 | `render_core`、`sound_core` | `on`、`off` | `on` | `off` で画面 / 音の合成もコア 1 で行う | - |
@@ -169,6 +171,20 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `integer` | 整数倍 (Raspberry Pi 2 の既定)。768x512 の枠の 1 倍か 2 倍に入る最大の倍率 (1920x1080 なら、どの画面モードも 1536x1024 くらい) |
 | `aspect` | 表示の高さいっぱいで、横は X68000 のモニタと同じ 4:3 (1920x1080 なら 1440x1080)。どの画面モードも同じ枠 (Raspberry Pi 2 以外の既定) |
 | `full` | 表示いっぱいに引き伸ばす (1920x1080 なら 1920x1080) |
+
+ホスト版だけ、拡大と縮小で画素を補間する方式を `scale_up=` (拡大) と `scale_down=` (縮小) で選べる (起動オプションは `--scale-up`、`--scale-down`)。どちらかの軸が縮小になるときは `scale_down=`、そうでなければ `scale_up=` を使う。等倍は元の絵のまま。`video_filter=` の効果を掛けているときは使わない。ベアメタル版は読むだけで使わない。F12 のメニューの Display のページにも「Scale up」「Scale down」があり、変えるとすぐに反映される (保存は Save settings)。
+
+| `scale_up=` | 拡大のときの方式 |
+|---|---|
+| `nearest` | 最近傍。くっきりするが、倍率が整数でないと行や列の太さがばらつく |
+| `linear` | バイリニア。なめらかだが、ぼける |
+| `sharp` | 最近傍で整数倍に広げてからバイリニア (シャープバイリニア)。画素の中はそのままで境目だけ混ぜる (既定)。縦も横も整数倍なら `nearest` と同じ絵 |
+
+| `scale_down=` | 縮小のときの方式 |
+|---|---|
+| `nearest` | 最近傍。画素が欠ける |
+| `linear` | バイリニア。縮める範囲が広いと、読み飛ばした行や列が細く見える |
+| `area` | CPU の面積平均。画素の欠けも、太さのむらもない (既定)。CPU の負荷は 3 つの中で一番高く、既定のウィンドウ (768x512) では Raspberry Pi 5 の Linux で `nearest` より 1 フレームあたり約 1.9 ms 多くかかった |
 
 | `video_filter=` に書く名前 | 掛けるもの |
 |---|---|
@@ -233,7 +249,7 @@ autotype_wait = 15
   何か押すと待つのをやめる (Shift などの修飾キーだけと、ゲームパッドの左右では止まらない。起動したときから押したままのゲームパッドのボタンも数えない)。組み合わせが 1 つもなければメニューは出さず、今までどおり `pix68k.cfg` で起動する。
   メニューを出すときは、その分 (`profile_wait=` 秒ほど) 起動が遅くなる。キーボードとゲームパッドのために USB の装置を X68000 を動かす前に探し、探し終えてから少なくとも 2 秒は待つ
 - **pix68k.cfg との重ね方**: 組み合わせを選んだときは、`pix68k.cfg` からは共通の項目 (`net`、`net_*`、`syslog`、`keyboard`、`hat`、
-  `video_filter`、`video_scale`、`osd`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`write_back`、`boot_warn`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
+  `video_filter`、`video_scale`、`scale_up`、`scale_down`、`osd`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`write_back`、`boot_warn`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
   X68000 の構成 (CPU、メモリ、ディスク、拡張ボード、MIDI、`autotype`) は組み合わせのファイルだけから読む。書いていない項目は既定の値になる。
   `pix68k.cfg` の `fd0=` などが組み合わせに混ざらないようにするためで、`pix68k.cfg` に写して使っていた控えのファイルは、そのまま置けば写したときと同じ構成になる。
   組み合わせのファイルに共通の項目を書けば、そちらを使う
@@ -434,6 +450,7 @@ RetroPie 用の独立モジュールと導入手順は [retropie/README.md](retr
 | [build-and-test.md](docs/build-and-test.md) | ホスト版のビルド、ctest と速さの測り方、音と RTC のオプション、ホスト版の入力、CI |
 | [baremetal.md](docs/baremetal.md) | ベアメタル版のビルド、config.txt、コアの割り当て、音、ファン、ログ、画面の拡大と OSD、I2S の DAC、SD カードと USB メモリ、起動にかかる時間 |
 | [config-reference.md](docs/config-reference.md) | SD カードに置くファイル、pix68k.cfg のキー、cmdline.txt のオプションの詳しい説明 |
+| [option.md](docs/option.md) | ホスト版のコマンドラインオプションと設定メニューの一覧 |
 | [settings-menu.md](docs/settings-menu.md) | 設定メニューの項目、ステートの保存と読み込み |
 | [keyboard.md](docs/keyboard.md) | USB キーボード、Ctrl + Alt + Delete、Raspberry Pi 400 のキーボードのキーの置き換え |
 | [network-api.md](docs/network-api.md) | ネットワークの口 (HTTP と syslog) |
