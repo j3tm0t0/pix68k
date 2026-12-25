@@ -554,7 +554,26 @@ void Spc::store(uint8_t v) {
 
 // データアウトのバイトを入れ終えた: 次のバイトか、ステータスへ
 void Spc::stored() {
-    if (++pos_ >= len_) good();
+    if (++pos_ < len_) return;
+    if (isCdrom(target_) && (cdb_[0] == OP_MODE_SELECT6 || cdb_[0] == OP_MODE_SELECT10)) modeSelectDone();
+    good();
+}
+
+// MODE SELECT(6) / (10) のパラメータ (SCSI-2 の 8.2.9、8.2.10): ヘッダ、ブロックディスクリプタ、ページの並び。
+// CD-ROM 装置ではページ 0Eh (オーディオの制御) だけを反映し、ほかのページは受け取って捨てる。
+// PF (ページ形式) が 0 のときはページの並びとして読めないので、何もしない。
+// パラメータがバッファ (256 バイト) より長いときは、入った分だけ読む (ページ 0Eh は普通その中にある)
+void Spc::modeSelectDone() {
+    if (!(cdb_[1] & 0x10)) return; // PF = 0
+    const bool ten = cdb_[0] == OP_MODE_SELECT10;
+    const uint32_t received = len_ < sizeof buf_ ? len_ : (uint32_t)sizeof buf_;
+    uint32_t at = (ten ? 8 : 4) + (ten ? (received >= 8 ? be16(buf_ + 6) : 0) : (received >= 4 ? buf_[3] : 0));
+    while (at + 2 <= received) {
+        const uint32_t size = 2u + buf_[at + 1];
+        if (at + size > received) break; // 途中で切れたページは読まない
+        if ((buf_[at] & 0x3f) == 0x0e) cd_->setAudioPage(buf_ + at, size);
+        at += size;
+    }
 }
 
 // メッセージアウト (SCSI-2 の 6.1.9.2、6.6)。ATN が出ている間はメッセージを受け取り続け、戻ったらコマンドフェーズへ。
@@ -692,17 +711,28 @@ void Spc::inquiry() {
 }
 
 // CD-ROM 装置の MODE SENSE(6) / (10) (x68k/scsi_disk.h の modeSenseData())。ページ 01h (読み出しのエラー回復)、
-// 0Dh (CD-ROM のパラメータ)、0Eh (オーディオの制御) を持つ (SCSI-2 の 14.3.3、表 268、271、273)
+// 0Dh (CD-ROM のパラメータ)、0Eh (オーディオの制御) を持つ (SCSI-2 の 14.3.3、表 268、271、273)。
+// ページ 0Eh は PC = 0 で今の値、PC = 1 で変えられるビット、PC = 2 で既定の値を返す
 void Spc::cdModeSense() {
     static const uint8_t kCdPages[][MODE_PAGE_BYTES] = {
         {0x01, 0x06, 0, 0, 0, 0, 0, 0},
-        {0x0d, 0x06, 0, 0x0d, 0, 60, 0, 75},                               // 1 分 = 60 秒、1 秒 = 75 フレーム
-        {0x0e, 0x0e, 0x04, 0, 0, 0, 0, 0, 0x01, 0xff, 0x02, 0xff, 0, 0, 0, 0}, // Immed、出力 0 / 1 はチャネル 0 / 1、音量は最大
+        {0x0d, 0x06, 0, 0x0d, 0, 60, 0, 75}, // 1 分 = 60 秒、1 秒 = 75 フレーム
+        {0x0e, 0x0e, 0x04, 0, 0, 0, 0, 0, 0x01, 0xff, 0x02, 0xff, 0, 0, 0, 0}, // 既定の値 (PC = 2)
     };
+    uint8_t pages[3][MODE_PAGE_BYTES];
+    memcpy(pages, kCdPages, sizeof pages);
+    const uint8_t pc = cdb_[2] >> 6;
+    if (pc == 0) cd_->audioPage(pages[2]);
+    else if (pc == 1) {
+        // 変えられるビット: ページ 0Eh だけ中身があり、ほかは全部 0
+        memset(pages[0] + 2, 0, MODE_PAGE_BYTES - 2);
+        memset(pages[1] + 2, 0, MODE_PAGE_BYTES - 2);
+        cd_->audioPageChangeable(pages[2]);
+    }
     const BlockDescriptor desc = {0x01, cd_->blocks(), 2048};
     uint32_t len = 0;
     uint8_t asc = 0;
-    if (!modeSenseData(buf_, cdb_, kCdPages, 3, desc, false, len, asc)) check(KEY_ILLEGAL, asc);
+    if (!modeSenseData(buf_, cdb_, pages, 3, desc, false, len, asc, pc == 1)) check(KEY_ILLEGAL, asc);
     else dataIn(SRC_BUF, len);
 }
 
@@ -870,21 +900,23 @@ void Spc::executeCd() {
     switch (op) {
     case OP_MODE_SENSE6:
     case OP_MODE_SENSE10: cdModeSense(); return;
-    case OP_MODE_SELECT6: dataOut(SRC_BUF, cdb_[4]); return;        // MODE SELECT(6): パラメータは受け取るだけ
+    case OP_MODE_SELECT6: dataOut(SRC_BUF, cdb_[4]); return;        // MODE SELECT(6): ページ 0Eh は受け取り終えたら反映する
     case OP_MODE_SELECT10: dataOut(SRC_BUF, be16(cdb_ + 7)); return; // MODE SELECT(10)
     case OP_SEND_DIAGNOSTIC: good(); return;                           // SEND DIAGNOSTIC
     case OP_PREVENT_ALLOW: // Prevent (bit0) で取り出しを禁止する
         cd_->setPrevent((cdb_[4] & 1) != 0);
         good();
         return;
-    case OP_START_STOP_UNIT: { // START STOP UNIT: LoEj (bit1) があればトレイを動かす。なければ、Start = 0 で再生を止める
+    case OP_START_STOP_UNIT: { // START STOP UNIT: LoEj (bit1) があればトレイを動かす。なければ、Start の値によらず再生を止める
+        // (CDDRV.SYS や SUSIE.x は、CD コントロールコールの Stop を Start = 1 で送り、
+        //  回転開始コマンドの副作用で演奏が止まることを当てにしている)
         const bool loej = (cdb_[4] & 2) != 0, start = (cdb_[4] & 1) != 0;
         if (loej && !start && cd_->prevented()) {
             check(KEY_ILLEGAL, ASC_REMOVAL_PREVENTED, 0x02);
             return;
         }
         if (loej) cd_->setTray(!start);
-        else if (!start) cd_->stop();
+        else cd_->stop();
         good();
         return;
     }

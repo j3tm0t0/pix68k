@@ -46,6 +46,44 @@ void CdDrive::reset() {
     prevent_ = false;
     trayOpen_ = false;
     attention_ = false; // 入れ替えたあとにリセットしたら、起動の最初のコマンドに UNIT ATTENTION を返さない
+    // モードパラメータは既定に戻る (SCSI-2 の 8.2.9): 出力 0 はチャネル 0、出力 1 はチャネル 1、音量は最大
+    audioFlags_ = 0x04;
+    portSel_[0] = 1;
+    portSel_[1] = 2;
+    portSel_[2] = portSel_[3] = 0;
+    portVol_[0] = portVol_[1] = 255;
+    portVol_[2] = portVol_[3] = 0;
+}
+
+void CdDrive::setAudioPage(const uint8_t* page, uint32_t len) {
+    if (len < 16 || (page[0] & 0x3f) != 0x0e || page[1] < 14) return;
+    audioFlags_ = (uint8_t)(0x04 | (page[2] & 0x02)); // Immed は 1 のまま (PLAY AUDIO は始めたらすぐ終わる)。SOTC は覚えるだけ
+    for (int i = 0; i < 4; i++) {
+        portSel_[i] = page[8 + 2 * i] & 0x0f;
+        portVol_[i] = page[9 + 2 * i];
+    }
+}
+
+void CdDrive::audioPage(uint8_t out[16]) const {
+    for (int i = 0; i < 16; i++) out[i] = 0;
+    out[0] = 0x0e;
+    out[1] = 14;
+    out[2] = audioFlags_;
+    for (int i = 0; i < 4; i++) {
+        out[8 + 2 * i] = portSel_[i];
+        out[9 + 2 * i] = portVol_[i];
+    }
+}
+
+void CdDrive::audioPageChangeable(uint8_t out[16]) const {
+    for (int i = 0; i < 16; i++) out[i] = 0;
+    out[0] = 0x0e;
+    out[1] = 14;
+    out[2] = 0x02; // SOTC だけ変えられる (Immed は 1 に固定)
+    for (int i = 0; i < 4; i++) {
+        out[8 + 2 * i] = 0x0f;
+        out[9 + 2 * i] = 0xff;
+    }
 }
 
 bool CdDrive::play(uint32_t lba, uint32_t end) {
@@ -54,6 +92,10 @@ bool CdDrive::play(uint32_t lba, uint32_t end) {
     stop();
     pos_ = lba;
     end_ = end < toc_.leadOut ? end : toc_.leadOut;
+    if (audioFlags_ & 0x02) { // SOTC: トラックの境目で止まる
+        const uint32_t trackEnd = toc_.end(t);
+        if (end_ > trackEnd) end_ = trackEnd;
+    }
     audio_ = pos_ < end_ ? AUDIO_PLAY : AUDIO_DONE;
     return true;
 }
@@ -140,8 +182,19 @@ int CdDrive::produce(uint32_t clocks, int16_t* out, int max) {
                 r = (int16_t)(uint16_t)(b[3] << 8 | b[2]);
             }
         }
-        out[2 * n] = l;
-        out[2 * n + 1] = r;
+        // 出力ポート 0 (左) と 1 (右) のチャネル選択と音量 (ページ 0Eh) を掛ける。
+        // 既定 (選択 1 / 2、音量 255) では元の値のまま
+        int32_t mix[2];
+        for (int port = 0; port < 2; port++) {
+            const uint8_t sel = portSel_[port];
+            int32_t v = 0;
+            if (sel & 1) v += l;
+            if (sel & 2) v += r;
+            if ((sel & 3) == 3) v /= 2; // 左右の両方を選んだら平均
+            mix[port] = v * portVol_[port] / 255;
+        }
+        out[2 * n] = (int16_t)mix[0];
+        out[2 * n + 1] = (int16_t)mix[1];
         n++;
         owed_--;
         if (++frame_ >= FRAMES_PER_SECTOR) {

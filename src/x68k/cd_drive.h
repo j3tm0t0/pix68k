@@ -196,6 +196,14 @@ public:
     bool play(uint32_t lba, uint32_t end);
     // 再生を止める (状態は AUDIO_NONE)
     void stop();
+    // オーディオ制御ページ (MODE SELECT / SENSE のページ 0Eh。SCSI-2 の 14.3.3.1、表 273)。
+    // 出力ポートは 0 (左) と 1 (右) の 2 つだけを音に反映する。ポート 2 / 3 は値だけ覚えて MODE SENSE で返す。
+    // チャネル選択は下位 2 ビット: bit0 = チャネル 0 (左)、bit1 = チャネル 1 (右)。0 は無音、3 は左右の平均。
+    // 音量は 0 (無音) から 255 (最大) までで、線形に掛ける
+    void setAudioPage(const uint8_t* page, uint32_t len); // ページの中身 (ページコードから)。短ければ何もしない
+    void audioPage(uint8_t out[16]) const;                // MODE SENSE で返す今の値
+    void audioPageChangeable(uint8_t out[16]) const;      // MODE SENSE (PC = 1) で返す、変えられるビット
+    uint8_t audioVolume(int port) const { return portVol_[port & 3]; }
     // 一時停止 / 再開。再生中でも一時停止中でもなければ false
     bool pause(bool resume);
     bool playing() const { return audio_ == AUDIO_PLAY; }
@@ -240,6 +248,9 @@ private:
     bool prevent_ = false;
     bool attention_ = false;
     uint8_t audio_ = AUDIO_NONE;
+    uint8_t audioFlags_ = 0x04;             // ページ 0Eh の 2 バイト目 (Immed = bit2、SOTC = bit1)。Immed は常に 1 として返す
+    uint8_t portSel_[4] = {1, 2, 0, 0};     // 出力ポートごとのチャネル選択
+    uint8_t portVol_[4] = {255, 255, 0, 0}; // 出力ポートごとの音量
     uint8_t deferKey_ = 0, deferAsc_ = 0; // 再生が止まったエラー (まだ知らせていない)
     uint32_t pos_ = 0;    // 今の論理ブロック
     uint32_t end_ = 0;    // 再生の終わり (この論理ブロックの前まで)
