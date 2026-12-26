@@ -17,21 +17,20 @@ void Mouse::reset() {
     packets_ = 0;
 }
 
+// 溜める量は int の範囲で飽和させる (pix68k の決めごと。#639)
+static int32_t addClamped(int32_t sum, int d) {
+    const int64_t v = (int64_t)sum + d;
+    return v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : (int32_t)v;
+}
+
+// 溜めた量が 1 パケットに入らなければ、makePacket() がオーバーフロー / アンダーフローのビットを立てる
+// (Inside X68000 の PDF 371〜372 ページ)。左右のボタンのビットは mouse.h の Status。中ボタンは X68000 のマウスにないので捨てる
 void Mouse::onMouse(int dx, int dy, uint8_t buttons) {
-    // 溜める量は、あふれない範囲に抑える (送るときは ±127 に切り詰める)
-    // 足す前にも切り詰める (int の範囲を超えて足さないように)
-    const int32_t lim = 1 << 20;
-    dx = dx > lim ? lim : dx < -lim ? -lim : dx;
-    dy = dy > lim ? lim : dy < -lim ? -lim : dy;
-    dx_ += dx;
-    dy_ += dy;
-    if (dx_ > lim) dx_ = lim;
-    if (dx_ < -lim) dx_ = -lim;
-    if (dy_ > lim) dy_ = lim;
-    if (dy_ < -lim) dy_ = -lim;
-    uint8_t b = (uint8_t)(((buttons & BTN_LEFT) ? ST_LEFT : 0) | ((buttons & BTN_RIGHT) ? ST_RIGHT : 0));
-    latched_ |= (uint8_t)(b & ~buttons_);
-    buttons_ = b;
+    dx_ = addClamped(dx_, dx);
+    dy_ = addClamped(dy_, dy);
+    const uint8_t now = (uint8_t)((buttons & BTN_LEFT ? ST_LEFT : 0) | (buttons & BTN_RIGHT ? ST_RIGHT : 0));
+    latched_ |= (uint8_t)(now & ~buttons_); // 新しく押したボタンは、次に送るまで残す
+    buttons_ = now;
 }
 
 void Mouse::makePacket(int dx, int dy, uint8_t buttons, uint8_t out[3]) {

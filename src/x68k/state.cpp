@@ -100,7 +100,16 @@ template <class T, class Ok> void rawChecked(StateIO& s, T& v, Ok ok) {
 
 // ---------------------------------------------------------------- StateIO
 
-void StateIO::bytes(void* p, size_t n) {
+// bytes() と local() は、呼ぶ側に展開させず、n を定数にした写しも作らせない。GCC が展開すると、大きさが定数の小さい
+// memcpy() の呼び出しが state() の中に残ることがあり、tools/baremetal_hot_mem.sh (ベアメタル版のビルドの検査) が
+// 見つけて失敗にする。展開するかの判断は、このファイルのほかの関数の大きさで変わる
+#if defined(__GNUC__) && !defined(__clang__)
+#define STATE_NOINLINE __attribute__((noinline, noclone))
+#else
+#define STATE_NOINLINE __attribute__((noinline))
+#endif
+
+STATE_NOINLINE void StateIO::bytes(void* p, size_t n) {
     if (!ok_ || mode_ == SHIFT) return;
     if (mode_ != SIZE && pos_ + n > cap_) {
         ok_ = false;
@@ -112,7 +121,7 @@ void StateIO::bytes(void* p, size_t n) {
 }
 
 // se (2 バイト)、詰め物 (6 バイト)、m (8 バイト)。X を丸ごと書いていたときと同じ並び
-#if !defined(PIX68K_NO_CPU020) || !defined(PIX68K_NO_FPU_BOARD)
+#ifndef PIX68K_NO_CPU020
 void StateIO::io(m68k::fp::X& v) {
     static_assert(sizeof v == 16 && offsetof(m68k::fp::X, m) == 8 && sizeof v.se == 2, "layout of fp::X in the state");
     uint8_t pad[6] = {};
@@ -123,7 +132,7 @@ void StateIO::io(m68k::fp::X& v) {
 
 #endif
 
-void StateIO::local(void* p, size_t n) {
+STATE_NOINLINE void StateIO::local(void* p, size_t n) {
     if (!ok_ || mode_ == SHIFT) return;
     if (mode_ != SIZE && pos_ + n > cap_) {
         ok_ = false;
@@ -164,47 +173,82 @@ void StateIO::memory(uint8_t* p, size_t n) {
 
 // ---------------------------------------------------------------- CPU
 
-} // namespace x68k
-
-void m68k::Cpu::state(x68k::StateIO& s) {
+// 68000 のコア (external/yac68k) の状態。並びと型は yac68k に分ける前の m68k::Cpu::state() と同じ
+// (版 28 までのファイルと同じバイト列)。読むときは CpuState に読んでから Cpu に写す。
+// ファイルに入れない CpuState の値は、cpu.saveState() が入れた今の値のまま (version と model のほかは 68010 と 68020 だけが
+// 使うもので、68000 では 0)。CpuState の版が変わったら、下の static_assert で気づいて、増えた値がファイルに要るかを確かめる。
+//
+// STOP で止まっているときの ird と irc は、版 28 までは STOP の次の 2 語 (pc と pc + 2 の語)、版 29 からは STOP の
+// 命令の 2 語 (0x4E72 と即値。pc - 4 と pc - 2 の語) (yac68k の CpuState の版 1 と版 2 の違い)。pc はどちらも STOP の
+// 次の番地。止まっている間、コアはこの 2 語を実行に使わず (割り込みで起きるときに読み直す)、getRegisters() で見える
+// だけなので、違いは続きの動きに出ない。
+// - 版 28 までを読むとき: メモリを読まずに、0x4E72 と、今の SR から作る。STOP は即値をそのまま SR に入れ、止まって
+//   いる間は SR が変わらないので、即値と同じになる (SR にないビットは 0 になる)。メモリの復元を待たずに済み、STOP が
+//   I/O など読めない番地にあっても、保存の前に書き換えられていても同じように読める
+// - 版 28 までの並びで書くとき (試験用): pc と pc + 2 の語をメモリから読む。peek8() なので I/O は読まない
+//   (読めない番地なら 0)
+static void stateCpu68000(Machine& m, StateIO& s) {
+    static_assert(m68k::CpuState::VERSION == 5, "CpuState changed; check which fields the 68000 needs in the state");
+    m68k::Cpu& cpu = m.cpu();
+    m68k::CpuState c;
+    cpu.saveState(c);
+    const bool oldStop = s.version() < STATE_CPU_STOP;
+    if (oldStop && s.mode() == StateIO::SAVE && c.stopped) {
+        bool ok;
+        c.ird = (uint16_t)(m.peek8(c.pc, ok) << 8 | m.peek8(c.pc + 1, ok));
+        c.irc = (uint16_t)(m.peek8(c.pc + 2, ok) << 8 | m.peek8(c.pc + 3, ok));
+    }
     s.tag(0x30303036); // "6000"
-    s.io(d_);
-    s.io(a_);
-    s.io(inactiveSp_);
-    s.io(pc_);
-    s.io(ird_);
-    s.io(irc_);
+    s.io(c.d);
+    s.io(c.a);
+    s.io(c.inactiveSp);
+    s.io(c.pc);
+    s.io(c.ird);
+    s.io(c.irc);
     // フラグは 0 か 1、割り込みのレベルは 0 から 7 (SR を組み立てるときにそのままシフトして使う)
-    s.range(flagX_, 0u, 1u);
-    s.range(flagN_, 0u, 1u);
-    s.range(flagZ_, 0u, 1u);
-    s.range(flagV_, 0u, 1u);
-    s.range(flagC_, 0u, 1u);
-    s.io(sflag_);
-    s.io(tflag_);
-    s.range(imask_, 0, 7);
+    s.range(c.flagX, 0u, 1u);
+    s.range(c.flagN, 0u, 1u);
+    s.range(c.flagZ, 0u, 1u);
+    s.range(c.flagV, 0u, 1u);
+    s.range(c.flagC, 0u, 1u);
+    s.io(c.sflag);
+    s.io(c.tflag);
+    s.range(c.imask, 0, 7);
     // 時刻は、上限 (state.h の STATE_CPU_CYCLES_MAX) を超えていれば、小さい値に直す (64 ビットの上限の近くでは、
     // Machine::run() の進める先の時刻の足し算があふれ、進まずに戻る)。戻した量は、時刻で持っているほかの値
     // (StateIO::time()) にも使う。68030 / 68060 のときは、あとで読む Cpu020::state() が決め直す
-    s.io(cycles_);
+    s.io(c.cycles);
     if (s.applying()) {
-        const uint64_t kept = x68k::stateKeptTime(cycles_, x68k::STATE_CPU_CYCLES_MAX, x68k::STATE_CPU_TIME_PAST);
-        s.setTimeShift(cycles_ - kept);
-        cycles_ = kept;
+        const uint64_t kept = stateKeptTime(c.cycles, STATE_CPU_CYCLES_MAX, STATE_CPU_TIME_PAST);
+        s.setTimeShift(c.cycles - kept);
+        c.cycles = kept;
     }
-    s.range(ipl_, 0, 7);
-    s.range(lastIpl_, 0, 7);
-    s.io(nmiPending_);
-    s.io(halted_);
-    s.io(stopped_);
-    s.io(inGroup0_);
-    s.io(faultPc_);
-    s.io(faultNotInstr_);
-    s.io(noTrace_);
-    s.io(inIack_);
-    s.io(curOp_);
-    s.io(traceAtStart_);
+    s.range(c.ipl, 0, 7);
+    s.range(c.lastIpl, 0, 7);
+    s.io(c.nmiPending);
+    s.io(c.halted);
+    s.io(c.stopped);
+    s.io(c.inGroup0);
+    s.io(c.faultPc);
+    s.io(c.faultNotInstr);
+    s.io(c.noTrace);
+    s.io(c.inIack);
+    s.io(c.curOp);
+    // 分ける前の Cpu::state() にあった traceAtStart_ (コアが使わなかった値) の 1 バイト。0 を書き、読んだ値は捨てる
+    bool unused = false;
+    s.io(unused);
+    if (!s.applying() || !s.ok()) return;
+    if (oldStop && c.stopped) {
+        c.ird = 0x4e72;
+        c.irc = (uint16_t)((c.tflag ? 0x8000 : 0) | (c.sflag ? 0x2000 : 0) | c.imask << 8 | c.flagX << 4 | c.flagN << 3 |
+                           c.flagZ << 2 | c.flagV << 1 | c.flagC);
+    }
+    // 断られるのは版か値の範囲が合わないときだけで、値の範囲は上の range() が Machine を変える前 (CHECK) に
+    // 確かめている。断られたら、x68k::loadState() が false を返すようにする
+    if (!cpu.loadState(c)) s.fail("68000 state is not accepted by the CPU core");
 }
+
+} // namespace x68k
 
 #ifndef PIX68K_NO_CPU020
 void m68k::Cpu020::state(x68k::StateIO& s) {
@@ -477,6 +521,9 @@ void m68k::Cpu020::stateMmu030(x68k::StateIO& s) {
 }
 
 void m68k::Fpu::state(x68k::StateIO& s) {
+    // FPU の命令の層 (#627 で書き直したもの)。並びは版 2 から同じ: 印、FP0〜FP7、FPCR、FPSR、FPIAR、NULL の状態、
+    // 68882 の保留、68882 の IDLE のフレームの 14 ロング、68060 の EXCP の状態、例外のオペランド、命令の中だけで
+    // 使っていた値 3 つ (今は使わない。0 を書き、読んだ値は捨てる)。
     s.tag(0x32383836); // "6882"
     s.io(fp_);
     s.io(fpcr_);
@@ -484,12 +531,19 @@ void m68k::Fpu::state(x68k::StateIO& s) {
     s.io(fpiar_);
     s.io(nullState_);
     s.io(excPending_);
-    s.io(pendingFrame_);
-    s.io(excp060_);
-    s.io(excpOp_);
-    s.io(lastSrc_);
-    s.io(frameSrc_);
-    s.io(srcUnsupported_);
+    s.io(frame882_);
+    uint8_t e = excp060_;
+    s.loc(e);
+    if (!s.saving()) {
+        if (e != 0 && (e & 0xf8) != 0x80) s.fail(); // 0 か 0x80 | 種類 (060UM 図 6-11)
+        else if (s.applying()) excp060_ = e;
+    }
+    s.io(excOperand_);
+    m68k::fp::X unusedA{0, 0}, unusedB{0, 0};
+    bool unusedC = false;
+    s.io(unusedA);
+    s.io(unusedB);
+    s.io(unusedC);
 }
 #endif
 
@@ -574,9 +628,10 @@ void Opm::state(StateIO& s) {
     rawChecked(s, *this, [](const Opm& t) {
         if (!boolOk(t.runA_) || !boolOk(t.runB_) || !boolOk(t.csmPending_) || !boolOk(t.lfoDirty_) || !boolOk(t.noiseBit_))
             return false;
-        // タイマの残りと BUSY の残りは、書いたときに入れる値まで (大きな値だと、X68000 のソフトが待ち続ける)
+        // タイマの残りと BUSY の残りは、書いたときに入れる値まで (大きな値だと、X68000 のソフトが待ち続ける)。
+        // 書いた瞬間に BUSY を立てていた前の版のステートでは 64 までで、読むと続きから数える
         if (t.timerA_ > 1024 || t.timerB_ > 4096 || (t.runA_ && t.timerA_ == 0) || (t.runB_ && t.timerB_ == 0) ||
-            t.busy_ > (uint32_t)CLOCKS_PER_SAMPLE)
+            t.busy_ > BUSY_MAX)
             return false;
         if (t.lfoAm_ < 0 || t.lfoAm_ > 255 || t.lfoPm_ < -128 || t.lfoPm_ > 127 || t.lastPm_ < -128 || t.lastPm_ > 128 ||
             t.amd_ > 127 || t.pmd_ > 127 || t.egDivider_ < 0 || t.egDivider_ > 2)
@@ -752,44 +807,6 @@ void Neptune::state(StateIO& s) {
     }
 }
 
-// 数値演算プロセッサボード。FpuCore は計算の時間を足す先 (ポインタ) を持つので、レジスタだけを入れる
-#ifndef PIX68K_NO_FPU_BOARD
-void FpuBoard::state(StateIO& s) {
-    s.tag(0x36383831); // "6881"
-    s.io(core_.fp_);
-    s.io(core_.fpcr_);
-    s.io(core_.fpsr_);
-    s.io(core_.fpiar_);
-    s.io(nullState_);
-    s.io(excPending_);
-    s.io(excReported_);
-    s.io(pendFrame_);
-    s.io(resp_);
-    s.io(next_);
-    s.io(next2_);
-    s.io(cmd_);
-    const uint8_t phase = s.range(phase_, (uint8_t)P_IDLE, (uint8_t)P_RESTORE);
-    s.range(inKind_, (uint8_t)IN_SOURCE, (uint8_t)IN_MOVEM);
-    s.io(list_);
-    s.io(outDone_);
-    s.io(restoreEcho_);
-    // buf_ の添字と、受け渡す長さ。オペランドの受け渡し (P_IN、P_OUT、P_MAINREG) は 96 バイトまで (FMOVEM の 8 個。
-    // 受け取ったあと 24 語の配列に直す)、状態のフレーム (P_SAVE、P_RESTORE) は IDLE か BUSY の長さだけ
-    const int len = s.range(len_, 0, (int)sizeof buf_);
-    s.range(pos_, 0, len);
-    if (!s.saving()) {
-        const bool frame = phase == P_SAVE || phase == P_RESTORE;
-        if ((phase == P_IN || phase == P_OUT || phase == P_MAINREG) && len > 96) s.fail();
-        if (frame && len != 24 && len != (int)sizeof buf_) s.fail();
-    }
-    s.io(fpiarHi_);
-    s.io(buf_);
-    // 受け渡し終えているのに受け渡しの途中、という状態にはしない (buf_[pos_] を読み書きしてから数を比べる)
-    if (s.applying() && phase_ != P_IDLE && phase_ != P_REGSEL && pos_ >= len_) phase_ = P_IDLE;
-}
-
-#endif
-
 // ---------------------------------------------------------------- 仮想関数やポインタを持つもの
 
 void Keyboard::state(StateIO& s) {
@@ -813,9 +830,8 @@ void Keyboard::state(StateIO& s) {
 
 void Mouse::state(StateIO& s) {
     s.tag(0x4d4f5553); // "MOUS"
-    // 溜めた移動量は ±(1 << 20) に抑えてある (Mouse::onMouse()。超えていると、次に足したときにあふれる)
-    s.range(dx_, -(1 << 20), 1 << 20);
-    s.range(dy_, -(1 << 20), 1 << 20);
+    s.io(dx_); // int のどの値もとる
+    s.io(dy_);
     s.io(buttons_);
     s.io(latched_);
     s.io(packet_);
@@ -1205,7 +1221,7 @@ void Spc::state(StateIO& s) {
             }
         }
     }
-    // CD-ROM 装置の状態。保存したときにあって今はなければ読み捨て、今だけあれば再生を止める
+    // CD-ROM 装置の状態。保存したときにあって今はなければ読み捨て、今だけあれば再生を止め、禁止とオーディオの制御を既定に戻す
     uint8_t hasCd = cd_ != nullptr;
     hasCd = s.range(hasCd, (uint8_t)0, (uint8_t)1);
     if (hasCd) {
@@ -1220,6 +1236,19 @@ void Spc::state(StateIO& s) {
     } else if (s.applying() && s.ok() && cd_) {
         cd_->stop();
         cd_->setPrevent(false);
+        cd_->clearResetAttention();
+        cd_->resetAudioPage();
+    }
+    // MODE SELECT のパラメータの途中で、どこまで読んだかの入っていないステート (版 30 まで、または CD-ROM 装置なし):
+    // バッファに残っている始めからのバイトを読み直す。256 バイトを超えていれば残っていないので、反映しない。
+    // 途中でなければ (上でコマンドを捨てたときも)、解析の状態を片付ける
+    if (s.applying() && s.ok() && cd_) {
+        const bool selecting = connected_ && isCdrom(target_) && tphase_ == PH_DATA_OUT && src_ == SRC_BUF;
+        if (!selecting || !hasCd || s.version() < STATE_CD_AUDIO_PAGE) cd_->modeSelectForget();
+        if (selecting && (!hasCd || s.version() < STATE_CD_AUDIO_PAGE) && pos_ <= sizeof buf_) {
+            cd_->modeSelectBegin(cdb_[0] == scsi::OP_MODE_SELECT10);
+            for (uint32_t i = 0; i < pos_; i++) cd_->modeSelectByte(buf_[i]);
+        }
     }
 }
 
@@ -1232,10 +1261,34 @@ void CdDrive::state(StateIO& s) {
     s.io(deferKey_);
     s.io(deferAsc_);
     s.io(pos_);
-    s.io(end_);
+    const uint32_t end = s.range(end_, 0u, 0xffffffffu);
     s.io(frame_);
     s.range(acc_, 0u, 39999u); // クロックの端数 (40000 で割った余り。大きな値だと、そのぶんフレームを作る)
     s.io(buf_);
+    if (s.version() >= STATE_CD_AUDIO_PAGE) {
+        s.io(sotc_);
+        for (uint8_t& sel : portSel_) s.range(sel, (uint8_t)0, (uint8_t)0x0f);
+        s.io(portVol_);
+        s.range(playEnd_, end, 0xffffffffu); // SOTC で早く止めるときも、止まる位置 (end_) は指定された終わりまで
+        s.io(resetAttention_);
+        const uint8_t part = s.range(modePart_, (uint8_t)0, (uint8_t)(MODE_PART_COUNT - 1));
+        const uint8_t code = s.range(modeCode_, (uint8_t)0, (uint8_t)255);
+        const uint16_t left = s.range(modeLeft_, (uint16_t)0, (uint16_t)0xffff);
+        uint8_t foundNow = modeFound_;
+        const uint8_t found = s.range(foundNow, (uint8_t)0, (uint8_t)1); // 確かめるのはファイルの値 (CHECK では foundNow は変わらない)
+        uint8_t page[AUDIO_PAGE_BYTES];
+        memcpy(page, modePage_, sizeof page);
+        s.loc(page);
+        if (!s.saving() && !modeValid(part, code, left, found != 0, page)) s.fail(); // 解析の途中としてありえない組み合わせ
+        if (s.applying() && s.ok()) {
+            modeFound_ = found != 0;
+            memcpy(modePage_, page, sizeof page);
+        }
+    } else if (s.applying()) {
+        resetAudioPage();
+        resetAttention_ = false;
+        playEnd_ = end_;
+    }
     if (!s.applying()) return;
     // 読んでいる位置 (cursor_) とまだ取り出していないフレームは入れない: 次に進めたときに位置から作り直す
     owed_ = 0;
@@ -1244,7 +1297,12 @@ void CdDrive::state(StateIO& s) {
     // CdMixer はそのまま (音の合成を別のコアで行うときの読み手の CdMixer と、記録の差のもとを合わせたままにする)
     if (frame_ >= FRAMES_PER_SECTOR) frame_ = 0;
     // 媒体は環境のもの。保存したときと違って再生の範囲が今の媒体に合わなければ、再生を止める
-    if ((audio_ == AUDIO_PLAY || audio_ == AUDIO_PAUSED) && (!ready() || pos_ >= toc_.leadOut || end_ > toc_.leadOut)) stop();
+    if ((audio_ == AUDIO_PLAY || audio_ == AUDIO_PAUSED) && (!ready() || pos_ >= toc_.leadOut || playEnd_ > toc_.leadOut)) stop();
+    // 止まる位置が SOTC と TOC に合わないステートは、決め直す。終わりまで来ていれば (pos_ = end_) そのまま終わらせるが、
+    // それは、指定された終わりかトラックの境目のときだけ
+    const int last = pos_ ? toc_.find(pos_ - 1) : -1;
+    const bool finished = pos_ == end_ && (end_ == playEnd_ || (last >= 0 && toc_.end(last) == end_));
+    if ((audio_ == AUDIO_PLAY || audio_ == AUDIO_PAUSED) && !finished) updateEnd();
     if (!image_) attention_ = false;
 }
 
@@ -1349,7 +1407,7 @@ void copyVideoState(const Video& from, Video& to) { to.copyStateFrom(from); }
 
 void Machine::state(StateIO& s) {
     s.tag(0x4d414348); // "MACH"
-    cpu_.state(s);
+    stateCpu68000(*this, s);
 #ifndef PIX68K_NO_CPU020
     if (cpu020_) cpu020_->state(s);
 #endif
@@ -1628,7 +1686,7 @@ bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error)
     StateIO s(StateIO::LOAD, (uint8_t*)body, (size_t)payload, version);
     m.state(s);
     if (!s.ok()) { // CHECK が通っていれば起きない
-        error = "state file layout does not match";
+        error = s.why() ? s.why() : "state file layout does not match";
         return false;
     }
     return true;

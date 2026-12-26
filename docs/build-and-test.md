@@ -5,6 +5,7 @@
 文中の #番号 は、開発用の非公開リポジトリの issue と PR の番号。
 
 ```sh
+git submodule update --init # external/circle と external/yac68k (68000 のコア) を取る
 tools/fetch_sst.sh          # 68000 のテスト (SingleStepTests) を ~/.cache/pix68k/sst に取得・変換
 cmake -S . -B build
 cmake --build build -j
@@ -16,12 +17,19 @@ cmake --build build -j
                             # IPL ROM がなければテストパターンを出す)。オプションの一覧は host/main.cpp の先頭、入力は下の「ホスト版の入力」
 ```
 
-`tools/fetch_sst.sh` は、`tools/sst_files.txt` にある版 (コミットの SHA) とファイルの一覧を使い、raw.githubusercontent.com から取る (一覧のファイルがそろわないか、取った中身が一覧と違えば失敗する)。もうあるファイルは、中身が一覧と同じなら取り直さない。一覧の作り直し方と確かめ方は `tools/make_sst_list.sh` の先頭にある。
+68000 の CPU コアは submodule の `external/yac68k` (MIT) にある。CMake はそのソースの一覧 (`external/yac68k/yac68k.cmake`) を
+`m68k` ライブラリに入れ、ベアメタル版の Makefile は `external/yac68k/yac68k.mk` を読む。単体試験の `cpu_test`、`cpu_divbcd_test` のソースも
+`external/yac68k/tests` にある。SingleStepTests/680x0 の試験 (`sst68000`) は pix68k の `tests/sst` にある。
+
+`tools/fetch_sst.sh` は `tools/sst_files.txt` にある版 (コミットの SHA) とファイルの一覧を使い、raw.githubusercontent.com から取る (一覧のファイルがそろわないか、取った中身が一覧と違えば失敗する)。もうあるファイルは、中身が一覧と同じなら取り直さない。一覧の作り直し方と確かめ方は `tools/make_sst_list.sh` の先頭にある。
 
 ホスト版には SDL2 が要る (`brew install sdl2`)。見つからなければホスト版だけビルドしない。
 
 Release のビルドは `-fomit-frame-pointer` を付ける (#224。aarch64 の GCC で命令数が 1% ほど減る)。`perf record -g` などでフレームポインタを
 たどって呼び出し元を見たいときは、`cmake -S . -B build -DPIX68K_FRAME_POINTER=ON` でビルドする。
+
+68030 / 68060 のコアを外した構成は `-DPIX68K_NO_CPU020=ON`、数値演算プロセッサボードを外した構成は `-DPIX68K_NO_FPU_BOARD=ON` でビルドする
+(両方を付けてもよい)。外したものだけを使う試験は、登録しないか飛ばす。
 
 Linux (Ubuntu 26.04 の GCC 15 で確かめている) では、次のパッケージを入れると同じ手順でビルドできる。
 
@@ -46,7 +54,7 @@ Windows では MSYS2 の UCRT64 端末でビルドできる。手元でビルド
    ```sh
    git clone https://github.com/j3tm0t0/pix68k.git
    cd pix68k
-   git submodule update --init --depth 1   # Circle を使う試験 (circle_*_patch_test、fatfs_names_test など) のため。ビルドだけなら要らない
+   git submodule update --init --depth 1   # 68000 のコア (external/yac68k) はビルドに要る。Circle は試験 (circle_*_patch_test、fatfs_names_test など) が使う
    cmake -S . -B build -G Ninja -DPIX68K_REQUIRE_SDL2=ON
    cmake --build build
    ```
@@ -142,6 +150,8 @@ OPM の合成の速さは `./build/opm_bench` で測る (Raspberry Pi 3 Model B+
 - キーボードの LED (CAPS、かな、INS など) は、点灯しているものをウィンドウのタイトルに出す
 - MIDI の音源を用意できないときは、ウィンドウのタイトルに理由を出す (`MT-32 (no ROM)`、`SF2 (no SF2)` など)
 
-68000 の CPU コアは、SingleStepTests と食い違う所では、WinUAE (Amiga のエミュレータ) の動作か実機の計測値 (DIVS のオーバーフローのサイクル数など) に合わせている。
-合わせた結果テストと合わないもの (ASR のフラグ、ADDQ.l #,An のサイクル数、除算のオーバーフロー・ゼロ除算の未定義フラグ、PC 相対オペランドのアドレスエラーの FC など) は
+68000 の CPU コアは、SingleStepTests/680x0 と食い違う所では、SingleStepTests/m68000 (別のエミュレータで作られた試験データ) か、WinUAE (Amiga のエミュレータ) の動作か、実機の計測値 (DIVS のオーバーフローのサイクル数など) に合わせている。
+アドレスエラーになるテスト (約 18 万件) は、サイクル数が 680x0 のデータより 8 多く、積む PC なども違う。1 件ずつ一覧に書かず、違ってよい所だけが違うかと、
+結果のハッシュが `tests/sst/address_errors.txt` と同じかを見る (違ってよい所と作り直し方は `tests/sst/sst_runner.cpp` の先頭と `addressErrorOk()`)。
+それ以外で、合わせた結果テストと合わないもの (ASR のフラグ、ADDQ.l #,An のサイクル数、除算のオーバーフロー・ゼロ除算の未定義フラグ、LINK A7 が積む値、CHK のフラグとサイクル数など) は
 `tests/sst/expected_failures.txt` に理由付きで載せている。一覧は `tools/classify_sst.py` で作る。

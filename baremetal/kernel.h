@@ -51,9 +51,12 @@
 #include "platform/key_tracker.h"
 #include "platform/key_type.h"
 #include "platform/menu.h"
+#include "platform/menu_glyphs.h"
+#include "platform/menu_paint.h"
 #include "platform/mixer.h"
 #include "platform/osd.h"
 #include "platform/osd_bars.h"
+#include "usb_audio.h"
 #include "platform/boot_warn.h"
 #include "platform/file_replace.h"
 #include "platform/osd_message.h"
@@ -136,6 +139,7 @@ private:
 // 2 番目以降のコアの処理。コア 1 は X68000 を動かす (ROM がなければ CPU コアの速度計測を走らせる)。
 // コア 2 は画面を合成し (render_core=off なら何もしない)、コア 3 は音を合成する (sound_core=off なら何もしない)
 class CFukUsb;
+class CUsbMidiOut;
 namespace x68k {
 class Fuk;
 class FukReader;
@@ -145,7 +149,7 @@ class CCoreRunner : public CMultiCoreSupport {
 public:
     CCoreRunner() : CMultiCoreSupport(CMemorySystem::Get()) {}
     void Run(unsigned core) override;
-    // コア間の割り込み。FUK の送信 (fuk_usb.h) を、コア 1 がコア 0 に頼むのに使う
+    // コア間の割り込み。FUK の送信 (fuk_usb.h) をコア 1 が、USB MIDI の送信 (usb_midi_out.h) をコア 3 が、コア 0 に頼むのに使う
     void IPIHandler(unsigned core, unsigned ipi) override;
 
     // コア間で受け渡すデータ。読み書きはすべて __atomic_* で行う
@@ -461,12 +465,17 @@ private:
     static void FormatHeap(CString& out, const HeapStatus& h); // 「mem 8192 MB, heap low 150/958 MB used, ...」を out に足す
     void ReportHeap(const char* from, const char* when); // 起動のときに 1 回、ヒープの使った量をログに出す
     void StartSound();
+    void ServiceUsbAudio(); // 主ループから: USB DAC をつないだとき、外したときに、音の出力先を切り替える (usb_audio=on)
+    platform::AudioSource* SoundSource(); // HDMI などの音のデバイスが、音を取り出すところ
     CSoundBaseDevice* NewI2sSound(); // pix68k_sound=i2s の音のデバイス (StartSound() から。作れなければ nullptr)
     void StartMidi(); // MIDI ボードをつなぎ、音源 (SoundFont、MT-32、SC-55 か UART) を用意する (midi=on のとき)
     void StartMidiMt32(); // midi_out=mt32: ROM の場所と大きさを確かめる
     void StartMidiUart();   // midi_out=uart: UART を 31.25kbps にして音源にする
-    void ServiceMidiUart(); // 主ループから: midi_out=uart のバイトを送るコアを決め、コア 0 が送るなら送る
-    void SilenceMidiUart(unsigned waitMs); // midi_out=uart: 鳴っている音を止め、送り終えるまで waitMs まで待つ
+    void StartMidiUsb();    // midi_out=usb: USB MIDI の機器を音源にする (機器はあとからつないでもよい)
+    void ServiceMidiUsb();  // 主ループから: midi_out=usb の機器の抜き差しを見る
+    void UpdateMidiClock(); // midi_out=uart か usb: 音の出力の遅れを見て、MIDI を送る時刻を音に合わせる
+    void ServiceMidiUart(); // 主ループから: midi_out=uart か usb のバイトを送るコアを決め、コア 0 が送るなら送る
+    void SilenceMidiUart(unsigned waitMs); // midi_out=uart か usb: 鳴っている音を止め、送り終えるまで waitMs まで待つ
     void LoadMidiSoundFont(); // StartMidi() が決めた SoundFont を、X68000 を動かし始めてから読む
     void LoadMidiMt32();      // StartMidiMt32() が決めた ROM を、X68000 を動かし始めてから読む
     void StartMidiSc55();     // midi_out=sc55: ROM の場所と大きさを確かめる
@@ -496,6 +505,8 @@ private:
     void OpenMenu();
     void CloseMenu();
     void DrawMenu();
+    bool DrawMenuMoved(); // 選んでいる行だけが変わったとき。描けなければ false
+    void PaintMenu(u8* base, unsigned pitch, int sw, int sh, const platform::MenuPainter::Rect* clip);
     bool PushMenuKey(u8 usage, u8 mods = 0);
     int PopMenuKey(); // usage。Shift を押していたら | MENU_KEY_SHIFT
     static constexpr int MENU_KEY_SHIFT = 0x100;
@@ -584,15 +595,16 @@ private:
     }
     NetSerialLink* netSerialLink() override { return m_pSerialLink; }
     bool netMessage(const char* text, unsigned n, unsigned sec) override;
-    // Pi 3 では SC-55 の音源を使わない (StartMidiSc55())。host (ホスト OS の MIDI デバイス) はホスト版だけ
+    // Pi 3 では SC-55 の音源 (StartMidiSc55()) と USB MIDI (StartMidiUsb()) を使わない。host (ホスト OS の MIDI デバイス) はホスト版だけ
     bool hasMidiOut(int out) const override {
         if (out == 5) return false;
 #if RASPPI <= 3
-        return out != 4;
+        return out != 4 && out != 6;
 #else
         return true;
 #endif
     }
+    bool usbMidiDevice(int i, UsbMidiId& id) const override; // machine_menu.cpp
     // メニューを開いている間は合成するコアに写す役を任せないので、コア 0 が書き換えてよい。次に写すときから反映する
     // 画面の出し方 (video_scale=、video_filter=)。変わったら ShowFrame() がすべての行を写し直す。
     // この機種で選べない組み合わせは使わない (メニューは選ばないが、念のため)
@@ -635,11 +647,16 @@ private:
     void ServiceWebMixer();
     bool hasOsdBars() const override { return true; }
     bool hasPadSetup() const override { return true; }
+    platform::MenuLayout menuLayout() const override { return platform::MENU_LAYOUT_PAGES; }
+    platform::MenuGuide menuGuide() const override { return (platform::MenuGuide)m_MenuGuide; }
 #ifdef PIX68K_WIFI
     platform::WifiHost* wifiHost() override { return &m_WifiMenu; }
 #endif
     void startPadSetup() override { m_PadSetupWanted = true; }
     void osdBarsChanged(int on) override { __atomic_store_n(&m_Settings.osdBars, on, __ATOMIC_RELAXED); }
+    bool hasUsbAudio() const override { return RASPPI >= 4; }
+    void usbAudioChanged(int on) override; // machine_run.cpp
+    void cursorNumpadChanged(int on) override { __atomic_store_n(&m_Settings.cursorNumpad, on, __ATOMIC_RELAXED); } // USB の割り込みが読む
     void cyberOptionsChanged(int swap, int invertY) override { // USB の割り込みが読む
         m_Settings.cyberSwap = swap;
         m_Settings.cyberInvertY = invertY;
@@ -889,8 +906,17 @@ private:
     unsigned m_FukChanges = 0;   // ログに出した Fuk::linkChanges()
     unsigned m_FukReadsLogged = 0; // ログに出した Fuk::Stats::reads
     int m_MidiFault = platform::OSD_MIDI_OK; // MIDI の音源を用意できなかったか (画面の隅とミキサーに出す。#362)
-    x68k::MidiOut* m_pMidiOut = nullptr; // MIDI ボードの音源 (midi=on のときだけ。SoundFont、MT-32 か UART)
-    CUartMidiOut* m_pUartMidi = nullptr; // midi_out=uart のときの m_pMidiOut
+    x68k::MidiOut* m_pMidiOut = nullptr; // MIDI ボードの音源 (midi=on のときだけ。SoundFont、MT-32、UART か USB MIDI)
+    platform::UartMidi* m_pUartMidi = nullptr; // midi_out=uart か usb のときの m_pMidiOut (送る速さと音の止め方が同じ)
+    // 音の出力に合わせて MIDI を送る時刻 (midi_out=uart か usb)
+    class CMidiClock final : public platform::PlayoutClock {
+    public:
+        const Emulator* emulator = nullptr;
+        uint32_t written() const override { return emulator->audioWritten(); }
+    };
+    CMidiClock m_MidiClock;
+    u64 m_MidiClockAt = 0; // 前に m_MidiClock を直した時刻
+    CUsbMidiOut* m_pUsbMidi = nullptr; // midi_out=usb のときの m_pMidiOut
     platform::Mt32Synth* m_pMt32 = nullptr; // midi_out=mt32 のときの m_pMidiOut (捨てたメッセージの数をログに出す)
     // 音の大きさ (TakeSoundLevels()、ReportSoundLevels()、soundInfo()。どれもコア 0)。取った値は、ミキサーの画面に出す
     // 直近 10 秒 (m_SoundWindow)、次の 10 秒ごとのログに出す分 (m_SoundLog)、音を鳴らしたまま変えるミキサーに出す分
@@ -947,7 +973,10 @@ private:
 #endif
     CSoundBaseDevice* m_pSound = nullptr; // 音の出力 (pix68k_sound=off なら nullptr)
     CI2CMaster* m_pI2CMaster = nullptr;   // pix68k_sound=i2s で DAC を I2C で設定するとき (それ以外は作らない。GPIO 2 / 3 を触らない)
-    bool m_NullAudio = false;             // pix68k_sound=null (音を取り出して捨てる。試験用)
+    bool m_NullAudio = false;             // 音を取り出して捨てる (pix68k_sound=null か、USB にだけ出すときのもとの出力)
+#if RASPPI >= 4
+    CUsbAudio m_UsbAudio;                 // USB の音の出力 (#650)
+#endif
     platform::SampleClock m_NullAudioClock{CLOCKHZ, pix68k_sound::RATE}; // 取り出す数を実時間に合わせる
     x68k::FloppyImage* m_pDisks[2] = {nullptr, nullptr};
     u8* m_pDiskData[2] = {nullptr, nullptr};     // m_pDisks のイメージのバイト列 (取り出したら解放する)
@@ -1000,6 +1029,12 @@ private:
     // 設定メニュー。USB の割り込みがメニューのキーを見つけたら m_MenuActive を立て、主ループが X68000 を止めて開く。
     // 開いている間に押したキーは、割り込みが m_MenuKeyRing に入れ、主ループがメニューに渡す
     platform::Menu m_Menu{*this};
+    // メニューの描画 (platform/menu_paint.h)。コア 0 だけが触る
+    // s_MenuView は約 13KB。CKernel は main() のスタックにあるので、静的な領域に置く (上限は tools/build_baremetal.sh が確かめる)
+    static platform::Menu::View s_MenuView;
+    platform::MenuPainter m_MenuPainter;
+    platform::MenuGlyphCache m_MenuGlyphs;
+    volatile u8 m_MenuGuide = platform::MENU_GUIDE_KEYBOARD; // 最後に使った機器 (USB の割り込みが書く)
     platform::MenuKeyFilter m_MenuKeys;   // USB の割り込みだけが触る (閉じるときは割り込みを止めて触る)
     platform::MenuKeyRepeat m_MenuRepeat;
     volatile bool m_MenuActive = false;   // メニューを開いている (開くところ、閉じるところを含む)
@@ -1099,6 +1134,11 @@ private:
     u8* m_pMenuCanvas = nullptr;
     size_t m_MenuCanvasBytes = 0;
     bool m_MenuCanvasWarned = false;
+    // 板の下になるところの X68000 の画面の控え (板の幅 x 高さ。stereo=sbs なら 2 つ)。カーソルを動かしたときに、選んだ行と
+    // 前の行だけを描き直すのに使う。メニューのほかのメモリと一緒に MenuCanvas() が取る。取れなければ毎回すべて描く
+    u32* m_pMenuUnder = nullptr;
+    size_t m_MenuUnderPixels = 0;
+    int m_MenuUnderHalf = -1; // 控えを取ったときの、左右の目の幅 (0 なら 1 枚の画面)。-1 なら控えはない
     u8* MenuCanvas(); // 下書き。取れなければ nullptr (フレームバッファに直接描く)
     void ForceRows(int y0, int y1);
     uint32_t m_RowsCopied = 0, m_RowsSkipped = 0; // m_RowCache の数の写し (ログ用。コア 0 が読む)

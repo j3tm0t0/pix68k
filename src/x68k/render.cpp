@@ -167,15 +167,15 @@ void prepareSpread() {
     gSpreadReady = true;
 }
 
-// 幅 w のラインを、大きさ size の実画面の位置 start から読む。実画面の端で折り返すので、
-// 続けて読める区間ごとに f(ラインの位置, 実画面の位置, ドット数) を呼ぶ
+// 幅 w のラインを、大きさ size の実画面の位置 start から読む。続けて読める区間ごとに
+// f(ラインの位置, 実画面の位置, ドット数) を呼ぶ
 template <class F>
 inline void wrapRuns(int w, uint32_t start, uint32_t size, F f) {
-    int x = 0;
+    // 実画面の右端の次は左端 (0) に戻る (Inside X68000 の画面制御の章のスクロール)。w が size より大きければ何周もする
     uint32_t pos = start;
-    while (x < w) {
-        int n = (int)(size - pos);
-        if (n > w - x) n = w - x;
+    for (int x = 0; x < w;) {
+        const uint32_t left = (uint32_t)(w - x), room = size - pos;
+        const int n = (int)(left < room ? left : room);
         f(x, pos, n);
         x += n;
         pos = 0;

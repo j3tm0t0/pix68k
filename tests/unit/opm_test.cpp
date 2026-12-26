@@ -103,19 +103,88 @@ void testTimerB() {
     CHECK_EQ(opm.read(3) & 3, 2);
 }
 
+// BUSY は、データを書いた 3 から 6 クロックあとに立ち (ずれは書くたびに変わる)、64 クロック見えて消える
 void testBusy() {
     printf("busy\n");
     x68k::Opm opm;
-    CHECK_EQ(opm.read(3) & 0x80, 0);
+    auto busy = [&] { return (opm.read(3) & 0x80) != 0; };
+    CHECK(!busy());
+    int rises[4] = {}, changes = 0, last = -1;
+    for (int i = 0; i < 10000; i++) {
+        w(opm, 0x02, 0);
+        int rise = -1, fall = -1, seen = 0;
+        for (int c = 0; c <= 75; c++) {
+            if (busy()) {
+                if (rise < 0) rise = c;
+                seen++;
+            } else if (rise >= 0 && fall < 0) {
+                fall = c;
+            }
+            opm.elapse(1);
+        }
+        CHECK(rise >= 3 && rise <= 6);
+        if (rise < 3 || rise > 6) return;
+        CHECK_EQ(fall, rise + 64); // 立つのが遅れた分だけ、消えるのも遅れる
+        CHECK_EQ(seen, 64);        // 途中で消えたり、また立ったりしない
+        rises[rise - 3]++;
+        changes += last >= 0 && last != rise;
+        last = rise;
+    }
+    // ずれは 18 : 32 : 13 : 1 の割合で、続けて同じになりすぎない (続けて違う割合は、独立なら 63%)
+    CHECK_NEAR(rises[0], 2812, 300);
+    CHECK_NEAR(rises[1], 5000, 300);
+    CHECK_NEAR(rises[2], 2031, 300);
+    CHECK_NEAR(rises[3], 156, 60);
+    CHECK_NEAR(changes, 6295, 500);
+    // まとめて進めても同じ
     w(opm, 0x20, 0xc7);
-    CHECK_EQ(opm.read(3) & 0x80, 0x80);
-    opm.elapse(63);
-    CHECK_EQ(opm.read(3) & 0x80, 0x80);
-    opm.elapse(1);
-    CHECK_EQ(opm.read(3) & 0x80, 0);
+    opm.elapse(6);
+    CHECK(busy());
+    opm.elapse(60);
+    CHECK(busy());
+    opm.elapse(4);
+    CHECK(!busy());
+    w(opm, 0x20, 0xc7);
+    opm.elapse(1000000);
+    CHECK(!busy());
     // アドレスを書いても BUSY にはならない
     opm.write(1, 0x08);
-    CHECK_EQ(opm.read(3) & 0x80, 0);
+    for (int c = 0; c < 70; c++) {
+        CHECK(!busy());
+        opm.elapse(1);
+    }
+    // BUSY の間に書いた値も受け取る。立ったまま数え直す (64 クロック)
+    w(opm, 0x20, 0xc7);
+    opm.elapse(30);
+    CHECK(busy());
+    w(opm, 0x20, 0x81);
+    CHECK_EQ(opm.reg(0x20), 0x81);
+    for (int c = 0; c < 64; c++) {
+        CHECK(busy());
+        opm.elapse(1);
+    }
+    CHECK(!busy());
+    // 立つ前にもう一度書いても、立つ時刻は遅れない
+    w(opm, 0x20, 0xc7);
+    opm.elapse(2);
+    w(opm, 0x20, 0x82);
+    CHECK_EQ(opm.reg(0x20), 0x82);
+    CHECK(!busy());
+    opm.elapse(4);
+    CHECK(busy());
+    // リセットすると消え、ずれも始めからになる
+    opm.reset();
+    CHECK(!busy());
+    x68k::Opm fresh;
+    for (int i = 0; i < 100; i++) {
+        w(opm, 0x02, 0);
+        w(fresh, 0x02, 0);
+        opm.elapse(3 + i % 2);
+        fresh.elapse(3 + i % 2);
+        CHECK_EQ(opm.read(3), fresh.read(3));
+        opm.elapse(100);
+        fresh.elapse(100);
+    }
 }
 
 // チャネル 0 に、C2 だけを鳴らす音色 (アルゴリズム 7、M1 / C1 / M2 は TL = 127) を設定する

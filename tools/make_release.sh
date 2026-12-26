@@ -32,6 +32,8 @@ SOURCE_URL=${PIX68K_SOURCE_URL:-https://github.com/j3tm0t0/pix68k}
 COMMIT=$(git rev-parse HEAD)
 CIRCLE=$ROOT/external/circle
 [ -f "$CIRCLE/boot/Makefile" ] || { echo "external/circle がない (git submodule update --init)" >&2; exit 1; }
+YAC68K=$ROOT/external/yac68k
+[ -f "$YAC68K/yac68k.mk" ] || { echo "external/yac68k がない (git submodule update --init)" >&2; exit 1; }
 HOSTAP=$CIRCLE/addon/wlan/hostap
 [ -f "$HOSTAP/README" ] ||
   { echo "hostap がない (git -C external/circle submodule update --init --depth 1 addon/wlan/hostap)" >&2; exit 1; }
@@ -250,6 +252,9 @@ cp external/munt/mt32emu/COPYING.LESSER.txt "$STAGE/licenses/mt32emu-COPYING.LES
 cp external/nuked-sc55/LICENSE "$STAGE/licenses/nuked-sc55-LICENSE.txt"
 cp external/tinysoundfont/LICENSE "$STAGE/licenses/tinysoundfont-LICENSE.txt"
 cp external/bearssl/LICENSE.txt "$STAGE/licenses/bearssl-LICENSE.txt"
+cp "$YAC68K/LICENSE" "$STAGE/licenses/yac68k-LICENSE.txt"
+cp external/spleen/LICENSE "$STAGE/licenses/spleen-LICENSE.txt"
+cp external/mplus1p/OFL.txt "$STAGE/licenses/mplus1p-OFL.txt"
 # Pi 3 / 4 / 5 版に入る Wi-Fi のもの: hostap (wpa_supplicant。ライセンスは README に書いてある) と、Circle の addon/wlan (Plan 9 のドライバ)
 cp "$HOSTAP/README" "$STAGE/licenses/hostap-README.txt"
 cp "$CIRCLE/addon/wlan/Plan9License" "$STAGE/licenses/circle-wlan-Plan9License.txt"
@@ -263,6 +268,7 @@ WLAN_ADDED=$(sed -n 's#^cp "\$HERE/\([^"]*\)" "\$2/\$D/\([^"]*\)"$#tools/\1 -> '
   { echo "tools/circle_wlan_patch.sh から書き換えるファイルの一覧を読めない" >&2; exit 1; }
 CIRCLE_COMMIT=$(git -C "$CIRCLE" rev-parse HEAD)
 HOSTAP_COMMIT=$(git -C "$HOSTAP" rev-parse HEAD)
+YAC68K_COMMIT=$(git -C "$YAC68K" rev-parse HEAD)
 # SHA-256 は先にファイルに書く (失敗すれば set -e で止まる)。中身は zip に入る名前で書く
 SUMS_OUT=$OUT/sha256-$NAME.txt
 : > "$SUMS_OUT"
@@ -286,11 +292,19 @@ if [ -n "$TAG" ]; then WHERE="タグ ${TAG} (コミット ${COMMIT})"; else WHER
   echo
   echo "  pix68k のソース: ${SOURCE_URL} (${WHERE})"
   echo "  Circle: https://github.com/rsta2/circle のコミット ${CIRCLE_COMMIT} (pix68k のリポジトリの external/circle)"
+  echo "  yac68k (68000 のコア。MIT、licenses/yac68k-LICENSE.txt): https://github.com/j3tm0t0/yac68k のコミット ${YAC68K_COMMIT} (external/yac68k)"
+  # この一覧が tools/build_baremetal.sh と食い違うと、tests/tools/release_circle_list_test.sh が失敗する
   echo "  ビルドのとき、tools/build_baremetal.sh は Circle を写した先の次のファイルを書き換える"
   echo "    addon/fatfs/ffconf.h include/circle/timer.h lib/bcm54213.cpp lib/dmachannel.cpp lib/dma4channel.cpp"
   echo "    lib/sound/dmasoundbuffers.cpp lib/usb/usbfloppydevice.cpp include/circle/usb/usbfloppydevice.h lib/usb/xhciendpoint.cpp"
   echo "    lib/usb/usbserialhost.cpp include/circle/usb/usbserialhost.h lib/usb/xhcirootport.cpp lib/usb/usbstandardhub.cpp"
   echo "    lib/usb/usbdevice.cpp lib/usb/xhcicommandmanager.cpp include/circle/usb/xhcicommandmanager.h lib/usb/xhciusbdevice.cpp"
+  echo "    lib/usb/usbmidihost.cpp include/circle/usb/usbmidihost.h include/circle/usb/usbdevice.h"
+  echo "    lib/usb/usbdevicefactory.cpp include/circle/usb/usbrequest.h lib/usb/xhcieventmanager.cpp include/circle/usb/xhciendpoint.h"
+  echo "    lib/usb/usbkeyboard.cpp lib/timer.cpp"
+  echo "  また、pix68k のソースの次のファイルを、写した先に足す (左が pix68k のソース、右が足す先。ufi_gate.h は Pi 4 / 5 版だけ)"
+  echo "    src/platform/counter_ticks.h -> include/circle/pix68k_counter_ticks.h"
+  echo "    src/platform/ufi_gate.h -> include/circle/usb/pix68k_ufi_gate.h"
   echo "  (Circle のリポジトリの中身は変えない。書き換えの中身は tools/build_baremetal.sh にある)。"
   echo
   echo "kernel8.img、kernel8-rpi4.img、kernel_2712.img は、上に加えて Wi-Fi のために Circle の addon/wlan と、その submodule の hostap (wpa_supplicant) を使う。"
@@ -327,9 +341,9 @@ rm -f "$SUMS_OUT"
 WIFI_FILES="licenses/hostap-README.txt licenses/circle-wlan-Plan9License.txt"
 ALLOWED="kernel7.img kernel8.img kernel8-rpi4.img kernel_2712.img config.txt cmdline.txt LICENSE NOTICE SOURCE.txt
 pix68k/ pix68k/README.txt pix68k/bezel-cz-600de.bin pix68k/bezel-cz-600db.bin overlays/ licenses/ licenses/mt32emu-COPYING.LESSER.txt licenses/nuked-sc55-LICENSE.txt
-licenses/tinysoundfont-LICENSE.txt licenses/bearssl-LICENSE.txt $WIFI_FILES $FW_FILES"
+licenses/tinysoundfont-LICENSE.txt licenses/bearssl-LICENSE.txt licenses/yac68k-LICENSE.txt licenses/spleen-LICENSE.txt licenses/mplus1p-OFL.txt $WIFI_FILES $FW_FILES"
 for f in $FW_OVERLAYS; do ALLOWED="$ALLOWED overlays/$f"; done
-REQUIRED="kernel7.img kernel8.img kernel8-rpi4.img kernel_2712.img config.txt cmdline.txt LICENSE NOTICE SOURCE.txt pix68k/README.txt
+REQUIRED="kernel7.img kernel8.img kernel8-rpi4.img kernel_2712.img config.txt cmdline.txt LICENSE NOTICE SOURCE.txt pix68k/README.txt licenses/yac68k-LICENSE.txt licenses/spleen-LICENSE.txt licenses/mplus1p-OFL.txt
 pix68k/bezel-cz-600de.bin pix68k/bezel-cz-600db.bin $WIFI_FILES
 LICENCE.broadcom COPYING.linux bootcode.bin start.elf start4.elf fixup.dat fixup4.dat
 $KEEP_DTB"

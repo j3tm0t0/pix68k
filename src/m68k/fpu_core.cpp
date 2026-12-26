@@ -1,369 +1,430 @@
-// MC68881 / MC68882 の計算の部分。fpu_core.h を参照
+// FPU の CPU に依存しない層。fpu_core.h の注釈を参照。
 #include "m68k/fpu_core.h"
 
 namespace m68k {
 
-using fp::X;
-using fp::Ctx;
+using namespace fp;
 
-namespace {
-
-const X kNan = {0x7fff, 0xffffffffffffffffull};
-
-// FPSR の例外ステータス (EXC) から AEXC を作る。MC68881UM 2.3.4 の式:
-//   IOP = BSUN | SNAN | OPERR、OVFL = OVFL、UNFL = UNFL & INEX2、DZ = DZ、INEX = INEX1 | INEX2 | OVFL
-uint32_t aexcOf(uint32_t fpsr) {
-    uint32_t a = 0;
-    if (fpsr & (fp::EXC_BSUN | fp::EXC_SNAN | fp::EXC_OPERR)) a |= 0x80;
-    if (fpsr & fp::EXC_OVFL) a |= 0x40;
-    if ((fpsr & (fp::EXC_UNFL | fp::EXC_INEX2)) == (fp::EXC_UNFL | fp::EXC_INEX2)) a |= 0x20;
-    if (fpsr & fp::EXC_DZ) a |= 0x10;
-    if (fpsr & (fp::EXC_OVFL | fp::EXC_INEX2 | fp::EXC_INEX1)) a |= 0x08;
-    return a;
-}
-
-bool isNanX(const X& x) { return fp::isNan(x); }
-
-// 指数 (整数) を X にする
-X intX(int32_t v) { return fp::fromInt(v); }
-
-// FSCALE (MC68881UM の FSCALE の表)。NaN は呼ぶ側で処理する。
-// 元の値は 0 方向に整数にして、行き先の指数に足す。|元の値| >= 2^14 なら必ずオーバーフローかアンダーフローになる
-X fscale(const X& dst, const X& src, Ctx& c) {
-    fp::W s = fp::toW(src);
-    if (s.cls == fp::W_INF) {
-        c.exc |= fp::EXC_OPERR;
-        return kNan;
-    }
-    int32_t n = 0;
-    if (s.cls == fp::W_NORM && s.e >= 0) {
-        n = s.e >= 14 ? 0x10000 : (int32_t)(s.m >> (127 - s.e));
-        if (s.s) n = -n;
-    }
-    // 行き先が 0 か無限大ならそのまま。元の値が 0 なら行き先を丸めるだけ (fp::scale がする)
-    return fp::scale(dst, n, c);
-}
-
-// FCMP の条件コード (MC68881UM の FCMP の表)。NaN は呼ぶ側で処理する。I は常に 0。
-// 等しいときは Z で、行き先が負なら N も立てる (負の値同士は fputest.x の期待値で確かめた)。等しくなければ行き先 < 元の値で N
-uint32_t fcmpCc(const X& dst, const X& src) {
-    fp::W a = fp::toW(dst), b = fp::toW(src);
-    // 大小を比べるための鍵: 0 < 正規化数 (指数、仮数の順) < 無限大
-    auto mag = [](const fp::W& w, const fp::W& o) -> int {
-        if (w.cls == o.cls) {
-            if (w.cls != fp::W_NORM) return 0;
-            if (w.e != o.e) return w.e < o.e ? -1 : 1;
-            return w.m == o.m ? 0 : (w.m < o.m ? -1 : 1);
-        }
-        int rw = w.cls == fp::W_ZERO ? 0 : w.cls == fp::W_NORM ? 1 : 2;
-        int ro = o.cls == fp::W_ZERO ? 0 : o.cls == fp::W_NORM ? 1 : 2;
-        return rw < ro ? -1 : 1;
-    };
-    if (a.cls == fp::W_ZERO && b.cls == fp::W_ZERO) return FpuCore::CC_Z | (a.s ? (uint32_t)FpuCore::CC_N : 0u);
-    if (a.s != b.s) return a.s ? (uint32_t)FpuCore::CC_N : 0u;
-    int m = mag(a, b);
-    if (m == 0) return FpuCore::CC_Z | (a.s ? (uint32_t)FpuCore::CC_N : 0u);
-    bool less = a.s ? m > 0 : m < 0;
-    return less ? (uint32_t)FpuCore::CC_N : 0u;
-}
-
-} // namespace
-
-// 例外の優先順位 (MC68881UM 6.1.9: BSUN > SNAN > OPERR > OVFL > UNFL > DZ > INEX2 / INEX1) と
-// ベクタ番号 (MC68881UM の表 6-1)
-int FpuCore::excVector(uint32_t mask) {
-    if (mask & fp::EXC_BSUN) return 48;
-    if (mask & fp::EXC_SNAN) return 54;
-    if (mask & fp::EXC_OPERR) return 52;
-    if (mask & fp::EXC_OVFL) return 53;
-    if (mask & fp::EXC_UNFL) return 51;
-    if (mask & fp::EXC_DZ) return 50;
-    return 49; // INEX2 / INEX1
-}
-
-X FpuCore::defaultNan() { return kNan; }
-
-void FpuCore::resetRegisters() {
-    for (X& r : fp_) r = kNan;
-    fpcr_ = fpsr_ = fpiar_ = 0;
-}
-
-uint32_t FpuCore::ccOf(const X& x) {
-    if (fp::isNan(x)) return CC_NAN;
-    uint32_t cc = fp::sign(x) ? (uint32_t)CC_N : 0u;
-    if (fp::isInf(x)) cc |= CC_I;
-    else if (fp::isZero(x)) cc |= CC_Z;
-    return cc;
-}
-
-// 条件 (MC68881UM 4.4.1〜4.4.3 の表)。bit4 は NAN のときに BSUN を立てるかどうかだけで、真偽は下位 4 ビットで決まる。
-// OR と NE は、Z と NAN が両方立っているとき (FPSR に直接書いたときだけ起きる) に、表の式 (OR = ¬NAN、NE = ¬Z) と
-// 合わない。fputest.x (fbcc、fscc、fdbcc、ftrapcc) の期待値に合わせて、OR = Z ∨ ¬NAN、NE = NAN ∨ ¬Z に
-// している (表の式にすると、MI+ZE+IN+NA の組み合わせで fbcc が 16 件ずつ落ちる)
-bool FpuCore::cond881(int cc) const {
-    bool n = (fpsr_ & CC_N) != 0, z = (fpsr_ & CC_Z) != 0, nan = (fpsr_ & CC_NAN) != 0;
-    switch (cc & 15) {
-    case 0: return false;                    // F
-    case 1: return z;                        // EQ
-    case 2: return !(nan || z || n);         // OGT
-    case 3: return z || !(nan || n);         // OGE
-    case 4: return n && !(nan || z);         // OLT
-    case 5: return z || (n && !nan);         // OLE
-    case 6: return !(nan || z);              // OGL
-    case 7: return z || !nan;                // OR
-    case 8: return nan;                      // UN
-    case 9: return nan || z;                 // UEQ
-    case 10: return nan || !(n || z);        // UGT
-    case 11: return nan || z || !n;          // UGE
-    case 12: return nan || (n && !z);        // ULT
-    case 13: return nan || z || n;           // ULE
-    case 14: return nan || !z;               // NE
-    default: return true;                    // T
-    }
+FpuCore::FpuCore() {
+    for (X& r : fp_) r = defaultNan();
 }
 
 Ctx FpuCore::ctx() const {
     Ctx c;
-    int p = (fpcr_ >> 6) & 3;
-    c.prec = p == 1 ? fp::PREC_S : p == 0 ? fp::PREC_X : fp::PREC_D;
-    c.rnd = (fpcr_ >> 4) & 3;
+    c.prec = (uint8_t)(fpcr_ >> 6 & 3);
+    if (c.prec == 3) c.prec = PREC_X; // 881UM 2.2.2: 11 は定義されていない。拡張精度として扱う (資料にない)
+    c.rnd = (uint8_t)(fpcr_ >> 4 & 3);
+    c.exc = 0;
     return c;
 }
 
-void FpuCore::accrue() { fpsr_ |= aexcOf(fpsr_); }
+X FpuCore::defaultNan() { return defaultNanX(); }
 
-X FpuCore::canon(const X& x) {
-    if (fp::isNan(x)) return kNan;
-    if (fp::isInf(x)) return fp::makeInf(fp::sign(x));
-    if (x.m == 0) return fp::makeZero(fp::sign(x));
-    Ctx c;
-    return fp::round(fp::toW(x), c, fp::PREC_X); // 正規化する (正確)
+uint32_t FpuCore::ccOf(const X& x) {
+    // 881UM 4.5.5.1: N は仮数の符号 (0 や NaN でも)、Z は 0、I は無限大、NAN は NaN。
+    uint32_t cc = isNeg(x) ? CC_N : 0u;
+    if (isNan(x)) cc |= CC_NAN;
+    else if (isInf(x)) cc |= CC_I;
+    else if (x.m == 0) cc |= CC_Z;
+    return cc;
+}
+
+void FpuCore::accrue() {
+    // 881UM 2.3.4 の式。
+    const uint32_t e = fpsr_;
+    uint32_t a = 0;
+    if (e & (EXC_BSUN | EXC_SNAN | EXC_OPERR)) a |= 0x80; // IOP
+    if (e & EXC_OVFL) a |= 0x40;                          // OVFL
+    if ((e & EXC_UNFL) && (e & EXC_INEX2)) a |= 0x20;     // UNFL
+    if (e & EXC_DZ) a |= 0x10;                            // DZ
+    if (e & (EXC_INEX1 | EXC_INEX2 | EXC_OVFL)) a |= 0x08; // INEX
+    fpsr_ |= a;
 }
 
 uint32_t FpuCore::enabledExceptions() const {
-    uint32_t mask = fpcr_ & fpsr_ & 0xff00;
-    // オーバーフローで、OVFL の例外は禁止、INEX の例外が許可なら、INEX の例外になる (MC68881UM 6.1.7 の NOTE)
-    if (!mask && (fpsr_ & fp::EXC_OVFL) && (fpcr_ & (fp::EXC_INEX2 | fp::EXC_INEX1))) mask = fp::EXC_INEX2;
-    return mask;
+    uint32_t en = fpcr_ & fpsr_ & 0xff00;
+    // 881UM 6.1.7 の NOTE: オーバーフローで、OVFL を許可せず INEX を許可していれば、INEX の例外にする。
+    if ((fpsr_ & EXC_OVFL) && (fpcr_ & EXC_INEX2)) en |= EXC_INEX2;
+    return en;
 }
 
-void FpuCore::fmovecr(int off, int n, Ctx& c) {
-    // ROM の定数を FPCR の精度と方向で丸めて入れる (MC68881UM の FMOVECR)
-    X x = fp::constant(off, c);
-    fp_[n] = x;
-    uint32_t cc = ccOf(x);
-    // 資料にない $03 と $07 は、実機では NaN でないのに NAN が立つ。$03 は丸めで繰り上がると
-    // (仮数の bit63 が立つと) I になる。fputest.x の実機の結果に合わせたもの
-    if (off == 0x03) cc = (x.m >> 63) ? CC_I : CC_NAN;
-    if (off == 0x07) cc = CC_NAN;
-    fpsr_ = (fpsr_ & 0x00ff00ff) | cc | c.exc;
+int FpuCore::excVector(uint32_t mask) {
+    // 優先順位は BSUN、SNAN、OPERR、OVFL、UNFL、DZ、INEX2 / INEX1 (881UM 6.1.9)。これはビットの位置の順と同じ。
+    if (mask & EXC_BSUN) return 48;
+    if (mask & EXC_SNAN) return 54;
+    if (mask & EXC_OPERR) return 52;
+    if (mask & EXC_OVFL) return 53;
+    if (mask & EXC_UNFL) return 51;
+    if (mask & EXC_DZ) return 50;
+    if (mask & (EXC_INEX2 | EXC_INEX1)) return 49;
+    return 0;
 }
 
-// 68060 の内蔵 FPU にある演算のサイクル数 (MC68060UM 表 10-25 の FPn どうしの値)。下の arith() の cycles() の 2 つめの
-// 引数と同じ値で、NaN のときに演算をせずに戻るところで使う
-static int cycles060Of(int opmode) {
-    switch (opmode) {
-    case 0x00: return 1;             // FMOVE
-    case 0x01: case 0x03: return 3;  // FINT、FINTRZ
-    case 0x04: case 0x05: return 68; // FSQRT
-    case 0x18: case 0x1a: case 0x1b: return 1; // FABS、FNEG
-    case 0x20: case 0x24: return 37; // FDIV、FSGLDIV
-    case 0x22: case 0x23: case 0x27: return 3; // FADD、FMUL、FSGLMUL
-    default:
-        if (opmode >= 0x28 && opmode <= 0x2f) return 3; // FSUB
-        if (opmode >= 0x38 && opmode <= 0x3f) return 1; // FCMP、FTST
-        return 0;
+bool FpuCore::cond881(int pred) const {
+    // 881UM 4.4 の式 (IEEE aware / nonaware の表は下位 4 ビットが同じなら同じ式)。bit4 は BSUN を立てるかだけ、
+    // bit5 は使わない (881UM 4.7.2 の表の注 3: 1XXXXX は 0XXXXX と同じ)。
+    const bool N = fpsr_ & CC_N, Z = fpsr_ & CC_Z, NAN = fpsr_ & CC_NAN;
+    switch (pred & 0xf) {
+    case 0x0: return false;                 // F
+    case 0x1: return Z;                     // EQ
+    case 0x2: return !(NAN || Z || N);      // OGT
+    case 0x3: return Z || !(NAN || N);      // OGE
+    case 0x4: return N && !(NAN || Z);      // OLT
+    case 0x5: return Z || (N && !NAN);      // OLE
+    case 0x6: return !(NAN || Z);           // OGL
+    case 0x7: return !NAN;                  // OR
+    case 0x8: return NAN;                   // UN
+    case 0x9: return NAN || Z;              // UEQ
+    case 0xa: return NAN || !(N || Z);      // UGT
+    case 0xb: return NAN || Z || !N;        // UGE
+    case 0xc: return NAN || (N && !Z);      // ULT
+    case 0xd: return NAN || Z || N;         // ULE
+    case 0xe: return !Z;                    // NE
+    default: return true;                   // T
     }
 }
-
-bool FpuCore::arith(int opmode, const X& src, int n, Ctx& c, uint32_t& ccOut, bool& setCc) {
-    X& dst = fp_[n];
-    int prec = c.prec;
-    bool srcNan = isNanX(src);
-    bool dyadic = (opmode >= 0x20 && opmode <= 0x2f) || (opmode >= 0x38 && opmode <= 0x3d && opmode != 0x3a && opmode != 0x3b);
-    setCc = true;
-    // シグナリング NaN (FMOVEM で入れたレジスタ) は SNAN を立てる (MC68881UM 6.1.2)
-    if (fp::isSnan(src) || (dyadic && fp::isSnan(dst))) c.exc |= fp::EXC_SNAN;
-    // NaN の演算数があれば、結果は既定の NaN (仮数がすべて 1) にする (FCMP / FTST は条件コードだけ)。
-    // MC68881UM 4.5.4.1 は「演算数の NaN をそのまま返す (両方が NaN なら行き先の NaN)」としていて、既定でない NaN では
-    // 食い違う。fputest.x には既定でない NaN の演算数がなく、どちらでも通る
-    if (srcNan || (dyadic && isNanX(dst))) {
-        cycles(0, cycles060Of(opmode)); // 68060 は NaN でも同じサイクル数 (68882 の値は今までどおり足さない)
-        if (opmode >= 0x38) { // FCMP / FTST
-            ccOut = CC_NAN;
-            return true;
-        }
-        if (opmode >= 0x30 && opmode <= 0x37) fp_[opmode & 7] = kNan; // FSINCOS
-        dst = kNan;
-        ccOut = CC_NAN;
-        return true;
-    }
-    X r;
-    switch (opmode) {
-    case 0x00: r = fp::round(fp::toW(src), c, prec); cycles(4, 1); break; // FMOVE
-    case 0x01: r = fp::roundInt(src, c, c.rnd); cycles(60, 3); break;    // FINT
-    case 0x02: r = fp::fsinh(src, c); cycles(600); break;
-    case 0x03: r = fp::roundInt(src, c, fp::RND_Z); cycles(55, 3); break; // FINTRZ
-    case 0x04:
-    case 0x05: r = fp::sqrt(src, c, prec); cycles(105, 68); break;
-    case 0x06:
-    case 0x07: r = fp::flognp1(src, c); cycles(570); break;
-    case 0x08: r = fp::fetoxm1(src, c); cycles(590); break;
-    case 0x09: r = fp::ftanh(src, c); cycles(625); break;
-    case 0x0a:
-    case 0x0b: r = fp::fatan(src, c); cycles(400); break;
-    case 0x0c: r = fp::fasin(src, c); cycles(580); break;
-    case 0x0d: r = fp::fatanh(src, c); cycles(700); break;
-    case 0x0e: r = fp::fsin(src, c); cycles(390); break;
-    case 0x0f: r = fp::ftan(src, c); cycles(470); break;
-    case 0x10: r = fp::fetox(src, c); cycles(500); break;
-    case 0x11: r = fp::ftwotox(src, c); cycles(570); break;
-    case 0x12:
-    case 0x13: r = fp::ftentox(src, c); cycles(570); break;
-    case 0x14: r = fp::flogn(src, c); cycles(520); break;
-    case 0x15: r = fp::flog10(src, c); cycles(570); break;
-    case 0x16:
-    case 0x17: r = fp::flog2(src, c); cycles(570); break;
-    case 0x18:
-    case 0x1a:
-    case 0x1b: { // FABS / FNEG
-        X t = src;
-        if (opmode == 0x18) t.se &= 0x7fff;
-        else t.se ^= 0x8000;
-        r = fp::round(fp::toW(t), c, prec);
-        if (fp::isZero(t)) r = fp::makeZero(fp::sign(t));
-        cycles(35, 1);
-        break;
-    }
-    case 0x19: r = fp::fcosh(src, c); cycles(600); break;
-    case 0x1c: r = fp::facos(src, c); cycles(600); break;
-    case 0x1d: r = fp::fcos(src, c); cycles(390); break;
-    case 0x1e: { // FGETEXP
-        fp::W w = fp::toW(src);
-        if (w.cls == fp::W_INF) {
-            c.exc |= fp::EXC_OPERR;
-            r = kNan;
-        } else if (w.cls == fp::W_ZERO) {
-            r = src;
-        } else {
-            r = intX(w.e);
-        }
-        cycles(40);
-        break;
-    }
-    case 0x1f: { // FGETMAN
-        fp::W w = fp::toW(src);
-        if (w.cls == fp::W_INF) {
-            c.exc |= fp::EXC_OPERR;
-            r = kNan;
-        } else if (w.cls == fp::W_ZERO) {
-            r = src;
-        } else {
-            r = X{(uint16_t)((w.s ? 0x8000 : 0) | 0x3fff), (uint64_t)(w.m >> 64)};
-        }
-        cycles(30);
-        break;
-    }
-    case 0x20: r = fp::div(dst, src, c, prec); cycles(105, 37); break;
-    case 0x21:
-    case 0x25: { // FMOD / FREM
-        int q;
-        bool qneg;
-        r = fp::remainder(dst, src, c, opmode == 0x25, q, qneg);
-        fpsr_ = (fpsr_ & 0xff00ffff) | ((uint32_t)(qneg ? 0x80 : 0) | (uint32_t)q) << 16;
-        cycles(100);
-        break;
-    }
-    case 0x22: r = fp::add(dst, src, c, prec); cycles(55, 3); break;
-    case 0x23: r = fp::mul(dst, src, c, prec); cycles(75, 3); break;
-    case 0x24: r = fp::div(dst, src, c, fp::PREC_XS); cycles(70, 37); break; // FSGLDIV
-    case 0x26: // FSCALE
-        r = fscale(dst, src, c);
-        cycles(45);
-        break;
-    case 0x27: r = fp::sglmul(dst, src, c); cycles(60, 3); break; // FSGLMUL
-    case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: case 0x2e: case 0x2f:
-        r = fp::sub(dst, src, c, prec);
-        cycles(55, 3);
-        break;
-    case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37: { // FSINCOS
-        X s = src;
-        fp_[opmode & 7] = fp::fcos(s, c);
-        r = fp::fsin(s, c);
-        cycles(450);
-        break;
-    }
-    case 0x38: case 0x39: case 0x3c: case 0x3d: // FCMP
-        ccOut = fcmpCc(dst, src);
-        cycles(40, 1);
-        return true;
-    case 0x3a: case 0x3b: case 0x3e: case 0x3f: // FTST
-        ccOut = ccOf(src);
-        cycles(30, 1);
-        return true;
-    default:
-        return false;
-    }
-    dst = r;
-    ccOut = ccOf(r);
-    return true;
-}
-
-// ---------------------------------------------------------------- オペランドの形 (Fpu::readSource / writeDest と同じ変換)
 
 int FpuCore::operandSize(int format) {
-    static const int sizes[8] = {4, 4, 12, 12, 2, 8, 1, 12};
-    return sizes[format & 7];
+    static const int size[8] = {4, 4, 12, 12, 2, 8, 1, 12};
+    return size[format & 7];
 }
 
 X FpuCore::loadOperand(int format, const uint32_t* w, Ctx& c) {
-    X out;
-    switch (format) {
-    case 0: out = fp::fromInt((int32_t)w[0]); break;
-    case 1: out = fp::fromSingle(w[0], c); break;
-    case 2: {
-        X x{(uint16_t)(w[0] >> 16), ((uint64_t)w[1] << 32) | w[2]};
-        if (fp::isSnan(x)) c.exc |= fp::EXC_SNAN;
-        out = canon(x);
-        break;
+    switch (format & 7) {
+    case 0: return fromInt((int32_t)w[0]);
+    case 1: return fromSingle(w[0], c);
+    case 2: return fromExtended((uint16_t)(w[0] >> 16), (uint64_t)w[1] << 32 | w[2], c);
+    case 4: return fromInt((int16_t)(w[0] >> 16));
+    case 5: return fromDouble((uint64_t)w[0] << 32 | w[1], c);
+    case 6: return fromInt((int8_t)(w[0] >> 24));
+    default: return fromPacked(w, c); // 3 (7 は入力にはない形。同じ大きさのパック 10 進として読む。資料にない)
     }
-    case 3: out = fp::fromPacked(w, c); break;
-    case 4: out = fp::fromInt((int16_t)(w[0] >> 16)); break;
-    case 5: out = fp::fromDouble(((uint64_t)w[0] << 32) | w[1], c); break;
-    default: out = fp::fromInt((int8_t)(w[0] >> 24)); break;
-    }
-    if (fp::isNan(out)) out = defaultNan();
-    return out;
 }
 
 void FpuCore::storeOperand(const X& x, int format, int k, Ctx& c, uint32_t* w) {
-    switch (format) {
-    case 0: w[0] = (uint32_t)fp::toInt(x, c, 32); break;
-    case 1: w[0] = fp::toSingle(x, c); break;
+    switch (format & 7) {
+    case 0: w[0] = (uint32_t)toInteger(x, 32, c); break;
+    case 1: w[0] = toSingle(x, c); break;
     case 2: {
-        // 非正規化数は UNFL を立てる。シグナリング NaN は SNAN を立て、SNAN のビットを立てて書く (writeDest と同じ)
-        if ((x.se & 0x7fff) == 0 && x.m != 0 && !(x.m >> 63)) c.exc |= fp::EXC_UNFL;
-        uint64_t m = x.m;
-        if (fp::isSnan(x)) {
-            c.exc |= fp::EXC_SNAN;
-            m |= 0x4000000000000000ull;
-        }
-        w[0] = (uint32_t)x.se << 16;
-        w[1] = (uint32_t)(m >> 32);
-        w[2] = (uint32_t)m;
+        const X r = toExtended(x, c);
+        w[0] = (uint32_t)r.se << 16;
+        w[1] = (uint32_t)(r.m >> 32);
+        w[2] = (uint32_t)r.m;
         break;
     }
-    case 3:
-    case 7: fp::toPacked(x, k, c, w); break;
-    case 4: w[0] = (uint32_t)fp::toInt(x, c, 16) << 16; break;
+    case 4: w[0] = (uint32_t)toInteger(x, 16, c) << 16; break;
     case 5: {
-        uint64_t v = fp::toDouble(x, c);
-        w[0] = (uint32_t)(v >> 32);
-        w[1] = (uint32_t)v;
+        const uint64_t d = toDouble(x, c);
+        w[0] = (uint32_t)(d >> 32);
+        w[1] = (uint32_t)d;
         break;
     }
-    default: w[0] = (uint32_t)fp::toInt(x, c, 8) << 24; break;
+    case 6: w[0] = (uint32_t)toInteger(x, 8, c) << 24; break;
+    default: {
+        // k ファクタは 7 ビットの 2 の補数 (881UM 4.5 FMOVE の k-factor Field)。
+        const int kk = (k & 0x40) ? (k & 0x7f) - 0x80 : (k & 0x7f);
+        toPacked(x, kk, c, w);
+        break;
     }
+    }
+}
+
+// 881UM 表 4-13 の注 3: $05、$07、$0B、$13、$17、$1B、$29〜$2F、$39、$3B〜$3F は「有効な命令と重複する」符号で、
+// F ライン例外にならない。どの命令と同じかは書いていないので、opmode の小さいほうでいちばん近い定義済みの
+// 命令と同じにする (資料にない)。
+int FpuCore::canonicalOpmode(int op) {
+    switch (op) {
+    case 0x05: return 0x04;
+    case 0x07: return 0x06;
+    case 0x0b: return 0x0a;
+    case 0x13: return 0x12;
+    case 0x17: return 0x16;
+    case 0x1b: return 0x1a;
+    case 0x39: return 0x38;
+    default: break;
+    }
+    if (op >= 0x29 && op <= 0x2f) return 0x28;
+    if (op >= 0x3b && op <= 0x3f) return 0x3a;
+    return op;
+}
+
+bool FpuCore::arith(int opmode, const X& src, int n, Ctx& c, uint32_t& ccOut, bool& setCc) {
+    setCc = true;
+    if (opmode < 0 || opmode >= 0x40) return false;
+    return arithWith(canonicalOpmode(opmode), src, n, c, ccOut, nullptr);
+}
+
+bool FpuCore::arithPrec(int op, const X& src, int n, Ctx& c, uint32_t& ccOut) {
+    return arithWith(op, src, n, c, ccOut, c.prec == PREC_S ? &FMT_S : c.prec == PREC_D ? &FMT_D : &FMT_X);
+}
+
+static Num truncSgl(Num v) {
+    // 881UM 4.5.5.2: FSGLMUL / FSGLDIV の入力は仮数を 23 ビット (J を入れて 24 ビット) に切り詰める。正規化した
+    // 仮数の上位 24 ビットを残す (非正規化数や正規化していない値の扱いは資料にない。正規化してから切る)。
+    if (v.kind == Num::FIN) v.mant &= ~(u128)0 << 104;
+    return v;
+}
+
+static Num withSign(Num v, bool neg) {
+    v.neg = neg;
+    return v;
+}
+
+static Trans transOf(int op, bool& ok) {
+    ok = true;
+    switch (op) {
+    case 0x02: return T_SINH;
+    case 0x06: return T_LOGNP1;
+    case 0x08: return T_ETOXM1;
+    case 0x09: return T_TANH;
+    case 0x0a: return T_ATAN;
+    case 0x0c: return T_ASIN;
+    case 0x0d: return T_ATANH;
+    case 0x0e: return T_SIN;
+    case 0x0f: return T_TAN;
+    case 0x10: return T_ETOX;
+    case 0x11: return T_TWOTOX;
+    case 0x12: return T_TENTOX;
+    case 0x14: return T_LOGN;
+    case 0x15: return T_LOG10;
+    case 0x16: return T_LOG2;
+    case 0x19: return T_COSH;
+    case 0x1c: return T_ACOS;
+    case 0x1d: return T_COS;
+    default: ok = false; return T_SIN;
+    }
+}
+
+bool FpuCore::arithWith(int op, const X& src, int n, Ctx& c, uint32_t& ccOut, const Fmt* forced) {
+    const Fmt& f = forced ? *forced : precFmt(c);
+    const X dst = fp_[n];
+    const Num s = unpack(src);
+    const Num d = unpack(dst);
+    const bool dyadic = op >= 0x20 && op <= 0x28; // FDIV〜FSUB (FCMP は下で別に)
+    X r = dst;
+    bool write = true;
+    uint32_t cc = 0;
+    bool ccFromResult = true;
+
+    // FMOD / FREM の商のバイト (881UM 2.3.2)。特別な値のときは大きさ 0、符号は 2 つの符号の排他的論理和 (資料にない)。
+    const bool hasQuot = op == 0x21 || op == 0x25;
+    uint32_t quot = (s.neg != d.neg) ? 0x80 : 0;
+
+    // ---- NaN (881UM 4.5.4) ----
+    const bool usesDst = dyadic || op == 0x38;
+    if (s.kind == Num::NAN_ || (usesDst && d.kind == Num::NAN_)) {
+        if (isSnan(src) || (usesDst && isSnan(dst))) c.exc |= EXC_SNAN;
+        r = quietNan(usesDst && d.kind == Num::NAN_ ? dst : src);
+        if (op == 0x38 || op == 0x3a) {
+            // FCMP / FTST は結果を書かず、条件コードは NAN (と符号)。
+            ccOut = CC_NAN | (isNeg(r) ? CC_N : 0u);
+            if (c.exc & EXC_SNAN) c.eop = src;
+            return true;
+        }
+        if (op >= 0x30 && op <= 0x37) fp_[op & 7] = r;
+        fp_[n] = r;
+        if (hasQuot) fpsr_ = (fpsr_ & ~0x00ff0000u) | quot << 16;
+        if (c.exc & EXC_SNAN) c.eop = src;
+        ccOut = ccOf(r);
+        return true;
+    }
+
+    auto operr = [&]() {
+        c.exc |= EXC_OPERR;
+        r = defaultNanX();
+    };
+
+    switch (op) {
+    case 0x00: // FMOVE
+        if (s.kind == Num::FIN) r = round(s, f, c);
+        else r = s.kind == Num::ZERO ? zeroX(s.neg) : infX(s.neg);
+        break;
+    case 0x01: // FINT (881UM 4.5 FINT: 今の丸めの方向で整数にする)
+    case 0x03: // FINTRZ (0 への丸め)
+        if (s.kind == Num::FIN) {
+            bool inexact;
+            const Num i = roundToInt(s, op == 0x03 ? (uint8_t)RND_Z : c.rnd, inexact);
+            if (inexact) c.exc |= EXC_INEX2;
+            // 881UM 4.5 FINT / FINTRZ: 整数部を拡張精度の数にして入れる。FPCR の精度では丸めない (例外のバイトで
+            // OVFL と UNFL は Cleared)。整数は拡張精度でちょうど表せる。
+            r = i.kind == Num::FIN ? round(i, FMT_X, c) : zeroX(s.neg);
+        } else {
+            r = s.kind == Num::ZERO ? zeroX(s.neg) : infX(s.neg);
+        }
+        break;
+    case 0x04: // FSQRT
+        if (s.kind == Num::ZERO) r = zeroX(s.neg);
+        else if (s.neg) operr();
+        else if (s.kind == Num::INF) r = infX(false);
+        else r = round(sqrtFin(s), f, c);
+        break;
+    case 0x18: // FABS
+    case 0x1a: // FNEG
+    {
+        const bool neg = op == 0x18 ? false : !s.neg;
+        if (s.kind == Num::FIN) r = round(withSign(s, neg), f, c);
+        else r = s.kind == Num::ZERO ? zeroX(neg) : infX(neg);
+        break;
+    }
+    case 0x1e: // FGETEXP
+        if (s.kind == Num::ZERO) r = zeroX(s.neg);
+        else if (s.kind == Num::INF) operr();
+        else r = round(unpack(fromInt(s.exp)), f, c);
+        break;
+    case 0x1f: // FGETMAN
+        if (s.kind == Num::ZERO) r = zeroX(s.neg);
+        else if (s.kind == Num::INF) operr();
+        else {
+            // PRM の FGETMAN: 結果は [1.0, 2.0) で、符号は元の値のもの。FPCR の精度で丸めると 2.0 になり得るので、
+            // 拡張精度のまま入れる (仮数はそのまま表せる。資料は精度で丸めるかを書いていない)。
+            Num m = s;
+            m.exp = 0;
+            r = round(m, FMT_X, c);
+        }
+        break;
+    case 0x20: // FDIV (FPn ÷ ソース)
+    case 0x24: // FSGLDIV
+    {
+        const Fmt& ff = op == 0x24 ? FMT_SGL : f;
+        const Num a = op == 0x24 ? truncSgl(d) : d, b = op == 0x24 ? truncSgl(s) : s;
+        const bool neg = a.neg != b.neg;
+        if (a.kind == Num::ZERO) {
+            if (b.kind == Num::ZERO) operr();
+            else r = zeroX(neg);
+        } else if (a.kind == Num::INF) {
+            if (b.kind == Num::INF) operr();
+            else r = infX(neg);
+        } else if (b.kind == Num::ZERO) {
+            c.exc |= EXC_DZ; // 881UM 表 6-3
+            r = infX(neg);
+        } else if (b.kind == Num::INF) {
+            r = zeroX(neg);
+        } else {
+            r = round(divFin(a, b), ff, c);
+        }
+        break;
+    }
+    case 0x23: // FMUL
+    case 0x27: // FSGLMUL
+    {
+        const Fmt& ff = op == 0x27 ? FMT_SGL : f;
+        const Num a = op == 0x27 ? truncSgl(d) : d, b = op == 0x27 ? truncSgl(s) : s;
+        const bool neg = a.neg != b.neg;
+        if ((a.kind == Num::ZERO && b.kind == Num::INF) || (a.kind == Num::INF && b.kind == Num::ZERO)) operr();
+        else if (a.kind == Num::INF || b.kind == Num::INF) r = infX(neg);
+        else if (a.kind == Num::ZERO || b.kind == Num::ZERO) r = zeroX(neg);
+        else r = round(mulFin(a, b), ff, c);
+        break;
+    }
+    case 0x22: // FADD
+    case 0x28: // FSUB (FPn - ソース)
+    {
+        Num b = s;
+        if (op == 0x28) b.neg = !b.neg;
+        if (d.kind == Num::INF || b.kind == Num::INF) {
+            if (d.kind == Num::INF && b.kind == Num::INF && d.neg != b.neg) operr();
+            else r = infX(d.kind == Num::INF ? d.neg : b.neg);
+        } else if (d.kind == Num::ZERO && b.kind == Num::ZERO) {
+            // 881UM 4.5 FADD の表: 同じ符号の 0 はその符号、違えば RM で -0、ほかは +0。
+            r = zeroX(d.neg == b.neg ? d.neg : c.rnd == RND_M);
+        } else if (d.kind == Num::ZERO) {
+            r = round(b, f, c);
+        } else if (b.kind == Num::ZERO) {
+            r = round(d, f, c);
+        } else {
+            const Num sum = addFin(d, b, c.rnd);
+            r = sum.kind == Num::ZERO ? zeroX(sum.neg) : round(sum, f, c);
+        }
+        break;
+    }
+    case 0x21: // FMOD
+    case 0x25: // FREM
+        if (s.kind == Num::ZERO || d.kind == Num::INF) operr();
+        else if (d.kind == Num::ZERO) r = zeroX(d.neg);
+        else if (s.kind == Num::INF) r = round(d, f, c); // 881UM 表の注 2: FPn を丸め直す
+        else {
+            uint32_t q7;
+            const Num rem = remFin(d, s, op == 0x21, q7);
+            quot |= q7;
+            r = rem.kind == Num::ZERO ? zeroX(rem.neg) : round(rem, f, c);
+        }
+        break;
+    case 0x26: // FSCALE (881UM 4.5 FSCALE)
+        if (s.kind == Num::INF) operr();
+        else if (d.kind != Num::FIN) r = d.kind == Num::ZERO ? zeroX(d.neg) : infX(d.neg);
+        else if (s.kind == Num::ZERO) r = round(d, f, c);
+        else {
+            // ソースは 0 への丸めで整数にする。大きさを 2^20 で止めても結果は変わらない (指数の範囲は ±(16383 + 64) 以内)。
+            const int32_t far = 1 << 20;
+            int32_t k = 0;
+            if (s.exp >= 20) k = far;
+            else if (s.exp >= 0) k = (int32_t)(s.mant >> (127 - s.exp));
+            if (s.neg) k = -k;
+            Num v = d;
+            v.exp += k;
+            if (s.exp >= 14) {
+                // |ソース| が 2^14 以上なら、必ずオーバーフローかアンダーフローになる (同じ節)。実機 (X68030 Compact の
+                // MC68882 の実測、2026-12-25) では、足した指数が範囲に入るときも、非正規化数で表せるときも、範囲から
+                // 大きく外れた結果になる。例外のオペランドは、足した指数の中間結果から作る (資料にも測定にもない)。
+                Num out = v;
+                out.exp = s.neg ? -far : far;
+                r = round(out, f, c);
+                c.eop = wrappedOperand(v, c.rnd, !s.neg);
+            } else {
+                r = round(v, f, c);
+            }
+        }
+        break;
+    case 0x38: // FCMP (881UM 4.5 FCMP の表)
+    {
+        write = false;
+        ccFromResult = false;
+        const int cmp = compare(d, s);
+        if (cmp == 0) cc = CC_Z | (d.neg ? CC_N : 0u); // 等しいときの N は FPn の符号 (表の 0 と無限大の行から)
+        else if (cmp < 0) cc = CC_N;
+        break;
+    }
+    case 0x3a: // FTST
+        write = false;
+        ccFromResult = false;
+        cc = ccOf(src.m == 0 && s.kind == Num::ZERO ? zeroX(s.neg) : src);
+        break;
+    default:
+        if (op >= 0x30 && op <= 0x37) {
+            // FSINCOS。コサインを先に入れ、同じレジスタならサインで上書きする (881UM 4.5 FSINCOS)。
+            X sn, cs;
+            sinCos(src, c, sn, cs);
+            fp_[op & 7] = cs;
+            r = sn;
+            break;
+        }
+        bool ok;
+        const Trans t = transOf(op, ok);
+        if (!ok) return false;
+        r = transcendental(t, src, c);
+        break;
+    }
+
+    if (c.exc & (EXC_SNAN | EXC_OPERR | EXC_DZ)) c.eop = src; // 881UM 6.1.2、6.1.3、6.1.6
+    if (write) fp_[n] = r;
+    if (hasQuot) fpsr_ = (fpsr_ & ~0x00ff0000u) | quot << 16;
+    ccOut = ccFromResult ? ccOf(r) : cc;
+    return true;
+}
+
+void FpuCore::fmovecr(int off, int n, Ctx& c) {
+    const X r = romConstant(off & 0x7f, c);
+    fp_[n] = r;
+    fpsr_ = (fpsr_ & 0x00ff00ffu) | ccOf(r) | (c.exc & 0xff00);
+}
+
+void FpuCore::fmovecr882(int off, int n, Ctx& c) {
+    bool special;
+    const X x = romConstant882(off & 0x3f, c, special);
+    // 条件コードは、指数の値によらずこの規則で決まる (N は立たない)
+    const uint32_t cc = special ? (x.m << 1 ? CC_NAN : CC_I) : x.m ? 0u : (uint32_t)CC_Z;
+    fp_[n] = x;
+    fpsr_ = (fpsr_ & 0x00ff00ffu) | cc | (c.exc & 0xff00);
 }
 
 } // namespace m68k

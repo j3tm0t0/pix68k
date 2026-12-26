@@ -343,4 +343,64 @@ private:
     uint8_t zMuted_ = 0;       // ZUIKI: kZuikiMenuChord のうち、同時押しのあと離すまで送らないもの (ビット)
 };
 
+// ---- カーソルキーをテンキーの 8 / 2 / 4 / 6 として X68000 に送る (cursor_numpad=on。#676) ----
+//
+// 上の KeyRemap と違い、設定メニューに渡すキーを分けたあと (MenuKeyFilter のあと)、X68000 に送る直前に置き換える。
+// メニュー、ミキサー、文字入力の画面には、カーソルキーのまま届く。KeyRemap がほかのキーにしたもの (Pi 400 のラズベリー + ↑ など) は、
+// ここに来たときにはカーソルキーではないので、KeyRemap のほうが勝つ。
+// 置き換え先は本物のテンキーと同じ usage なので、両方を押したときは、両方を離すまで押したまま。
+static constexpr KeyLayerEntry kCursorNumpad[4] = {
+    {0x52, 0x60}, // ↑ → テンキーの 8
+    {0x51, 0x5a}, // ↓ → テンキーの 2
+    {0x50, 0x5c}, // ← → テンキーの 4
+    {0x4f, 0x5e}, // → → テンキーの 6
+};
+
+// ベアメタル版: down (X68000 に送るキー。usage ごとの 1 ビット) の中のカーソルキーを、テンキーに置き換える。
+// keys (KeyMerger) の先頭の usbSlots 台 (USB キーボード) が押しているものだけを置き換え、残りの枠 (POST /key、VNC) が
+// 押しているカーソルキーはそのまま残す。状態を持たず、送った分は KeyTracker が覚えているので、途中で設定が変わっても
+// 押したままにはならない (前のキーを離してから新しいキーを押す)
+template <typename Merger>
+inline void cursorKeysToNumpad(uint8_t down[32], const Merger& keys, int usbSlots) {
+    for (const KeyLayerEntry& e : kCursorNumpad) {
+        const uint8_t bit = (uint8_t)(1u << (e.from & 7));
+        if (!(down[e.from >> 3] & bit)) continue;
+        bool usb = false, other = false;
+        for (int s = 0; s < Merger::SLOTS; s++) {
+            if (!keys.holds(s, e.from)) continue;
+            if (s < usbSlots) usb = true;
+            else other = true;
+        }
+        if (!usb) continue;
+        if (!other) down[e.from >> 3] &= (uint8_t)~bit;
+        down[e.to >> 3] |= (uint8_t)(1u << (e.to & 7));
+    }
+}
+
+// ホスト版: キーが 1 つずつ「押した / 離した」で来るときの、同じ置き換え。置き換えるかは押した時点で決め、離すまで変えない
+class CursorNumpadKeys {
+public:
+    // キー u を押した / 離したときに、X68000 に送るキー。on はそのときの cursor_numpad= の値 (設定を変えた直後のキーから
+    // 反映するよう、ここには覚えない) (0 なら送らない: テンキーとカーソルキーの、もう片方を押したまま)
+    uint8_t event(uint8_t u, bool down, bool on) {
+        for (int i = 0; i < 4; i++) {
+            const uint8_t bit = (uint8_t)(1u << i);
+            if (u == kCursorNumpad[i].to) {
+                numpad_ = (uint8_t)(down ? numpad_ | bit : numpad_ & ~bit);
+                return (cursor_ & bit) ? 0 : u;
+            }
+            if (u == kCursorNumpad[i].from) {
+                if (down ? !on : !(cursor_ & bit)) return u;
+                cursor_ = (uint8_t)(down ? cursor_ | bit : cursor_ & ~bit);
+                return (numpad_ & bit) ? 0 : kCursorNumpad[i].to;
+            }
+        }
+        return u;
+    }
+
+private:
+    uint8_t numpad_ = 0; // 押している本物のテンキー (kCursorNumpad の順のビット)
+    uint8_t cursor_ = 0; // テンキーとして送った、押しているカーソルキー
+};
+
 } // namespace platform

@@ -24,12 +24,11 @@ public:
     // レポートを受け取り、送れるだけ送る
     template <typename Emit>
     bool report(int dx, int dy, uint8_t buttons, Emit&& emit) {
-        // 足す前に切り詰める (int の範囲を超えて足さないように)
-        dx_ = clampAcc(dx_ + clampAcc(dx));
-        dy_ = clampAcc(dy_ + clampAcc(dy));
-        latched_ |= (uint8_t)(buttons & ~buttons_);
+        dx_ = addClamped(dx_, dx);
+        dy_ = addClamped(dy_, dy);
+        latched_ |= (uint8_t)(buttons & ~buttons_); // 離していたのに押されていたボタン。離しても、送るまで残す
         buttons_ = buttons;
-        dirty_ = true;
+        dirty_ = true; // 変化がなくても、レポートごとに 1 回は送る
         return flush(emit);
     }
     // ボタンをすべて離したことにする (マウスが外れたとき)
@@ -56,8 +55,12 @@ public:
     bool pending() const { return dirty_; }
 
 private:
+    // 溜める量は int の範囲で飽和させる (pix68k の決めごと。#639)
+    static int addClamped(int sum, int d) {
+        const int64_t v = (int64_t)sum + d;
+        return v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : (int)v;
+    }
     int clamp(int v) const { return v > limit_ ? limit_ : v < -limit_ ? -limit_ : v; }
-    static int clampAcc(int v) { return v > (1 << 20) ? (1 << 20) : v < -(1 << 20) ? -(1 << 20) : v; }
     int limit_;
     int dx_ = 0, dy_ = 0;
     uint8_t buttons_ = 0, latched_ = 0;
@@ -97,136 +100,170 @@ struct GamePadInput {
     int value[2] = {0, 0}, minimum[2] = {0, 0}, maximum[2] = {255, 255};
 };
 
-// USB のコンフィグレーション記述子 (全体) から、インタフェース iface の HID 記述子 (0x21) を探し、
-// レポート記述子 (種類 0x22) の種類と長さを読む。HID 記述子には bNumDescriptors (5 バイト目) 個の
-// 「種類 1 バイト + 長さ 2 バイト」が並ぶので、その中からレポート記述子を探す (bLength に収まる分だけ見る)。
-// 見つかれば true。インタフェースの HID 記述子に 0x22 がなければ、その場で false
+// コンフィグレーション記述子 (config から total バイト。インタフェースなどの記述子が後ろに続く) の中の、インタフェース
+// iface の HID 記述子の先頭。なければ nullptr。返した記述子は bLength (先頭のバイト) の終わりまで total に収まっている。
+// 記述子はどれも先頭が長さ、次が種類 (USB 2.0 の 9.5)。インタフェース記述子の 3 バイト目が番号、4 バイト目が代替設定
+// (同 9.6.5)、HID 記述子の種類は $21 (HID 1.11 の 7.1)。
+// 決めごと (#639): 代替設定 0 の HID 記述子だけを見る。探す途中に、長さが 2 より小さいか total をはみ出す記述子があれば nullptr
+inline const uint8_t* hidDescriptor(const uint8_t* config, unsigned total, int iface) {
+    enum { DESC_INTERFACE = 0x04, DESC_HID = 0x21 };
+    bool inside = false; // 探しているインタフェースの代替設定 0 の中
+    for (unsigned at = 0; total - at >= 2;) {
+        const uint8_t* d = config + at;
+        const unsigned size = d[0];
+        if (size < 2 || size > total - at) return nullptr;
+        if (d[1] == DESC_INTERFACE) inside = size >= 4 && d[2] == iface && d[3] == 0;
+        else if (d[1] == DESC_HID && inside) return d;
+        at += size;
+    }
+    return nullptr;
+}
+
+// インタフェース iface のレポート記述子の種類 ($22) と長さ。読めなければ false (そのときの type と length は決めない)。
+// HID 記述子 (HID 1.11 の 6.2.1) は、6 バイト目が続く記述子の数で、7 バイト目から種類 1 バイトと長さ 2 バイト (下位が先)
+// の組が並ぶ。物理記述子 ($23) が先に来ることもあるので、$22 を探す
 inline bool hidReportDescriptorInfo(const uint8_t* config, unsigned total, int iface, uint8_t& type, unsigned& length) {
-    bool inIface = false;
-    for (unsigned i = 0; i + 2 <= total;) {
-        const unsigned len = config[i];
-        const uint8_t kind = config[i + 1];
-        if (len < 2 || i + len > total) return false;
-        if (kind == 0x04 && len >= 9) { // インタフェース記述子 (代替設定 0 だけ見る)
-            inIface = config[i + 2] == iface && config[i + 3] == 0;
-        } else if (kind == 0x21 && inIface && len >= 6) { // HID 記述子
-            const unsigned count = config[i + 5];
-            for (unsigned k = 0; k < count && 6 + 3 * k + 3 <= len; k++) {
-                const unsigned at = i + 6 + 3 * k;
-                if (config[at] != 0x22) continue;
-                type = config[at];
-                length = (unsigned)config[at + 1] | (unsigned)config[at + 2] << 8;
-                return length != 0;
-            }
-            return false;
-        }
-        i += len;
+    const uint8_t* d = hidDescriptor(config, total, iface);
+    if (!d || d[0] < 6) return false;
+    const uint8_t* const end = d + d[0]; // 数 (bNumDescriptors) が多すぎても、記述子の外は読まない
+    const uint8_t* p = d + 6;
+    for (int n = d[5]; n > 0 && end - p >= 3; n--, p += 3) {
+        if (p[0] != 0x22) continue;
+        type = p[0];
+        length = p[1] | (unsigned)p[2] << 8;
+        return length != 0;
     }
     return false;
 }
 
-// USB のコンフィグレーション記述子 (全体) から、インタフェース iface の HID 記述子の bCountryCode を読む。
-// 見つかれば true (値が 0 なら、キーボードが国を示していない)
+// インタフェース iface の HID 記述子の bCountryCode (HID 1.11 の 6.2.1 の 5 バイト目。0 は国を示していない)。読めなければ false
 inline bool hidCountryCode(const uint8_t* config, unsigned total, int iface, uint8_t& country) {
-    bool inIface = false;
-    for (unsigned i = 0; i + 2 <= total;) {
-        const unsigned len = config[i];
-        const uint8_t kind = config[i + 1];
-        if (len < 2 || i + len > total) return false;
-        if (kind == 0x04 && len >= 9) {
-            inIface = config[i + 2] == iface && config[i + 3] == 0;
-        } else if (kind == 0x21 && inIface && len >= 6) {
-            country = config[i + 4];
-            return true;
-        }
-        i += len;
-    }
-    return false;
+    const uint8_t* d = hidDescriptor(config, total, iface);
+    if (!d || d[0] < 5) return false;
+    country = d[4];
+    return true;
 }
 
-// USB HID のレポート記述子から、ゲームパッドの最初のハットの論理最小値と論理最大値を読む。
-// Circle の CUSBGamePadStandardDevice::DecodeReport() と同じ順に項目を見る (ジョイスティックかゲームパッドの
-// 用途のあとに出てくる最初のハット。ボタンの Usage Page のあとの用途はハットとみなさない)。
-// さらに Usage Page が Generic Desktop のときだけハットとみなし、論理範囲が 8 方向 (最大 - 最小 = 7) で
-// なければ使わない。見つかれば true
+// レポート記述子から、最初のハットの論理最小値と論理最大値を読む。8 方向 (最大値 - 最小値 = 7) のハットだけを使う
+// (決めごと。#639)。読めなければ false。
+// 項目の形は HID 1.11 の 6.2.2.2 (短い項目) と 6.2.2.4〜6.2.2.8、値は 5.8 (2 の補数、下位が先)。用途は HUT 1.5 の 4 章:
+// Generic Desktop ($01) の Joystick ($04) か Game Pad ($05) の中の Hat Switch ($39)。
+// どの項目を最初のハットとするかは、値を読む Circle (CUSBGamePadStandardDevice::DecodeReport()) に合わせる。Circle は:
+// - 用途の値だけを見て、Usage Page は Button ($09) への切り替えしか見ない。ハットとみなすのは、ゲームパッドの用途のあと、
+//   前の軸かボタンの Input が済んでから来た $39
+// - Input (Data、Variable) で Report Count が 1 以上のときに値を入れる。ほかの Input では状態を変えない
+// - 2 つ目の Report ID の項目で読むのをやめる (0 でない Report ID のとき)。そこから先のハットは、ないものとみなす (決めごと)
+// Circle が最初のハットとした項目が Generic Desktop のハットでなければ、あとに本物のハットがあっても false (決めごと。
+// Circle が渡す値と論理範囲が食い違わないように)。
+// Push / Pop (6.2.2.7) は Circle は無視するが、範囲は HID のとおりに読む。積める深さを 4 とし、あふれたときと、
+// Push のない Pop があったときは false にする (決めごと)
+// 論理範囲が書かれていなければ物理範囲を使うのも Circle と同じ (決めごと。HID の規格にはない)。
+// 長い項目 (6.2.2.3) がハットより前にあれば false (決めごと)
 inline bool hidHatLogicalRange(const uint8_t* desc, unsigned len, int& lmin, int& lmax) {
-    enum { NONE, PAD, BUTTON, HAT, AXIS } state = NONE;
-    const int UNDEF = -123456789;
-    int page = 0, mn = UNDEF, mx = UNDEF, pmn = UNDEF, pmx = UNDEF;
-    unsigned i = 0;
-    while (i < len) {
-        const uint8_t item = desc[i++];
-        if (item == 0xfe) return false; // 長い項目 (ゲームパッドでは使わない)
-        static const unsigned kSize[4] = {0, 1, 2, 4};
-        const unsigned n = kSize[item & 3];
-        if (i + n > len) return false;
-        int32_t arg = 0;
-        if (n == 1) arg = (int8_t)desc[i];
-        else if (n == 2) arg = (int16_t)(desc[i] | desc[i + 1] << 8);
-        else if (n == 4) arg = (int32_t)((uint32_t)desc[i] | (uint32_t)desc[i + 1] << 8 | (uint32_t)desc[i + 2] << 16 |
-                                         (uint32_t)desc[i + 3] << 24);
-        i += n;
-        switch (item & 0xfc) {
+    enum { PAGE_DESKTOP = 0x01, PAGE_BUTTON = 0x09 };
+    enum { USAGE_JOYSTICK = 0x04, USAGE_GAMEPAD = 0x05, USAGE_X = 0x30, USAGE_SLIDER = 0x36, USAGE_HAT = 0x39 };
+    struct Limit {
+        bool set;
+        int32_t value;
+    };
+    // グローバル項目のうち使うもの。Push / Pop (6.2.2.7) で出し入れする
+    struct Globals {
+        uint32_t page;
+        Limit logicalMin, logicalMax, physicalMin, physicalMax;
+    };
+    static constexpr int STACK = 4;
+    Globals g = {}, saved[STACK];
+    int depth = 0;
+    enum { OUTSIDE, PAD, BUTTON, AXIS, HAT } state = OUTSIDE; // Circle の状態
+    bool pad = false;     // Generic Desktop の Joystick か Game Pad が出てきた
+    bool desktop = false; // 状態を HAT にした $39 が、Generic Desktop のものか
+    uint32_t count = 0, reportId = 0;
+    for (unsigned at = 0; at < len;) {
+        const unsigned prefix = desc[at++];
+        if (prefix == 0xfe) return false; // 長い項目
+        const unsigned size = (prefix & 3) == 3 ? 4 : prefix & 3;
+        if (size > len - at) return false; // 途中で切れている
+        uint32_t u = 0;
+        for (unsigned i = 0; i < size; i++) u |= (uint32_t)desc[at + i] << (8 * i);
+        at += size;
+        // 符号を付けた値 (5.8)
+        const int32_t s = size == 1 ? (int8_t)u : size == 2 ? (int16_t)u : (int32_t)u;
+        switch (prefix & 0xfc) {
         case 0x04: // Usage Page
-            page = arg & 0xffff;
-            if (page == 0x09 && state == PAD) state = BUTTON;
+            g.page = u;
+            if (u == PAGE_BUTTON && state == PAD) state = BUTTON;
+            break;
+        case 0x14: g.logicalMin = {true, s}; break;
+        case 0x24: g.logicalMax = {true, s}; break;
+        case 0x34: g.physicalMin = {true, s}; break;
+        case 0x44: g.physicalMax = {true, s}; break;
+        case 0x84: // Report ID
+            if (reportId != 0) return false;
+            reportId = u;
+            break;
+        case 0x94: count = u; break; // Report Count
+        case 0xa4:                   // Push
+            if (depth == STACK) return false;
+            saved[depth++] = g;
+            break;
+        case 0xb4: // Pop
+            if (depth == 0) return false;
+            g = saved[--depth];
             break;
         case 0x08: // Usage
-            if (page != 0x01) break;
-            if (arg == 0x04 || arg == 0x05) state = PAD;                       // Joystick、Game Pad
-            else if (arg == 0x39 && state == PAD) state = HAT;                   // Hat switch
-            else if (arg >= 0x30 && arg <= 0x36 && state == PAD) state = AXIS; // 軸
-            break;
-        case 0x14: mn = arg; break;  // Logical Minimum
-        case 0x24: mx = arg; break;  // Logical Maximum
-        case 0x34: pmn = arg; break; // Physical Minimum
-        case 0x44: pmx = arg; break; // Physical Maximum
-        case 0x80: // Input
-            if ((arg & 3) == 2) {
-                if (state == HAT) {
-                    lmin = mn != UNDEF ? mn : pmn;
-                    lmax = mx != UNDEF ? mx : pmx;
-                    // 差は 64 ビットで計算する (4 バイトの値で int があふれないように)
-                    return lmin != UNDEF && lmax != UNDEF && (int64_t)lmax - (int64_t)lmin == 7;
-                }
-                if (state == AXIS || state == BUTTON) state = PAD;
+            if (u == USAGE_JOYSTICK || u == USAGE_GAMEPAD) {
+                state = PAD;
+                if (g.page == PAGE_DESKTOP) pad = true;
+            } else if (state == PAD && u == USAGE_HAT) {
+                state = HAT;
+                desktop = g.page == PAGE_DESKTOP;
+            } else if (state == PAD && u >= USAGE_X && u <= USAGE_SLIDER) {
+                state = AXIS;
             }
             break;
-        default:
-            break;
+        case 0x80: { // Input
+            if ((u & 3) != 2 || state == OUTSIDE) break;
+            const bool hat = state == HAT && count != 0;
+            state = PAD;
+            if (!hat) break;
+            const Limit& lo = g.logicalMin.set ? g.logicalMin : g.physicalMin;
+            const Limit& hi = g.logicalMax.set ? g.logicalMax : g.physicalMax;
+            if (!pad || !desktop || !lo.set || !hi.set) return false;
+            if ((int64_t)hi.value - lo.value != 7) return false;
+            lmin = lo.value;
+            lmax = hi.value;
+            return true;
+        }
+        default: break;
         }
     }
     return false;
 }
 
-// USB ゲームパッドのハットの値を GamePadInput::hat の形 (0 上 ... 7 左上、8 離している) に直す。
-// Circle (usbgamepadstandard.cpp) はハットの値から論理最小値を引かずに渡すので、論理範囲が 1-8 の機種は
-// 離していると 0 を返し、そのままでは「上」に見える (押した向きも 45 度ずれる)。
-// 論理最小値が分かっていれば (レポート記述子を読めた、設定で決めた、Circle が配置を知っている機種) reset(min) で決める。
-// 分からなければ (reset(-1)) 値から決める:
-//   - 0 と 8 のうち先に来たほうを離した値とみなす: 8 なら 0-7 の機種、0 なら 1-8 の機種
-//     (見誤るのは、押したままつないだとき。それまでの 1-7 は 0-7 の機種として読む)
-//   - 9 以上の値が来たら 0-7 の機種に直す (1-8 の機種は 0-8 しか返さない)
+// ハットの生の値を、0 (上) から時計回りに 7 (左上)、離しているときは 8 に直す。Circle は論理最小値を引かずに渡すので、
+// 上が 0 の機種 (0-7) と 1 の機種 (1-8) がある。範囲の外の値は離している (HUT 1.5 の Hat Switch の Null state)。
+// 論理最小値が分からないときに値から決める方法は pix68k の決めごと (docs/baremetal.md のハットの段落):
+// 0 と 8 のうち先に来たほうを離した値とみなし、8 なら 0-7、0 なら 1-8 の機種とする。9 以上が来たら 0-7 に直す
 class HatDecoder {
 public:
-    // base: 論理最小値 (0 か 1)。-1 なら値から決める
+    // base: 論理最小値 (0 か 1)。ほかの値なら、来た値から決める
     void reset(int base = -1) {
-        fixed_ = base == 0 || base == 1;
-        base_ = fixed_ ? base : -1;
+        known_ = base == 0 || base == 1;
+        base_ = known_ ? base : -1;
     }
     int decode(int raw) {
-        if (!fixed_) {
-            if (raw >= 9) base_ = 0;
-            else if (base_ < 0 && raw == 8) base_ = 0;
-            else if (base_ < 0 && raw == 0) base_ = 1;
+        if (!known_) {
+            if (raw > 8) base_ = 0;
+            else if (base_ < 0 && (raw == 0 || raw == 8)) base_ = raw == 0 ? 1 : 0;
         }
-        int v = raw - (base_ < 0 ? 0 : base_);
-        return v >= 0 && v <= 7 ? v : 8;
+        const int up = base_ == 1 ? 1 : 0; // 決まるまでは 0-7 として読む
+        return raw >= up && raw <= up + 7 ? raw - up : 8;
     }
-    int base() const { return base_; } // -1 はまだ決まっていない
+    // 上の値 (0 か 1)。まだ決まっていなければ -1
+    int base() const { return base_; }
 
 private:
-    bool fixed_ = false;
+    bool known_ = false; // reset() で決めた (値を見て変えない)
     int base_ = -1;
 };
 
@@ -655,7 +692,7 @@ private:
 // Start を押している間は Select + 上で開かない (上と Start を押したまま Select を足したときは、リセットだけにする)。
 // Start を先に離しても、Select と上を離して押し直すまでは開かない
 // メニューの中は、キーボードのメニューのキーに置き換える: 上下左右 (十字キー、ハット、アナログ軸。joystickBits() の方向) は
-// ↑↓←→、トリガ A (A、上のボタン) は Enter、トリガ B (B、左のボタン) は Esc。閉じるのは Scroll Lock (isMenuKey()) として渡す。
+// ↑↓←→、トリガ A (A、上のボタン) は Enter、トリガ B (B、左のボタン) は Esc、L1 / R1 (known だけ) は PageUp / PageDown。閉じるのは Scroll Lock (isMenuKey()) として渡す。
 // 配置の分からないゲームパッドでは開けないが、開いているメニューの中ではボタン 1 / 2 とハット、軸で操作できる。
 // メニューを閉じたときに押していたボタンと方向は、一度離すまで X68000 に送らない (closed())
 class PadMenuInput {
@@ -667,7 +704,8 @@ public:
     };
     static constexpr unsigned HOME_BITS = 1u << 0;
     static constexpr unsigned SELECT_BITS = (1u << 11) | (1u << 20);
-    static constexpr int MAX_EVENTS = 6;
+    static constexpr unsigned PAGE_UP_BITS = 1u << 5, PAGE_DOWN_BITS = 1u << 6; // L1、R1
+    static constexpr int MAX_EVENTS = 8;
 
     // ゲームパッドの状態 (known、buttons) と、そこから作ったジョイスティックのビット (joystickBits()) を受け取る。
     // menuOpen: いまメニューを開いているか (開くと決めて、まだ開いていないときも true)
@@ -681,24 +719,30 @@ public:
         const bool start = known && (buttons & PadResetCombo::START_BITS) != 0;
         const bool toggle = (home && !home_) || (combo && !combo_ && !start);
         const uint8_t pressed = (uint8_t)(bits & ~bits_);
+        const unsigned pages = known ? buttons & (PAGE_UP_BITS | PAGE_DOWN_BITS) : 0, pagePressed = pages & ~pages_;
+        pages_ = pages;
+        pagesHeld_ &= pages;
         home_ = home;
         combo_ = combo;
         bits_ = bits;
         mask_ &= bits;     // 離した方向とボタンは隠すのをやめる
         menuHeld_ &= bits; // 離した方向は繰り返さない
-        if (!menuOpen) menuHeld_ = 0;
+        if (!menuOpen) menuHeld_ = 0, pagesHeld_ = 0;
         if (menuOpen) {
             if (toggle) {
                 events[nEvents++] = menu_key::SCROLL_LOCK;
                 return MENU;
             }
             menuHeld_ |= pressed;
+            pagesHeld_ |= pagePressed;
             if (pressed & S::JOY_UP) events[nEvents++] = menu_key::UP;
             if (pressed & S::JOY_DOWN) events[nEvents++] = menu_key::DOWN;
             if (pressed & S::JOY_LEFT) events[nEvents++] = menu_key::LEFT;
             if (pressed & S::JOY_RIGHT) events[nEvents++] = menu_key::RIGHT;
             if (pressed & S::JOY_A) events[nEvents++] = menu_key::ENTER;
             if (pressed & S::JOY_B) events[nEvents++] = menu_key::ESC;
+            if (pagePressed & PAGE_UP_BITS) events[nEvents++] = menu_key::PAGE_UP;
+            if (pagePressed & PAGE_DOWN_BITS) events[nEvents++] = menu_key::PAGE_DOWN;
             return MENU;
         }
         if (toggle) return OPEN;
@@ -710,9 +754,10 @@ public:
     void closed() {
         mask_ = bits_;
         menuHeld_ = 0;
+        pagesHeld_ = 0;
     }
     // メニューの中で押した方向を忘れる (X68000 を動かす前。メニューを開いていることにして update() を呼ぶので)
-    void forgetHeld() { menuHeld_ = 0; }
+    void forgetHeld() { menuHeld_ = 0, pagesHeld_ = 0; }
     // メニューのキー u に当たる方向を、メニューの中で押してから押し続けているか (↑↓←→ の繰り返し。MenuKeyRepeat)。
     // メニューを開く前から押していた方向 (もう 1 台のパッドで押したままの方向など) は数えない
     bool holds(uint8_t u) const {
@@ -722,6 +767,8 @@ public:
         case menu_key::DOWN: return (menuHeld_ & S::JOY_DOWN) != 0;
         case menu_key::LEFT: return (menuHeld_ & S::JOY_LEFT) != 0;
         case menu_key::RIGHT: return (menuHeld_ & S::JOY_RIGHT) != 0;
+        case menu_key::PAGE_UP: return (pagesHeld_ & PAGE_UP_BITS) != 0;
+        case menu_key::PAGE_DOWN: return (pagesHeld_ & PAGE_DOWN_BITS) != 0;
         default: return false;
         }
     }
@@ -730,6 +777,7 @@ public:
     void reset() {
         home_ = combo_ = false;
         bits_ = mask_ = menuHeld_ = 0;
+        pages_ = pagesHeld_ = 0;
     }
 
 private:
@@ -737,6 +785,7 @@ private:
     uint8_t bits_ = 0;                // 前のレポートのジョイスティックのビット
     uint8_t mask_ = 0;                // メニューを閉じたときに押していて、まだ離していないビット
     uint8_t menuHeld_ = 0;            // メニューの中で新しく押して、まだ離していない方向とボタン
+    unsigned pages_ = 0, pagesHeld_ = 0; // L1 / R1 の、前のレポートで押していたものと、メニューの中で押してまだ離していないもの
 };
 
 // 2 台のゲームパッドの、1 回の入力の更新でのリセット (PadResetCombo) と設定メニュー (PadMenuInput) の判定 (ホスト版。
@@ -748,7 +797,7 @@ class PadPairInput {
 public:
     struct Pad {
         bool present = false; // つないでいる (配置は分かっているものとする)
-        unsigned buttons = 0; // TGamePadButton のビット (Home、Select、Start だけ見る)
+        unsigned buttons = 0; // TGamePadButton のビット (Home、Select、Start、L1、R1 だけ見る)
         uint8_t bits = 0;     // ジョイスティックのビット
     };
     struct Result {
@@ -756,6 +805,7 @@ public:
         uint8_t joy[2] = {0, 0}; // X68000 に送るジョイスティックのビット
         uint8_t events[2 * PadMenuInput::MAX_EVENTS]; // メニューに渡すキー (1 台目、2 台目の順)
         int nEvents = 0;
+        int from = 0; // メニューを開いたか、最後のキーを出したパッド (操作の案内を合わせる)
     };
     Result update(const Pad pads[2], bool menuOpen) {
         Result r;
@@ -767,8 +817,14 @@ public:
             uint8_t out = 0;
             int n = 0;
             switch (menu_[i].update(pads[i].present, pads[i].buttons, pads[i].bits, menuOpen, out, r.events + r.nEvents, n)) {
-            case PadMenuInput::OPEN: r.open = true; break;
-            case PadMenuInput::MENU: r.nEvents += n; break;
+            case PadMenuInput::OPEN:
+                r.open = true;
+                r.from = i;
+                break;
+            case PadMenuInput::MENU:
+                r.nEvents += n;
+                if (n > 0) r.from = i;
+                break;
             case PadMenuInput::PASS: r.joy[i] = out; break;
             }
         }
@@ -788,49 +844,54 @@ private:
     bool menuWasOpen_ = false;
 };
 
-// USB キーボードの LED を送る。送れなかったら、間を空けて (1 回目は retryTicks、そのあと 2 倍ずつ)
-// MAX_TRIES 回まで送り直す。LED の値が変わったら、すぐに送る。now と retryTicks の単位は呼ぶ側が決める
+// キーボードの LED を送る。送れなかったら、間を空けて決まった回数だけ送り直す (LED を受け取らないキーボードに送り続けない)。
+// 送り直しの決まりは pix68k の決めごと (#639): 間隔は失敗するたびに 2 倍 (retryTicks の 1 倍から 16 倍まで)、
+// 送り直しは 6 回まで。値が変わったら、待たずに送って初めから数え直す。時刻の単位は呼ぶ側が決める
 class LedSender {
 public:
-    static constexpr int MAX_TRIES = 6; // 最初の 1 回を含む
+    static constexpr int MAX_TRIES = 7; // 1 つの値を送ろうとする回数 (はじめの 1 回と、送り直しの 6 回)
 
     explicit LedSender(uint64_t retryTicks) : retryTicks_(retryTicks) {}
+    // 何も送っていない状態に戻す (キーボードをつないだとき)
     void reset() {
-        sent_ = -1;
-        want_ = -1;
+        haveSent_ = haveWant_ = false;
         tries_ = 0;
-        next_ = 0;
     }
     enum Result { IDLE, SENT, FAILED };
-    // send(leds) は送れたら true を返す。送ろうとしなければ IDLE
+    // 今の値 want を、送る必要があれば send(want) で 1 回だけ送る (send は送れたら true)。now は減らない時刻
     template <typename Send>
     Result update(int want, uint64_t now, Send&& send) {
-        if (want != want_) {
-            // 頼まれた値が変わった: 失敗した回数を数え直し、すぐ送る
+        if (!haveWant_ || want != want_) {
+            haveWant_ = true;
             want_ = want;
             tries_ = 0;
-            next_ = now;
         }
-        if (want == sent_) return IDLE;
-        if (tries_ >= MAX_TRIES || now < next_) return IDLE;
-        if (send(want)) {
-            sent_ = want;
-            tries_ = 0;
-            return SENT;
+        if (haveSent_ && want == sent_) return IDLE;
+        if (tries_ >= MAX_TRIES) return IDLE;
+        if (tries_ > 0) {
+            const int doubled = tries_ - 1 < MAX_DOUBLED ? tries_ - 1 : MAX_DOUBLED;
+            if (now - failedAt_ < retryTicks_ << doubled) return IDLE;
         }
-        next_ = now + (retryTicks_ << (tries_ < 16 ? tries_ : 16));
-        tries_++;
-        return FAILED;
+        if (!send(want)) {
+            tries_++;
+            failedAt_ = now;
+            return FAILED;
+        }
+        haveSent_ = true;
+        sent_ = want;
+        tries_ = 0;
+        return SENT;
     }
-    // 今の値を送ろうとして失敗した回数 (1 なら初めて失敗した、MAX_TRIES ならもう送らない)
+    // 今の値を続けて失敗した回数 (送れたら 0)
     int tries() const { return tries_; }
 
 private:
+    static constexpr int MAX_DOUBLED = 4; // 間隔を 2 倍にする回数の上限 (16 倍)
     uint64_t retryTicks_;
-    int sent_ = -1; // 送れた値 (-1 はまだ送っていない)
-    int want_ = -1; // 前に呼ばれたときに頼まれた値
+    uint64_t failedAt_ = 0; // 最後に失敗した update() の時刻
+    int want_ = 0, sent_ = 0; // 今の値と、最後に送れた値
+    bool haveWant_ = false, haveSent_ = false;
     int tries_ = 0;
-    uint64_t next_ = 0;
 };
 
 } // namespace platform

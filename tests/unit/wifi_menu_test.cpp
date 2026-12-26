@@ -234,8 +234,11 @@ public:
     void wifiPageOpen(bool o) override { open = o; }
 };
 
+bool g_paged = false; // ページに分けた並び (#651) で同じ試験をする。Wi-Fi と Bluetooth は System のページにある
+
 class Host : public MenuHost {
 public:
+    MenuLayout menuLayout() const override { return g_paged ? MENU_LAYOUT_PAGES : MENU_LAYOUT_CLASSIC; }
     FakeWifi* wifi = nullptr;
     int restarts = 0;
     Settings restarted;
@@ -257,7 +260,16 @@ public:
 };
 
 // 主のページの label の項目まで下へ動かす
+bool onPage(Menu& m, const char* label) {
+    for (int i = 0; i < 60; i++) {
+        if (strcmp(m.currentLabel(), label) == 0) return true;
+        m.key(menu_key::DOWN);
+    }
+    return false;
+}
 bool moveTo(Menu& m, const char* label) {
+    // ページに分けた並びで、このページになければ、最初のページからは System に入り、System からは最初のページに戻る
+    if (g_paged && !onPage(m, label)) m.key(onPage(m, "System") ? menu_key::ENTER : menu_key::ESC);
     for (int i = 0; i < 60; i++) {
         if (strcmp(m.currentLabel(), label) == 0) return true;
         m.key(menu_key::DOWN);
@@ -781,7 +793,7 @@ void testScanCursorFollows() {
 
 } // namespace
 
-int main() {
+void runAll() {
     testSha1AndPbkdf2();
     testCfgParse();
     testCfgApply();
@@ -796,5 +808,11 @@ int main() {
     testReconnectSettles();
     testReconnectFailures();
     testScanCursorFollows();
+}
+
+int main() {
+    runAll();
+    g_paged = true;
+    runAll();
     return finish();
 }

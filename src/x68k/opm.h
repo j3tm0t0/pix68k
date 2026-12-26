@@ -1,5 +1,4 @@
 // この OPM の実装は ymfm (https://github.com/aaronsgiles/ymfm) をもとにしている。
-// 表 (DT2、EG の変化量など) と式 (周波数、エンベロープ、フィードバック、LFO、PMS、ノイズ) は ymfm と同じ。
 // ymfm の著作権表示、条件、免責は次のとおり:
 //
 // BSD 3-Clause License
@@ -43,12 +42,10 @@
 // LFO (のこぎり波 / 矩形波 / 三角波 / ノイズ) による AM / PM、チャネル 7 のノイズ、L / R の出力を作る。
 //
 // ymfm (BSD-3-Clause、Copyright (c) 2021, Aaron Giles。全文は上) をもとにした。YM2151 のデータシートも参考にした。
-// 正弦波、指数、音程の表は起動時に式から作る (ベアメタルには libm がないため)。DT1 の表はデータシートの値。
 // 内側のループは整数だけで計算する。
 //
 // X68000 では、レジスタ $1B の bit7 (この実装では CT2 と呼ぶ) が ADPCM のクロック (0 = 8MHz、1 = 4MHz)、
-// bit6 (CT1) が FDC の強制レディにつながる。IPL ROM の IOCS は、ADPCM の 3.9kHz / 5.2kHz のときだけ bit7 を立て
-// ($FF9AA0 付近)、FDC の準備では bit6 を立てて戻す ($FF8B70 付近)。
+// bit6 (CT1) が FDC の強制レディにつながる (Inside X68000 の PDF 302 ページ、印刷 298 ページ)。
 // ベアメタルでも使えるよう、例外、RTTI、STL は使わない。
 #pragma once
 
@@ -62,6 +59,15 @@ class Opm {
 public:
     void state(StateIO& s); // 状態の保存と復元 (x68k/state.h、state.cpp)
     static constexpr int CLOCKS_PER_SAMPLE = 64;
+    // データを書いてから状態の BUSY (bit7) が立つまでのクロック数 (4MHz) の最小。書くたびに 0 から 3 のずれを足す (write())。
+    // X68030 Compact と、XVI の 10 / 16 / 24MHz で測った値から決めた見積もり (docs/x68030.md の「OPM の BUSY と
+    // 読み書きの時間」): 実機は、書いてから約 0.6 から 1.1 マイクロ秒の間に立ち、約 16 マイクロ秒見えて消える。
+    // ずれの 3 は見積もりの外で、書き直すループが時刻のかみ合いで止まらないように、まれに (64 回に 1 回) 入れる
+    static constexpr uint32_t BUSY_RISE = 3;
+    static constexpr uint32_t BUSY_JITTER = 3;
+    // 見えている間の長さ。busy_ がこれより大きい間は、書いたがまだ立っていない
+    static constexpr uint32_t BUSY_VISIBLE = 64;
+    static constexpr uint32_t BUSY_MAX = BUSY_VISIBLE + BUSY_RISE + BUSY_JITTER;
 
     Opm();
     void reset();
@@ -138,8 +144,9 @@ private:
     uint8_t reg_[256] = {};
     uint8_t addr_ = 0;
     uint8_t status_ = 0; // bit1 タイマ B、bit0 タイマ A
-    uint8_t pad0_[2] = {};
-    uint32_t busy_ = 0;  // BUSY が消えるまでのクロック数
+    // BUSY のずれを決める擬似乱数の状態 (write())。前は詰め物 (いつも 0) だった所で、0 から始めてよい。ステートの並びは変わらない
+    uint16_t busyRandom_ = 0;
+    uint32_t busy_ = 0;  // BUSY が消えるまでのクロック数 (立つ前の分も含む。最大 BUSY_MAX)
 
     // タイマ (サンプル単位で数える)
     uint32_t timerA_ = 0, timerB_ = 0; // 次のオーバーフローまでのサンプル数
@@ -152,10 +159,10 @@ private:
     uint32_t lfoStep_ = 0;
     uint8_t lfoPhase_ = 0;
     uint8_t lfoNoise_ = 0;
-    bool lfoDirty_ = false; // AMD / PMD / 波形を書いたので、AM / PM の値を計算し直す
+    bool lfoDirty_ = false;
     uint8_t pad2_ = 0;
-    int32_t lfoAm_ = 0; // 0..254
-    int32_t lfoPm_ = 0; // -128..127 に PMD を掛けたもの
+    int32_t lfoAm_ = 0;
+    int32_t lfoPm_ = 0;
     int32_t lastPm_ = 0;
     uint8_t amd_ = 0, pmd_ = 0;
     uint8_t pad3_[2] = {};

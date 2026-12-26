@@ -7,6 +7,9 @@
 #include <atomic>
 #include <thread>
 
+#ifndef _WIN32
+#include "host_nat.h"
+#endif
 #include "platform/ether_peer.h"
 #include "platform/frame_ring.h"
 #include "platform/settings.h"
@@ -378,7 +381,41 @@ private:
 
 } // namespace
 
+bool isHostNatLink(const char* spec) { return strcmp(spec, "nat") == 0; }
+
+#ifdef _WIN32
+// nat は POSIX のソケットで書いたので、Windows 版には入れていない (openHostEtherLink() が使えないと知らせる)
+void hostEtherDropConnections(x68k::EtherLink*) {}
+#else
+// 最後に開いた nat の口 (x68k は RTTI なしで作るので、dynamic_cast の代わりにポインタを比べて見分ける)
+static HostNat* sNat = nullptr;
+
+void hostEtherDropConnections(x68k::EtherLink* link) {
+    if (link && link == sNat) sNat->reset();
+}
+#endif
+
 x68k::EtherLink* openHostEtherLink(const char* spec, const uint8_t mac[6], char* err, size_t errSize) {
+    if (isHostNatLink(spec)) {
+#ifdef _WIN32
+        snprintf(err, errSize, "nat: not available on Windows");
+        return nullptr;
+#else
+        HostNat* nat = new HostNat;
+        sNat = nat;
+        const uint32_t dns = nat->dnsAddr();
+        if (dns)
+            printf("neptune: nat: X68000 10.0.2.15/24 (DHCP), gateway 10.0.2.2 (this host), DNS 10.0.2.3 -> %u.%u.%u.%u\n",
+                   dns >> 24, dns >> 16 & 0xff, dns >> 8 & 0xff, dns & 0xff);
+        else
+            printf("neptune: nat: X68000 10.0.2.15/24 (DHCP), gateway 10.0.2.2 (this host), DNS 10.0.2.3 -> none "
+                   "(no IPv4 nameserver in /etc/resolv.conf)\n");
+        return nat;
+#endif
+    }
+#ifndef _WIN32
+    sNat = nullptr; // nat でない口を開いた (前の nat の口は閉じてある)
+#endif
     const char* arg = "";
     switch (platform::parseNeptuneLink(spec, arg)) {
     case platform::NeptuneLink::DEFAULT:
@@ -420,7 +457,7 @@ x68k::EtherLink* openHostEtherLink(const char* spec, const uint8_t mac[6], char*
         // ベアメタル版と同じ設定ファイルを使えるよう、ホスト版では echo にする (警告は main() が出す)
         return new platform::EchoPeer;
     default:
-        snprintf(err, errSize, "unknown link '%s' (echo, loopback, pcap:IF, tap:NAME)", spec);
+        snprintf(err, errSize, "unknown link '%s' (echo, loopback, pcap:IF, tap:NAME, nat)", spec);
         return nullptr;
     }
 }

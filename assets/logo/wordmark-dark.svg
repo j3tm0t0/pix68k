@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="264.75" height="64" viewBox="0 0 264.75 64" role="img" aria-label="pix68k">
+<!-- pix68k のロゴ。(c) pix68k project、CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)。tools/gen_logo.py が作った (手で直さない) -->
+  <rect x="2" y="2" width="60" height="60" rx="10" fill="#b8234f"/>
+  <rect x="9" y="8" width="46" height="14" rx="2" fill="#2a0a14"/>
+  <circle cx="14" cy="12" r="1.8" fill="#f2c14e"/>
+  <circle cx="14" cy="18" r="1.8" fill="#f2c14e"/>
+  <circle cx="20" cy="12" r="1.8" fill="#f2c14e"/>
+  <circle cx="20" cy="18" r="1.8" fill="#f2c14e"/>
+  <circle cx="26" cy="12" r="1.8" fill="#f2c14e"/>
+  <circle cx="26" cy="18" r="1.8" fill="#f2c14e"/>
+  <circle cx="32" cy="12" r="1.8" fill="#f2c14e"/>
+  <circle cx="32" cy="18" r="1.8" fill="#f2c14e"/>
+  <circle cx="38" cy="12" r="1.8" fill="#f2c14e"/>
+  <circle cx="38" cy="18" r="1.8" fill="#f2c14e"/>
+  <circle cx="44" cy="12" r="1.8" fill="#f2c14e"/>
+  <circle cx="44" cy="18" r="1.8" fill="#f2c14e"/>
+  <circle cx="50" cy="12" r="1.8" fill="#f2c14e"/>
+  <circle cx="50" cy="18" r="1.8" fill="#f2c14e"/>
+  <rect x="14" y="30" width="22" height="22" rx="2" fill="#2a0a14"/>
+  <rect x="17" y="33" width="16" height="16" rx="1" fill="#dfe3ea"/>
+  <rect x="46" y="28" width="16" height="10" rx="1" fill="#dfe3ea"/>
+  <rect x="46" y="42" width="16" height="10" rx="1" fill="#dfe3ea"/>
+  <circle cx="9" cy="55" r="2.2" fill="#f2c14e"/>
+  <circle cx="40" cy="57" r="2.2" fill="#f2c14e"/>
+  <g transform="translate(82,29.4) translate(0,22) skewX(-12) translate(0,-22)">
+    <path d="M11,0 L18,0 A7,7 0 0 1 25,7 L25,15 A7,7 0 0 1 18,22 L11,22 A7,7 0 0 1 4,15 L4,7 A7,7 0 0 1 11,0 Z M4,0 L4,31.9" fill="none" stroke="#ff6b9a" stroke-width="8" stroke-linecap="butt" stroke-linejoin="round"/>
+    <path d="M38,0 L38,22" fill="none" stroke="#ff6b9a" stroke-width="8" stroke-linecap="butt" stroke-linejoin="round"/>
+    <rect x="34" y="-13.24" width="8" height="8" fill="#ff6b9a"/>
+    <path d="M51,0 L69.9,22 M69.9,0 L51,22" fill="none" stroke="#f4f5f7" stroke-width="8" stroke-linecap="butt" stroke-linejoin="round"/>
+    <path d="M89.9,0 L96.9,0 A7,7 0 0 1 103.9,7 L103.9,15 A7,7 0 0 1 96.9,22 L89.9,22 A7,7 0 0 1 82.9,15 L82.9,7 A7,7 0 0 1 89.9,0 Z M82.9,11 L82.9,-6.4 A9,9 0 0 1 91.9,-15.4 L100.12,-15.4" fill="none" stroke="#f4f5f7" stroke-width="8" stroke-linecap="butt" stroke-linejoin="round"/>
+    <path d="M123.9,2.2 L130.9,2.2 A7,7 0 0 1 137.9,9.2 L137.9,15 A7,7 0 0 1 130.9,22 L123.9,22 A7,7 0 0 1 116.9,15 L116.9,9.2 A7,7 0 0 1 123.9,2.2 Z M125.37,-15.4 L129.43,-15.4 A7,7 0 0 1 136.43,-8.4 L136.43,-4.8 A7,7 0 0 1 129.43,2.2 L125.37,2.2 A7,7 0 0 1 118.37,-4.8 L118.37,-8.4 A7,7 0 0 1 125.37,-15.4 Z" fill="none" stroke="#f4f5f7" stroke-width="8" stroke-linecap="butt" stroke-linejoin="round"/>
+    <path d="M150.9,-15.4 L150.9,22 M168.75,0 L150.9,13.64 M158.04,8.18 L168.75,22" fill="none" stroke="#f4f5f7" stroke-width="8" stroke-linecap="butt" stroke-linejoin="round"/>
+  </g>
+</svg>

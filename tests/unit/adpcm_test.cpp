@@ -878,47 +878,85 @@ void testRateControl() {
     }
 }
 
-// 足りなくなったあとの目標の上げ下げ: 作る側が 200ms 止まって足りなくなると、鳴らし直したあとは多くためる
-// (目標に足す)。そのあと足りなくならない 30 秒の区間で、たまり具合の最小値が目標を超えていれば、足した量を
-// 少し減らし、たまり具合が下がる。鳴らし直した直後の区間は、ため直す間にたまり具合が 0 近くまで下がって
-// いるので減らさず、減らすのはその次の区間 (止まってから約 60 秒後) の終わり
+// 足りなくなったあとの目標の上げ下げ。作る側が 200ms 止まって足りなくなると、鳴らし直したあとは多くためる
+// (目標に足す)。そのあと足りなくならない 30 秒の区間で、たまり具合の最小値が目標を超えていれば、超えた分を上限に
+// 足した量を少し減らす。tuneLatency() は作ったフレームで 0.25 秒ごとに呼ばれ、作る側が作り始めてから最初に
+// 呼ばれる時のたまり具合で、最初の区間 (約 30 秒後) に減らすかどうかが変わる:
+//   遅い形: 作り始めてから最初の刻みまでが短く、たまり具合がまだ setLatency() の量 (target) に戻っていない。
+//     その刻みで足りなくなったのを見つけて 30 秒の区間を数え直す。数え直した区間の最小値は、次の刻みに入る
+//     この低いたまり具合になるので、約 30 秒後には減らさず、約 60 秒後に初めて減らす
+//   早い形: 最初の刻みまでに target まで戻っている。最初の区間の終わり (約 30 秒後) に減らし、約 60 秒後にもまた減らす
+// 遅い形になるのは、作り始めてから最初の刻みまでが約 target の時間 (20ms) より短いとき、つまり止まる時刻が刻みの
+// 終わりの約 20ms にあるときだけ (幅は target と、下の early のしきい値で決まる)。止まる時刻を 10ms ずつ 25 通り
+// (250ms 分) ずらして、どの時刻でも、どちらの形かをたまり具合から見分けて、それぞれの形を確かめる。10ms ずつ
+// なので、遅い形は 2〜3 通り入る。遅い形が要るのは、減らす量を最小値で
+// 抑えない、区間の最小値を区間の中の最小にしない、という壊れ方を見つけるため (どちらも、遅い形を早い形に変える)。
+// 鳴らし直したあとは stretchIfLow() (#220) も目標に足して 30 秒の区間を数え直すが、0.25 秒の刻みの最小値
+// (minFill_) は捨てず、次の刻みで区間の最小値に入るので、形は変わらない
 void testLatencyRecovery() {
     printf("latency recovery\n");
     static x68k::Sound s;
-    s = x68k::Sound();
-    s.setOutputRate(48000);
     const unsigned target = 960; // 20ms
-    s.setLatency(target);
     static int16_t buf[2 * 512];
-    double owed = 0;
-    int ms = 0;
-    // until (ms) まで進める。作る側は stallFrom <= ms < stallTo の間だけ止まり、読む側はいつも 48000Hz で
-    // 512 フレームずつ読む。返すのは from <= ms < until の間のたまり具合の平均
-    auto run = [&](int until, int from, int stallFrom = -1, int stallTo = -1) {
-        double sum = 0;
-        int n = 0;
-        for (; ms < until; ms++) {
-            if (ms < stallFrom || ms >= stallTo) s.advance(4000);
-            for (owed += 48; owed >= 512; owed -= 512) s.ring().readAudio(buf, 512);
-            if (ms >= from) {
-                sum += s.ring().fill();
-                n++;
+    auto within = [](double a, double b, double width) { return a - b < width && b - a < width; };
+    int late = 0, early = 0;
+    for (int k = 0; k < 25; k++) {
+        const int failuresBefore = failures;
+        s = x68k::Sound();
+        s.setOutputRate(48000);
+        s.setLatency(target);
+        const int stall = 10000 + 10 * k; // 止まる時刻 (ms)
+        double owed = 0;
+        int ms = 0;
+        // stall + until (ms) まで進める。作る側は stall から 200ms の間だけ止まり、読む側はいつも 48000Hz で
+        // 512 フレームずつ読む。返すのは stall + from 以降のたまり具合の平均
+        auto run = [&](int until, int from) {
+            double sum = 0;
+            int n = 0;
+            for (; ms < stall + until; ms++) {
+                if (ms < stall || ms >= stall + 200) s.advance(4000);
+                for (owed += 48; owed >= 512; owed -= 512) s.ring().readAudio(buf, 512);
+                if (ms >= stall + from) {
+                    sum += s.ring().fill();
+                    n++;
+                }
             }
+            return n ? sum / n : 0.0;
+        };
+        const double before = run(0, -5000); // 止まる前の落ち着いたところ
+        CHECK_EQ(s.ring().underruns(), 0u);
+        run(1000, 1000);
+        const unsigned under = s.ring().underruns();
+        CHECK(under > 0u);
+        const double up = run(29000, 22000);   // 足した量で落ち着いたところ (どちらの場合もまだ減らしていない)
+        const double next = run(39000, 33000); // 早い形では、1 回減らしたあと
+        const double mid = run(55000, 47000);
+        const double last = run(59500, 55000); // 約 60 秒後に減らす直前
+        const double after = run(90000, 85000);
+        CHECK_EQ(s.ring().underruns(), under); // 鳴らし直してからは足りなくならない
+        if (next < up - 24) { // 約 30 秒後に減らした (早い形)
+            early++;
+            CHECK(up > before + target / 2); // 少なくとも目標の半分は多くためる
+        } else {
+            late++;
+            // 境目の近くでは、約 30 秒後に区間の最小値で抑えた分 (24 より少し多いこともある) だけ減るので、幅を広く取る
+            CHECK(within(mid, up, 72)); // 約 60 秒後までは減らさない
+            CHECK(last > before + target / 2);
         }
-        return n ? sum / n : 0.0;
-    };
-    const double before = run(10000, 5000); // 落ち着いたところ
-    CHECK_EQ(s.ring().underruns(), 0u);
-    run(10200, 10200, 10000, 10200); // 200ms 止まる
-    const unsigned under = s.ring().underruns();
-    CHECK(under > 0u);
-    const double raised = run(65000, 60000);   // 足した量で落ち着いたところ (まだ減らしていない)
-    const double lowered = run(100000, 95000); // 1 回減らしたあと
-    CHECK_EQ(s.ring().underruns(), under);     // 鳴らし直してからは足りなくならない
-    printf("  fill: before %.0f, after the stall %.0f, after 30s calm %.0f\n", before, raised, lowered);
-    CHECK(raised > before + target / 2); // 少なくとも目標の半分は多くためる
-    CHECK(lowered < raised - 48);        // 少なくとも 1ms 分は減る
-    CHECK(lowered > before + 48 * 10);   // 減らすのは少しずつ (一度に元へは戻さない)
+        CHECK(within(last, mid, 24));      // 47..59.5 秒の間には減らさない
+        CHECK(mid > before + 48 * 10);     // 減らすのは少しずつ (一度に元へは戻さない)
+        CHECK(after < last - 48);          // 約 60 秒後に、少なくとも 1ms 分は減る
+        CHECK(after > before + 48 * 10);
+        if (failures != failuresBefore)
+            printf("  stall %d ms: before %.0f up %.0f next %.0f mid %.0f last %.0f after %.0f\n", stall, before, up, next,
+                   mid, last, after);
+    }
+    printf("  late %d, early %d\n", late, early);
+    // 遅い形は 25 通りのうち 2〜3 通り (範囲は刻みの終わりの約 20ms)。分かれ目が大きく動く壊れ方 (room を数える
+    // 基準がずれるなど) は、この数が変わる。stretchIfLow() が働くのは遅い形の一部 (幅は数 ms) だけなので、そこの
+    // 壊れ方はこの数では見つからないことがある
+    CHECK(late == 2 || late == 3);
+    CHECK(early == 25 - late);
 }
 
 // エミュレータが実時間に間に合わない間の音 (#217)。ベアメタル版のコア 1 の進め方をまねる: 1 フレーム (18ms) 分の

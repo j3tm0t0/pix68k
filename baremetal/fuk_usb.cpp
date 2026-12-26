@@ -1,6 +1,7 @@
 #include "fuk_usb.h"
 
 #include "single_core.h"
+#include "usb_removing.h"
 #include <circle/synchronize.h>
 #include <circle/timer.h>
 #include <circle/usb/usbdevice.h>
@@ -8,24 +9,15 @@
 
 CFukUsb* CFukUsb::s_pThis = nullptr;
 
-#if RASPPI >= 4
-// Circle の xHCI のドライバ (tools/circle_fuk_patch.sh で書き換えたもの) が、USB の装置を破棄する最初に呼ぶ
-extern void (*volatile g_pPix68kXHCIDeviceRemoving)(CUSBDevice* pDevice);
-#endif
-
 CFukUsb::CFukUsb() {
     for (int i = 0; i < 2; i++) m_Port[i].self = this;
     s_pThis = this;
-#if RASPPI >= 4
-    g_pPix68kXHCIDeviceRemoving = DeviceRemoving;
-#endif
+    usb_removing::Add(DeviceRemoving);
 }
 
 CFukUsb::~CFukUsb() {
     EnterCritical();
-#if RASPPI >= 4
-    g_pPix68kXHCIDeviceRemoving = nullptr;
-#endif
+    usb_removing::Remove(DeviceRemoving);
     Offline();
     for (int i = 0; i < 2; i++) Detach(m_Port[i]);
     s_pThis = nullptr;

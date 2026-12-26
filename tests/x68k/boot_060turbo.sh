@@ -45,10 +45,10 @@ cp "$SYS" "$TMP/060turbo.sys" || exit 1
 # 起動の表示 (060turbo.sys と 060SP の組み込み) を見てから、別に起動して DIR を打つ (DIR の表示で起動の表示が流れるため)
 # (拡張モードでは表示の行が増えて 060turbo.sys の題名の行が画面の外へ流れるので、題名の行は見ない)
 if [ -n "$OPT" ]; then
-  "$BOOT" "$@" -0 "$TMP/boot.xdf" -f 700 -o "" --expect "M68060 Software Package" --expect "Command version" || exit 1
+  "$BOOT" "$@" -0 "$TMP/boot.xdf" -f 700 -o "" --expect "M68060 Software Package" --expect "Command version" || exit $?
 else
   "$BOOT" "$@" -0 "$TMP/boot.xdf" -f 700 -o "" \
-    --expect "060turbo.sys version" --expect "M68060 Software Package" --expect "Command version" || exit 1
+    --expect "060turbo.sys version" --expect "M68060 Software Package" --expect "Command version" || exit $?
 fi
 "$BOOT" "$@" -0 "$TMP/boot.xdf" -f 1100 -o "" --type 'dir\n' \
   --expect "A>dir" --expect "060TURBO           SYS"

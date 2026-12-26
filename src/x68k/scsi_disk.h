@@ -60,12 +60,15 @@ enum SenseKey : uint8_t {
 enum AdditionalSense : uint8_t {
     ASC_WRITE_ERROR = 0x0c,
     ASC_READ_ERROR = 0x11,
+    ASC_PARAMETER_LENGTH = 0x1a, // PARAMETER LIST LENGTH ERROR
     ASC_INVALID_COMMAND = 0x20, // INVALID COMMAND OPERATION CODE
     ASC_LBA_RANGE = 0x21,
     ASC_BAD_CDB_FIELD = 0x24,   // INVALID FIELD IN CDB
     ASC_NO_LUN = 0x25,
+    ASC_BAD_PARAMETER = 0x26,   // INVALID FIELD IN PARAMETER LIST
     ASC_PROTECTED = 0x27,       // WRITE PROTECTED
     ASC_MEDIUM_CHANGED = 0x28,
+    ASC_RESET = 0x29,           // POWER ON, RESET, OR BUS DEVICE RESET OCCURRED
     ASC_SEQUENCE = 0x2c,
     ASC_NO_SAVING = 0x39,
     ASC_NO_MEDIUM = 0x3a,
@@ -122,7 +125,8 @@ void senseData(uint8_t* buf, uint8_t code, uint8_t key, uint8_t asc, uint8_t asc
 
 // MODE SENSE(6) / (10) の答えを buf (MODE_SENSE_MAX バイト) に作る (SCSI-2 の 8.2.10、8.2.11)。
 // ヘッダ、ブロックディスクリプタ (DBD = 1 なら省く)、ページ (pages の count 個。どれも [0] がページコード、[1] が長さ)。
-// PC = 1 (変えられるビット) は全部 0、PC = 2 (既定の値) は今の値と同じ、PC = 3 (保存した値) はない。
+// PC = 1 (変えられるビット) は全部 0 (changeable = true のときは pages の値をそのまま返す。呼ぶ側が
+// 変えられるビットの形にしておく)、PC = 2 (既定の値) は pages の値、PC = 3 (保存した値) はない。
 // 転送するバイト数 (割り当て長で切った数) を len に入れて true。断るときは追加センスコードを asc に入れて false
 struct BlockDescriptor {
     uint8_t density;
@@ -130,7 +134,8 @@ struct BlockDescriptor {
     uint32_t blockSize;
 };
 bool modeSenseData(uint8_t* buf, const uint8_t* cdb, const uint8_t (*pages)[MODE_PAGE_BYTES], int count,
-                   const BlockDescriptor& desc, bool writeProtected, uint32_t& len, uint8_t& asc);
+                   const BlockDescriptor& desc, bool writeProtected, uint32_t& len, uint8_t& asc,
+                   bool changeable = false);
 
 // ハードディスクのコマンドを 1 つ実行した結果。バスの側 (SPC か SASI) が、この結果どおりにフェーズを進める
 struct DiskResult {

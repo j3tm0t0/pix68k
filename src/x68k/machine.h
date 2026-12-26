@@ -21,13 +21,15 @@
 //   $FE0000-$FFFFFF  IPL ROM (128KB)
 // ROM への書き込みはバスエラーにする。
 //
-// 68000 のアドレスバスは 24 本なので、$01000000 から上は $000000 からと同じ場所になる (readByte() の addr &= 0xffffff)。
+// 68000 のアドレスバスは 24 本なので、$01000000 から上は $000000 からと同じ場所になる。
 // ハイメモリ (TS-6BE16 など) は 68000 からは見えないので、68000 の機種では Config::highMemSize を 0 にする。
 //
-// X68030 (Config::setCpu(68030)) では CPU が 68030 (m68k::Cpu020) になる。アドレスは 32 ビットだが、
-// 本体の 16MB は 4GB の空間に繰り返し見えるとした (上位 8 ビットをデコードしない作り。実機では確かめていない。
-// IPL ROM 1.3 と Human68k の起動の試験 x68k_boot_x68030 はこの作りで通る)。ハイメモリ (Config::highMemSize) は
-// $01000000 から置き、繰り返さない。68030 のコアは PIX68K_NO_CPU020 を定義すると外せる (PIX68K_CPU020=0 のベアメタル版のビルド)。
+// X68030 (Config::setCpu(68030)) は、68030 25MHz と 68882 (Config::fpu030) の構成。CPU は 68000 のコア (cpu_) とは別の
+// m68k::Cpu020 で動かす。番地は 32 ビットだが、本体のハードウェアは上位 8 ビットを見ないので、ハイメモリのほかは
+// 68000 と同じく 16MB ごとに同じものが見える (NetBSD/x68k の machdep.c の setmemrange() の注釈による。実機では確かめていない)。
+// ハイメモリは $01000000 から Config::highMemSize (16MB まで) で、CPU が Bus を通さずに読み書きし、DMAC からは見えない。
+// PIX68K_NO_CPU020 を定義したビルドには 68030 / 68060 のコアがなく、Config::setCpu() で選べるのは 68000 だけになる
+// (Config::has020())。
 //
 // 060turbo (Config::setCpu(68060)) は、X68030 の CPU を 68060 に差し替えるボード。68060 と、ボードの SIMM の
 // ローカルメモリ ($10000000 から Config::localMemSize。$10000000-$1FFFFFFF のうち SIMM のないところは、読むと $FF で
@@ -44,7 +46,7 @@
 
 #include "m68k/cpu020.h"
 #include "platform/hdmi_rate.h"
-#include "m68k/m68k.h"
+#include "yac68k/m68k.h"
 #include "x68k/devices.h"
 #include "x68k/dmac.h"
 #include "x68k/fdc.h"
@@ -275,7 +277,7 @@ struct Config {
     // 読み書き 1 回は、060turbo では busWait060 (最短のバスサイクル) を足したあと、次の区切りまで待つ
     // (Machine::busWait()。出どころと仮定は docs/060turbo.md の「X68030 と 060turbo の本体のバス」)。68030 では、最短のバスサイクル
     // (3 クロック = 120ns) を pre に入れる (足さないと、32 ビットの読み書きの 2 回目が 1 回目と同じ区切りで終わってしまう)。
-    // 実機の値があるのは RTC だけで、ほかの I/O ($E80000-$EAFFFF、$EC0000-$ECFFFF) は RTC と同じとした。
+    // 実機の値があるのは RTC と OPM (下の OPM_ACCESS_NS) だけで、ほかの I/O ($E80000-$EAFFFF、$EC0000-$ECFFFF) は RTC と同じとした。
     // スプライト ($EB0000-$EBFFFF) も RTC と同じとする値 (BUS_SYNC_SPRITE) は、測っていない仮定で、既定では入れない:
     // 入れると、スプライトを多く書くゲーム (CBX68) が 1 フレームの間に書き終えられず、画面が崩れた (#218)。
     // pix68k.cfg の bus_sync_sprite=on (ホスト版は --bus-sync-sprite) で入れられる。グラフィック VRAM と
@@ -285,6 +287,11 @@ struct Config {
     static constexpr uint8_t BUS_SYNC_VRAM = 4;
     static constexpr uint8_t BUS_SYNC_DEFAULT = BUS_SYNC_IO;
     static constexpr int BUS_SYNC_NS = 1600;
+    // OPM ($E90000-$E91FFF) の読み書き 1 回の長さ (68030 の 25MHz で 14 クロック)。X68030 の実機で測ると、RTC の 1.6 マイクロ秒
+    // より短い (docs/x68030.md の「OPM の BUSY と読み書きの時間」)。測定のプログラムの、読み出しの時間と、書いた直後に
+    // 読んで BUSY が見える割合が、実機に近くなる値を選んだ。区切りにはそろえず、書き込みも読み出しと同じとした。
+    // 060turbo の実機の値はないので、X68030 の値で代用する
+    static constexpr int OPM_ACCESS_NS = 560;
     void setBusSync(int ns, uint8_t areas = BUS_SYNC_DEFAULT) {
         BusTiming t;
         if (ns > 0) {
@@ -295,6 +302,13 @@ struct Config {
             const uint8_t bit = i <= BUS_AREA_TVRAM ? BUS_SYNC_VRAM
                                 : i >= BUS_AREA_SPRITE && i <= BUS_AREA_BG ? BUS_SYNC_SPRITE : BUS_SYNC_IO;
             busArea[i].read = busArea[i].write = areas & bit ? t : BusTiming();
+        }
+        // OPM だけは測った値にする (ns が 0 でなければ、ns によらない)
+        if (ns > 0 && (areas & BUS_SYNC_IO)) {
+            BusTiming opm;
+            // 060turbo では、この前に busWait060 (最短のバスサイクルの 120ns) が入るので、その分を引く
+            opm.pre = OPM_ACCESS_NS - (cpuModel == m68k::CpuModel::M68030 ? 0 : 120);
+            busArea[BUS_AREA_OPM].read = busArea[BUS_AREA_OPM].write = opm;
         }
     }
     // スプライト ($EB0000-$EBFFFF) の読み書きも I/O と同じ 1.6 マイクロ秒ごとの区切りにそろえるか (既定はそろえない)。
@@ -326,8 +340,8 @@ struct Config {
     // 遅れる分を入れる (Machine::setupBusWaits() の注釈)。false なら入れない (#71 より前の速さ)
     bool busWait68000 = true;
 
-    // 68030 のコアが入っているか (PIX68K_NO_CPU020 のビルドでは入っていない)
-    static bool has020() {
+    // 68030 / 68060 のコアが入ったビルドか
+    static constexpr bool has020() {
 #ifdef PIX68K_NO_CPU020
         return false;
 #else
@@ -358,58 +372,51 @@ struct Config {
         busWait060Sub = busNsToSub(hz, 120);
     }
 
-    // CPU を選ぶ: 68000 か 68030 (X68030: 25MHz、システムポートの値は $DC) か 68060 (060turbo: 50MHz、
-    // システムポートは X68030 と同じ $DC。75MHz と 100MHz は、そのあとに setClockMHz())。ほかの値や、
-    // 68030 のコアが入っていないビルドでは false で、何も変えない。
-    // 68030 から 68000 に戻すときは XVI (16MHz、$FE) に戻す (68000 のままなら setClockMHz() で選んだクロックを残す)
+    // CPU を選ぶ: 68000 か 68030 (X68030) か 68060 (060turbo)。選べなければ false で、何も変えない。
+    // cpuInfo の値は NetBSD/x68k の machdep.c の machine_set_model() による ($DC = 68030 の 25MHz、$FE = 68000 の 16MHz、
+    // $FF = 68000 の 10MHz)。060turbo の $DC は推定 (根拠の資料なし)
     bool setCpu(int model) {
         if (model == 68000) {
-            if (cpuModel != m68k::CpuModel::M68000) {
-                cpuHz = 16000000;
-                cpuInfo = 0xfe;
-            }
+            if (cpuModel == m68k::CpuModel::M68000) return true; // setClockMHz() で選んだクロックを残す
+            // 68030 / 68060 から戻すときは XVI の 16MHz にする (決めごと。#639)
             cpuModel = m68k::CpuModel::M68000;
-        } else if (model == 68030 && has020()) {
+            cpuHz = 16000000;
+            cpuInfo = 0xfe;
+            return true;
+        }
+        if (!has020() || (model != 68030 && model != 68060)) return false;
+        if (model == 68030) {
             cpuModel = m68k::CpuModel::M68030;
             cpuHz = 25000000;
-            cpuInfo = 0xdc;
-            setBusSync(BUS_SYNC_NS);
-        } else if (model == 68060 && has020()) {
-            if (cpuModel != m68k::CpuModel::M68060) cpuHz = 50000000; // 68060 のままなら setClockMHz() で選んだクロックを残す
-            cpuModel = m68k::CpuModel::M68060;
-            cpuInfo = 0xdc;
-            setBusWait060For(cpuHz);
-            setBusSync(BUS_SYNC_NS);
         } else {
-            return false;
+            // 060turbo は 50MHz。もう 68060 なら、setClockMHz() で選んだクロックを残す
+            if (cpuModel != m68k::CpuModel::M68060) cpuHz = 50000000;
+            cpuModel = m68k::CpuModel::M68060;
+            setBusWait060For(cpuHz);
         }
+        cpuInfo = 0xdc;
+        setBusSync(BUS_SYNC_NS); // cpuModel を見るので、最後に呼ぶ
         return true;
     }
 
     // 68000 で選べるクロック (MHz): 10 (初代〜SUPER)、16 (XVI)、24 (XVI を 24MHz にクロックアップしたもの)
     static bool valid000MHz(int mhz) { return mhz == 10 || mhz == 16 || mhz == 24; }
 
-    // CPU のクロックを MHz で選ぶ。68000 では 10 (初代〜SUPER、68000 10MHz)、16 (XVI)、24 (XVI のクロックアップ。
-    // システムポートの値は XVI の 16MHz モードと同じ $FE)、68060 (060turbo) では
-    // CLOCK060_MIN から CLOCK060_MAX (valid060MHz())。ほかの値なら false で、何も変えない (X68030 は setCpu(68030) で 25MHz のまま。
-    // 68030 のときは false で、何も変えない)。CPU は先に setCpu() で選んでおく
+    // CPU のクロックを MHz で選ぶ。CPU は先に setCpu() で選んでおく。選べなければ false で、何も変えない。
+    // 68030 のクロックは選べない (決めごと。#639)。24MHz の 68000 の cpuInfo ($FE) は推定 (根拠の資料なし)
     bool setClockMHz(int mhz) {
-        if (cpuModel == m68k::CpuModel::M68060) {
+        switch (cpuModel) {
+        case m68k::CpuModel::M68000:
+            if (!valid000MHz(mhz)) return false;
+            cpuInfo = mhz == 10 ? 0xff : 0xfe;
+            break;
+        case m68k::CpuModel::M68060:
             if (!valid060MHz(mhz)) return false;
-            cpuHz = (uint32_t)mhz * 1000000;
-            setBusWait060For(cpuHz);
-            return true;
+            setBusWait060For((uint32_t)mhz * 1000000);
+            break;
+        default: return false;
         }
-        if (cpuModel != m68k::CpuModel::M68000) return false;
-        if (mhz == 10) {
-            cpuHz = 10000000;
-            cpuInfo = 0xff;
-        } else if (mhz == 16 || mhz == 24) {
-            cpuHz = (uint32_t)mhz * 1000000;
-            cpuInfo = 0xfe;
-        } else {
-            return false;
-        }
+        cpuHz = (uint32_t)mhz * 1000000;
         return true;
     }
 };
@@ -437,8 +444,11 @@ public:
 
     // メモリが確保できたか (ベアメタルでは new が失敗しうる)
     bool ok() const {
-        return ram_ && ipl_ && cg_ && video_ && (config_.cpuModel == m68k::CpuModel::M68000 || cpu020_) &&
-               (!config_.highMemSize || highMem_) && (!config_.localMemSize || localMem_);
+        if (!ram_ || !ipl_ || !cg_ || !video_) return false;
+        // 拡張メモリの大きさは、その機種にないものをコンストラクタが 0 にしている
+        if (config_.highMemSize != 0 && highMem_ == nullptr) return false;
+        if (config_.localMemSize != 0 && localMem_ == nullptr) return false;
+        return cpu020_ != nullptr || config_.cpuModel == m68k::CpuModel::M68000;
     }
 
     // ROM を渡す。大きさが違えば false
@@ -579,20 +589,29 @@ public:
 
     // 68000 のコア。X68030 のときは動いていないので、下の cycles() などを使う
     m68k::Cpu& cpu() { return cpu_; }
-    // 68030 のコア (X68030 でなければ nullptr)
-    m68k::Cpu020* cpu020() { return use020() ? cpu020_ : nullptr; }
-    // 動いている CPU のサイクル数、レジスタ、停止
+    m68k::Cpu020* cpu020() { return cpu020_; } // 68030 / 68060 のコア。68000 の機種では nullptr
+    // 今の時刻 (動いている CPU のサイクル数)
     // (68000 を速さ 100 以外で動かしている間は、CPU が進めたサイクル数を X68000 のクロックに直した値。scaledCycles())
-    uint64_t cycles() const { return use020() ? cpu020_->cycles() : inScaledSlice_ ? scaledCycles() : cpu_.cycles(); }
+    uint64_t cycles() const {
+#ifndef PIX68K_NO_CPU020
+        if (use020()) return cpu020_->cycles();
+#endif
+        return inScaledSlice_ ? scaledCycles() : cpu_.cycles();
+    }
     void getRegisters(m68k::Registers& r) const;
     void setRegisters(const m68k::Registers& r);
-    bool halted() const { return use020() ? cpu020_->halted() : cpu_.halted(); }
+    bool halted() const {
+#ifndef PIX68K_NO_CPU020
+        if (use020()) return cpu020_->halted();
+#endif
+        return cpu_.halted();
+    }
     // CPU の命令の速さ (100 で既定の速さ、200 でクロックを 2 倍にしたのと同じ。100 から SPEED_MAX)。
     // 060turbo では、選んだクロック (Config::cpuHz) の実機の 68060 を 100 とした値で、範囲は Config::speed060 から
     // Config::maxSpeedLimit060 (0 なら SPEED_MAX) まで。
     // 周辺機器と画面の時間は変わらない。68030 / 68060 は m68k::Cpu020::setSpeed で命令のサイクル数を減らす。
     // 68000 はコアを変えずに、X68000 の時間の percent/100 倍のサイクル数を CPU に走らせ、走ったサイクル数を
-    // 100/percent 倍して X68000 の時間に直す (runCpu000Scaled())。
+    // 100/percent 倍して X68000 の時間に直す (runScaledSlice())。
     // run() / runFrame() の外 (フレームの切れ目など) で呼ぶ
     static constexpr int SPEED_MAX = 6400;
     void setCpuSpeed(int percent);
@@ -691,7 +710,9 @@ private:
     int busFc(int fc) const {
         return config_.cutFc2Pin && (fc == m68k::FC_USER_DATA || fc == m68k::FC_USER_PROG) ? fc | 4 : fc;
     }
-    bool use020() const { return Config::has020() && cpu020_; }
+    // 68030 / 68060 のコアが動いている機種か。機種ではなくポインタを見る (確保に失敗したときに nullptr を使わないように)。
+    // コアのないビルドでは定数の false になり、コンパイラが 68030 の側を消せる
+    bool use020() const { return Config::has020() && cpu020_ != nullptr; }
     [[noreturn]] void busError(uint32_t addr, bool write, int fc);
     void setFastPage(bool supervisor, int page, const uint8_t* read, uint8_t* write);
     void patchIplFor060();
@@ -741,8 +762,7 @@ private:
     // DMA を進める。DMA の転送が MFP などに書いて syncDevices() に戻ってきたときは、何もしない
     void runDma();
 
-    template <class C> void runCpu(C& cpu, int64_t cycles, int64_t maxSlice, bool timers);
-    void runCpu000Scaled(int64_t cycles); // 68000 を速さ 100 以外で動かす (setCpuSpeed())
+    void runScaledSlice(uint64_t now, int64_t slice); // 68000 を速さ 100 以外で 1 区切り動かす (setCpuSpeed())
     uint64_t scaledCycles() const {
         return sliceStart_ + (((cpu_.cycles() - sliceStart_) * speedMul_ + speedFrac_) >> SPEED_FRAC_BITS);
     }
@@ -750,8 +770,8 @@ private:
     void updateFastPages(); // CPU が Bus を通さずに読み書きするページを決め直す
     void updateSoundLines(); // OPM の割り込み、CT1 / CT2、8255 のポート C を、つながっている先に伝える
     void syncDevices() { syncDevices(cycles()); } // CPU が進んだ分だけ周辺機器を進める
-    void syncDevices(uint64_t now);                // now は今の CPU のサイクル数 (runCpu() は CPU から直接渡す)
-    void advanceDevices(uint64_t now);             // syncDevices() の中身
+    void syncDevices(uint64_t now);                // now は今の CPU のサイクル数
+    void advanceDevices(uint64_t now);             // 周辺機器を now まで進める
     void startLine();   // ラスタの始まりの処理
     void computeLine(); // 今のラスタの長さと、次のラスタの始まりを決める
     void horizontalDisplayTimes(uint64_t& start, uint64_t& end) const;
@@ -759,7 +779,7 @@ private:
     LineEvent pendingEvent(uint64_t& when) const;
     uint64_t nextEvent() const;
     // MFP のタイマ (ディレイモード) と OPM のタイマが、次に割り込みを要求する時刻 (CPU のサイクル数)。なければ UINT64_MAX。
-    // 68030 / 68060 の runCpu() が、nextEvent() と合わせて、CPU を止めて周辺機器を進める時刻にする
+    // 68030 / 68060 では、CPU を止めて周辺機器を進める時刻に使う
     uint64_t nextTimerIrq() const;
     // タイマの設定が変わった: 走っている CPU を今の命令で止め、周辺機器を次に進める時刻を決め直す (68030 / 68060 だけ)
     void timersChanged() {
@@ -769,8 +789,9 @@ private:
     }
     void beginHorizontalBlank();
     void syncMidi(uint64_t now); // MIDI ボードを now まで進め、送り終えたバイトを Sound に渡す
-    // 音源の音を止め、覚えた音源の設定を送り直す (ステートを読んだとき、setMidiOut() の resync)
-    void resyncMidi(MidiOut* out);
+    // 音源の音を止め、覚えた音源の設定を送り直す (ステートを読んだとき、setMidiOut() の resync、行き先からの頼み。
+    // request は頼みの番号。頼みによらなければ 0)
+    void resyncMidi(MidiOut* out, uint32_t request = 0);
     // CD-ROM 装置をつないだ / 外した
     void cdChanged() {
         cdDrive_ = spcEx_.cd() ? spcEx_.cd() : spc_.cd();
@@ -817,7 +838,7 @@ private:
     Video* video_ = nullptr;
     LineListener* lineListener_ = nullptr;
     Profile* profile_ = nullptr;
-    int profileDepth_ = 0; // syncDevices() の入れ子 (時間を二重に数えないため)
+    int profileDepth_ = 0; // syncDevices() の入れ子の深さ
     Mfp mfp_;
     Keyboard keyboard_;
     Rtc rtc_;
@@ -856,7 +877,7 @@ private:
 
     // 時間
     uint64_t synced_ = 0;     // 周辺機器を進め終えた CPU サイクル
-    // 68000 の速さ (setCpuSpeed())。100 以外なら、runCpu000Scaled() は 1 回の区切りで CPU に X68000 の時間の
+    // 68000 の速さ (setCpuSpeed())。100 以外なら、runScaledSlice() は 1 回の区切りで CPU に X68000 の時間の
     // speed000_/100 倍のサイクル数を走らせ、走ったサイクル数に speedMul_ / 2^SPEED_FRAC_BITS (= 100/speed000_) を
     // 掛けて X68000 の時間に直す。区切りの途中 (inScaledSlice_) は cycles() が直した値を返す (周辺機器の時間が
     // 戻らないよう、途中で読んでも区切りの終わりの値を超えない)。区切りの外では cpu_.cycles() が X68000 の時間
@@ -882,9 +903,11 @@ private:
     mutable uint64_t hdStart_ = 0, hdEnd_ = 0, hdLineStart_ = ~0ull;
     mutable uint32_t hdGen_ = 0, hdLineCycles_ = 0;
 
-    // X68030 のときだけ使う (68000 のときに使うメンバの並びを変えないよう、最後に置く)
+    // ここから下のメンバは、68000 の機種の基本の構成では使わないか、使っても回数が少ないものなので最後に置く。
+    // 前に置くと、68000 の機種で頻繁に使う上のメンバの位置 (キャッシュラインとの重なり方) が変わり、速さが変わることがある。
+    // 68030 / 68060 のコアと、CPU が直接読み書きする拡張メモリ
     m68k::Cpu020* cpu020_ = nullptr;
-    uint8_t* highMem_ = nullptr; // ハイメモリ
+    uint8_t* highMem_ = nullptr;
     uint8_t* localMem_ = nullptr; // 060turbo のローカルメモリ
 
     // 外付け SCSI ボード (scsiExRom_ があるときだけつながる。上と同じ理由で最後に置く)

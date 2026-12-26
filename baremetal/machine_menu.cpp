@@ -18,6 +18,7 @@
 #include "kernel.h"
 #include "platform/menu_fat_list.h"
 #include "platform/net_files.h"
+#include "usb_midi_out.h"
 #include "x68k/state.h"
 
 static const char FromMenu[] = "menu";
@@ -54,9 +55,10 @@ void CKernel::ServiceMenu() {
     // 版の確認か更新のタスクが動いている間は、キーを受け付けず、進み具合を描く。終わったら結果を出す (update_menu.cpp)
     if (ServiceOtaJob()) return;
 #endif
-    bool redraw = false;
+    bool redraw = false, moved = true; // moved: カーソルを動かすキーだけだった
     for (int u; (u = PopMenuKey()) >= 0;) {
         m_MenuLastKey = (u8)u;
+        moved = moved && platform::Menu::movesOnly((u8)u);
         m_Menu.key((u8)u, (u & MENU_KEY_SHIFT) != 0 ? 0x02 : 0);
         redraw = true;
         if (!m_Menu.isOpen()) break;
@@ -83,6 +85,7 @@ void CKernel::ServiceMenu() {
                             : 0;
         if (const u8 r = m_MenuRepeat.update(held, (uint32_t)(CTimer::GetClockTicks64() / (CLOCKHZ / 1000)))) {
             m_Menu.key(r);
+            moved = moved && platform::Menu::movesOnly(r);
             redraw = true;
         }
     }
@@ -94,9 +97,9 @@ void CKernel::ServiceMenu() {
     const u64 now = CTimer::GetClockTicks64();
     if (now - m_MenuTickAt >= CLOCKHZ / 2) {
         m_MenuTickAt = now;
-        if (m_Menu.tick()) redraw = true;
+        if (m_Menu.tick()) redraw = true, moved = false;
     }
-    if (redraw) DrawMenu();
+    if (redraw && !(moved && DrawMenuMoved())) DrawMenu();
 #ifndef PIX68K_OTA
     m_Menu.takeUpdateCheck();
 #endif
@@ -163,7 +166,7 @@ void CKernel::OpenMenu() {
     }
     m_Logger.Write(FromMenu, LogNotice, "opened (X68000 paused, %u ms)",
                    (unsigned)((CTimer::GetClockTicks64() - t0) / (CLOCKHZ / 1000)));
-    // midi_out=uart なら、止めている間に実機の音源が鳴り続けないよう、鳴っている音を止める (送るのは待たない)
+    // midi_out=uart か usb なら、止めている間に実機の音源が鳴り続けないよう、鳴っている音を止める (送るのは待たない)
     SilenceMidiUart(0);
     m_Discard.clear();
     FindRollback();
@@ -261,16 +264,69 @@ void CKernel::DrawMenu() {
     m_BarsState.invalidate(); // 右下の使用率のバーも同じ
     m_MsgState.invalidate(); // 左上のメッセージも同じ
     m_MixerState.invalidate(); // 左下のミキサーも同じ (メニューを開いている間は出さない)
-    // 日本語のファイル名は CGROM の字で描く
-    const uint8_t* cg = m_pEmulator != nullptr ? m_pEmulator->cgRom() : nullptr;
     // stereo=sbs で左右に並べた絵を表示の幅いっぱいに写しているときは、メニューを左右の目の両方に描く
     // (表示の左半分と右半分を 1 つずつの表示とみなす。platform::osdStereoHalf())
     const int half = main != nullptr && main->stereo ? m_ShownStereoHalf : 0;
-    m_Menu.drawHalves((uint32_t*)base, (int)(pitch / 4), sw, sh, half, 0xff000000u, cg,
-                      cg != nullptr ? x68k::Machine::CG_SIZE : 0);
+    const int eye = half > 0 ? half : sw;
+    m_MenuPainter.setLook(platform::menuLookFor(eye, sh, m_MenuGlyphs.ready()));
+    m_Menu.buildView(s_MenuView);
+    // 板の下の画面を控えておく (DrawMenuMoved())
+    const platform::MenuPainter::Rect p = platform::MenuPainter::metrics(m_MenuPainter.look(), eye, sh).panel;
+    const int pw = p.x1 - p.x0, ph = p.y1 - p.y0, eyes = half > 0 ? 2 : 1;
+    m_MenuUnderHalf = -1;
+    if (canvas != nullptr && m_pMenuUnder != nullptr && (size_t)pw * ph * eyes <= m_MenuUnderPixels) {
+        for (int e = 0; e < eyes; e++)
+            for (int y = 0; y < ph; y++)
+                memcpy(m_pMenuUnder + ((size_t)e * ph + y) * pw, canvas + (size_t)(p.y0 + y) * pitch + (size_t)(e * eye + p.x0) * 4,
+                       (size_t)pw * 4);
+        m_MenuUnderHalf = half;
+    }
+    for (int e = 0; e < eyes; e++) PaintMenu(base + (size_t)e * eye * 4, pitch, eye, sh, nullptr);
     if (canvas != nullptr && !lost) platform::copyFrame(shown, pitch, canvas, pitch, sw, sh);
     // X68000 の画面の上にメニューを描いたので、次に写すときはすべての行を写す
     m_RowCache.valid = false;
+}
+
+platform::Menu::View CKernel::s_MenuView;
+
+// メニューを base (stereo=sbs なら片目の左上) に描く。clip があれば、その中だけ
+void CKernel::PaintMenu(u8* base, unsigned pitch, int sw, int sh, const platform::MenuPainter::Rect* clip) {
+    // 日本語のファイル名は CGROM の字で描く
+    const uint8_t* cg = m_pEmulator != nullptr ? m_pEmulator->cgRom() : nullptr;
+    const size_t cgSize = cg != nullptr ? x68k::Machine::CG_SIZE : 0;
+    m_MenuGlyphs.setCgrom(cg, cgSize);
+    m_MenuPainter.draw((uint32_t*)base, (int)(pitch / 4), sw, sh, s_MenuView, &m_MenuGlyphs, 0xff000000u, cg, cgSize, clip);
+}
+
+// カーソルを動かしただけのとき: 選んだ行、前に選んでいた行、説明の行だけを描き直す (行の並びが動いたら板の全体)。
+// 下書きの上で、控えておいた画面 (m_pMenuUnder) に戻してから描き、その範囲だけをフレームバッファに写す。
+// 控えがないか、ほかの中身も変わっていれば、何もせずに false を返す (DrawMenu() ですべて描く)
+bool CKernel::DrawMenuMoved() {
+    CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
+    if (m_MenuUnderHalf < 0 || m_pMenuCanvas == nullptr || fb == nullptr || fb->GetDepth() != 32) return false;
+    const unsigned pitch = fb->GetPitch();
+    const int sh = (int)m_Screen.GetHeight(), eyes = m_MenuUnderHalf > 0 ? 2 : 1;
+    const int eye = m_MenuUnderHalf > 0 ? m_MenuUnderHalf : (int)m_Screen.GetWidth();
+    m_Menu.buildView(s_MenuView);
+    platform::MenuPainter::Rect rects[platform::MenuPainter::MAX_RECTS];
+    const int n = m_MenuPainter.movedRects(eye, sh, s_MenuView, rects);
+    if (n == 0) return false;
+    const platform::MenuPainter::Rect p = m_MenuPainter.panelRect();
+    const int pw = p.x1 - p.x0, ph = p.y1 - p.y0;
+    const bool lost = ScreenLost(); // DrawMenu() と同じ
+    u8* const shown = (u8*)(uintptr)fb->GetBuffer();
+    for (int i = 0; i < n; i++) {
+        const platform::MenuPainter::Rect& r = rects[i];
+        for (int e = 0; e < eyes; e++) {
+            const size_t at = (size_t)r.y0 * pitch + (size_t)(e * eye + r.x0) * 4;
+            for (int y = r.y0; y < r.y1; y++)
+                memcpy(m_pMenuCanvas + (size_t)y * pitch + (size_t)(e * eye + r.x0) * 4,
+                       m_pMenuUnder + ((size_t)e * ph + (y - p.y0)) * pw + (r.x0 - p.x0), (size_t)(r.x1 - r.x0) * 4);
+            PaintMenu(m_pMenuCanvas + (size_t)e * eye * 4, pitch, eye, sh, &r);
+            if (!lost) platform::copyFrame(shown + at, pitch, m_pMenuCanvas + at, pitch, r.x1 - r.x0, r.y1 - r.y0);
+        }
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------- 音を鳴らしたまま変えるミキサー (platform/mixer.h。#364)
@@ -340,6 +396,14 @@ void CKernel::ServiceWebMixer() {
         TakeSoundLevels();
         m_WebLevels.close(ms);
     }
+}
+
+// メニューの MIDI device (midi_usb_device=)。メニューはコア 0 の主ループで動くので、機器の一覧をそのまま見てよい
+bool CKernel::usbMidiDevice(int i, UsbMidiId& id) const {
+    const char* name;
+    if (!CUsbMidiOut::DeviceId((unsigned)i, id.vendor, id.product, name)) return false;
+    platform::copyString(id.name, sizeof id.name, name);
+    return true;
 }
 
 bool CKernel::netMixerJson(char* out, unsigned size) {

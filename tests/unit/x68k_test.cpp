@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <vector>
 
+#include "old_stop_state_data.h"
 #include "x68k/machine.h"
 #include "x68k/max_speed.h"
 #include "x68k/state.h"
@@ -849,6 +850,17 @@ void testCpuInfo() {
     CHECK_EQ(r.d[0] & 0xff, 0xfe); // XVI (16MHz)
 }
 
+// RAM の $10000 で STOP #$2004 を繰り返す ROM。レベル 7 の割り込みで起きると、処理ルーチンが D1 を 1 増やし、積まれた PC を
+// D2 に入れて戻り、D0 を 1 増やしてまた止まる。old_stop_state_data.h を作ったときのものなので、変えないこと
+void stopRom(Rom& rom) {
+    rom.code({0x23fc, 0x4e72, 0x2004, 0x0001, 0x0000,  // move.l #$4e722004,$10000: stop #$2004
+              0x23fc, 0x5280, 0x60f8, 0x0001, 0x0004,  // move.l #$528060f8,$10004: addq.l #1,d0 / bra.s $10000
+              0x23fc, 0x5281, 0x242f, 0x0001, 0x0010,  // move.l #$5281242f,$10010: addq.l #1,d1 / move.l 2(sp),d2
+              0x23fc, 0x0002, 0x4e73, 0x0001, 0x0014,  // move.l #$00024e73,$10014: rte
+              0x21fc, 0x0001, 0x0010, 0x007c,          // move.l #$10010,$7c.w (レベル 7 のオートベクタ)
+              0x4ef9, 0x0001, 0x0000});                // jmp $10000
+}
+
 void testMfpTimerInterrupt() {
     // タイマ C (4MHz / 200 / 200 = 100Hz) の割り込みがベクタ $45 で入る
     x68k::Machine m;
@@ -867,6 +879,55 @@ void testMfpTimerInterrupt() {
     m68k::Registers regs;
     m.cpu().getRegisters(regs);
     CHECK_EQ(regs.d[5], 1);
+}
+
+// 本体につないだ 68000 の、STOP と割り込みのサイクル数 (#630、#631)。割り込みは、ベクタつきが 44、オートベクタが 48
+void testStopAndInterruptCycles() {
+    x68k::Machine m;
+    Rom rom;
+    stopRom(rom);
+    runRom(m, rom, 2000);
+    CHECK_EQ(m.cpu().stopped(), true);
+    // メモリのリフレッシュの待ちが 45 サイクルごとに 1 入る (Machine::refreshWait())。何回か測って最も小さい値を見る
+    uint64_t stop = ~0ull, autoVec = ~0ull;
+    for (int i = 0; i < 20; i++) {
+        m.cpu().setIPL(7);
+        uint64_t c = m.cycles();
+        m.run(1);
+        autoVec = std::min(autoVec, m.cycles() - c);
+        m.cpu().setIPL(0);
+        for (int k = 0; k < 10 && !m.cpu().stopped(); k++) {
+            c = m.cycles();
+            m.run(1);
+        }
+        CHECK_EQ(m.cpu().stopped(), true);
+        stop = std::min(stop, m.cycles() - c);
+    }
+    CHECK_EQ(autoVec, 48 + 1); // 45 サイクルより長いので、待ちが必ず入る
+    CHECK_EQ(stop, 4);
+
+    // MFP のタイマ C (ベクタ $45)。処理ルーチンは RAM の $10010 の rte
+    x68k::Machine m2;
+    Rom rom2;
+    rom2.code({0x33fc, 0x4e73, 0x0001, 0x0010});         // move.w #$4e73,$10010
+    rom2.code({0x33fc, 0x60fe, 0x0001, 0x0000});         // move.w #$60fe,$10000: bra.s *
+    rom2.code({0x21fc, 0x0001, 0x0010, 0x0114});         // move.l #$10010,$114.w
+    rom2.code({0x13fc, 0x0040, 0x00e8, 0x8017});         // VR = $40
+    rom2.code({0x13fc, 0x0020, 0x00e8, 0x8009});         // IERB = $20 (タイマ C)
+    rom2.code({0x13fc, 0x0020, 0x00e8, 0x8015});         // IMRB = $20
+    rom2.code({0x13fc, 0x0001, 0x00e8, 0x8023});         // TCDR = 1
+    rom2.code({0x13fc, 0x0070, 0x00e8, 0x801d});         // TCDCR = $70 (プリスケーラ 200。50us ごと)
+    rom2.code({0x46fc, 0x2000, 0x4ef9, 0x0001, 0x0000}); // move.w #$2000,sr / jmp $10000
+    runRom(m2, rom2, 2000);
+    uint64_t vec = ~0ull;
+    for (int i = 0; i < 4000; i++) {
+        m68k::Registers r;
+        const uint64_t c = m2.cycles();
+        m2.run(1);
+        m2.getRegisters(r);
+        if (r.pc == 0x10010) vec = std::min(vec, m2.cycles() - c);
+    }
+    CHECK_EQ(vec == 44 || vec == 44 + 1, true); // 割り込みがリフレッシュの待ちと毎回重なることがあるので、45 も認める
 }
 
 // 動いているタイマのプリスケーラの分周比を変える。MC68901 のデータシート (Timers、Delay Mode): 最初のタイムアウトは
@@ -1016,7 +1077,7 @@ void testCpuSpeedStopWake() {
     m.run(1000);
     CHECK_EQ(m.cycles() - c0 >= 1000 && m.cycles() - c0 < 1010, true);
     CHECK_EQ(m.cpu().stopped(), true);
-    // NMI で起きる: 割り込みの処理 (44 サイクル) は 1/64 になる
+    // NMI で起きる: 割り込みの処理 (48 サイクル) は 1/64 になる
     m.cpu().setIPL(7);
     c0 = m.cycles();
     m.run(1);
@@ -1096,6 +1157,108 @@ void testCpuSpeedState() {
     CHECK_EQ(x68k::saveState(a, buf, cap, n, 4), true);
     CHECK_EQ(x68k::loadState(b, buf, n, err), true);
     delete[] buf;
+}
+
+// STOP で止まっていて、先読みの 2 語が STOP の命令 (0x4E72 と imm) か
+void checkStopped(x68k::Machine& m, uint32_t pc, uint16_t imm) {
+    m68k::CpuState c;
+    m.cpu().saveState(c);
+    CHECK_EQ(c.stopped, true);
+    CHECK_EQ(c.pc, pc);
+    CHECK_EQ(c.ird, 0x4e72);
+    CHECK_EQ(c.irc, imm);
+}
+
+// 割り込みで起きて、STOP の次の命令から続き、また止まる (stopRom() のプログラム)
+void checkWake(x68k::Machine& m) {
+    m68k::Registers r0, r;
+    m.getRegisters(r0);
+    m.run(100); // 割り込みがなければ止まったまま
+    CHECK_EQ(m.cpu().stopped(), true);
+    m.cpu().setIPL(7);
+    m.run(1);
+    CHECK_EQ(m.cpu().stopped(), false);
+    m.cpu().setIPL(0);
+    m.run(400);
+    CHECK_EQ(m.cpu().stopped(), true);
+    m.getRegisters(r);
+    CHECK_EQ(r.d[0], r0.d[0] + 1);
+    CHECK_EQ(r.d[1], r0.d[1] + 1);
+    CHECK_EQ(r.d[2], 0x10004); // 積まれた PC は STOP の次
+}
+
+// yac68k 1.0.0 に上げる前の実装が、STOP で止まっているときに書いた版 28 のステート (old_stop_state_data.h) を読む
+void testOldStopState() {
+    std::vector<uint8_t> old;
+    for (size_t i = 0; i + 1 < sizeof kOldStopStateV28; i += 2)
+        old.insert(old.end(), kOldStopStateV28[i], kOldStopStateV28[i + 1]);
+    x68k::Machine m;
+    Rom rom;
+    stopRom(rom);
+    runRom(m, rom, 1000); // 止まる前の別の状態から読む
+    const char* err = nullptr;
+    CHECK_EQ(x68k::loadState(m, old.data(), old.size(), err), true);
+    if (err) printf("  %s\n", err);
+    checkStopped(m, 0x10004, 0x2004);
+    m68k::Registers r;
+    m.getRegisters(r);
+    CHECK_EQ(r.pc, 0x10000); // 止まっている間は STOP 自身の番地
+    // 版 28 の並びで書けば、元のファイルと同じになる
+    std::vector<uint8_t> back(x68k::stateSize(m));
+    size_t n = 0;
+    CHECK_EQ(x68k::saveState(m, back.data(), back.size(), n, 28), true);
+    back.resize(n);
+    CHECK_EQ(back == old, true);
+    checkWake(m);
+}
+
+// STOP で止まっているときの版 28 と版 29 の往復。STOP の命令が書き換えられていても、読めない番地でも、読んで続けられる
+void testStopStateRoundTrip() {
+    auto save = [](x68k::Machine& m, uint32_t version) {
+        std::vector<uint8_t> v(x68k::stateSize(m));
+        size_t n = 0;
+        CHECK_EQ(x68k::saveState(m, v.data(), v.size(), n, version), true);
+        v.resize(n);
+        return v;
+    };
+    // a を版 28 と版 29 で保存し、それぞれを b に読む。どちらで読んでも、版 29 で保存し直せば同じになる
+    auto roundTrip = [&](x68k::Machine& a, x68k::Machine& b) {
+        const std::vector<uint8_t> now = save(a, x68k::STATE_VERSION);
+        const std::vector<uint8_t> v28 = save(a, 28);
+        const char* err = nullptr;
+        for (const auto* v : {&now, &v28}) {
+            CHECK_EQ(x68k::loadState(b, v->data(), v->size(), err), true);
+            CHECK_EQ(save(b, x68k::STATE_VERSION) == now, true);
+            CHECK_EQ(save(b, 28) == v28, true);
+        }
+    };
+    Rom rom, rom2;
+    stopRom(rom);
+    stopRom(rom2);
+    x68k::Machine a, b;
+    runRom(a, rom);
+    runRom(b, rom2, 1000);
+    checkStopped(a, 0x10004, 0x2004);
+    roundTrip(a, b);
+    checkWake(b);
+    // 止まっていなければ、先読みの 2 語はどの版でもそのまま
+    a.cpu().setIPL(7);
+    a.run(1);
+    a.cpu().setIPL(0);
+    CHECK_EQ(a.cpu().stopped(), false);
+    roundTrip(a, b);
+    a.run(400);
+    // 保存の前に STOP の命令が書き換えられていた (DMA などで)
+    for (uint32_t i = 0; i < 4; i++) a.write8(0x10000 + i, 0xff, m68k::FC_SUPER_DATA);
+    roundTrip(a, b);
+    checkStopped(b, 0x10004, 0x2004);
+    // STOP が I/O の領域にある (読むと状態の変わるレジスタがあるので、読まない)
+    m68k::CpuState c;
+    a.cpu().saveState(c);
+    c.pc = 0xe88004;
+    CHECK_EQ(a.cpu().loadState(c), true);
+    roundTrip(a, b);
+    checkStopped(b, 0xe88004, 0x2004);
 }
 
 // 最高速モード (x68k/max_speed.h) を 68000 で使う: 0.25 秒分たまるごとに、ホストの使った時間が X68000 の時間の
@@ -1938,7 +2101,7 @@ void testFdDmaLocal() {
         CHECK_EQ(same, 256);
     }
     // 68060 でローカルメモリ 0: 範囲の全体が積んでいないところで、転送は正常に終わるが本体には入らない
-    {
+    if (x68k::Config::has020()) {
         x68k::Config config;
         CHECK_EQ(config.setCpu(68060), true);
         config.localMemSize = 0;
@@ -2410,12 +2573,15 @@ int main() {
         {"SRAM memory size", testSramMemorySize},
         {"CPU info", testCpuInfo},
         {"MFP timer interrupt", testMfpTimerInterrupt},
+        {"STOP and interrupt cycles", testStopAndInterruptCycles},
         {"MFP prescaler change", testMfpPrescalerChange},
         {"frames", testFrames},
         {"68000 CPU speed", testCpuSpeed68000},
         {"68000 CPU speed: STOP and wake", testCpuSpeedStopWake},
         {"68000 CPU speed: time does not go back", testCpuSpeedMonotonic},
         {"68000 CPU speed: state", testCpuSpeedState},
+        {"68000 STOP: state written before yac68k 1.0.0", testOldStopState},
+        {"68000 STOP: state round trip", testStopStateRoundTrip},
         {"68000 max speed", testMaxSpeed68000},
         {"max speed settles below the cap", testMaxSpeedSettles},
         {"max speed: behind real time", testMaxSpeedBehind},

@@ -273,6 +273,8 @@ x68k::AudioRing* Emulator::AudioProxy::ring() const {
 }
 
 void Emulator::AudioProxy::readAudio(int16_t* out, int frames) {
+    readAt_ = CTimer::GetClockTicks64();
+    readFrames_ = (unsigned)frames;
     if (x68k::AudioRing* r = ring()) {
         r->readAudio(out, frames);
         return;
@@ -288,6 +290,34 @@ unsigned Emulator::AudioProxy::underruns() const {
 unsigned Emulator::AudioProxy::fill() const {
     x68k::AudioRing* r = ring();
     return r ? r->fill() : 0;
+}
+
+unsigned Emulator::AudioProxy::written() const {
+    x68k::AudioRing* r = ring();
+    return r ? r->written() : 0;
+}
+
+bool Emulator::AudioProxy::position(AudioPosition& p) const {
+    x68k::AudioRing* r = ring();
+    if (r == nullptr || readFrames_ == 0) return false;
+    // 書いた数とたまっている数の間に書き手が進むと、その分ずれるので、書いた数が変わらなかったときだけ使う
+    for (int i = 0; i < 8; i++) {
+        const unsigned head = r->written(), fill = r->fill();
+        if (r->written() != head) continue;
+        p.next = head - fill;
+        p.playing = r->playing();
+        p.wait = !p.playing && r->prebuffer() > fill ? r->prebuffer() - fill : 0;
+        p.readAt = readAt_;
+        p.readFrames = readFrames_;
+        return true;
+    }
+    return false;
+}
+
+unsigned Emulator::AudioProxy::trim(unsigned goal) {
+    x68k::AudioRing* r = ring();
+    // prebuffer() は setLatency() の量の 2 倍、goal はその量に足りなくなったときに足した量を加えたもの
+    return r && r->prebuffer() ? r->trim(goal + r->prebuffer() / 2) : 0;
 }
 
 void Emulator::runRender() {

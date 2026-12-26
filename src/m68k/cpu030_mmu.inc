@@ -51,7 +51,7 @@ Cpu020::Walk030Result Cpu020::walk030(uint32_t addr, int fc, bool write, int lev
     // (ATC に B の項目として入り、もとのアクセスをやり直したところでバスエラーになる。9.4 の B の説明)
     volatile uint32_t last = 0, lastComplete = 0;
     volatile uint16_t status = 0;
-    if (M68K_SETJMP(walkAbort030_)) {
+    if (YAC68K_SETJMP(walkAbort030_)) {
         inTableWalk_ = false;
         return {0, lastComplete, (uint16_t)(status | M030_B | M030_I)};
     }

@@ -1,3 +1,6 @@
 [submodule "external/circle"]
 	path = external/circle
 	url = https://github.com/rsta2/circle.git
+[submodule "external/yac68k"]
+	path = external/yac68k
+	url = https://github.com/j3tm0t0/yac68k.git

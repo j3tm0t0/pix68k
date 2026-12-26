@@ -22,13 +22,17 @@ Machine::Machine(const Config& config)
     if (ram_) memset(ram_, 0, config_.ramSize);
     if (ipl_) memset(ipl_, 0xff, IPL_SIZE);
     if (cg_) memset(cg_, 0, CG_SIZE);
-#ifndef PIX68K_NO_CPU020
+#ifdef PIX68K_NO_CPU020
+    config_.cpuModel = m68k::CpuModel::M68000;
+#else
     if (config_.cpuModel != m68k::CpuModel::M68000) {
         cpu020_ = new m68k::Cpu020(this, config_.cpuModel);
-        if (cpu020_) cpu020_->fpuEnabled030_ = config_.fpu030;
-        if (cpu020_ && !cpu020_->fpu()) { // FPU が確保できなかった
-            delete cpu020_;
-            cpu020_ = nullptr;
+        if (cpu020_) {
+            cpu020_->fpuEnabled030_ = config_.fpu030;
+            if (!cpu020_->fpu()) { // FPU の作業域を確保できなかった
+                delete cpu020_;
+                cpu020_ = nullptr;
+            }
         }
         if (config_.cpuModel == m68k::CpuModel::M68060) {
             config_.highMemSize = 0;
@@ -47,24 +51,19 @@ Machine::Machine(const Config& config)
                 if (config_.speed060 > SPEED_MAX) config_.speed060 = SPEED_MAX;
                 cpu020_->setSpeed(config_.speed060);
             }
-        } else {
-            config_.localMemSize = 0;
         }
-        if (config_.highMemSize > 0x1000000) config_.highMemSize = 0x1000000;
-        config_.highMemSize &= ~0xfffffu;
-        if (config_.highMemSize) {
-            highMem_ = new uint8_t[config_.highMemSize];
-            if (highMem_) memset(highMem_, 0, config_.highMemSize);
-        }
-    } else {
-        config_.highMemSize = 0;
-        config_.localMemSize = 0;
     }
-#else
-    config_.cpuModel = m68k::CpuModel::M68000;
-    config_.highMemSize = 0;
-    config_.localMemSize = 0;
 #endif
+    // 拡張メモリは、ハイメモリが X68030 だけ、ローカルメモリが 060turbo だけ (ローカルメモリは上で確保した)。
+    // ハイメモリの大きさは TS-6BE16 の 16MB まで (NetBSD/x68k の machdep.c の memlist)
+    if (config_.cpuModel != m68k::CpuModel::M68060) config_.localMemSize = 0;
+    if (config_.cpuModel != m68k::CpuModel::M68030) config_.highMemSize = 0;
+    if (config_.highMemSize > 0x01000000) config_.highMemSize = 0x01000000;
+    config_.highMemSize &= ~0xfffffu;
+    if (config_.highMemSize) {
+        highMem_ = new uint8_t[config_.highMemSize];
+        if (highMem_) memset(highMem_, 0, config_.highMemSize);
+    }
     memset(sram_, 0, sizeof sram_);
     sysPort_.cpuInfo = config_.cpuInfo;
     uint32_t a = 4000000, b = config_.cpuHz; // 最大公約数で約分する
@@ -117,7 +116,7 @@ Machine::Machine(const Config& config)
 // 10MHz、16MHz、24MHz の表は Config::cpuHz (クロックの設定。XVI の 10MHz / 16MHz モードと、16MHz モードのまま
 // 24MHz にクロックアップした実機に当たる) で選ぶ。DRAM リフレッシュの遅れ (REFRESH_PERIOD) はどのクロックでも同じクロック数。
 //
-// 最高速モード (setCpuSpeed() で 100 以外。runCpu000Scaled()) では、ウェイトとリフレッシュの遅れも命令のサイクル数と
+// 最高速モード (setCpuSpeed() で 100 以外。runScaledSlice()) では、ウェイトとリフレッシュの遅れも命令のサイクル数と
 // 同じく CPU のサイクル数として足すので、速さを上げるとその時間も同じ割合で縮む (表は Config::cpuHz のまま変えない)。
 // 実機をクロックアップしたときとは違う (cpupower.r の説明書の例では、16MHz モードで 24MHz にすると I/O は 128.57% で、
 // クロックほどは速くならない。clock=24 はこの値に合わせた表を使う) が、そのままにする。最高速モードはホストが間に合う範囲で CPU を速く動かすためのもので、
@@ -188,8 +187,9 @@ void Machine::setupBusWaits() {
 // ユーザモードでは、エリアセットで守られた RAM の先頭にかかるページは Bus を通す (バスエラーにするため)
 void Machine::setFastPage(bool supervisor, int page, const uint8_t* read, uint8_t* write) {
 #ifndef PIX68K_NO_CPU020
-    if (cpu020_) {
-        cpu020_->setFastPage(supervisor, page, read, write, false); // TLB は updateFastPages() の最後で消す
+    if (use020()) {
+        // 1 回の更新で何百回も呼ぶので、変換の表は 1 ページごとには消さない (updateFastPages() の終わりで 1 回消す)
+        cpu020_->setFastPage(supervisor, page, read, write, false);
         return;
     }
 #endif
@@ -201,8 +201,9 @@ void Machine::updateFastPages() {
 #ifndef PIX68K_NO_CPU020
     if (cpu020_) {
         cpu020_->clearFastPages();
+        // 拡張メモリは、機種によってどちらか 1 つだけある。ハイメモリは $01000000 から
         if (highMem_) cpu020_->setExtMemory(0x01000000, config_.highMemSize, highMem_);
-        if (localMem_) cpu020_->setExtMemory(Config::LOCAL_MEM_BASE, config_.localMemSize, localMem_);
+        else if (localMem_) cpu020_->setExtMemory(Config::LOCAL_MEM_BASE, config_.localMemSize, localMem_);
     }
 #endif
     if (!ok()) return;
@@ -226,16 +227,16 @@ void Machine::updateFastPages() {
         for (uint32_t a = 0; a < IPL_SIZE; a += 0x10000) setFastPage(s, (int)((0xfe0000 + a) >> 16), ipl_ + a, nullptr);
     }
 #ifndef PIX68K_NO_CPU020
-    if (cpu020_) cpu020_->flushTlb();
+    if (cpu020_) cpu020_->flushTlb(); // setFastPage() で変えた分をまとめて反映する
 #endif
 }
 
 Machine::~Machine() {
 #ifndef PIX68K_NO_CPU020
     delete cpu020_;
+#endif
     delete[] highMem_;
     delete[] localMem_;
-#endif
     delete[] ram_;
     delete[] ipl_;
     delete[] cg_;
@@ -598,16 +599,17 @@ bool Machine::setMidiBoard(bool on) {
 void Machine::syncMidi(uint64_t now) {
     midi_->advanceTo(now, config_.cpuHz);
     MidiOut* const out = midiOut();
-    if (__atomic_load_n(&midiResync_, __ATOMIC_RELAXED) && __atomic_exchange_n(&midiResync_, false, __ATOMIC_ACQ_REL))
-        resyncMidi(out);
+    bool resync = __atomic_load_n(&midiResync_, __ATOMIC_RELAXED) && __atomic_exchange_n(&midiResync_, false, __ATOMIC_ACQ_REL);
+    const uint32_t request = out != nullptr ? out->takeRestoreRequest() : 0; // 機器をつないだ、バイトを失った
+    if (resync || request != 0) resyncMidi(out, request);
     for (int b; (b = midi_->takeSent()) >= 0;) {
         midi_->shadow().feed((uint8_t)b);
         sound_.midiWrite(out, (uint8_t)b);
     }
 }
 
-void Machine::resyncMidi(MidiOut* out) {
-    sound_.midiReset(out);
+void Machine::resyncMidi(MidiOut* out, uint32_t request) {
+    sound_.midiRestore(out, request);
     midi_->shadow().emit([&](uint8_t b) { sound_.midiWrite(out, b); },
                          out != nullptr ? out->midiFamily() : MidiOut::GENERAL);
 }
@@ -842,8 +844,7 @@ void Machine::powerOn() {
     // IPL ROM はすぐに RAM の先頭を書き換えるので、RAM に写しておけば足りる
     memcpy(ram_, ipl_ + 0x10000, 8);
 #ifndef PIX68K_NO_CPU020
-    if (cpu020_)
-        cpu020_->reset();
+    if (use020()) cpu020_->reset();
     else
 #endif
         cpu_.reset();
@@ -989,14 +990,17 @@ void Machine::syncDevices(uint64_t now) {
         advanceDevices(now);
         return;
     }
-    if (profileDepth_++ == 0) {
-        uint64_t t0 = profile_->clock();
+    // DMA が周辺機器に書くと、advanceDevices() の中からここに戻ってくる。二重に数えないよう、時間も回数も
+    // いちばん外の呼び出しの分だけを足す (決めごと。#639)
+    if (profileDepth_ > 0) {
         advanceDevices(now);
-        profile_->devices += profile_->clock() - t0;
-        profile_->syncs++;
-    } else {
-        advanceDevices(now);
+        return;
     }
+    profileDepth_++;
+    const uint64_t t0 = profile_->clock();
+    advanceDevices(now);
+    profile_->devices += profile_->clock() - t0;
+    profile_->syncs++;
     profileDepth_--;
 }
 
@@ -1237,7 +1241,7 @@ void Machine::attachSasi(int unit, HardDiskImage* image) {
     updateIrq(); // 捨てたコマンドの割り込みの要求を下げる
 }
 
-// メインメモリの DRAM リフレッシュで遅れる分 (68000 の機種でウェイトを入れるとき。runCpu() から呼ぶ)。
+// メインメモリの DRAM リフレッシュで遅れる分 (68000 の機種でウェイトを入れるとき。区切りの終わりに run() から呼ぶ)。
 // メインメモリの読み書きはウェイトなしだが、ときどきリフレッシュで待たされる (si-ee の si_mpuclk.s の注釈「RAM 上で
 // 測定して ×10 では、ときどきアクセスウェイトが入るため少し遅い値になる」。XEiJ の説明書の更新履歴にも、メインメモリで
 // 測ると DRAM リフレッシュの影響で DMA の転送が少し遅くなるとある)。
@@ -1248,7 +1252,7 @@ void Machine::attachSasi(int unit, HardDiskImage* image) {
 // 区切りの間、ウェイト (busWait()) のほかはメインメモリを読み書きしていたとみなす (SRAM や ROM で動くループは
 // 遅らせない。VRAM や I/O のウェイトで待っている間は、リフレッシュがあっても遅れないとする)。
 // 区切りの終わりの PC だけで区切り全体を分けるので、区切りの途中で ROM とメインメモリを行き来すると、その区切りの
-// 分だけずれる。区切りは長くても 256 クロック (runCpu())、ずれるのは区切り 1 つにつき最大 6 クロックほどで、
+// 分だけずれる。ずれるのは区切り 1 つにつき最大 6 クロックほどで、
 // IOCS の呼び出しのように行き来が多い区間でなければ平均では小さい。
 // waitCycles_ は、呼び出し元が cpu.run() の直前に 0 にする (区切りの外の読み書きのウェイトを数えないため)。
 // start は区切りを始めたときの cpu_.cycles()
@@ -1256,91 +1260,77 @@ void Machine::refreshWait(uint64_t start) {
     const uint64_t elapsed = cpu_.cycles() - start;
     const uint64_t waits = waitCycles_;
     waitCycles_ = 0;
-    if ((cpu_.pc_ & 0xffffff) >= config_.ramSize || waits >= elapsed) return;
+    if (waits >= elapsed) return;
+    // STOP で止まっている間の Cpu::pc() は STOP 自身の番地なので、4 を足して次の命令の番地で見る
+    const uint32_t pc = cpu_.stopped() ? cpu_.pc() + 4 : cpu_.pc();
+    if ((pc & 0xffffff) >= config_.ramSize) return;
     refreshAcc_ += (uint32_t)(elapsed - waits);
     if (refreshAcc_ < REFRESH_PERIOD) return;
     cpu_.addCycles((int)(refreshAcc_ / REFRESH_PERIOD));
     refreshAcc_ %= REFRESH_PERIOD;
 }
 
-// 68000 と 68030 のどちらでも同じ進め方 (CPU は 1 回だけ選ぶ)
-// maxSlice は 1 区間の長さの上限 (CPU のサイクル数)。timers なら、MFP と OPM のタイマが割り込みを要求する時刻でも区切る
-template <class C>
-void Machine::runCpu(C& cpu, int64_t cycles, int64_t maxSlice, bool timers) {
-    const uint64_t end = cpu.cycles() + (uint64_t)cycles;
-    while (cpu.cycles() < end) {
-        uint64_t now = cpu.cycles();
-        uint64_t next = nextEvent();
-        if (timers) {
-            const uint64_t t = nextTimerIrq();
-            if (t < next) next = t;
-        }
-        uint64_t target = next < end ? next : end;
-        int64_t slice = target > now ? (int64_t)(target - now) : 1;
-        // 周辺機器への書き込みでタイミングが変わることがあるので、長く走らせすぎない
-        if (slice > maxSlice) slice = maxSlice;
-        if (profile_) profile_->slices++;
-        waitCycles_ = 0;
-        cpu.run(slice);
-        if (busWaits_) refreshWait(now);
-        syncDevices(cpu.cycles());
-    }
-}
-
+// CPU を短く区切って走らせ、区切りごとに周辺機器を今の時刻まで進める (割り込みはそのときに CPU に届く)。
+// 区切りの終わりは、画面の次の出来事、run() の終わり、長さの上限のうち早いもの。68030 / 68060 では、タイマの割り込みの
+// 時刻でも区切る (docs/x68030.md)。CPU は命令の切れ目で止まるので、どれも少し超えることがある
 void Machine::run(int64_t cycles) {
-#ifndef PIX68K_NO_CPU020
-    if (cpu020_) {
-        // 68030 / 68060: 上限を X68000 の時間で 25.6us (10MHz の 68000 の 256 サイクルと同じ) にする。
-        // CPU のサイクル数で 256 のままだと、50MHz の 68060 は 5.1us ごとに周辺機器を同期することになり、同期の
-        // 回数がクロックに比例して増える。周辺機器の割り込みは同期のときに CPU に届くので、上限を伸ばすと、
-        // 同期の時刻に入っていない割り込みの届く時刻の遅れが伸びる (最大で上限の長さ)。MFP のタイマ (ディレイモード)
-        // と OPM のタイマは、要求を出す時刻を同期の時刻に入れて (nextTimerIrq())、要求が出た命令の切れ目で届ける。
-        // 設定を書き換えた命令でも区切り直す (timersChanged())。DMAC、FDC、SASI、SCSI、SCC、MIDI ボード、キーボードの
-        // 割り込みは入れていないので、最大で 25.6us 遅れる (10MHz の 68000 と同じ)
-        runCpu(*cpu020_, cycles, (int64_t)config_.cpuHz * 256 / 10000000, true);
-        return;
-    }
-#endif
-    if (speed000_ != 100) {
-        runCpu000Scaled(cycles);
-        return;
-    }
-    runCpu(cpu_, cycles, 256, false);
-}
-
-// runCpu() と同じ進め方で、68000 に X68000 の時間の speed000_/100 倍のサイクル数を走らせる。
-// コアの命令のサイクル数はそのまま (速さ 100 のときと同じ) で、走ったサイクル数を X68000 の時間に直す
-void Machine::runCpu000Scaled(int64_t cycles) {
-    const uint64_t end = cpu_.cycles() + (uint64_t)cycles;
-    while (cpu_.cycles() < end) {
-        const uint64_t now = cpu_.cycles();
-        uint64_t next = nextEvent();
-        uint64_t target = next < end ? next : end;
-        int64_t slice = target > now ? (int64_t)(target - now) : 1;
-        if (slice > 256) slice = 256;
+    if (cycles <= 0) return;
+    uint64_t now = this->cycles();
+    const uint64_t end = now + (uint64_t)cycles;
+    // 区切りの長さの上限 (決めごと。docs/x68030.md): 68000 は 256 サイクル、68030 / 68060 は 25.6us (10MHz の 256 サイクル)
+    const uint64_t longest = use020() ? (uint64_t)config_.cpuHz * 256 / 10000000 : 256;
+    while (now < end) {
+        uint64_t stop = now + longest;
+        if (end < stop) stop = end;
+        const uint64_t event = nextEvent();
+        if (event < stop) stop = event;
+        if (use020()) {
+            const uint64_t timer = nextTimerIrq();
+            if (timer < stop) stop = timer;
+        }
+        const int64_t slice = stop > now ? (int64_t)(stop - now) : 1; // もう過ぎた時刻でも、必ず進める
         if (profile_) profile_->slices++;
-        if (cpu_.halted() || cpu_.waitingInStop()) {
-            // STOP で割り込みを待つ間 (と、止まっている間) は X68000 の時間のまま進める (速さを掛けると空回りが増える
-            // だけ)。割り込みの要求は周辺機器を進めたとき (区切りの終わり) にしか変わらないので、この区切りの間は
-            // ずっと待つだけ。割り込みで起きるときは下に進み、割り込みの処理からあとは速さを掛ける
+#ifndef PIX68K_NO_CPU020
+        if (use020()) {
+            waitCycles_ = 0;
+            cpu020_->run(slice);
+        } else
+#endif
+        if (speed000_ != 100) {
+            runScaledSlice(now, slice);
+        } else {
             waitCycles_ = 0;
             cpu_.run(slice);
             if (busWaits_) refreshWait(now);
-        } else {
-            // X68000 の時間で slice サイクルになるだけ走らせる (切り上げ)
-            const int64_t raw = (slice * speed000_ + 99) / 100;
-            sliceStart_ = now;
-            inScaledSlice_ = true;
-            waitCycles_ = 0;
-            cpu_.run(raw);
-            // ウェイトとリフレッシュは、ほかの命令のサイクル数と同じく速さで縮める (setupBusWaits() の注釈)
-            if (busWaits_) refreshWait(now);
-            const uint64_t t = (cpu_.cycles() - now) * speedMul_ + speedFrac_;
-            speedFrac_ = t & ((1u << SPEED_FRAC_BITS) - 1);
-            inScaledSlice_ = false;
-            cpu_.setCycles(now + (t >> SPEED_FRAC_BITS));
         }
-        syncDevices(cpu_.cycles());
+        now = this->cycles();
+        syncDevices(now);
+    }
+}
+
+// 68000 の命令の速さが 100 でないとき (setCpuSpeed()) に、CPU を X68000 の時間で slice サイクルだけ走らせる。now は今の時刻。
+// 戻ったとき、cpu_.cycles() は X68000 の時間になっている
+void Machine::runScaledSlice(uint64_t now, int64_t slice) {
+    if (cpu_.halted() || cpu_.waitingInStop()) {
+        // STOP で割り込みを待つ間 (と、止まっている間) は X68000 の時間のまま進める (速さを掛けると空回りが増える
+        // だけ)。割り込みの要求は周辺機器を進めたとき (区切りの終わり) にしか変わらないので、この区切りの間は
+        // ずっと待つだけ。割り込みで起きるときは下に進み、割り込みの処理からあとは速さを掛ける
+        waitCycles_ = 0;
+        cpu_.run(slice);
+        if (busWaits_) refreshWait(now);
+    } else {
+        // X68000 の時間で slice サイクルになるだけ走らせる (切り上げ)
+        const int64_t raw = (slice * speed000_ + 99) / 100;
+        sliceStart_ = now;
+        inScaledSlice_ = true;
+        waitCycles_ = 0;
+        cpu_.run(raw);
+        // ウェイトとリフレッシュは、ほかの命令のサイクル数と同じく速さで縮める (setupBusWaits() の注釈)
+        if (busWaits_) refreshWait(now);
+        const uint64_t t = (cpu_.cycles() - now) * speedMul_ + speedFrac_;
+        speedFrac_ = t & ((1u << SPEED_FRAC_BITS) - 1);
+        inScaledSlice_ = false;
+        cpu_.setCycles(now + (t >> SPEED_FRAC_BITS));
     }
 }
 
@@ -1379,7 +1369,7 @@ int Machine::cpuSpeed() const {
 
 void Machine::getRegisters(m68k::Registers& r) const {
 #ifndef PIX68K_NO_CPU020
-    if (cpu020_) {
+    if (use020()) {
         cpu020_->getRegisters(r);
         return;
     }
@@ -1389,7 +1379,7 @@ void Machine::getRegisters(m68k::Registers& r) const {
 
 void Machine::setRegisters(const m68k::Registers& r) {
 #ifndef PIX68K_NO_CPU020
-    if (cpu020_) {
+    if (use020()) {
         cpu020_->setRegisters(r);
         return;
     }
@@ -1843,17 +1833,26 @@ bool Machine::ioWrite(uint32_t addr, uint8_t v) {
 
 // ---------------------------------------------------------------- m68k::Bus
 
-// 動いている CPU にバスエラーを伝える (戻ってこない)。68030 には 32 ビットのアドレス、68000 には下位 24 ビットを渡す
+// 動いている CPU にバスエラーを伝える (戻ってこない)。68030 は例外のフレームに 32 ビットの番地を積む (MC68030UM の 8.2.1 と
+// 8.2.2 のデータサイクルのフォールトアドレス) ので、CPU が出したまま渡す。68000 のアドレスバスは 24 ビット (MC68000UM の 3.1)
 void Machine::busError(uint32_t addr, bool write, int fc) {
 #ifndef PIX68K_NO_CPU020
-    if (cpu020_) cpu020_->busError(addr, write, fc);
+    if (use020()) cpu020_->busError(addr, write, fc);
 #endif
     cpu_.busError(addr & 0xffffff, write, fc);
 }
 
+// CPU の読み書き。本体の番地は 24 ビットで、上位 8 ビットは見ない (68000 は MC68000UM の 3.1。X68030 も同じとする:
+// NetBSD/x68k の machdep.c の setmemrange() の注釈に、ふつうの X680x0 のハードウェアは 32 ビットの番地を区別しないとある。
+// 実機では確かめていない)。ハイメモリとローカルメモリは Cpu020 が直接読み書きするので、ここには来ない。
+// バスエラーには、CPU が出した番地と、busFc() を通す前の FC を渡す。
+// 語は番地の小さいほうが上位のバイト (MC68000UM の 2 章)。上位のバイトを先に読み書きし、バスエラーなら下位は
+// 読み書きしない (この順は決めごと。#639)。語のバスエラーで渡すのは、どちらのバイトで起きても語の番地
+
 uint8_t Machine::read8(uint32_t addr, int fc) {
-    busWait(addr & 0xffffff, false);
-    int v = readByte(addr, busFc(fc));
+    const uint32_t a = addr & 0xffffff;
+    busWait(a, false);
+    const int v = readByte(a, busFc(fc));
     if (v == BUS_ERROR) busError(addr, false, fc);
     return (uint8_t)v;
 }
@@ -1884,16 +1883,17 @@ uint16_t Machine::read16(uint32_t full, int fc) {
         if (b && !userBlocked(addr, bfc)) return b->read16(addr & (FpuBoard::SIZE - 1));
     }
 #endif
-    int hi = readByte(addr, bfc);
+    const int hi = readByte(addr, bfc);
     if (hi == BUS_ERROR) busError(full, false, fc);
-    int lo = readByte(addr + 1, bfc);
+    const int lo = readByte(addr + 1, bfc);
     if (lo == BUS_ERROR) busError(full, false, fc);
-    return (uint16_t)((hi << 8) | lo);
+    return (uint16_t)(hi << 8 | lo);
 }
 
 void Machine::write8(uint32_t addr, uint8_t value, int fc) {
-    busWait(addr & 0xffffff, true);
-    if (!writeByte(addr, value, busFc(fc))) busError(addr, true, fc);
+    const uint32_t a = addr & 0xffffff;
+    busWait(a, true);
+    if (!writeByte(a, value, busFc(fc))) busError(addr, true, fc);
 }
 
 void Machine::write16(uint32_t full, uint16_t value, int fc) {
@@ -1919,9 +1919,7 @@ void Machine::write16(uint32_t full, uint16_t value, int fc) {
         ts6bga_->memoryWrite16(addr & 0xffff, value);
         return;
     }
-    // 上位バイトの書き込みでバスエラーになれば、下位バイトは書かない
-    if (!writeByte(addr, (uint8_t)(value >> 8), bfc)) busError(full, true, fc);
-    if (!writeByte(addr + 1, (uint8_t)value, bfc)) busError(full, true, fc);
+    if (!writeByte(addr, (uint8_t)(value >> 8), bfc) || !writeByte(addr + 1, (uint8_t)value, bfc)) busError(full, true, fc);
 }
 
 uint8_t Machine::peek8(uint32_t addr, bool& ok) {

@@ -97,21 +97,42 @@ SRAM が初期値のままだと、ROM 起動のアドレスが外付け SCSI �
 CD-ROM 装置 (`src/x68k/cd_drive.h`、コマンドは `src/x68k/spc.cpp`) は、SCSI-2 の規格 (X3T9.2/375R revision 10L) の次のコマンドに答える:
 TEST UNIT READY、REZERO UNIT、REQUEST SENSE、INQUIRY (装置タイプ 5、取り外しできる媒体)、READ(6) / READ(10)、READ CAPACITY、
 READ TOC (すべてのトラックとリードアウト、LBA と MSF)、READ SUB-CHANNEL (今の位置とオーディオステータス)、
-MODE SENSE(6) / (10)、MODE SELECT(6) (受け取って捨てる)、START STOP UNIT、PREVENT ALLOW MEDIUM REMOVAL、SEEK、VERIFY、
+MODE SENSE(6) / (10)、MODE SELECT(6) / (10) (ページ 0Eh だけ反映し、ほかは受け取って捨てる)、START STOP UNIT、PREVENT ALLOW MEDIUM REMOVAL、SEEK、VERIFY、
 PLAY AUDIO(10) / (12)、PLAY AUDIO MSF、PLAY AUDIO TRACK INDEX、PAUSE RESUME。
-書き込みのコマンドは不正なコマンドとして断る。ブロックの大きさの変更、音量と出力の切り替え (MODE SELECT のページ 0Eh)、
-メディアカタログ番号と ISRC はない。X68000 の CD-ROM のドライバが実際に出すコマンドは確かめていない (ドライバが手元にない)。
+書き込みのコマンドは不正なコマンドとして断る。ブロックの大きさの変更、メディアカタログ番号と ISRC はない。CDDRV.SYS と SUSIE.x が演奏の停止に出すコマンドは、公開リポジトリの PR #23 の作者が確かめた (下の再生の項)。ほかのドライバは確かめていない。
 
-- PLAY AUDIO TRACK INDEX のインデックス: イメージから分かるのは 0 (プリギャップ) と 1 だけ。始まりが 0 ならプリギャップの始まりから、1 なら INDEX 01 から、2 以上なら次のトラックの始まりから鳴らす (鳴らすところがなければ、何もせずに正常に終わる)。終わりのインデックスは、0 でも 1 以上でも、終わりのトラックの終わりまで
+- PLAY AUDIO TRACK INDEX のインデックス: イメージから分かるのは 0 (プリギャップ) と 1 だけ。始まりが 0 ならプリギャップの始まりから、1 なら INDEX 01 から、2 以上なら次のトラックの始まりから鳴らす (鳴らすところがなければ、何もせずに正常に終わる。SOTC = 1 のときは、2 以上をエラーにする)。終わりのインデックスは、0 でも 1 以上でも、終わりのトラックの終わりまで
 - ハードディスクの MODE SENSE のページ: 03h (フォーマットのパラメータ) と 04h (ドライブの形)。イメージに形はないので、8 ヘッド、1 トラック 32 セクタとして、シリンダ数をブロック数から決める
 - CD-ROM 装置の MODE SENSE のページ: 01h (読み出しのエラー回復)、0Dh (CD-ROM のパラメータ。1 分 = 60 秒、1 秒 = 75 フレーム)、
-  0Eh (オーディオの制御。PLAY AUDIO は再生を始めたらすぐ終わる、次のトラックへ続けて再生する、音量は最大)。3Fh はこの 3 つをすべて返す
+  0Eh (オーディオの制御。PLAY AUDIO は再生を始めたらすぐ終わる。出力ポート 0 (左) / 1 (右) のチャネル選択と音量 (0〜255、線形) を
+  再生に反映し、ポート 2 / 3 は値だけ覚える。SOTC を 1 にするとトラックの境目で止まる。MODE SENSE は今の値 / 変えられるビット / 既定の値を
+  区別して返す)。3Fh はこの 3 つをすべて返す
+- CD-ROM 装置の MODE SELECT (ページ 0Eh):
+  - 音量、チャネルの選択、SOTC は、再生中と一時停止中の再生にもすぐ反映する (SCSI-2 の 14.3.3.1)。両方のチャネルを選んだら左右の平均にする。
+    音量を線形に掛けるのと平均にするのは pix68k の決めで、規格にはない
+  - Immed は 1 のままで、0 を送っても無視する (PLAY AUDIO はいつも、始めたらすぐ終わる)。1 秒あたりのブロック数も無視する
+  - パラメータがヘッダ、ブロックディスクリプタ、ページの途中で終わっていれば PARAMETER LIST LENGTH ERROR、ページ 0Eh の長さが 14 でなければ
+    INVALID FIELD IN PARAMETER LIST で断り、値は何も変えない。ブロックディスクリプタとほかのページの値は、見ずに捨てる。
+    CDB で指定できる長さ (65535 バイト) まで、全体を確かめてから反映する
+  - PF = 0 でも、ページの並びとして読めれば反映する (Sony CDU-541 と Texel DM-xx28 のマニュアルに、PF を見ないとある)。読めなければ、エラーにせず何もしない
+  - 次の送り方は、規格 (SCSI-2 の 8.2.8) ではエラーになるが、互換性のために受け入れて、ページ 0Eh を反映する (前の版は MODE SELECT を
+    受け取って捨てていて、どれも正常に終わっていたため)
+    - SP = 1 (設定の保存)。保存はしない
+    - 予約のビットや、ページの PS ビットが 1
+    - 変えられない項目 (Immed、1 秒あたりのブロック数など) や、扱えないブロックディスクリプタの値。値は変わらない
+    - ページの並びのあとに余った 0。偶数個なら長さ 0 のページの並びとして読めるが、奇数個なら規格では途中で終わったページになる
+  - 値は、X68000 のリセット、SCSI バスのリセット、BUS DEVICE RESET で既定に戻る。媒体の入れ替えでは変わらない
+- CD-ROM 装置は、BUS DEVICE RESET のあとの次のコマンド (INQUIRY を除く) に、UNIT ATTENTION (06/29/00) を 1 回返す (SCSI-2 の 6.6.3)。
+  規格では SCSI バスのリセットのあとにも返すが、X68000 のリセットと同じく返さない (起動の最初のコマンドを失敗させないため。前の版と同じ)
 - CUE シート: `FILE` (BINARY / MOTOROLA / WAVE)、`TRACK` (AUDIO、MODE1/2048、MODE1/2352、MODE2/2336、MODE2/2352)、`INDEX`、
   `PREGAP`、`POSTGAP`、`FLAGS` を読む (`src/platform/cue_sheet.h`)。2352 バイト / セクタのデータトラックは、セクタごとにユーザデータの
   2048 バイトだけを返す。WAV は 44.1kHz、16 ビット、ステレオの PCM だけ。BIN / WAV は CUE シートと同じディレクトリから探す。
   ホスト版は `FILE` が複数の CUE シート (ISO + トラックごとの WAV など) も読む。ベアメタル版は `FILE` が 1 つの CUE シートだけ
   (複数のファイルを 1 つのイメージとして読む仕組みがない。警告を出して無視する)
-- オーディオのトラックの再生: PLAY AUDIO で始め (始まりが FFFFFFFFh、PLAY AUDIO MSF では FF:FF:FF なら、今の位置から。SCSI-2 にはなく、あとの MMC の決まり)、PAUSE RESUME で一時停止と再開、START STOP UNIT (Start = 0 か LoEj)、READ、SEEK、REZERO UNIT、VERIFY で止まる。
+- オーディオのトラックの再生: PLAY AUDIO で始め (始まりが FFFFFFFFh、PLAY AUDIO MSF では FF:FF:FF なら、今の位置から。SCSI-2 にはなく、あとの MMC の決まり)、PAUSE RESUME で一時停止と再開、START STOP UNIT、READ、SEEK、REZERO UNIT、VERIFY、リセットで止まる。
+  START STOP UNIT は、LoEj = 0 なら Start の値によらず止める。CDDRV.SYS や SUSIE.x は CD コントロールコールの Stop を Start = 1 で送る。
+  SCSI-2 は Start = 1 で再生がどうなるかを書いていないが、東芝の CD-ROM 装置 (SCSI-2 の仕様書 Ver. 5.0) は、Start = 1 でトラックの上で待つ状態になる。
+  LoEj = 1、Start = 0 (取り出し) でも止まる。トレイが閉じているときの LoEj = 1、Start = 1 は何もせず、再生は続く。
   再生は X68000 の時間で進む (1 秒に 75 ブロック)。44.1kHz のステレオを、OPM のサンプル (62.5kHz) ごとに線形補間し、
   さらに出力のサンプリング周波数に線形補間して、1/2 にして出力のフレームに足す。MIDI の音源と同じく、X68000 の出力のフィルタ
   (直流を切るフィルタと低域通過フィルタ) は通さない (実機の CD-ROM 装置のオーディオは装置の出力から出て、X68000 の音声の回路を
@@ -125,7 +146,9 @@ PLAY AUDIO(10) / (12)、PLAY AUDIO MSF、PLAY AUDIO TRACK INDEX、PAUSE RESUME�
   MEDIUM MAY HAVE CHANGED) が 1 回返る。(none) を選ぶと取り出し、媒体の要るコマンドは NOT READY (MEDIUM NOT PRESENT) になる。
   X68000 が START STOP UNIT (LoEj) でトレイを開けたときも同じで、閉じる (LoEj + Start) かメニューで入れ直すまで媒体はない。
   PREVENT ALLOW MEDIUM REMOVAL で禁止している間は、START STOP UNIT では開かない (メニューからの入れ替えは禁止していてもできる。禁止されていたことをメニューの下の行に出す)
-- ステートに、トレイ、禁止、再生の状態と位置が入る (版 8 から。版 12 からは CD-ROM 装置をつないでいるときだけ)。イメージは入らないので、同じイメージをつないで読むこと
+- ステートに、トレイ、禁止、再生の状態と位置が入る (版 8 から。版 12 からは CD-ROM 装置をつないでいるときだけ)。版 31 からは、
+  MODE SELECT で変えた音量、チャネルの選択、SOTC と、MODE SELECT のパラメータをどこまで受け取ったか、BUS DEVICE RESET をまだ知らせていないことも入る
+  (版 30 までのステートを読むと、音量などは既定の値になる)。イメージは入らないので、同じイメージをつないで読むこと
 - ステートの版 12 で、SASI と SPC の状態の並びが変わった。版 11 までのステートも読める。SPC はレジスタ (BDID、SCTL、SCMD、PCTL、TEMP、転送カウンタ) だけを戻し、
   SASI と SPC のバスと転送の状態は読み飛ばして、バスフリーから始める。版 11 までのステートのうち、SCSI のコマンドの途中
   (SPC がターゲットと結合している間) で保存したものは読まない (`saved in the middle of a SCSI command by an older version`):

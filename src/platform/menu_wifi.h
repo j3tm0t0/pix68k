@@ -263,7 +263,8 @@ public:
         }
         case W_ITEM: {
             t.clear();
-            ssidCell(t, itemSsid_, itemSsidLen_, 30, false);
+            // 消すかどうかをこの見出しで確かめるので、SSID を 32 桁まで出す
+            ssidCell(t, itemSsid_, itemSsidLen_, 32, false);
             t.add("  (Esc: back)");
             add(t.str(), false);
             add("", false);

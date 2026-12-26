@@ -10,6 +10,7 @@
 #include "test_check.h"
 
 #include <string.h>
+#include <initializer_list>
 #include "x68k/keyboard.h"
 
 namespace {
@@ -38,12 +39,14 @@ struct X68kSink {
 // ベアメタル版のキーの扱いを真似たもの
 struct Pipeline {
     static constexpr int N = 4;
+    static constexpr int USB = 3; // 残りの枠は POST /key や VNC の代わり
     platform::KeyRemap remap[N];
     platform::KeyMerger<N> merge;
     platform::RebootKeyFilter reboot;
     platform::MenuKeyFilter menu;
     platform::KeyTracker keys;
     X68kSink sink;
+    bool cursorNumpad = false; // cursor_numpad=
     bool menuOpen = false;
     bool mixerOpen = false; // X68000 を止めないミキサー (キーは設定メニューと同じく X68000 に送らない)
     int mixerOpens = 0;
@@ -93,6 +96,7 @@ struct Pipeline {
         case platform::MenuKeyFilter::PASS:
             break;
         }
+        if (cursorNumpad) platform::cursorKeysToNumpad(outDown, merge, USB);
         keys.reportBits(outMods, outDown, sink);
     }
     // メニューを閉じる (CKernel::CloseMenu() と同じく、いま押しているキーは一度離すまで送らない)
@@ -728,7 +732,268 @@ void testWinMStandard() {
     }
 }
 
+constexpr uint8_t UP = 0x52, DOWN = 0x51, LEFT = 0x50, RIGHT = 0x4f, ROLL_DOWN = 0x4b;
+constexpr uint8_t KP8 = 0x60, KP2 = 0x5a, KP4 = 0x5c, KP6 = 0x5e, SCROLL_LOCK = 0x47;
+
+// cursor_numpad=on: カーソルキーがテンキーの 8 / 2 / 4 / 6 として届く (#676)
+void testCursorNumpad() {
+    printf("cursor_numpad\n");
+    // X68000 のキーコード (キーボードのスキャンコード: テンキーの 8 = $44、2 = $4C、4 = $47、6 = $49)
+    CHECK_EQ(x68k::Keyboard::fromHid(KP8), 0x44);
+    CHECK_EQ(x68k::Keyboard::fromHid(KP2), 0x4c);
+    CHECK_EQ(x68k::Keyboard::fromHid(KP4), 0x47);
+    CHECK_EQ(x68k::Keyboard::fromHid(KP6), 0x49);
+    static const uint8_t kPairs[4][2] = {{UP, KP8}, {DOWN, KP2}, {LEFT, KP4}, {RIGHT, KP6}};
+    for (bool on : {false, true})
+        for (const auto& k : kPairs) {
+            Pipeline p;
+            p.cursorNumpad = on;
+            p.report(0, 0, k[0]);
+            CHECK_EQ(p.x(k[0]), on ? 0 : 1);
+            CHECK_EQ(p.x(k[1]), on ? 1 : 0);
+            CHECK_EQ(p.sink.held(), 1);
+            p.report(0, 0);
+            CHECK_EQ(p.sink.held(), 0);
+        }
+    { // 斜め。片方ずつ離す。修飾キーとほかのキーは変えない
+        Pipeline p;
+        p.cursorNumpad = true;
+        p.report(0, LSHIFT, UP, RIGHT, A);
+        CHECK_EQ(p.x(KP8), 1);
+        CHECK_EQ(p.x(KP6), 1);
+        CHECK_EQ(p.x(A), 1);
+        CHECK_EQ(p.x(0xe1), 1);
+        CHECK_EQ(p.sink.held(), 4);
+        p.report(0, 0, RIGHT);
+        CHECK_EQ(p.x(KP6), 1);
+        CHECK_EQ(p.sink.held(), 1);
+        p.report(0, 0);
+        CHECK_EQ(p.sink.held(), 0);
+    }
+    { // 本物のテンキーと両方押したら、両方を離すまで押したまま。同じキーボードでも別のキーボードでも
+        for (int slot : {0, 1})
+            for (bool cursorFirst : {false, true}) {
+                Pipeline p;
+                p.cursorNumpad = true;
+                if (slot == 0) {
+                    p.report(0, 0, KP8, UP);
+                    p.report(0, 0, cursorFirst ? KP8 : UP);
+                } else {
+                    p.report(0, 0, KP8);
+                    p.report(1, 0, UP);
+                    p.report(cursorFirst ? 1 : 0, 0);
+                }
+                CHECK_EQ(p.x(KP8), 1);
+                CHECK_EQ(p.sink.held(), 1);
+                p.report(0, 0);
+                p.report(1, 0);
+                CHECK_EQ(p.sink.held(), 0);
+            }
+    }
+    { // 抜いたら離れる
+        Pipeline p;
+        p.cursorNumpad = true;
+        p.report(0, 0, UP, LEFT);
+        p.remove(0);
+        CHECK_EQ(p.sink.held(), 0);
+    }
+    { // POST /key と VNC のカーソルキーは置き換えない。USB と同時に押しても混ざらない
+        Pipeline p;
+        p.cursorNumpad = true;
+        p.report(Pipeline::USB, 0, UP);
+        CHECK_EQ(p.x(UP), 1);
+        CHECK_EQ(p.x(KP8), 0);
+        p.report(0, 0, UP);
+        CHECK_EQ(p.x(UP), 1);
+        CHECK_EQ(p.x(KP8), 1);
+        p.report(Pipeline::USB, 0);
+        CHECK_EQ(p.x(UP), 0);
+        CHECK_EQ(p.x(KP8), 1);
+        p.report(0, 0);
+        CHECK_EQ(p.sink.held(), 0);
+    }
+    { // 押したまま設定が変わっても、前のキーは離れる
+        Pipeline p;
+        p.report(0, 0, UP);
+        p.cursorNumpad = true;
+        p.report(0, 0, UP, A);
+        CHECK_EQ(p.x(UP), 0);
+        CHECK_EQ(p.x(KP8), 1);
+        p.cursorNumpad = false;
+        p.report(0, 0);
+        CHECK_EQ(p.sink.held(), 0);
+    }
+    { // キューが満杯でも、離したことは後で届く
+        Pipeline p;
+        p.cursorNumpad = true;
+        p.report(0, 0, UP);
+        p.sink.capacity = p.sink.count;
+        p.report(0, 0);
+        CHECK_EQ(p.x(KP8), 1);
+        p.sink.capacity = 1000;
+        p.keys.resync(p.sink);
+        CHECK_EQ(p.sink.held(), 0);
+    }
+}
+
+// メニューとミキサーには、cursor_numpad=on でもカーソルキーのまま届く。開くときに離し、閉じたあとは一度離すまで送らない
+void testCursorNumpadMenu() {
+    printf("cursor_numpad and the menu\n");
+    for (bool mixer : {false, true}) {
+        const uint8_t mod = mixer ? LSHIFT : 0;
+        Pipeline p;
+        p.cursorNumpad = true;
+        p.report(0, 0, UP);
+        CHECK_EQ(p.x(KP8), 1);
+        p.report(0, mod, UP, SCROLL_LOCK);
+        CHECK_EQ(p.menuOpens + p.mixerOpens, 1);
+        CHECK_EQ(p.sink.held(), 0);
+        p.report(0, 0, UP);
+        CHECK_EQ(p.nMenuEvents, 0); // 押したままの ↑ はメニューの操作にならない
+        p.report(0, 0);
+        p.report(0, 0, DOWN);
+        CHECK_EQ(p.nMenuEvents, 1);
+        CHECK_EQ(p.menuEvents[0], DOWN);
+        CHECK_EQ(p.sink.held(), 0);
+        // ↓ を押したまま閉じる。設定を切り替えて閉じても同じ
+        for (bool on : {true, false}) {
+            p.cursorNumpad = on;
+            p.closeMenu();
+            p.report(0, 0, DOWN, A);
+            CHECK_EQ(p.x(A), 1);
+            CHECK_EQ(p.sink.held(), 1);
+            p.report(0, 0, DOWN);
+            CHECK_EQ(p.sink.held(), 0);
+        }
+        p.cursorNumpad = true;
+        p.report(0, 0);
+        p.report(0, 0, DOWN);
+        CHECK_EQ(p.x(KP2), 1);
+        p.report(0, 0);
+        CHECK_EQ(p.sink.held(), 0);
+    }
+}
+
+// cursor_numpad= で変わるのは X68000 に送るキーだけ: 同じ操作を on と off の両方に流し、pix68k が受け取るもの (メニューに渡るキー、
+// メニューとミキサーを開くキー、Ctrl + Alt + Delete) が同じで、X68000 に送るものは ↑↓←→ とテンキーの 8 / 2 / 4 / 6 しか違わないこと
+void testCursorNumpadOnlyX68k() {
+    printf("cursor_numpad changes only what the X68000 gets\n");
+    static const uint8_t kKeys[] = {UP, DOWN, LEFT, RIGHT, KP8, KP2, KP4, KP6, A, B, DEL, 0x10, 0x28, 0x29, SCROLL_LOCK, F11};
+    static const uint8_t kMods[] = {0, 0, 0, LSHIFT, LCTRL, LALT, (uint8_t)(LCTRL | LALT), LGUI};
+    uint32_t rng = 12345;
+    auto next = [&rng](uint32_t n) {
+        rng = rng * 1103515245u + 12345u;
+        return (rng >> 16) % n;
+    };
+    int opens = 0, mixers = 0, reboots = 0, arrowsInMenu = 0, converted = 0;
+    for (int run = 0; run < 400; run++) {
+        Pipeline off, on;
+        on.cursorNumpad = true;
+        if (run & 1) {
+            off.remap[0].setLayout(KeyLayout::PI400_US);
+            on.remap[0].setLayout(KeyLayout::PI400_US);
+        }
+        for (int i = 0; i < 60; i++) {
+            const int slot = (int)next(Pipeline::N);
+            const uint8_t mods = kMods[next(sizeof kMods)];
+            uint8_t k[6] = {};
+            const int n = (int)next(4);
+            for (int j = 0; j < n; j++) k[j] = kKeys[next(sizeof kKeys)];
+            off.nMenuEvents = on.nMenuEvents = 0;
+            off.report(slot, mods, k);
+            on.report(slot, mods, k);
+            if (off.menuOpen || off.mixerOpen) {
+                if (next(6) == 0) {
+                    off.closeMenu();
+                    on.closeMenu();
+                }
+            }
+            bool same = off.nMenuEvents == on.nMenuEvents && memcmp(off.menuEvents, on.menuEvents, (size_t)off.nMenuEvents) == 0;
+            same = same && off.menuOpens == on.menuOpens && off.mixerOpens == on.mixerOpens && off.reboots == on.reboots &&
+                   off.menuOpen == on.menuOpen && off.mixerOpen == on.mixerOpen;
+            CHECK_EQ(same, 1);
+            for (int j = 0; j < off.nMenuEvents; j++) arrowsInMenu += off.menuEvents[j] >= RIGHT && off.menuEvents[j] <= UP;
+            for (int c = 0; c < 128; c++) {
+                bool pair = false;
+                for (const platform::KeyLayerEntry& e : platform::kCursorNumpad)
+                    pair = pair || c == x68k::Keyboard::fromHid(e.from) || c == x68k::Keyboard::fromHid(e.to);
+                if (!pair) CHECK_EQ(off.sink.down[c], on.sink.down[c]);
+            }
+            for (const platform::KeyLayerEntry& e : platform::kCursorNumpad) {
+                CHECK_EQ(off.x(e.from) || off.x(e.to), on.x(e.from) || on.x(e.to));
+                converted += off.x(e.from) && !on.x(e.from);
+            }
+        }
+        opens += off.menuOpens;
+        mixers += off.mixerOpens;
+        reboots += off.reboots;
+    }
+    // 見たい場面が、どれも起きている
+    CHECK_EQ(opens > 0 && mixers > 0 && reboots > 0 && arrowsInMenu > 0 && converted > 0, 1);
+}
+
+// Pi 400 のラズベリー + ↑ は ROLL DOWN のまま (キーボードの種類の置き換えが先)
+void testCursorNumpadPi400() {
+    printf("cursor_numpad and the Pi 400 layer\n");
+    Pipeline p;
+    p.remap[0].setLayout(KeyLayout::PI400_US);
+    p.cursorNumpad = true;
+    p.report(0, LGUI, UP);
+    CHECK_EQ(p.x(ROLL_DOWN), 1);
+    CHECK_EQ(p.sink.held(), 1);
+    p.report(0, 0);
+    p.report(0, 0, UP);
+    CHECK_EQ(p.x(KP8), 1);
+    CHECK_EQ(p.sink.held(), 1);
+    p.report(0, 0);
+    CHECK_EQ(p.sink.held(), 0);
+}
+
+// ホスト版 (キーが 1 つずつ来る) の置き換え。HostInput と同じく、0 が返ったら送らない
+void testCursorNumpadKeys() {
+    printf("CursorNumpadKeys\n");
+    platform::CursorNumpadKeys c;
+    bool on = false;
+    // off: すべてそのまま
+    for (int u = 1; u < 256; u++) {
+        CHECK_EQ(c.event((uint8_t)u, true, on), u);
+        CHECK_EQ(c.event((uint8_t)u, false, on), u);
+    }
+    on = true;
+    static const uint8_t kPairs[4][2] = {{UP, KP8}, {DOWN, KP2}, {LEFT, KP4}, {RIGHT, KP6}};
+    for (const auto& k : kPairs) {
+        CHECK_EQ(c.event(k[0], true, on), k[1]);
+        CHECK_EQ(c.event(k[0], false, on), k[1]);
+        // 本物のテンキーと両方: 送るのは、最初に押したときと、最後に離したときだけ
+        for (int first : {0, 1})
+            for (int release : {0, 1}) {
+                CHECK_EQ(c.event(k[first], true, on), k[1]);
+                CHECK_EQ(c.event(k[1 - first], true, on), 0);
+                CHECK_EQ(c.event(k[release], false, on), 0);
+                CHECK_EQ(c.event(k[1 - release], false, on), k[1]);
+            }
+    }
+    // 斜め
+    CHECK_EQ(c.event(UP, true, on), KP8);
+    CHECK_EQ(c.event(LEFT, true, on), KP4);
+    CHECK_EQ(c.event(UP, false, on), KP8);
+    CHECK_EQ(c.event(LEFT, false, on), KP4);
+    CHECK_EQ(c.event(A, true, on), A);
+    // 押したまま切り替えても、押したときのキーを離す。次に押すキーからは、切り替えたあとの値になる
+    CHECK_EQ(c.event(UP, true, on), KP8);
+    on = false;
+    CHECK_EQ(c.event(UP, false, on), KP8);
+    CHECK_EQ(c.event(UP, true, on), UP);
+    on = true;
+    CHECK_EQ(c.event(UP, false, on), UP);
+}
+
 int main() {
+    testCursorNumpad();
+    testCursorNumpadMenu();
+    testCursorNumpadOnlyX68k();
+    testCursorNumpadPi400();
+    testCursorNumpadKeys();
     testWinMStandard();
     testMixerWithKeysHeld();
     testMixerPi400();

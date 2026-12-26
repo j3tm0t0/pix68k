@@ -20,6 +20,7 @@
 #include "test_check.h"
 #include "x68k/machine.h"
 #include "x68k/midi_shadow.h"
+#include "platform/usb_midi.h"
 #include "x68k/sound.h"
 #include "x68k/sound_replay.h"
 #include "x68k/state.h"
@@ -1430,6 +1431,148 @@ void testAttachResync() {
     CHECK_EQ(rec.resets, 1);
 }
 
+// 行き先が設定の送り直しを頼んだら (takeRestoreRequest())、midiRestore() で始めて送り直す。音を別のコアで作るとき (記録) も。
+// USB MIDI の機器を途中でつなぐと、止めるバイト、設定、その続きの順に届く (#649)
+void testRestoreRequest() {
+    printf("midi board: a sound module that asks for the settings gets them after midiRestore()\n");
+    struct Asking : Recorder {
+        uint32_t want = 0, request = 0;
+        size_t restoredAt = 0;
+        int restores = 0;
+        void midiRestore(uint32_t r) override {
+            request = r;
+            restores++;
+            restoredAt = bytes.size();
+        }
+        uint32_t takeRestoreRequest() override {
+            const uint32_t w = want;
+            want = 0;
+            return w;
+        }
+    };
+    const uint8_t song[] = {0xc3, 0x10, 0xb3, 0x07, 0x22};
+    Rom rom;
+    sendingRom(rom, song, sizeof song);
+    x68k::Machine m;
+    m.setMidiBoard(true);
+    start(m, rom);
+    Asking rec;
+    m.setMidiOut(&rec);
+    m.run(m.cpuHz() / 50);
+    CHECK_EQ(rec.bytes == std::vector<uint8_t>(song, song + sizeof song), true);
+    CHECK_EQ(rec.restores, 0);
+    rec.want = 77;
+    m.run(m.cpuHz() / 100);
+    CHECK_EQ(rec.restores, 1);
+    CHECK_EQ(rec.request, 77u);
+    CHECK_EQ(rec.restoredAt, sizeof song);
+    CHECK_EQ(rec.bytes.size() > rec.restoredAt + 5, true);
+    CHECK_EQ(rec.resets, 0);
+    {
+        static uint32_t buf[1 << 10];
+        x68k::VideoJournal journal;
+        journal.init(buf, 10);
+        x68k::Sound emu, synth;
+        synth.setOutputRate(48000);
+        x68k::SoundReplayer replayer(journal, synth);
+        emu.setJournal(&journal);
+        Asking to;
+        replayer.setMidiOut(&to);
+        emu.midiWrite(nullptr, 1);
+        emu.midiRestore(nullptr, x68k::MidiOut::RESTORE_REQUEST_MASK);
+        emu.midiWrite(nullptr, 2);
+        emu.midiReset(nullptr);
+        emu.flushJournal();
+        journal.publish();
+        while (replayer.step(1 << 20) != 0) {
+        }
+        CHECK_EQ(to.bytes == std::vector<uint8_t>({1, 2}), true);
+        CHECK_EQ(to.restores == 1 && to.restoredAt == 1 && to.resets == 1, true);
+        CHECK_EQ(to.request, x68k::MidiOut::RESTORE_REQUEST_MASK);
+    }
+    {
+        struct Usb : platform::UsbMidi {
+            Usb() : UsbMidi(GENERAL) { setPumper(SELF); }
+            uint64_t now = 1000000;
+            std::vector<uint8_t> got;
+            bool submit(const uint8_t* d, unsigned n) override {
+                got.insert(got.end(), d, d + n);
+                return true;
+            }
+            void kick() override { send(); }
+            uint64_t nowUs() override { return now; }
+        } usb;
+        {
+            // 音を別のコアで作るとき: 前の機器のための送り直しが、まだ音を作るコアに渡っていない間に挿し直す。新しい機器には、
+            // その機器のための送り直しより前のものを送らない (astra の指摘)
+            static uint32_t buf[1 << 10];
+            x68k::VideoJournal journal;
+            journal.init(buf, 10);
+            x68k::Sound emu, synth;
+            synth.setOutputRate(48000);
+            x68k::SoundReplayer replayer(journal, synth);
+            emu.setJournal(&journal);
+            Usb u;
+            replayer.setMidiOut(&u);
+            auto replay = [&] {
+                emu.flushJournal();
+                journal.publish();
+                while (replayer.step(1 << 20) != 0) {
+                }
+                for (int i = 0; i < 200; i++) {
+                    u.now += 1000;
+                    u.sent(true);
+                    u.idleWork();
+                }
+            };
+            u.attach(1);
+            u.idleWork();
+            const uint32_t first = u.takeRestoreRequest();
+            emu.midiRestore(&u, first);
+            for (int v : {0xc0, 1, 0x90, 60, 100}) emu.midiWrite(&u, (uint8_t)v);
+            u.detach();
+            u.attach(1, 1);
+            u.idleWork();
+            replay();
+            CHECK_EQ(u.got.empty(), true);
+            const uint32_t second = u.takeRestoreRequest();
+            CHECK_EQ(first != 0 && second != 0 && first != second, true);
+            emu.midiRestore(&u, second);
+            for (int v : {0xc0, 2}) emu.midiWrite(&u, (uint8_t)v);
+            replay();
+            CHECK_EQ(u.got.size(), 33u * 4);
+            CHECK_EQ(u.got.size() > 4 && u.got[0] == 0x1b && u.got[u.got.size() - 2] == 2, true);
+        }
+        x68k::Machine b;
+        b.setMidiBoard(true);
+        start(b, rom);
+        b.setMidiOut(&usb);
+        auto run = [&](int ms) {
+            for (int i = 0; i < ms; i++) {
+                b.run(b.cpuHz() / 1000);
+                usb.now += 1000;
+                usb.idleWork();
+                usb.sent(true);
+            }
+        };
+        run(20); // 機器がないので捨てる
+        CHECK_EQ(usb.got.empty() && usb.muted() >= sizeof song, true);
+        usb.attach(1);
+        run(1000);
+        CHECK_EQ(usb.idle() && usb.txIdle(), true);
+        CHECK_EQ(usb.got.size() > 32 * 4, true);
+        bool order = true;
+        for (size_t i = 0; i < 32; i++)
+            order &= usb.got[i * 4 + 1] == (0xb0 | i / 2) && usb.got[i * 4 + 2] == (i & 1 ? 123 : 120);
+        CHECK_EQ(order, true);
+        const uint8_t program[4] = {0x0c, 0xc3, 0x10, 0}, volume[4] = {0x0b, 0xb3, 0x07, 0x22};
+        CHECK_EQ(std::search(usb.got.begin(), usb.got.end(), program, program + 4) != usb.got.end(), true);
+        CHECK_EQ(std::search(usb.got.begin(), usb.got.end(), volume, volume + 4) != usb.got.end(), true);
+        // 送り直しの終わりにある単独の $F7 は、USB MIDI では送れないので、送り直すたびに 1 つ数える (ログの bytes ignored)
+        CHECK_EQ(usb.ignored(), 1u);
+    }
+}
+
 // 音源 a と b の 16 チャネルの設定が同じか (違えば what と違うところを表示する)
 bool sameChannels(const platform::Sf2Synth& a, const platform::Sf2Synth& b, const char* what) {
     bool same = true;
@@ -2076,6 +2219,7 @@ int main() {
     testStateResync();
     testStateResyncMt32();
     testAttachResync();
+    testRestoreRequest();
     testShadowResync();
     testSanitize();
     testSf2Truncated();

@@ -9,16 +9,40 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
 - 開く / 閉じるキー: USB キーボードの左 Windows (Mac のキーボードは左 Command) + M、Scroll Lock、Application (右 Windows キーの隣のメニューのキー)、Menu。Raspberry Pi 400 ではラズベリーのキー + M。左 Windows + M は `keyboard=` の設定によらず使える (ベアメタル版だけ。[keyboard.md](keyboard.md))。
   Scroll Lock、Application、Menu は X68000 のキーに割り当てていない (F12 は X68000 の XF2 なので使わない。ホスト版だけは F12 でも開く)。
   左 Windows は X68000 の OPT.1 なので、左 Windows を先に押した OPT.1 + M は X68000 に送れない
-- 操作: ↑↓ で項目を選ぶ、←→ で値を変える、Enter で決める、Esc (か Backspace) で戻る / 閉じる。↑↓←→ は押し続けると繰り返す
+- 操作: ↑↓ で項目を選ぶ、←→ で値を変える、Enter で決める、Esc (か Backspace) で戻る / 閉じる。↑↓←→ と PageUp / PageDown は押し続けると繰り返す。
+  PageUp / PageDown は、項目のページでは先頭 / 最後に、ファイルの一覧では 10 行ずつ動く
+  英数字のキーは、その字で始まる次の項目かファイルに動く (System なら S を 3 回)。State のページでは数字のキーでスロットを選ぶ
+- 前に選んだ行は、ページごとに電源を切るまで覚えている。同じ操作を繰り返すときは、開いて Enter を続けて押せばよい (前に選んだのが State の Save state なら、開いて Enter 2 回で保存)。
+  Reset、Restart、Save settings、Close、Back などは覚えない。State のページは、うっかり読み込まないように、いつも Save state から始まる
+- 見出しの右に「* restart to apply」と出ていれば、再起動しないと反映されない変更がある (その項目の左に「*」が付く)。下には、選んでいる項目の短い説明と、使えるキーが出る。
+  キーの名前は、最後に使った機器 (キーボード、ゲームパッド、ソニーのゲームパッド) に合わせる
+- ページ (#651):
+
+  | ページ | 項目 |
+  |---|---|
+  | 最初のページ | FD0、FD1、State、Disks / SCSI、Input、Display、Sound、System、Save settings、Reset、Restart、Close |
+  | State | Save state、Load state、State slot |
+  | Disks / SCSI | HD0、CD-ROM、SCSI board、SC0〜SC6、Save FD0 image / Save FD1 image、Write XDF |
+  | Input | Joystick 1 / 2、Cyber Stick の設定、Cursor keys as numpad、Gamepad setup |
+  | Display | Scale、Scale up / down、Scanlines、Curve、Mask、Bezel、OSD、OSD bars |
+  | Sound | Sound mixer、USB audio、MIDI board、MIDI out、MIDI device |
+  | System | CPU、Clock、RAM、High memory、Local memory、Max speed、Boards (FPU board、Mercury Unit、Neptune-X、Sprite RAM)、Wi-Fi、Bluetooth、Check for update、Update、Roll back、Restart |
+
+  機種と設定によって出ない項目がある。どれも下の「項目」で説明する
+- 画面の大きさ: 320x240 以上に対応する。HDMI の規格のモードはいちばん小さくて 640x480 か横 720 以上の 240 本で、`pix68k_gpu_scale=` も 768x512 より小さくしないので、普通はこれより小さくならない。
+  `cmdline.txt` の `width=` / `height=` でもっと小さくしたとき (と、横 320 の出力で `stereo=sbs` にして片目が 160 になるとき) は、
+  音量の棒や「<」「>」を省いて、番号と名前を優先して出す。長い名前は「…」で省く。160x120 より小さければメニューを描かない
+- 字: 英数字は M PLUS 1p、日本語のファイル名は CGROM の字を大きさに合わせて伸ばしたもの。縦が 400 本より少ない出力 (15kHz の 240 本など) では、にじまないように、アイコンを
+  出さずにドットの字 (英数字は Spleen 8x16) だけで描き、ブラウン管で端が切れないよう上下と左右を空ける。メモリが足りないときもドットの字になる
 - ゲームパッド: Home (PS ボタン、Xbox のガイドボタン、Switch Pro の Home) か、Select を押しながら上で開く / 閉じる (Home のないゲームパッド向け。
   Switch Pro は - か Capture を押しながら上。Start + Select はリセットなので使わない)。開けるのは、ベアメタル版では Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S と PCEngine PAD。[baremetal.md](baremetal.md)) か、`pads.txt` に Home、または Select を割り当てたゲームパッド ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。
-  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock など) では、○ が Enter、× が Esc になる。
+  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc、L1 / R1 が PageUp / PageDown になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock など) では、○ が Enter、× が Esc になる。
   上下左右は押し続けると繰り返す。Select + 上は Select を先に押す (上を先に押すと、開くまでの間だけ上が X68000 に届く)。配置の分からないゲームパッドでも、キーボードで開いたメニューの中ではハット、軸、ボタン 1 / 2 で操作できる。
   ホスト版は SDL のゲームコントローラの Guide と Back で同じように動く
 - 項目:
   - FD0 / FD1: `/pix68k/` にあるフロッピーディスクのイメージ (`.xdf`、`.dim`、`.d88`、`.hdm`、`.2hd`) の一覧から選ぶと、すぐに入れ替える。一覧の先頭の [Eject] で取り出す。読めないイメージを選んだときは、入っているディスクはそのまま。入れ替えるときは、実機でディスクを抜き差ししたときのように、いったん取り出して少しあと (約 0.1〜0.2 秒) に入れ、そのたびに FDD の割り込みを出す (すぐに入れ替えると、Human68k が替わったことに気づかず、前のディスクの内容を使い続ける。#515)
   - イメージの一覧 (FD0 / FD1、Write XDF、HD0、CD-ROM、SC0〜SC6 で共通。#419): 起動したドライブ (SD カードか USB メモリ) のフォルダを出入りして選べる。はじめは `/pix68k/` を出し、[..] で `pix68k` と同じ階層 (ドライブの `/`) にも上がれる。
-    - 一覧の 1 行目は見出し、2 行目は今いるフォルダ (`/pix68k/games/` など。枠の幅に入らなければ頭を「…」にして後ろを出す)。その下に [Eject] (か [None]、[Cancel])、
+    - 見出しの右に今いるフォルダを出す (`/pix68k/games/` など。入らなければ頭を「…」にして後ろを出す)。その下に [Eject] (か [None]、[Cancel])、
       フォルダの中なら [..] (一つ上へ)、フォルダ (`name/`)、ファイルの順に並ぶ。フォルダとファイルは、それぞれ大文字と小文字を区別せずに名前の順
     - Enter か → でフォルダに入る。[..] の Enter、← か Backspace で一つ上に戻る (戻ったら、出てきたフォルダを選んでいる)。ドライブの `/` で ← か Backspace を押すと主のページに戻る。
       Esc (ゲームパッドの B) はフォルダの中でも主のページに戻る。フォルダは何段でも入れるが、ドライブの `/` より上には出ない
@@ -30,7 +54,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     - 1 つのフォルダに出すのは、フォルダとファイルを合わせて 512 個まで (名前の順に並べて先頭から 512 個。フォルダが先に残る)。超えたら状態の行に「too many files; the first 512 are listed」と出す。
       ↑↓ は 1 行、PageUp / PageDown は 10 行、Home / End は先頭 / 最後に動く
     - 名前は 95 バイト (フォルダは / を含めて) まで、設定に入れるパス (上の相対パスか `/` から始まるパス) は 127 バイトまで (UTF-8 の日本語は 1 字 3 バイト)。超えるものは、切ると別のファイルを指すので出さず、
-      状態の行に「names that are too long are not listed」と出す。枠の幅に入らない名前は、最後を「…」にして出す
+      状態の行に「names that are too long are not listed」と出す。枠の幅に入らない名前は、真ん中を「…」にして出す
     - 一覧は、開いたときとフォルダを出入りしたときだけ読む (描くたびには読まない)
   - Save FD0 image / Save FD1 image (ベアメタル版で、そのドライブに USB-FDD から読んだ実物のディスクが入っているときだけ出る): ディスクを
     `/pix68k/FD-<CRC-32>.XDF` (例: `FD-602F7858.XDF`) に書き出す。同じ名前のファイルがあれば、書き出し済みとして何もしない (上書きしない)。書いたあと読み戻して確かめる。
@@ -42,16 +66,19 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   - SCSI board (68000 のとき): 外付け SCSI ボード (`scsi_ex`)。次の起動から
   - SC0〜SC6: SCSI のハードディスクのイメージを `.hds` の一覧から選ぶ。次の起動から。CD-ROM と同じ ID ならそう出す (CD-ROM を使う)
   - CPU、Clock (68000 と 68060 のとき。68000 は 10 / 16 / 24MHz、68060 は 25、33、40、50、60、66、75、80、100、120、150、196MHz を回る。`pix68k.cfg` の `clock=` に一覧にない値を書いたときは、そこから左右の向きの次の値に進む)、RAM、High memory (68030 のとき)、Local memory (68060 のとき)、Max speed: 次の起動から。動いている値と違う項目には「*」を付ける
-  - Joystick: Enter でジョイスティックのページに入る (Esc か Back で戻る)。主のページには、ポート 1 / 2 につなぐものを出す
+  - Input: Enter で入力 (ジョイスティックとカーソルキー) のページに入る (Esc か Back で戻る)。最初のページには、ポート 1 / 2 につなぐものを出す
     - Joystick 1 / Joystick 2: ジョイスティックのポートにつなぐもの (`joy1` / `joy2`)。digital (ふつうのジョイスティック) か Cyber Stick (サイバースティックのアナログモード)。次の起動から ([cyberstick.md](cyberstick.md))
     - Cyber Stick: swap sticks: サイバースティックにしたポートで、左スティックをスティック、右スティックの上下をスロットルにする (`cyber_swap`。off なら右スティックがスティック)。すぐに反映する
     - Cyber Stick: invert Y: サイバースティックにしたポートで、スティックの上下を反転する (`cyber_invert_y`)。すぐに反映する
+    - Cursor keys as numpad: キーボードのカーソルキーを、テンキーの 8 / 2 / 4 / 6 (上 / 下 / 左 / 右) として X68000 に送る (`cursor_numpad`)。すぐに反映する。メニューの中ではカーソルキーのまま動く ([keyboard.md](keyboard.md))
     - Gamepad setup: ゲームパッドのボタンの並びを決める画面を開く (ベアメタル版だけ。下の「ゲームパッドのボタンの並びを決める」)
-  - Boards: Enter で拡張ボードのページに入る (Esc か Back で戻る)。主のページには、つなぐボードの名前を出す
-    - FPU board、Mercury Unit、Neptune-X、MIDI board: 拡張ボード (`fpu_board`、`mercury`、`neptune`、`midi`) の on / off (FPU board は off、on、2)。次の起動から。どの CPU でも出す
-    - MIDI out (MIDI board が on のとき): MIDI の行き先 (`midi_out`、SoundFont / UART / none / MT-32 / SC-55 / host)。次の起動から。その環境で使えないもの
-      (Raspberry Pi 2 / 3 のビルドの SC-55、`--midi-dump` を付けていないホスト版の UART、libasound なしの Linux 版とベアメタル版の host) は選べない。SoundFont や ROM のファイル名 (`midi_sf2` など)、
+  - Boards (System のページ): Enter で拡張ボードのページに入る (Esc か Back で戻る)。System のページには、つなぐボードの名前を出す
+    - FPU board、Mercury Unit、Neptune-X (と、Sound のページの MIDI board): 拡張ボード (`fpu_board`、`mercury`、`neptune`、`midi`) の on / off (FPU board は off、on、2)。次の起動から。どの CPU でも出す
+    - MIDI out (Sound のページ。MIDI board が on のとき): MIDI の行き先 (`midi_out`、SoundFont / UART / none / MT-32 / SC-55 / host / USB MIDI)。次の起動から。その環境で使えないもの
+      (Raspberry Pi 2 / 3 のビルドの SC-55 と USB MIDI、ホスト版の USB MIDI、`--midi-dump` を付けていないホスト版の UART、libasound なしの Linux 版とベアメタル版の host) は選べない。SoundFont や ROM のファイル名 (`midi_sf2` など)、
       Neptune-X の MAC アドレスと送受信の先はメニューでは変えられないので、pix68k.cfg に書く (ファイル名を書いていない行き先を選ぶと、要るキーを出す)
+    - MIDI device (Sound のページ。MIDI out が USB MIDI のとき): 使う USB MIDI の機器 (`midi_usb_device`)。1 番目 (「No. 1」)、つながっている機器、保存してある値の順に替える。
+      機器の名前を出し (長ければ切る。名前がなければ USB の ID)、USB の ID は説明の行に出す。pix68k.cfg には番号か ID を書く。つながっていなければ「(not found)」を付ける。次の起動から ([midi.md](midi.md) の「USB MIDI の機器」)
     - Sprite RAM: スプライトのメモリの量 (`sprite_ram`)。32KB (改造なし) か 64KB (増設した本体)。拡張ボードではなく本体の改造だが、このページに置いた。次の起動から ([video.md](video.md) の「スプライトのメモリの増設」)
   - Display: Enter で画面の出し方のページに入る (Esc か Back で戻る)。主のページには「aspect + scanline,curve」のようにまとめて出す。
     どの項目も変えるとすぐに反映する (保存するには Save settings)
@@ -63,8 +90,9 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     - Bezel: モニタの枠 (`video_filter` の `cz-600de` / `cz-600db`)。off、cz-600de (グレー)、cz-600db (黒) の順に替える。ベアメタル版だけに出す。
       初めて選んだときに起動したドライブの `/pix68k/bezel-cz-600de.bin` などを読み、読めなければ選ばない。枠があるときは、主のページの Display は
       「cz-600de + scanline,curve,mask」のように、拡大の代わりに枠の名前を出す (枠はガラスの部分に写し、Scale を使わない)
-  - Sound mixer: Enter で音のミキサーのページに入る (Esc か Back で戻る。#300)。この項目と Joystick で、主のページは 68000 のベアメタル版で 32 行 (Check for update、Update、Roll back と、書き込みを許したときの Write XDF が出ていれば、1 つにつき 1 行増える) になり、
-    960x540 (Raspberry Pi 2 の既定。出せるのは 31 行) では 1 行、768x512 では 2 行 (増えた分だけさらに) あふれて、選んでいる行に合わせて動かして出す。主のページには、0 dB から変えた音量の数を出す (「default」か「2 changed」)。
+  - USB audio (Sound のページ): USB DAC をつないだとき、音をそこに出すか (`usb_audio`。on / off)。変えるとすぐに切り替わる。ベアメタル版の
+    Raspberry Pi 4 / 400 / 5 だけに出す ([baremetal.md](baremetal.md) の「USB DAC」)
+  - Sound mixer (Sound のページ): Enter で音のミキサーのページに入る (Esc か Back で戻る。#300)。Sound のページには、0 dB から変えた音量の数を出す (「default」か「2 changed」)。
     ページの見出しの下に、いまの設定で使える音源を 1 行で出す (「OPM ADPCM MERC(PCM+OPN3) MIDI:MT-32 CD」。#310。MIDI の音源を用意できなければ「MIDI:MT-32 (no ROM)」、「MIDI:SF2 (no SF2)」、「MIDI:MT-32 (failed)」)
     - OPM、ADPCM、Mercury PCM、YMF288、MIDI、CD、Master: 音源ごとの音量と全体の音量 (`vol_opm`、`vol_adpcm`、`vol_mercury`、`vol_ymf288`、
       `vol_midi`、`vol_cd`、`vol_master`)。←→ で 1 dB ずつ、-40 dB から +12 dB まで変え、-40 の下は無音 (off)。変えるとすぐに反映する
@@ -73,7 +101,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
       (その音源の音量を掛けたあと、Master を掛ける前。16 ビットいっぱいを 100%)。16 ビットを超えると「!」を付ける。つないでいない音源 (と、音を作らない MIDI の行き先 UART / none) は「-」。
       Master の行の % は、全部を足して Master を掛けたあと、16 ビットに止める前の最大。ページの下には、同じ期間に足して 16 ビットを超えて止めたフレームの数を出す
       (フェーダーを決める目安。メニューを開いている間は音が止まっているので、変えた結果を見るには、メニューを閉じて 10 秒ほど鳴らしてから開き直す)
-  - OSD: 画面の右上の数字 (`osd`、off / on / fps)。ベアメタル版は余白が足りなければ on でも X68000 の画面に重ねる (ホスト版は fps のときだけ重ねる)。メニューを開いている間は出さず、on か fps にしてメニューを閉じると 1〜2 秒で出る (数え直すため)。保存するには Save settings を選ぶ
+  - OSD (Display のページ): 画面の右上の数字 (`osd`、off / on / fps)。ベアメタル版は余白が足りなければ on でも X68000 の画面に重ねる (ホスト版は fps のときだけ重ねる)。メニューを開いている間は出さず、on か fps にしてメニューを閉じると 1〜2 秒で出る (数え直すため)。保存するには Save settings を選ぶ
   - Wi-Fi (Wi-Fi を入れたカーネル (`PIX68K_WIFI=1` でビルドしたもの。配布の Pi 3 / Zero 2 W、Pi 4 / Pi 400、Pi 5 のカーネルは v0.2.6 から全部。#444) だけに出る。#449): Enter で Wi-Fi のページに入る (Esc か Back で戻る)。主のページには、つないでいる SSID か、「not connected」「not running」「off」を出す。
     ページの見出しの下に、接続の状態を 1 行で出す (「connected: SSID -52 dBm 192.168.1.20」、つなぐ途中なら「connecting: SSID」、Wi-Fi を使っていなければ理由)。開いている間は 0.5 秒ごとに描き直す。
     理由は「Wi-Fi is off」(`wifi=off`)、「Wi-Fi is off; needs net_token=」(`wifi=off` で `net_token=` もない。on にして再起動しても Wi-Fi は使わない)、「Wi-Fi needs net=on in pix68k.cfg」、「Wi-Fi needs net_token= in pix68k.cfg」、「pix68k_wifi=off in cmdline.txt」、「Wi-Fi chip did not start (firmware?)」(ファームウェアは `/pix68k/wifi/` か `/pix68k/` の直下に置く。HTTP の PUT で置ける。[config-reference.md](config-reference.md) の `wifi`)、
@@ -176,7 +204,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
       Save settings で全部保存してあれば、2 行目は「Close (applied after the next restart)」になる。
       前に保存して再起動を待っているだけ (開いてから何も変えていない) なら尋ねない
     - メニューを閉じようとしたとき、保存してある値と違う設定がある (このメニューを開いてから、すぐ反映される Display のページ、OSD、OSD bars、
-      Sound mixer を変えた。または、保存したあとで「*」の項目を動いている値に戻した): 「Save settings and close」「Close without saving」「Back」。
+      USB audio、Sound mixer を変えた。または、保存したあとで「*」の項目を動いている値に戻した): 「Save settings and close」「Close without saving」「Back」。
       ディスクのイメージを入れ替えただけ (FD、つないである CD-ROM 装置の媒体) なら尋ねない。
       前に保存せずに閉じた、すぐ反映される設定の変更は、開き直しただけでは尋ねない
     - 再起動や保存ができなければ (ディスクを書き戻せない、pix68k.cfg に書けない)、理由を下の行に出して確かめに残る。
@@ -241,6 +269,9 @@ IPL ROM と SCSI ROM の CRC32、拡張ボードの有無) と中身の CRC32 �
 2 枚のステートは 1 枚の X68000 では読まず、その逆も読まない (ボードの組み合わせが違う)。
 版 13 で、ADPCM (MSM6258) の状態の並びを変えた。版 12 までのファイルも読むが、ADPCM は「再生中か」だけを引き継ぐ
 (再生の途中で保存したファイルは、波形を中心に戻して、続きのデータから再生する。止まっていたファイルは止まったまま)。
+版 30 で、数値演算プロセッサボードの状態の並びを変えた。版 29 までのファイルも読む (命令の途中で保存したもののうち、続きから動かないものは [expansion.md](expansion.md) を参照)。
+版 29 で、68000 が STOP で止まっているときに保存する値の意味を変えた (先読みの 2 語に、止まっている STOP の命令を入れる。並びは版 28 と同じ)。
+版 28 までのファイルは、止まっているときだけこの 2 語を STOP の命令に直して読む (即値は今の SR から作るので、SR にないビットは 0 になる。続きの動作は変わらない)。
 CRC が合っていても値が取りうる範囲にないファイルの扱いは、値によって 2 通りある。
 - X68000 を変える前に断るもの (理由は layout does not match): 配列の添字や個数、フェーズ、0 か 1 の値、フラグと割り込みのレベル、時間の端数、
   マウスの移動量、数値演算プロセッサボードの受け渡しの長さ、OPM と ADPCM の、表の添字やシフトの数に使う値。
@@ -256,7 +287,7 @@ CRC が合っていても値が取りうる範囲にないファイルの扱い�
   ステートを読まずに続けて動かしたときも、上限を超えたら次のフレームの初めに同じ戻し方で時刻を戻す (`Machine::rebaseTime()`) ので、あふれて止まることはない。上限ちょうどのステートから動かして保存したもの (時刻は上限を超えている) も読める。今つないでいるディスクや機器と合わない転送の途中の状態も、その転送だけを捨てる
   (媒体を取り出してある CD-ROM 装置は、装置があるので、コマンドの受け取りや INQUIRY、REQUEST SENSE の応答の途中を続ける)。
 確かめているのは、添字、個数、シフトの数、繰り返しの回数になる値 (MFP のプリスケーラの残り、OPM のタイマと BUSY の残り、音のサンプルの中のクロック、
-時間の端数など) と、足し引きであふれる値 (音のフィルタ、マウスの移動量) で、68030 / 68060 の PC が奇数のものも断る (命令の語を偶数の前提で読むため。68000 は読むたびに確かめてアドレスエラーにする)。
+時間の端数など) と、足し引きであふれる値 (音のフィルタ) で、68030 / 68060 の PC が奇数のものも断る (命令の語を偶数の前提で読むため。68000 は読むたびに確かめてアドレスエラーにする)。
 ほかの CPU のレジスタとメモリの中身は確かめない。
 確かめ方 (ctest の `state_test`、`sasi_test`): 68030 の MMU のレジスタ、68060 の MMU が有効で TLB と ATC に項目がある状態、SASI / FDC / ADPCM と DMAC /
 MIDI ボード / 外付け SCSI ボードの動作の途中のすべての区切りで保存し、読んで続けた結果 (CPU のサイクル数とレジスタ、RAM、VRAM、画面、ディスクのイメージ、
@@ -267,11 +298,11 @@ MIDI ボード / 外付け SCSI ボードの動作の途中のすべての区切
 
 ホスト版: `--config FILE` で設定ファイルを読むと、メニューの「Save settings」はそのファイルに書く。ディスクのイメージの一覧は `--image-dir` (既定は設定ファイルの
 ディレクトリ、なければ `~/.cache/pix68k/disk`) から作る (一覧の根がドライブの `/` の代わりに `--image-dir` になり、そこから始める。下のフォルダにも入れるが、`--image-dir` より上には出ない。`.` で始まる名前は出さない。フォルダのシンボリックリンクはたどるので、`--image-dir` の外のフォルダをリンクで置いて使える)。「Restart」は設定ファイルに書かずに、選んだ設定で X68000 を作り直す。
-メニューを開いている間は画面を 768x512 に引き伸ばしてメニューを重ねる。`--press menu,down,enter --press-after 600` のように、試験用にキーを押せる。
+メニューを開いている間は画面を 768x512 に引き伸ばしてメニューを重ねる (並びと見た目はベアメタル版と同じ)。`--press menu,down,enter --press-after 600` のように、試験用にキーを押せる。
 
 ## ゲームパッドのボタンの並びを決める (Gamepad setup)
 
-ベアメタル版の設定メニューの Joystick のページの「Gamepad setup」で Enter を押すと、メニューが閉じて、画面の左下に設定の画面が出る (#379)。X68000 は動いたままで、キーもマウスもゲームパッドも X68000 には届かない。
+ベアメタル版の設定メニューの Input のページの「Gamepad setup」で Enter を押すと、メニューが閉じて、画面の左下に設定の画面が出る (#379)。X68000 は動いたままで、キーもマウスもゲームパッドも X68000 には届かない。
 
 1. 設定するゲームパッドのボタンを 1 つ、1 秒押し続けてから離す (メニューを閉じるときに押していたボタンは、一度離してから)
 2. 画面に出る順 (上、下、左、右、A、B、Start、Select、Home) に、使うボタンか方向を押して離す。前の項目と同じ入力は受け付けない

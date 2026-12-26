@@ -589,6 +589,34 @@ void testGraphic65536() {
     CHECK_EQ(S.px[9 * Renderer::MAX_WIDTH + 20], paletteToRgb((uint16_t)(S.v.color64kHigh()[0x43] | S.v.color64kLow()[0x61])));
 }
 
+// 768 ドットの画面では、512 ドットの実画面の右端の次が左端に戻る (どのスクロールの位置でも、2 周目に入っても)
+void testGraphicWrap() {
+    printf("graphic: wrap around the real screen\n");
+    S.init();
+    S.crtc(0, 0x89);
+    S.crtc(2, 0x1c);
+    S.crtc(3, 0x7c);
+    S.crtc(20, 0x0316); // 65536 色、768x512
+    S.vc(0, 3);
+    S.vc(2, 0x000f);
+    int w, h;
+    S.r.geometry(w, h);
+    CHECK_EQ(w, 768);
+    for (int i = 0; i < 512; i++) S.gword(i, 11, (uint16_t)(i * 129 + 1));
+    for (int start : {0, 1, 255, 256, 257, 511}) {
+        for (int n = 0; n < 4; n++) S.crtc(12 + 2 * n, (uint16_t)start);
+        S.r.renderLine(11);
+        int bad = 0;
+        for (int i = 0; i < w; i++) {
+            const uint16_t word = S.v.gvramWord(11 * 512 + (uint32_t)((start + i) % 512));
+            uint32_t want = paletteToRgb((uint16_t)(S.v.color64kHigh()[word >> 8] | S.v.color64kLow()[word & 0xff]));
+            if (!want) want = S.T(0);
+            if (S.px[11 * Renderer::MAX_WIDTH + i] != want) bad++;
+        }
+        CHECK_EQ(bad, 0);
+    }
+}
+
 void testGraphic1024Screen() {
     S.init();
     S.crtc(0, 0x89);
@@ -2039,6 +2067,7 @@ int main() {
     testGraphic16Colors();
     testGraphic256Colors();
     testGraphic65536();
+    testGraphicWrap();
     testGraphic1024Screen();
     testSprite();
     testSpriteLimit();

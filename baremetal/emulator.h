@@ -381,6 +381,20 @@ public:
     unsigned audioUnderruns() const { return audioProxy_.underruns(); }
     // 音のリングバッファに今たまっているフレーム数と、たまり具合の最小値の目標 (ログ用。x68k::Sound::latencyGoal())
     unsigned audioFill() const { return audioProxy_.fill(); }
+    // 書いたフレームの数 (音を作るコアから呼ぶ。x68k::AudioRing::written())
+    unsigned audioWritten() const { return audioProxy_.written(); }
+    // 音を取り出す側の位置 (platform/playout_clock.h に渡す)。コア 0 で、割り込みを止めて呼ぶ。音を作っていなければ false
+    struct AudioPosition {
+        unsigned next;     // 次に取り出すフレームの番号
+        unsigned wait;     // 鳴らし始めるまでに、まだためるフレーム数 (鳴っていれば 0)
+        bool playing;
+        uint64_t readAt;   // 最後に音のデバイスが取り出した時刻 (us) と、そのフレーム数
+        unsigned readFrames;
+    };
+    bool audioPosition(AudioPosition& p) const { return audioProxy_.position(p); }
+    // リングバッファに、鳴らし始めるときの量 (と、足りなくなったときに目標に足した量) より多くたまった分を捨てる。捨てた
+    // フレーム数を返す。音のデバイスが読むのと同じコアで、割り込みを止めて呼ぶ
+    unsigned trimAudio() { return audioProxy_.trim(audioGoal()); }
     unsigned audioGoal() const {
         const unsigned go = __atomic_load_n(&soundCoreGo_, __ATOMIC_ACQUIRE);
         return go == 1 ? synth_->latencyGoal() : go == 2 ? machine_->sound().latencyGoal() : 0;
@@ -535,8 +549,13 @@ private:
         void readAudio(int16_t* out, int frames) override;
         unsigned underruns() const;
         unsigned fill() const;
+        unsigned written() const;
+        bool position(AudioPosition& p) const;
+        unsigned trim(unsigned goal);
 
     private:
+        uint64_t readAt_ = 0; // コア 0 (readAudio() の割り込みと、割り込みを止めた position())
+        unsigned readFrames_ = 0;
         x68k::AudioRing* ring() const;
         Emulator& owner_;
     };

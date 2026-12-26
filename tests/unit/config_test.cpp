@@ -646,6 +646,13 @@ void testSettings() {
         CHECK_EQ(sp.cyberInvertY, 0);
         CHECK_EQ((int)applySetting(sp, "cyber_invert_y", "on"), (int)SettingResult::OK);
         CHECK_EQ(sp.cyberInvertY, 1);
+        // cursor_numpad=: カーソルキーをテンキーの 8 / 2 / 4 / 6 として送る (on / off、既定 off。#676)
+        CHECK_EQ(sp.cursorNumpad, 0);
+        CHECK_EQ((int)applySetting(sp, "cursor_numpad", "on"), (int)SettingResult::OK);
+        CHECK_EQ(sp.cursorNumpad, 1);
+        CHECK_EQ((int)applySetting(sp, "cursor_numpad", "numpad"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ((int)applySetting(sp, "cursor_numpad", "off"), (int)SettingResult::OK);
+        CHECK_EQ(sp.cursorNumpad, 0);
         // cyber_usb_deadzone=: USB の CYBER STICK のスティックの遊び (0〜50 %、既定 12)
         CHECK_EQ(sp.cyberUsbDeadzone, 12);
         CHECK_EQ((int)applySetting(sp, "cyber_usb_deadzone", "20"), (int)SettingResult::OK);
@@ -679,7 +686,56 @@ void testSettings() {
     CHECK_EQ((int)applySetting(s, "midi_host_delay", "501"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ((int)applySetting(s, "midi_host_delay", "-1"), (int)SettingResult::BAD_VALUE);
     s.midiHostDelay = 0;
-    CHECK_EQ((int)applySetting(s, "midi_out", "usb"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "midi_out", "usb"), (int)SettingResult::OK); // USB MIDI の機器 (#649)
+    CHECK_EQ(s.midiOut, 6);
+    CHECK_EQ(s.midiUsbDevice[0], 0);
+    CHECK_EQ(s.midiUsbCable, 1);
+    CHECK_EQ((int)applySetting(s, "midi_usb_device", "8"), (int)SettingResult::OK);
+    CHECK_EQ(strcmp(s.midiUsbDevice, "8"), 0);
+    static const char* const kBadUsb[] = {"1a86", "1a86:", "1a86:752", "1a86:752d0", "1a86-752d", "1a86:752g", "11", "x", ":"};
+    for (const char* bad : kBadUsb) CHECK_EQ((int)applySetting(s, "midi_usb_device", bad), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ(strcmp(s.midiUsbDevice, "8"), 0);
+    platform::UsbDeviceSelect usb;
+    CHECK_EQ(platform::parseUsbDeviceSelect("8", usb) && !usb.byId && usb.index == 7, true);
+    CHECK_EQ((int)applySetting(s, "midi_usb_device", "1a86:752D"), (int)SettingResult::OK); // USB の ID
+    CHECK_EQ(platform::parseUsbDeviceSelect(s.midiUsbDevice, usb) && usb.byId && usb.vendor == 0x1A86 && usb.product == 0x752D, true);
+    CHECK_EQ(platform::parseUsbDeviceSelect("", usb) && !usb.byId && usb.index == 0, true);
+    // 機器が返した製品名: 見えない字を除き、長さを切る
+    static const struct {
+        const char* in;
+        size_t size;
+        const char* want; // nullptr なら、名前なし
+    } kNames[] = {{"Yamaha AG06MK2", 32, "Yamaha AG06MK2"}, {"  a \t  b\r\n", 32, "a b"}, {"\x1b[2Jx\x7f\x80\xff", 32, "[2Jx"},
+                  {"12345678", 9, "12345678"}, {"123456789", 9, "12345..."}, {"1234 6789", 9, "1234..."}, {"12345678   ", 9, "12345678"},
+                  {"", 32, nullptr}, {"  \x01", 32, nullptr}, {"____ __", 32, nullptr}, {"_a", 32, "_a"}, {"________abc", 9, nullptr}, {"_____abcdef", 9, nullptr}, {"____abcdef", 9, "____a..."}, {nullptr, 32, nullptr}, {"abc", 4, nullptr}};
+    for (const auto& n : kNames) {
+        char out[33];
+        memset(out, '#', sizeof out);
+        const bool ok = platform::usbProductName(n.in, out, n.size);
+        CHECK_EQ(ok, n.want != nullptr);
+        CHECK_EQ(strcmp(out, n.want ? n.want : ""), 0);
+        CHECK_EQ(out[n.size], '#');
+    }
+    CHECK_EQ((int)applySetting(s, "midi_usb_device", "0"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "midi_usb_device", "9"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "midi_usb_cable", "16"), (int)SettingResult::OK);
+    CHECK_EQ(s.midiUsbCable, 16);
+    CHECK_EQ((int)applySetting(s, "midi_usb_cable", "0"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "midi_usb_cable", "17"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ(s.midiDelay, 0);
+    CHECK_EQ((int)applySetting(s, "midi_delay", "-20"), (int)SettingResult::OK);
+    CHECK_EQ(s.midiDelay, -20);
+    CHECK_EQ((int)applySetting(s, "midi_delay", "-101"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "midi_delay", "501"), (int)SettingResult::BAD_VALUE);
+    s.midiDelay = 0;
+    CHECK_EQ(s.midiSync, 1);
+    CHECK_EQ((int)applySetting(s, "midi_sync", "off"), (int)SettingResult::OK);
+    CHECK_EQ(s.midiSync, 0);
+    CHECK_EQ((int)applySetting(s, "midi_sync", "2"), (int)SettingResult::BAD_VALUE);
+    s.midiSync = 1;
+    s.midiUsbDevice[0] = 0;
+    s.midiUsbCable = 1;
+    CHECK_EQ((int)applySetting(s, "midi_out", "midi"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ((int)applySetting(s, "midi_sf2", "GeneralUser.sf2"), (int)SettingResult::OK);
     CHECK_EQ(strcmp(s.midiSf2, "GeneralUser.sf2"), 0);
     // 音量 (vol_*=。#300): dB の整数 (-40 から 12。+ を付けてもよい) か off。書くときは + を付けない

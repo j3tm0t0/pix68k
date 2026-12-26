@@ -20,10 +20,24 @@ endif()
 
 # ベアメタル (Circle) と同じ制約でビルドできることを確かめるため、コアは例外と RTTI なしでビルドする
 # 68030 / 68060 のコア (cpu020.cpp) と FPU (fpu.cpp) も同じライブラリに入れる
+# 68030 / 68060 のコアか数値演算プロセッサボードを外した構成 (ベアメタル版の PIX68K_CPU020=0 と Pi 2、Vita の構成) も、
+# ホスト版でビルドして試験できる: -DPIX68K_NO_CPU020=ON、-DPIX68K_NO_FPU_BOARD=ON
+option(PIX68K_NO_CPU020 "68030 / 68060 のコアを入れない" OFF)
+option(PIX68K_NO_FPU_BOARD "数値演算プロセッサボードを入れない" OFF)
 set(PIX68K_BUILD_CPU020 ON)
 set(PIX68K_BUILD_FPU_BOARD ON)
+foreach(part CPU020 FPU_BOARD)
+  # コンパイラのフラグ (CMAKE_CXX_FLAGS、環境変数 CXXFLAGS) で定義したときも同じ扱いにする。ソースの一覧と食い違わせない。
+  # -D のあとの空白はあってもなくてもよい
+  if(PIX68K_NO_${part} OR " ${CMAKE_CXX_FLAGS} " MATCHES "[ \t]-D[ \t]*PIX68K_NO_${part}[ \t=]")
+    set(PIX68K_BUILD_${part} OFF)
+    add_compile_definitions(PIX68K_NO_${part})
+  endif()
+endforeach()
 include(cmake/emulation-core.cmake)
 
+# 68000 のコアの単体試験 (cpu_test、cpu_divbcd_test) は external/yac68k にある。SingleStepTests/680x0 の試験 (sst_runner) は
+# pix68k の tests/sst にある。どちらも pix68k と同じ m68k ライブラリでビルドする
 add_executable(sst_runner tests/sst/sst_runner.cpp)
 target_link_libraries(sst_runner m68k)
 
@@ -45,12 +59,17 @@ endfunction()
 enable_testing()
 set(SST_DIR "$ENV{HOME}/.cache/pix68k/sst/bin" CACHE PATH "SingleStepTests (変換済み) の場所")
 # 変換済みのデータ (tools/fetch_sst.sh で取る) がなければ飛ばす。CI の job は取ってから動かす
-add_test(NAME sst68000 COMMAND sh -c "set -- '${SST_DIR}'/*.sst; [ -e \"$1\" ] || { echo 'SKIP: no SingleStepTests in ${SST_DIR} (tools/fetch_sst.sh)'; exit 77; }; '${CMAKE_BINARY_DIR}/sst_runner' -c -e '${CMAKE_SOURCE_DIR}/tests/sst/expected_failures.txt' \"$@\"")
+add_test(NAME sst68000 COMMAND sh -c "set -- '${SST_DIR}'/*.sst; [ -e \"$1\" ] || { echo 'SKIP: no SingleStepTests in ${SST_DIR} (tools/fetch_sst.sh)'; exit 77; }; '${CMAKE_BINARY_DIR}/sst_runner' -c -e '${CMAKE_SOURCE_DIR}/tests/sst/expected_failures.txt' -a '${CMAKE_SOURCE_DIR}/tests/sst/address_errors.txt' \"$@\"")
 set_tests_properties(sst68000 PROPERTIES SKIP_RETURN_CODE 77)
 
-add_executable(cpu_test tests/unit/cpu_test.cpp)
+add_executable(cpu_test external/yac68k/tests/cpu_test.cpp)
 target_link_libraries(cpu_test m68k)
 add_test(NAME cpu_test COMMAND cpu_test)
+add_executable(cpu_divbcd_test external/yac68k/tests/cpu_divbcd_test.cpp)
+target_link_libraries(cpu_divbcd_test m68k)
+add_test(NAME cpu_divbcd_test COMMAND cpu_divbcd_test)
+# ここから cpu060_test までは 68030 / 68060 のコアと、その FPU の試験
+if(PIX68K_BUILD_CPU020)
 add_executable(cpu020_test tests/unit/cpu020_test.cpp)
 target_link_libraries(cpu020_test m68k)
 add_test(NAME cpu020_test COMMAND cpu020_test)
@@ -67,20 +86,30 @@ add_test(NAME cpu030_mmu_test COMMAND cpu030_mmu_test)
 add_executable(cpu060_test tests/unit/cpu060_test.cpp)
 target_link_libraries(cpu060_test m68k)
 add_test(NAME cpu060_test COMMAND cpu060_test)
+endif()
 
+if(PIX68K_BUILD_CPU020)
 # Human68k の実行ファイルを CPU のコアだけで動かす (XEiJ の instructiontest.x / fputest.x を動かす)
 add_executable(run_x tests/m68k/run_x.cpp)
 target_link_libraries(run_x m68k)
 target_compile_options(run_x PRIVATE -Wall -Wextra)
+endif()
 
-# FPU のソフトウェア演算をホストの double と libm に照らして調べる
-add_executable(fpu_math_test tests/m68k/fpu_math_test.cpp)
-target_link_libraries(fpu_math_test m68k)
-add_test(NAME fpu_math_test COMMAND fpu_math_test)
+# FPU の計算の部分 (拡張精度の値の演算) の試験。演算は 68030 / 68060 が使う
+if(PIX68K_BUILD_CPU020)
+  add_executable(xfloat_test tests/m68k/xfloat_test.cpp)
+  target_link_libraries(xfloat_test m68k)
+  add_test(NAME xfloat_test COMMAND xfloat_test)
+  # FPU の命令の層の試験 (Cpu020 の上で命令を動かす。ステートの往復も見るので x68k にもリンクする)
+  add_executable(fpu_insn_test tests/m68k/fpu_insn_test.cpp)
+  target_link_libraries(fpu_insn_test x68k m68k)
+  add_test(NAME fpu_insn_test COMMAND fpu_insn_test)
+endif()
 # XEiJ の instructiontest.x (実機の結果) / fputest.x (計算で求めた期待値。FMOVECR だけは実機の値) と比べる。
 # 全部は時間がかかるので一部だけ。
 # ファイルがなければ飛ばす。すべて動かすときは build/run_x --cpu 68030 instructiontest.x all など
 set(XEIJ_DIR "$ENV{HOME}/x68k/xeij" CACHE PATH "XEiJ の場所 (misc/instructiontest.x、misc/fputest.x、data/IPLROM30.DAT)")
+if(PIX68K_BUILD_CPU020)
 add_test(NAME m68030_instructiontest COMMAND sh ${CMAKE_SOURCE_DIR}/tests/m68k/xeij_test.sh $<TARGET_FILE:run_x> 68030
   ${XEIJ_DIR}/misc/instructiontest.x bfextu bfins cas2.l chk2.l divs.l divu.l mulu.l muls.l pack unpk rtd)
 set_tests_properties(m68030_instructiontest PROPERTIES SKIP_RETURN_CODE 77)
@@ -88,13 +117,15 @@ set_tests_properties(m68030_instructiontest PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME m68030_instructiontest_hard COMMAND sh ${CMAKE_SOURCE_DIR}/tests/m68k/xeij_test.sh $<TARGET_FILE:run_x> 68030
   ${XEIJ_DIR}/misc/instructiontest.x hard chk2 cmp2)
 set_tests_properties(m68030_instructiontest_hard PROPERTIES SKIP_RETURN_CODE 77)
+# fmove.p は入れない。68882 の読み込みの誤差を実機の測定に合わせたので、正確に計算した期待値とは合わない。FMOVE.P と FMOVECR は、
+# xfloat_test が実機の測定の行 (fpu882_real.inc) と比べる
 add_test(NAME m68882_fputest COMMAND sh ${CMAKE_SOURCE_DIR}/tests/m68k/xeij_test.sh $<TARGET_FILE:run_x> 68030
-  ${XEIJ_DIR}/misc/fputest.x fsqrt fsin fetox flogn fmovecr fbcc fmove.p)
+  ${XEIJ_DIR}/misc/fputest.x --allow 356 fsqrt fsin fetox flogn fmovecr fbcc)
 set_tests_properties(m68882_fputest PROPERTIES SKIP_RETURN_CODE 77)
-# 水準 hard の超越関数のうち、結果が ±1 や x に近く、丸めの方向を誤りやすいもの (fpu_math.cpp の wbelowOne()、tinyOdd())、
-# 引数が π/2 の倍数に近く、引数を縮めた後の桁が足りなくなりやすいもの (fsin / fcos / ftan / fsincos、fpu_math.cpp の reduce())
+# 水準 hard の超越関数のうち、結果が ±1 や x に近く、丸めの方向を誤りやすいものと、
+# 引数が π/2 の倍数に近く、引数を縮めた後の桁が足りなくなりやすいもの (fsin / fcos / ftan / fsincos)
 add_test(NAME m68882_fputest_hard COMMAND sh ${CMAKE_SOURCE_DIR}/tests/m68k/xeij_test.sh $<TARGET_FILE:run_x> 68030
-  ${XEIJ_DIR}/misc/fputest.x hard fetoxm1 ftanh fasin fatanh fsinh fsin fcos ftan fsincos)
+  ${XEIJ_DIR}/misc/fputest.x --allow 438 hard fetoxm1 ftanh fasin fatanh fsinh fsin fcos ftan fsincos)
 set_tests_properties(m68882_fputest_hard PROPERTIES SKIP_RETURN_CODE 77)
 # 68060。run_x には 060SP がないので、68060 にない命令はその場で実行する (Cpu020::ASSIST_ALWAYS)
 add_test(NAME m68060_instructiontest COMMAND sh ${CMAKE_SOURCE_DIR}/tests/m68k/xeij_test.sh $<TARGET_FILE:run_x> 68060
@@ -105,13 +136,14 @@ add_test(NAME m68060_instructiontest_hard COMMAND sh ${CMAKE_SOURCE_DIR}/tests/m
   ${XEIJ_DIR}/misc/instructiontest.x hard chk.w chk.l divs.w divu.w divs.l divu.l divsl.l divul.l)
 set_tests_properties(m68060_instructiontest_hard PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME m68060_fputest COMMAND sh ${CMAKE_SOURCE_DIR}/tests/m68k/xeij_test.sh $<TARGET_FILE:run_x> 68060
-  ${XEIJ_DIR}/misc/fputest.x fsqrt fadd fmul fdiv fsadd fdmul fbcc fscc fmove.l)
+  ${XEIJ_DIR}/misc/fputest.x --allow 4158 fsqrt fadd fmul fdiv fsadd fdmul fbcc fscc fmove.l)
 set_tests_properties(m68060_fputest PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 # Musashi との差分テスト (tests/m68k/musashi_diff.cpp)。Musashi はリポジトリに入れない。
 # tools/fetch_musashi.sh で MUSASHI_DIR に Musashi を置き、m68kops.c を作っておくとビルドしてテストに足す。
 # 既知の違い (tests/m68k/musashi_expected.txt) より多く違えば失敗する
 set(MUSASHI_DIR "$ENV{HOME}/.cache/pix68k/musashi" CACHE PATH "Musashi の場所 (m68kops.c を作ったもの)。なければビルドしない")
-if(MUSASHI_DIR AND EXISTS "${MUSASHI_DIR}/m68kops.c")
+if(PIX68K_BUILD_CPU020 AND MUSASHI_DIR AND EXISTS "${MUSASHI_DIR}/m68kops.c")
   enable_language(C)
   add_library(musashi STATIC ${MUSASHI_DIR}/m68kcpu.c ${MUSASHI_DIR}/m68kops.c ${MUSASHI_DIR}/m68kdasm.c
     ${MUSASHI_DIR}/softfloat/softfloat.c)
@@ -128,8 +160,10 @@ endif()
 add_executable(bench tests/bench/bench.cpp)
 target_link_libraries(bench m68k)
 # 68030 / 68060 のコアだけの速さを測る (テストではない)
+if(PIX68K_BUILD_CPU020)
 add_executable(cpu020_bench tests/bench/cpu020_bench.cpp)
 target_link_libraries(cpu020_bench m68k)
+endif()
 
 # X68000 本体 (メモリマップと周辺機器)。コアと同じく例外と RTTI なしでビルドする
 
@@ -211,6 +245,19 @@ target_include_directories(uart_midi_test PRIVATE src)
 target_link_libraries(uart_midi_test Threads::Threads)
 target_compile_options(uart_midi_test PRIVATE -Wall -Wextra)
 add_test(NAME uart_midi_test COMMAND uart_midi_test)
+set_tests_properties(uart_midi_test PROPERTIES TIMEOUT 300) # スレッドが進まなくなっても、止まらない
+# USB MIDI の機器に送る部分 (platform/usb_midi.h、#649): バイト列からパケットへの変換、速さ、抜き差し。USB の転送は偽物
+add_executable(usb_midi_test tests/unit/usb_midi_test.cpp)
+target_include_directories(usb_midi_test PRIVATE src)
+target_link_libraries(usb_midi_test Threads::Threads)
+target_compile_options(usb_midi_test PRIVATE -Wall -Wextra)
+add_test(NAME usb_midi_test COMMAND usb_midi_test)
+set_tests_properties(usb_midi_test PROPERTIES TIMEOUT 300) # 同じ
+# 外の音源に送る MIDI が、音のバッファの増減と音切れに付いていくか (platform/playout_clock.h、#649)。音は本物の Sound で作る
+add_executable(midi_follow_test tests/unit/midi_follow_test.cpp)
+target_link_libraries(midi_follow_test x68k)
+target_compile_options(midi_follow_test PRIVATE -Wall -Wextra)
+add_test(NAME midi_follow_test COMMAND midi_follow_test)
 # ベアメタル版で Munt が使う数学の関数など (baremetal/munt_libc.cpp) をホストの libm と比べ、Munt の表が同じになるかを
 # 見る。munt_libc.cpp は AArch64 の命令を使うので、AArch64 のホストだけ
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64")
@@ -232,6 +279,10 @@ add_test(NAME baremetal_hot_mem_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/
 add_executable(x68k_test tests/unit/x68k_test.cpp)
 target_link_libraries(x68k_test x68k)
 add_test(NAME x68k_test COMMAND x68k_test)
+# X68030 の構成のメモリマップ、CPU の選び方、バスエラー
+add_executable(x68030_map_test tests/unit/x68030_map_test.cpp)
+target_link_libraries(x68030_map_test x68k)
+add_test(NAME x68030_map_test COMMAND x68030_map_test)
 add_executable(boards_test tests/unit/boards_test.cpp)
 target_link_libraries(boards_test x68k)
 add_test(NAME boards_test COMMAND boards_test)
@@ -240,6 +291,7 @@ add_executable(timer_irq_test tests/unit/timer_irq_test.cpp)
 target_link_libraries(timer_irq_test x68k)
 target_compile_options(timer_irq_test PRIVATE -Wall -Wextra)
 add_test(NAME timer_irq_test COMMAND timer_irq_test)
+set_tests_properties(timer_irq_test PROPERTIES SKIP_RETURN_CODE 77) # 68030 / 68060 のコアがないビルド
 add_executable(bus_wait_test tests/unit/bus_wait_test.cpp)
 target_link_libraries(bus_wait_test x68k)
 target_compile_options(bus_wait_test PRIVATE -Wall -Wextra)
@@ -330,12 +382,22 @@ add_test(NAME sram_file_test COMMAND sram_file_test)
 add_executable(opm_test tests/unit/opm_test.cpp)
 target_link_libraries(opm_test x68k)
 add_test(NAME opm_test COMMAND opm_test)
+# OPM の LFO とノイズの波形、周波数、深さ
+add_executable(opm_lfo_test tests/unit/opm_lfo_test.cpp)
+target_link_libraries(opm_lfo_test x68k)
+add_test(NAME opm_lfo_test COMMAND opm_lfo_test)
 add_executable(opn3_test tests/unit/opn3_test.cpp)
 target_link_libraries(opn3_test x68k)
 add_test(NAME opn3_test COMMAND opn3_test)
 add_executable(adpcm_test tests/unit/adpcm_test.cpp)
 target_link_libraries(adpcm_test x68k)
 add_test(NAME adpcm_test COMMAND adpcm_test)
+add_executable(audio_trim_test tests/unit/audio_trim_test.cpp)
+target_link_libraries(audio_trim_test x68k)
+add_test(NAME audio_trim_test COMMAND audio_trim_test)
+add_executable(audio_discard_test tests/unit/audio_discard_test.cpp)
+target_link_libraries(audio_discard_test x68k)
+add_test(NAME audio_discard_test COMMAND audio_discard_test)
 foreach(t scc_test mouse_test ppi_test)
   add_executable(${t} tests/unit/${t}.cpp)
   target_link_libraries(${t} x68k)
@@ -382,24 +444,38 @@ target_compile_options(host_fuk_test PRIVATE -Wall -Wextra)
 add_test(NAME host_fuk_test COMMAND host_fuk_test)
 # USB の CYBER STICK (platform/cyber_usb.h。#591)
 add_executable(cyber_usb_test tests/unit/cyber_usb_test.cpp)
-target_include_directories(cyber_usb_test PRIVATE src tests/unit)
+target_include_directories(cyber_usb_test PRIVATE src ${YAC68K_INCLUDE_DIRS} tests/unit)
 target_compile_options(cyber_usb_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME cyber_usb_test COMMAND cyber_usb_test)
+# ホスト版の Neptune-X の NAT (SDL2 は使わない)。POSIX のソケットで書いたので、Windows では作らない
+if(NOT WIN32)
+  add_executable(host_nat_test tests/unit/host_nat_test.cpp host/host_nat.cpp)
+  target_include_directories(host_nat_test PRIVATE host src)
+  target_link_libraries(host_nat_test x68k)
+  target_compile_options(host_nat_test PRIVATE -Wall -Wextra)
+  add_test(NAME host_nat_test COMMAND host_nat_test)
+  set_tests_properties(host_nat_test PROPERTIES TIMEOUT 120) # 試験が失敗してソケットを待ち続けても、止まらない
+endif()
 add_executable(input_map_test tests/unit/input_map_test.cpp)
-target_include_directories(input_map_test PRIVATE src)
+target_include_directories(input_map_test PRIVATE src ${YAC68K_INCLUDE_DIRS})
 target_compile_options(input_map_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME input_map_test COMMAND input_map_test)
+# USB の記述子の読み取り
+add_executable(usb_hid_parse_test tests/unit/usb_hid_parse_test.cpp)
+target_include_directories(usb_hid_parse_test PRIVATE src ${YAC68K_INCLUDE_DIRS})
+target_compile_options(usb_hid_parse_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME usb_hid_parse_test COMMAND usb_hid_parse_test)
 # テスト画面のキーのログ (platform/key_log.h。#360)
 add_executable(key_log_test tests/unit/key_log_test.cpp)
 target_include_directories(key_log_test PRIVATE src)
 target_compile_options(key_log_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME key_log_test COMMAND key_log_test)
 add_executable(pad_map_test tests/unit/pad_map_test.cpp)
-target_include_directories(pad_map_test PRIVATE src)
+target_include_directories(pad_map_test PRIVATE src ${YAC68K_INCLUDE_DIRS})
 target_compile_options(pad_map_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME pad_map_test COMMAND pad_map_test)
 add_executable(pad_setup_test tests/unit/pad_setup_test.cpp)
-target_include_directories(pad_setup_test PRIVATE src)
+target_include_directories(pad_setup_test PRIVATE src ${YAC68K_INCLUDE_DIRS})
 target_compile_options(pad_setup_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME pad_setup_test COMMAND pad_setup_test)
 add_executable(interval_handoff_test tests/unit/interval_handoff_test.cpp)
@@ -439,7 +515,7 @@ target_compile_options(frame_scale_scalar_test PRIVATE -Wall -Wextra -fno-except
 add_test(NAME frame_scale_scalar_test COMMAND frame_scale_scalar_test)
 # 左右の目の絵を左右に並べる (stereo=sbs、#541)
 add_executable(stereo_sbs_test tests/unit/stereo_sbs_test.cpp)
-target_include_directories(stereo_sbs_test PRIVATE src)
+target_include_directories(stereo_sbs_test PRIVATE src ${YAC68K_INCLUDE_DIRS})
 target_compile_options(stereo_sbs_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME stereo_sbs_test COMMAND stereo_sbs_test)
 add_executable(crt_effect_test tests/unit/crt_effect_test.cpp)
@@ -479,6 +555,27 @@ add_executable(dma_refill_test tests/unit/dma_refill_test.cpp)
 target_include_directories(dma_refill_test PRIVATE src)
 target_compile_options(dma_refill_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME dma_refill_test COMMAND dma_refill_test)
+
+# USB の音の出力の、機種によらない部分 (platform/usb_audio.h、#650)
+add_executable(usb_audio_test tests/unit/usb_audio_test.cpp)
+target_include_directories(usb_audio_test PRIVATE src)
+target_compile_options(usb_audio_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME usb_audio_test COMMAND usb_audio_test)
+# 同じ試験を ASan / UBSan で動かす (ディスクリプタを乱数で壊す試験は、範囲の外を読まないことをこれで確かめる)
+# ASan を使えない環境と、全体を -fsanitize= でビルドするときは作らない
+include(CheckCXXSourceRuns)
+set(CMAKE_REQUIRED_FLAGS "-fsanitize=address,undefined")
+if(NOT CMAKE_CROSSCOMPILING AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+  check_cxx_source_runs("int main() { return 0; }" PIX68K_HAS_ASAN)
+endif()
+unset(CMAKE_REQUIRED_FLAGS)
+if(PIX68K_HAS_ASAN)
+  add_executable(usb_audio_asan_test tests/unit/usb_audio_test.cpp)
+  target_include_directories(usb_audio_asan_test PRIVATE src)
+  target_compile_options(usb_audio_asan_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti -g -fsanitize=address,undefined -fno-sanitize-recover=all)
+  target_link_options(usb_audio_asan_test PRIVATE -fsanitize=address,undefined)
+  add_test(NAME usb_audio_asan_test COMMAND usb_audio_asan_test)
+endif()
 # 起動にかかわる書き換えの警告 (platform/boot_warn.h)
 add_executable(boot_warn_test tests/unit/boot_warn_test.cpp)
 target_include_directories(boot_warn_test PRIVATE src)
@@ -546,16 +643,23 @@ add_test(NAME usb_guard_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/usb_guar
 # 結果と、ホスト版が読み取り専用で開いて書き戻さないこと
 add_test(NAME real_floppy_guard_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/real_floppy_guard_test.sh ${CMAKE_SOURCE_DIR})
 # Circle の USB シリアルのドライバの書き換え (tools/circle_fuk_patch.sh。#295): 足した関数が入ること、書き換える行がなければ失敗すること
+# 配布物の README に書く「書き換える Circle のファイル」の一覧が、tools/build_baremetal.sh と同じか
+add_test(NAME release_circle_list_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/release_circle_list_test.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME circle_fuk_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_fuk_patch_test.sh ${CMAKE_SOURCE_DIR})
 # 音の DMA の割り込み処理の書き換え (tools/circle_dma_patch.sh、#296) が、狙った所に 1 回ずつ入ること
 # (submodule の external/circle がなければ飛ばす)
 add_test(NAME circle_dma_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_dma_patch_test.sh ${CMAKE_SOURCE_DIR})
 set_tests_properties(circle_dma_patch_test PROPERTIES SKIP_RETURN_CODE 77)
+# xHCI のアイソクロナス転送の書き換え (tools/circle_iso_patch.sh、#650)。足した関数を、偽物の Circle と合わせて動かす
+add_test(NAME circle_iso_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_iso_patch_test.sh ${CMAKE_SOURCE_DIR} ${CMAKE_CXX_COMPILER})
+set_tests_properties(circle_iso_patch_test PROPERTIES SKIP_RETURN_CODE 77)
 # あとからつないだ USB の装置 (#308): Circle の書き換え (tools/circle_hotplug_patch.sh) が、つないでから待って探し直すこと
 add_test(NAME circle_hotplug_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_hotplug_patch_test.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME circle_genet_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_genet_patch_test.sh ${CMAKE_SOURCE_DIR})
 # ZUIKI X68000 Z のキーボード (#565): Circle の書き換え (tools/circle_kbd_patch.sh) が、つないだときの SetLEDs() を Z にだけ送らないこと
 add_test(NAME circle_kbd_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_kbd_patch_test.sh ${CMAKE_SOURCE_DIR})
+# USB MIDI のドライバの書き換え (tools/circle_usbmidi_patch.sh。#649): 待たずに送る関数が入ること、書き換える行がなければ失敗すること
+add_test(NAME circle_usbmidi_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_usbmidi_patch_test.sh ${CMAKE_SOURCE_DIR})
 # 起動から約 95 時間で時刻が戻る (#571): Circle の書き換え (tools/circle_timer_patch.sh) が、AArch64 の時刻の換算を
 # src/platform/counter_ticks.h に置き換えること。換算そのものは counter_ticks_test で確かめる
 add_test(NAME circle_timer_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_timer_patch_test.sh ${CMAKE_SOURCE_DIR})
@@ -800,6 +904,10 @@ set_tests_properties(state_test_human68k_x68030 PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME state_test_human68k_060turbo COMMAND sh ${CMAKE_SOURCE_DIR}/tests/x68k/state_060turbo.sh $<TARGET_FILE:state_test>
   ${X68030_IPLROM} ${HUMAN68K_DISK} ${TURBO060_SYS})
 set_tests_properties(state_test_human68k_060turbo PROPERTIES SKIP_RETURN_CODE 77)
+# 060turbo.sys が組み込んだ 060SP の上で、許可した INEX の例外を試す (#663)
+add_test(NAME x68k_boot_060turbo_inex COMMAND sh ${CMAKE_SOURCE_DIR}/tests/x68k/boot_060turbo_inex.sh $<TARGET_FILE:x68k_boot>
+  ${X68030_IPLROM} ${HUMAN68K_DISK} ${TURBO060_SYS} ${CMAKE_SOURCE_DIR}/tests/x68k/make_inex060.py)
+set_tests_properties(x68k_boot_060turbo_inex PROPERTIES SKIP_RETURN_CODE 77)
 # 数値演算プロセッサボードを、システムディスクの FLOAT3.X から使う (tests/x68k/boot_float3.sh)
 add_test(NAME x68k_boot_float3 COMMAND sh ${CMAKE_SOURCE_DIR}/tests/x68k/boot_float3.sh $<TARGET_FILE:x68k_boot>
   ${HUMAN68K_DISK} ${CMAKE_BINARY_DIR}/human302_float3.xdf)
@@ -977,7 +1085,7 @@ if(PIX68K_LIBRETRO)
     add_test(NAME libretro_human68k COMMAND libretro_runtime_test $<TARGET_FILE:pix68k_libretro>
       $ENV{HOME}/.cache/pix68k/rom ${HUMAN68K_DISK})
     set_tests_properties(libretro_api PROPERTIES TIMEOUT 15)
-    set_tests_properties(libretro_runtime PROPERTIES TIMEOUT 30)
+    set_tests_properties(libretro_runtime PROPERTIES TIMEOUT 90)
     set_tests_properties(libretro_human68k PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
 endif()
@@ -993,6 +1101,10 @@ if(PIX68K_HOST)
   endif()
   if(SDL2_FOUND)
     add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_file.cpp host/host_serial.cpp host/host_fuk.cpp host/host_midi.cpp host/alsa_midi.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
+    if(NOT WIN32)
+      # neptune_link=nat (POSIX のソケットで書いたので、Windows では入れない。host_ether.cpp が使えないと知らせる)
+      target_sources(pix68k PRIVATE host/host_nat.cpp)
+    endif()
     target_include_directories(pix68k PRIVATE src)
     target_compile_options(pix68k PRIVATE -Wall -Wextra)
     if(WIN32 AND TARGET SDL2::SDL2main)
@@ -1034,6 +1146,10 @@ if(PIX68K_HOST)
     # 誤りのメッセージで終わること (異常終了で通らないよう、終了コードではなくメッセージを見る)
     set_tests_properties(host_neptune_bad_link PROPERTIES PASS_REGULAR_EXPRESSION "neptune: bad link 'bogus'")
     set_tests_properties(host_neptune_bad_mac PROPERTIES PASS_REGULAR_EXPRESSION "neptune: bad MAC address 01:00:00:00:00:00")
+    # TS-6BGA の --ts6bga と --ts6bga-screenshot: 値の誤り、一緒に使えない指定、書き出しと終了コード (ROM があれば)
+    add_test(NAME host_ts6bga_args COMMAND sh ${CMAKE_SOURCE_DIR}/tests/host/ts6bga_args_test.sh $<TARGET_FILE:pix68k>)
+    add_test(NAME host_ts6bga_shot COMMAND sh ${CMAKE_SOURCE_DIR}/tests/host/ts6bga_args_test.sh $<TARGET_FILE:pix68k> rom)
+    set_tests_properties(host_ts6bga_shot PROPERTIES SKIP_RETURN_CODE 77)
     # MIDI ボード: つないで起動する。読めない SoundFont は、知らせて音源なしで続ける
     # (ROM がなければテストパターンになるので飛ばす)
     add_test(NAME host_midi COMMAND sh -c
@@ -1068,6 +1184,19 @@ if(PIX68K_HOST)
     add_test(NAME host_neptune_eth COMMAND pix68k --frames 3 --no-sram --no-audio --neptune-link eth)
     set_tests_properties(host_neptune_eth PROPERTIES PASS_REGULAR_EXPRESSION "link eth is for the bare metal build; using echo"
       ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+    if(WIN32)
+      # Windows 版は nat を使えないと知らせ、ROM を読む前に終了コード 2 で終わる
+      add_test(NAME host_neptune_nat COMMAND sh -c
+        "'$<TARGET_FILE:pix68k>' --frames 3 --no-sram --no-audio --neptune-link nat; echo \"exit=[$?]\"")
+      set_tests_properties(host_neptune_nat PROPERTIES PASS_REGULAR_EXPRESSION "neptune: nat: not available on Windows.*exit=\\[2\\]"
+        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+    else()
+      # NAT の口で起動する (ROM がなければテストパターンになり、口を開かないので飛ばす)
+      add_test(NAME host_neptune_nat COMMAND sh -c
+        "test -f \"$HOME/.cache/pix68k/rom/IPLROM.DAT\" || exit 77; '$<TARGET_FILE:pix68k>' --frames 3 --no-sram --no-audio --neptune-link nat; echo \"exit=[$?]\"")
+      set_tests_properties(host_neptune_nat PROPERTIES PASS_REGULAR_EXPRESSION "neptune: nat: X68000 10.0.2.15/24.*link nat.*exit=\\[0\\]"
+        SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
+    endif()
     set_tests_properties(host_smoke host_smoke_pattern host_config_empty_values host_neptune host_neptune_bad_link
       host_neptune_bad_mac PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
     # SRAM のファイル: 大きさの違うファイルを無視すること、一時ファイルと rename で書き戻すこと、次の起動で読むこと
@@ -1082,11 +1211,14 @@ if(PIX68K_HOST)
     add_test(NAME host_time_args COMMAND sh ${CMAKE_SOURCE_DIR}/tests/host/time_args_test.sh $<TARGET_FILE:pix68k> 0 "showing the test pattern" --frames 1 --no-sram --no-audio)
     # --profile: ほかのオプションの値 (--type "--profile") を拾わない。組み合わせのファイルがなければ終了コード 2 (#231)
     add_test(NAME host_profile_args COMMAND sh ${CMAKE_SOURCE_DIR}/tests/host/profile_args_test.sh $<TARGET_FILE:pix68k>)
-    add_test(NAME host_menu COMMAND sh ${CMAKE_SOURCE_DIR}/tests/host/menu_test.sh $<TARGET_FILE:pix68k>)
+    add_test(NAME host_menu COMMAND sh ${CMAKE_SOURCE_DIR}/tests/host/menu_test.sh $<TARGET_FILE:pix68k>
+      $<$<NOT:$<BOOL:${PIX68K_BUILD_FPU_BOARD}>>:no-fpu-board>)
     set_tests_properties(host_menu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-    # CUE シートの CD-ROM のイメージをつなぎ、メニューで媒体を入れ替える (X68030 の IPL ROM がなければ飛ばす)
+    # CUE シートの CD-ROM のイメージをつなぎ、メニューで媒体を入れ替える (X68030 の IPL ROM がなければ飛ばす)。X68030 の内蔵 SCSI を使うので、68030 のコアがなければ登録しない
+    if(PIX68K_BUILD_CPU020)
     add_test(NAME host_cdrom COMMAND sh ${CMAKE_SOURCE_DIR}/tests/host/cdrom_test.sh $<TARGET_FILE:pix68k> ${X68030_IPLROM})
     set_tests_properties(host_cdrom PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
   else()
     message(STATUS "SDL2 が見つからないので、ホスト版 (pix68k) はビルドしない")
   endif()

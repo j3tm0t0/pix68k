@@ -84,7 +84,7 @@ private:
     static void ReceiveHandler(const u8* data, unsigned n, void* param);
     static void SentHandler(boolean ok, void* param);
     static void RemovedHandler(void* param);
-    static void DeviceRemoving(CUSBDevice* device); // xHCI の装置の破棄が始まる前に呼ばれる (circle_fuk_patch.sh)
+    static void DeviceRemoving(CUSBDevice* device); // xHCI の装置の破棄が始まる前に呼ばれる (usb_removing.h)
     void Detach(Port& port);                        // コア 0、割り込みを止めて
 
     static CFukUsb* s_pThis;

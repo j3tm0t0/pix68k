@@ -130,6 +130,7 @@ FUK は USB のシリアルポート (CDC) を 2 本持ちます。
 | `src/x68k/fuk_reader.h`、`fuk_reader.cpp` | ディスクを XDF に読み出す処理 (`x68k::FukReader`)。ホスト版 (`host/fuk_read.cpp`) とベアメタル版で共通 |
 | `host/host_fuk.cpp` | ホスト版の口。シリアルポートを待たない設定で開く |
 | `baremetal/fuk_usb.cpp` | ベアメタル版の口。Circle の USB シリアルのドライバを使う |
+| `baremetal/usb_removing.cpp` | ベアメタル版で、USB の装置を抜いたことを FUK と USB MIDI (`midi_out=usb`) に知らせる |
 | `tools/circle_fuk_patch.sh` | Circle のドライバに、待たずに送る関数と、受信の転送を出したままにする関数を足す (ビルド先の写しだけを書き換える) |
 | `tests/unit/fuk_fake.h` | 試験用の、FUK の手順どおりに答える偽物の装置 |
 

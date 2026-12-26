@@ -1,4 +1,10 @@
-# pix68k
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/wordmark-dark.svg">
+    <img src="assets/logo/wordmark.svg" alt="pix68k" height="80">
+  </picture>
+</h1>
+
 Bare Metal X68000 emulator for Raspberry Pi
 
 pix68k emulates the Sharp X68000 on Raspberry Pi 2 / 3 / 4 / 5 without an OS
@@ -7,7 +13,7 @@ pix68k emulates the Sharp X68000 on Raspberry Pi 2 / 3 / 4 / 5 without an OS
 68000 models only). A host build (SDL2)
 for macOS and Linux is used for development and testing.
 IPL ROM, CGROM and disk images are not included; use your own.
-The documentation is in Japanese. License: GPLv3.
+The documentation is in Japanese. License: GPLv3 (the logo in `assets/logo/` is CC BY 4.0).
 
 ## pix68k について
 
@@ -71,7 +77,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 
 ### 起動したあと
 
-- 音は HDMI に出す (`cmdline.txt` で 3.5mm のジャックや I2S の DAC にも変えられる)
+- 音は HDMI に出す (`cmdline.txt` で 3.5mm のジャックや I2S の DAC、Raspberry Pi 4 / 400 / 5 では USB DAC にも変えられる)
 - USB のキーボード、マウス、ゲームパッド (2 台まで) が使える。操作は下の「操作」
 - ログは UART (115200bps) に出る。Raspberry Pi 3 / 4 / 400 は GPIO 14/15 (Pi 2 も同じはずだが、確かめていない)、Raspberry Pi 5 は HDMI 端子の間の 3 ピンの UART 端子
 - SD カードがないか `/pix68k` がないときは、USB メモリの最初の FAT のパーティションの `/pix68k/` を使う
@@ -129,16 +135,20 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `fuk` | `off`、`on`、ホスト版は `PORT_A,PORT_B` も | `off` | USB につないだ FUK (ふろっぴU君。実物の FDC と FDD) を、内蔵の FDC の代わりに使う。ベアメタル版は Pi 4 と Pi 5 だけ。使っている間は `fd0`、`fd1` を使わず、ステートは保存できない ([fuk.md](docs/fuk.md)) | ○ |
 | `fuk_lead` | `0`〜`200000` | `0` | FUK の DMA の Read のデータを渡し始めるまでの遅れ (マイクロ秒)。`0` は 1 フレーム + その 1/8 を上限に自動で決める ([fuk.md](docs/fuk.md) の「Read のデータを渡す時刻」) | ○ |
 | `midi` | `on`、`off` | `off` | MIDI ボード CZ-6BM1。動作を保証しない試験的な機能 ([midi.md](docs/midi.md)) | ○ |
-| `midi_out` | `sf2`、`mt32`、`sc55`、`host`、`uart`、`none` | `sf2` | MIDI の行き先。UART への実際の出力はベアメタル版だけで、ホスト版の `uart` は `--midi-dump` のファイルに送るバイト列を書く。`host` はホスト OS の MIDI 出力デバイスに送る (ホスト版だけ。Linux は ALSA のシーケンサのキューで、そのフレームが鳴る時刻に合わせて送り、`--midi-delay MS` で遅らせられる。macOS は実際のデバイスで確かめていない)。Raspberry Pi 2 / 3 では `sc55` は使えない | ○ |
+| `midi_out` | `sf2`、`mt32`、`sc55`、`host`、`uart`、`usb`、`none` | `sf2` | MIDI の行き先。`usb` は USB につないだ USB MIDI の機器に送る (ベアメタル版の Pi 4 と Pi 5 だけ)。UART への実際の出力はベアメタル版だけで、ホスト版の `uart` は `--midi-dump` のファイルに送るバイト列を書く。`host` はホスト OS の MIDI 出力デバイスに送る (ホスト版だけ。Linux は ALSA のシーケンサのキューで、そのフレームが鳴る時刻に合わせて送り、`--midi-delay MS` で遅らせられる。macOS は実際のデバイスで確かめていない)。Raspberry Pi 2 / 3 では `sc55` は使えない | ○ |
 | `midi_sf2` | ファイル名 | なし | SoundFont (SF2) のファイル | ○ |
 | `midi_voices` | `4`〜`256` | `48` | SoundFont の音源の同時に鳴らすボイスの数 | ○ |
-| `vol_opm`、`vol_adpcm`、`vol_mercury`、`vol_ymf288`、`vol_midi`、`vol_cd`、`vol_master` | `-40`〜`12`、`off` | `0` | 音量 (dB)。OPM、ADPCM、まーきゅりーゆにっとの PCM、YMF288、MIDI の音源、CD-ROM 装置のオーディオと、全体。`off` は無音。ホスト版は `--vol opm=-6` のようにも書ける。上げると、足した音が 16 ビットを超えて止まり、歪むことがある。`vol_midi` は音を作る行き先 (SoundFont、MT-32、SC-55) だけで、`midi_out=uart` には掛からない。YMF288 は v0.2.2 までより 3.5dB 小さい (前に近づけるなら `vol_ymf288=4`。[expansion.md](docs/expansion.md)) | ○ |
+| `vol_opm`、`vol_adpcm`、`vol_mercury`、`vol_ymf288`、`vol_midi`、`vol_cd`、`vol_master` | `-40`〜`12`、`off` | `0` | 音量 (dB)。OPM、ADPCM、まーきゅりーゆにっとの PCM、YMF288、MIDI の音源、CD-ROM 装置のオーディオと、全体。`off` は無音。ホスト版は `--vol opm=-6` のようにも書ける。上げると、足した音が 16 ビットを超えて止まり、歪むことがある。`vol_midi` は音を作る行き先 (SoundFont、MT-32、SC-55) だけで、`midi_out=uart` と `usb` には掛からない。YMF288 は v0.2.2 までより 3.5dB 小さい (前に近づけるなら `vol_ymf288=4`。[expansion.md](docs/expansion.md)) | ○ |
 | `midi_mt32_ctrl`、`midi_mt32_pcm` | ファイル名 | なし | MT-32 / CM-32L の CONTROL と PCM の ROM | ○ |
 | `midi_sc55` | ディレクトリ名 | なし | SC-55mkII の ROM を置いたディレクトリ | ○ |
 | `midi_host_delay` | `0`〜`500` | `0` | Linux の `midi_out=host` で、MIDI をそのフレームが鳴る時刻より何 ms 遅らせるか (`--midi-delay`)。相手の音源の遅れの分を合わせる。Windows と macOS では使わない | ○ |
 | `midi_host_port` | 番号、名前の一部 | なし | `midi_out=host` の出力デバイス (`--midi-host-port list` で一覧)。なければ OS の既定 (Linux と macOS は最初の出力先) | ○ |
 | `midi_uart` | `0`〜`5`、`10` | `0` | `midi_out=uart` で使う UART の番号 (使える番号は機種で違う) | - |
-| `midi_uart_family` | `gs`、`mt32` | `gs` | UART とホスト OS の MIDI デバイスの先の音源の種類 | ○ |
+| `midi_uart_family` | `gs`、`mt32` | `gs` | UART、USB MIDI の機器、ホスト OS の MIDI デバイスの先の音源の種類 | ○ |
+| `midi_usb_device` | `1`〜`8`、USB の ID | `1` | `midi_out=usb` で使う機器。USB MIDI の機器を見つけた順の番号か、`1a86:752d` のような USB の ID | - |
+| `midi_usb_cable` | `1`〜`16` | `1` | `midi_out=usb` で使うケーブル番号 (1 台に複数の MIDI の端子がある機器の、どの端子に出すか) | - |
+| `midi_sync` | `on` / `off` | `on` | `midi_out=uart` と `usb` で、MIDI を X68000 の音が出力に出る時刻まで待たせてから送る。`off` なら受けたらすぐ送る ([midi.md](docs/midi.md)) | - |
+| `midi_delay` | `-100`〜`500` | `0` | `midi_out=uart` と `usb` の微調整 (ms)。MIDI は X68000 の音が出力に出る時刻に合わせて送るので、つないだ機器の遅れの分だけ、遅らせるか、負の値で早める ([midi.md](docs/midi.md)) | - |
 | `net` | `on`、`off` | `off` | ネットワークの口 (HTTP と syslog) ([network-api.md](docs/network-api.md)) | - |
 | `bluetooth` | `on`、`off` | `off` | ベアメタル版の Pi 4 / Pi 400 / Pi 5 で、内蔵の Bluetooth でゲームパッド (DualShock 4) をつなぐ。試作。ファームウェアを別に置く ([bluetooth.md](docs/bluetooth.md)) | - |
 | `net_ip`、`net_gw`、`net_dns` | アドレス | DHCP | 固定のアドレス (`192.168.1.50/24`)、ゲートウェイ、DNS サーバ | - |
@@ -147,6 +157,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `net_token` | 文字列 | なし | 書き込みとファイルの読み出しに要るトークン | - |
 | `syslog` | `アドレス:ポート` | なし | ログを UDP の syslog で送る先 (ポートを省くと 514) | - |
 | `keyboard` | `auto`、`usb`、`pi400us`、`pi400jp`、`zuiki` | `auto` | キーボードの種類。`auto` は VID:PID から決める。Pi 400 の英語 (US) 版と日本語版は、ファームウェアが渡す配列の番号か、キーボードが返す国のコードで見分ける (ほかの国の配列は US 版として扱う)。`zuiki` は ZUIKI X68000 Z のキーボード (`33dd:0011`。`auto` でも見つける) ([keyboard.md](docs/keyboard.md)) | - |
+| `cursor_numpad` | `on`、`off` | `off` | カーソルキーをテンキーの 8 / 2 / 4 / 6 として X68000 に送る。テンキーのないキーボード用 ([keyboard.md](docs/keyboard.md)) | ○ |
 | `hat` | `auto`、`0`、`1` | `auto` | ゲームパッドのハットの値の範囲を 0-7 / 1-8 に固定する | - |
 | `pad_log` | `on`、`off` | `off` | ゲームパッドのボタンとハットの生の値が変わるたびにログに出す (配置の分からないゲームパッドの並びを調べるため。調べ終えたら `off` に戻す) | - |
 | `video_scale` | `off`、`integer`、`aspect`、`full` | `aspect` (Raspberry Pi 2 は `integer`) | 画面の拡大の仕方 (下の「画面の出し方」) | ○ |
@@ -248,8 +259,8 @@ autotype_wait = 15
   ↑↓ (ゲームパッドは上下) で選び、Enter (ゲームパッドは A / B) で決める。`profile_wait=` 秒 (既定 5) 何も押さなければ、前回選んだものになる。
   何か押すと待つのをやめる (Shift などの修飾キーだけと、ゲームパッドの左右では止まらない。起動したときから押したままのゲームパッドのボタンも数えない)。組み合わせが 1 つもなければメニューは出さず、今までどおり `pix68k.cfg` で起動する。
   メニューを出すときは、その分 (`profile_wait=` 秒ほど) 起動が遅くなる。キーボードとゲームパッドのために USB の装置を X68000 を動かす前に探し、探し終えてから少なくとも 2 秒は待つ
-- **pix68k.cfg との重ね方**: 組み合わせを選んだときは、`pix68k.cfg` からは共通の項目 (`net`、`net_*`、`syslog`、`keyboard`、`hat`、
-  `video_filter`、`video_scale`、`scale_up`、`scale_down`、`osd`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`write_back`、`boot_warn`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
+- **pix68k.cfg との重ね方**: 組み合わせを選んだときは、`pix68k.cfg` からは共通の項目 (`net`、`net_*`、`syslog`、`keyboard`、`cursor_numpad`、`hat`、
+  `video_filter`、`video_scale`、`scale_up`、`scale_down`、`osd`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`midi_usb_device`、`midi_usb_cable`、`midi_sync`、`midi_delay`、`write_back`、`boot_warn`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
   X68000 の構成 (CPU、メモリ、ディスク、拡張ボード、MIDI、`autotype`) は組み合わせのファイルだけから読む。書いていない項目は既定の値になる。
   `pix68k.cfg` の `fd0=` などが組み合わせに混ざらないようにするためで、`pix68k.cfg` に写して使っていた控えのファイルは、そのまま置けば写したときと同じ構成になる。
   組み合わせのファイルに共通の項目を書けば、そちらを使う
@@ -264,7 +275,7 @@ autotype_wait = 15
 
 SD カードのルートの `cmdline.txt` に書く。主なもの:
 
-- `pix68k_sound=pwm` / `i2s` / `off`: 音の出し先 (既定は HDMI)。I2S の DAC のつなぎ方は [baremetal.md](docs/baremetal.md) の「I2S の DAC」
+- `pix68k_sound=pwm` / `i2s` / `usb` / `off`: 音の出し先 (既定は HDMI)。`usb` は USB DAC (Raspberry Pi 4 / 400 / 5)。I2S の DAC のつなぎ方は [baremetal.md](docs/baremetal.md) の「I2S の DAC」
 - `pix68k_fan=auto` / `full` / `off`: Raspberry Pi 5 のファン
 - `pix68k_drive=auto` / `usb` / `sd` / `nvme`: `/pix68k` を読むドライブ
 - `width=1920 height=1080`: フレームバッファの大きさ (Circle のオプション)
@@ -375,6 +386,7 @@ macOS では Xcode 16 以降 (Apple clang 16 以降) を使う。Xcode 15 の Ap
 どうしても試すときは `-DPIX68K_ALLOW_APPLE_CLANG_15=ON` を付けると、警告だけ出してビルドする。
 
 ```sh
+git submodule update --init                 # 68000 のコア (external/yac68k) などを取る
 cmake -S . -B build
 cmake --build build -j
 ./build/pix68k -0 disk.xdf                  # X68000 (16MHz) で FD0 から起動する
@@ -455,12 +467,13 @@ RetroPie 用の独立モジュールと導入手順は [retropie/README.md](retr
 | [keyboard.md](docs/keyboard.md) | USB キーボード、Ctrl + Alt + Delete、Raspberry Pi 400 のキーボードのキーの置き換え |
 | [network-api.md](docs/network-api.md) | ネットワークの口 (HTTP と syslog) |
 | [x68030.md](docs/x68030.md) | X68030 (68030 と 68882) |
+| [fpu.md](docs/fpu.md) | FPU (68882 と 68060 の内蔵 FPU) の作り、資料にない所の決め方、試験 |
 | [060turbo.md](docs/060turbo.md) | 060turbo (68060)、68060 のサイクル数、本体のバス、最高速モード |
 | [disks-and-scsi.md](docs/disks-and-scsi.md) | SASI の HD のイメージの作り方、増設メモリ、外付け SCSI ボード、CD-ROM、ディスクの書き戻し |
 | [expansion.md](docs/expansion.md) | 数値演算プロセッサボード、まーきゅりーゆにっと、Neptune-X、RS-232C |
 | [midi.md](docs/midi.md) | MIDI ボード CZ-6BM1 と音源 (SoundFont、Munt、Nuked-SC55、UART)。試験的な機能 |
 | [video.md](docs/video.md) | 画面の合成の決まり |
-| [ts6bga.md](docs/ts6bga.md) | TS-6BGA 互換のフレームバッファ (Pi 3 / 4 / 5 のベアメタル版) |
+| [ts6bga.md](docs/ts6bga.md) | TS-6BGA 互換のフレームバッファ (Pi 3 / 4 / 5 のベアメタル版とホスト版) |
 | [compat.md](docs/compat.md) | ゲームとソフトの動作の記録 |
 | [perf-060-astra.md](docs/perf-060-astra.md) | 68060 のコアのホストでの計測の記録 |
 | [tools/keycheck/README.md](tools/keycheck/README.md) | X68000 の上で動くキー入力の確認プログラム (KEYCHK.R) |
@@ -487,7 +500,7 @@ pix68k のソースには、ほかの X68000 エミュレータのソースコ�
   データシート、SCSI-2 などの規格、Inside X68000 などの書籍、XEiJ の説明書、公開されている資料 (X68k:IOMAP、x68000-dev-guide など)、IPL ROM の逆アセンブル、ソフトの動き、試験プログラムの結果を根拠に書き直した。資料で決まらない細かい所は、書き直す前の版と同じ場面を動かして出力を比べ、同じになるように決めた所がある (その所では、書き直す前の版のソースは見ていない)。x68000-dev-guide の一部は MAME のソースを出どころにした第三者の資料で、MAME のソースそのものは読んでいない。
   公開リポジトリは書き直したあとのコードから作り、それより前の変更の履歴は入れていない。
 - 68000 の CPU コアは、SingleStepTests (680x0。命令ごとの試験データ) の結果と合わない所で、
-  WinUAE (Amiga のエミュレータ) の動作か実機の計測値に合わせている。試験ごとの理由は `tests/sst/expected_failures.txt` に、分け方の規則は `tools/classify_sst.py` にある。
+  SingleStepTests の m68000 (別のエミュレータで作られた試験データ)、WinUAE (Amiga のエミュレータ) の動作、実機の計測値のどれかに合わせている。試験ごとの理由は `tests/sst/expected_failures.txt` に、分け方の規則は `tools/classify_sst.py` にある。
 
 ## 謝辞
 
@@ -495,7 +508,9 @@ pix68k は、次のソフトウェア、資料、計測の結果を使って作�
 
 ソースを取り込んだり、リンクしたりして使っているもの (ライセンスは下の「ライセンス」と `NOTICE`):
 
-- [Circle](https://github.com/rsta2/circle) (rsta2): ベアメタル版の起動、USB、HDMI、SD カード、割り込み、TCP/IP と、addon の FatFs でのファイルの読み書き。ベアメタル版はこの上で動く。設定メニューの文字は、Circle の 8x16 のフォント (元は Linux の kbd の lat1-16) から作った
+- [Circle](https://github.com/rsta2/circle) (rsta2): ベアメタル版の起動、USB、HDMI、SD カード、割り込み、TCP/IP と、addon の FatFs でのファイルの読み書き。ベアメタル版はこの上で動く
+- [Spleen](https://github.com/fcambus/spleen) (Frederic Cambus): 画面の数字やメッセージの 8x16 の文字
+- [M PLUS 1p](https://fonts.google.com/specimen/M+PLUS+1p) (The M+ Project Authors): 設定メニューの英数字
 - [ymfm](https://github.com/aaronsgiles/ymfm) (Aaron Giles): OPM (YM2151) のエミュレーションのもとにした
 - [Munt](https://github.com/munt/munt) の libmt32emu: MIDI ボードの先の MT-32 / CM-32L の音源
 - [Nuked-SC55](https://github.com/nukeykt/Nuked-SC55) (nukeykt): MIDI ボードの先の SC-55mkII の音源
@@ -539,8 +554,16 @@ pix68k は、次のソフトウェア、資料、計測の結果を使って作�
 
 GPLv3 (Circle が GPLv3 のため)。`LICENSE` を参照。
 
+ロゴの絵 (`assets/logo/` の SVG、PNG、ICO と、`tools/gen_logo.py` が書き出す絵。`host/window_icon.h` の画素のデータを含む) だけは、
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) で配る。表示の名義は「pix68k project」。`tools/gen_logo.py` のコードは GPLv3。
+詳しくは [assets/logo/README.md](assets/logo/README.md) と `NOTICE`。
+
 `src/x68k/opm.{h,cpp}` (YM2151) は [ymfm](https://github.com/aaronsgiles/ymfm) (BSD-3-Clause、Copyright (c) 2021, Aaron Giles) をもとにしている。
 ymfm の著作権表示、条件、免責の全文は `src/x68k/opm.h` と `src/x68k/opm.cpp` の先頭と、`NOTICE` にある (バイナリを配るときは `NOTICE` を一緒に置く)。
+
+`src/platform/menu_font.h` は [Spleen](https://github.com/fcambus/spleen) (BSD-2-Clause、Copyright (c) 2018-2026, Frederic Cambus) の 8x16 の字、
+`src/platform/menu_outline.h` の字の部分は M PLUS 1p (SIL Open Font License 1.1、Copyright 2016 The M+ Project Authors.) の輪郭から作ったもの。
+条件の全文は `external/spleen/LICENSE`、`external/mplus1p/OFL.txt` と `NOTICE` にある。
 
 `external/tinysoundfont/tsf.h` は [TinySoundFont](https://github.com/schellingb/TinySoundFont) (MIT、Copyright (C) 2017-2023 Bernhard Schelling、SFZero (Copyright (C) 2012 Steve Folta) をもとにしたもの) を変えずに置いたもの。条件の全文は `external/tinysoundfont/LICENSE` と `NOTICE` にある。
 
@@ -550,7 +573,7 @@ ymfm の著作権表示、条件、免責の全文は `src/x68k/opm.h` と `src/
 条件の全文は `external/munt/mt32emu/COPYING.LESSER.txt` にある。libmt32emu は、ベアメタル版の `kernel8.img` にも、
 ホスト版の `pix68k` にも静的にリンクしている。どちらかのバイナリを配るときは、LGPL と GPLv3 の求めに従い、次のどちらかをする。
 
-- 配るバイナリを作ったのと同じ版の pix68k のソース一式 (`external/munt` と `external/circle` を含む) を一緒に渡す
+- 配るバイナリを作ったのと同じ版の pix68k のソース一式 (`external/munt` と、submodule の `external/circle`、`external/yac68k` を含む) を一緒に渡す
 - そのソース一式を手に入れる方法 (リポジトリの URL と、バイナリを作ったコミット) を書いて渡す
 
 ソース一式には、Munt を差し替えてリンクし直す手順も含まれる: `external/munt/mt32emu` を別の版の libmt32emu (または

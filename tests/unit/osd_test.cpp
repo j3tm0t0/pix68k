@@ -1606,6 +1606,10 @@ void testSoundRows() {
     s.midiOut = 1;
     formatOsdRows(text, packOsd(s), 9);
     CHECK_EQ(strncmp(text + 6 * OSD_V_COLS, "      MIDI:UART", OSD_V_COLS), 0);
+    s.midiOut = 6; // USB MIDI の機器も同じ
+    formatOsdRows(text, packOsd(s), 9);
+    CHECK_EQ(strncmp(text + 6 * OSD_V_COLS, "       MIDI:USB", OSD_V_COLS), 0);
+    s.midiOut = 1;
     // MIDI の音源を用意できなかったとき (#362): 鳴ったことになっていても灰色で、理由を出す。どちらの並びでも切れない
     {
         static const struct {
@@ -1614,7 +1618,8 @@ void testSoundRows() {
         } kRows[] = {
             {3, OSD_MIDI_NO_FILE, " MT-32 (no ROM)", "MIDI:no ROM"}, {4, OSD_MIDI_NO_FILE, " SC-55 (no ROM)", "MIDI:no ROM"},
             {0, OSD_MIDI_NO_FILE, "   SF2 (no SF2)", "MIDI:no SF2"}, {3, OSD_MIDI_FAILED, " MT-32 (failed)", "MIDI:failed"},
-            {1, OSD_MIDI_FAILED, "  UART (failed)", "MIDI:failed"},  {1, OSD_MIDI_NO_FILE, "  UART (failed)", "MIDI:failed"},
+            {1, OSD_MIDI_FAILED, "  UART (failed)", "MIDI:failed"},
+            {6, OSD_MIDI_NO_DEVICE, "   USB (no dev)", "MIDI:no dev"},  {1, OSD_MIDI_NO_FILE, "  UART (failed)", "MIDI:failed"},
             {2, OSD_MIDI_NO_FILE, "      MIDI:none", "  MIDI:none"}, {3, OSD_MIDI_OK, "     MIDI:MT-32", " MIDI:MT-32"},
         };
         for (const auto& c : kRows) {
@@ -1650,7 +1655,7 @@ void testSoundRows() {
         CHECK_EQ(unpackOsd(packOsd(f)).midiFault, (int)OSD_MIDI_OK);
         OsdValue bad = ok;
         bad.c |= 3ull << 47;
-        CHECK_EQ(unpackOsd(bad).midiFault, (int)OSD_MIDI_FAILED);
+        CHECK_EQ(unpackOsd(bad).midiFault, (int)OSD_MIDI_NO_DEVICE);
     }
     // 横 1 行には出さない
     char line[OSD_CHARS_MAX + 1], line0[OSD_CHARS_MAX + 1];

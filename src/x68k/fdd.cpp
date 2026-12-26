@@ -92,51 +92,86 @@ bool FloppyImage::loadXdf() {
     return true;
 }
 
-// DIM: 256 バイトのヘッダ (先頭が種類、続く 170 バイトがトラックの有無) のあと、
-// 「有」のトラックのデータだけが並ぶ (0xFF の overtrack に関係なくフラグに従う。DIM の仕様書は見ておらず、試験は自分で作ったイメージだけ)。
-// 「無」のトラックはセクタのないトラックとして扱い、読み書きは ST1 の MA (アドレスマークがない) で失敗する
-bool FloppyImage::loadDim() {
-    if (size_ < 256) return false;
-    int type = data_[0];
-    int spt, n;
-    switch (type) {
-    case 0: spt = 8; n = 3; break;  // 2HD
-    case 1: spt = 9; n = 3; break;  // 2HS
-    case 2: spt = 15; n = 2; break; // 2HC
-    case 3: spt = 9; n = 3; break;  // 2HDE
-    case 9: spt = 18; n = 2; break; // 2HQ
-    default: return false;
+// DIM: 256 バイトのヘッダと、あるトラックだけを前から詰めたデータ。
+// ヘッダの説明は https://www.pc98.org/project/doc/dim.html による:
+//   0x00 種別、0x01〜0xA0 トラックごとの有無、0xAB から "DIFC HEADER"、0xFE〜0xFF 用途不明の 2 バイト、0x100 からデータ
+// この説明にないこと (下の表の C/H/R/N と、loadDim() の「観察:」の項目) は、書き直す前の実行ファイルに
+// 自作のイメージを読ませ、出てきたセクタの表を見て決めた。
+namespace {
+
+struct DimLayout {
+    uint8_t media;    // ヘッダの 0x00
+    uint8_t sectors;  // 1 トラックのセクタの数
+    uint8_t n;        // セクタの長さ (128 << n バイト)
+    uint8_t firstR;   // トラックの先頭のセクタの R。後ろは 1 ずつ増える
+    uint8_t headBits; // ID の H で、ヘッドの番号に加えて立つビット
+};
+
+constexpr DimLayout DIM_LAYOUTS[] = {
+    {0, 8, 3, 1, 0x00},  // 2HD。説明の表は 2HS (1 トラック 9 セクタ) とするが、観察は 8 セクタ
+    {1, 9, 3, 10, 0x00}, // 2HS
+    {2, 15, 2, 1, 0x00}, // 2HC
+    {3, 9, 3, 1, 0x80},  // 2HDE。説明の表は 2HQ とするが、本文は 2HDE とする。観察は本文と同じ
+    {9, 18, 2, 1, 0x00}, // 2HQ
+};
+
+constexpr size_t DIM_HEADER_BYTES = 0x100;
+constexpr size_t DIM_TRACK_FLAGS = 0x01;
+
+const DimLayout* findDimLayout(uint8_t media) {
+    for (const DimLayout& l : DIM_LAYOUTS) {
+        if (l.media == media) return &l;
     }
-    const size_t len = (size_t)spt * (size_t)(128 << n);
-    const uint8_t* flags = data_ + 1;
+    return nullptr;
+}
+
+} // namespace
+
+// 観察:
+//   - 有無のバイトは 0 以外なら「ある」。説明の 160 個より後ろも、MAX_TRACKS 個まで同じように見る
+//   - 1 トラック分のデータが最後まで入っていなければ、そのトラックから後ろはないものとする
+//   - "DIFC HEADER" の文字列と 0xFE〜0xFF の値は、読めるかどうかにも並びにも関係しない
+//   - 2HS と 2HDE も、ディスクの先頭のセクタだけは 2HD と同じ ID (C = 0、H = 0、R = 1、N = 3)
+bool FloppyImage::loadDim() {
+    static_assert(DIM_TRACK_FLAGS + MAX_TRACKS <= DIM_HEADER_BYTES, "有無のバイトはヘッダの中にある");
+    if (size_ < DIM_HEADER_BYTES) return false;
+    const DimLayout* layout = findDimLayout(data_[0]);
+    if (!layout) return false;
+    const uint8_t* present = data_ + DIM_TRACK_FLAGS;
+    const uint32_t sectorBytes = 128u << layout->n;
+
+    // 有無のバイトが立っている数と、データが入っている数の少ないほうだけを読む
+    const size_t stored = (size_ - DIM_HEADER_BYTES) / (sectorBytes * layout->sectors);
     int tracks = 0;
-    for (int t = 0; t < 170 && t < MAX_TRACKS; t++)
-        if (flags[t]) tracks++;
-    if (tracks == 0 || !allocate(tracks * spt)) return false;
-    size_t pos = 256;
-    for (int t = 0; t < 170 && t < MAX_TRACKS; t++) {
-        if (!flags[t]) continue;
-        if (size_ - pos < len) break; // 途中で切れたイメージ: 残りのトラックはないものとする
-        int c = t >> 1, h = t & 1;
-        addTrack(t, used_, spt);
-        for (int r = 1; r <= spt; r++) {
+    for (int t = 0; t < MAX_TRACKS; t++) {
+        if (present[t] && (size_t)tracks < stored) tracks++;
+    }
+    if (tracks == 0 || !allocate(tracks * layout->sectors)) return false;
+
+    uint32_t offset = DIM_HEADER_BYTES;
+    for (int t = 0; tracks > 0; t++) {
+        if (!present[t]) continue;
+        tracks--;
+        addTrack(t, used_, layout->sectors);
+        for (int i = 0; i < layout->sectors; i++) {
             Sector& s = sectors_[used_++];
-            s.c = (uint8_t)c;
-            s.h = (uint8_t)h;
-            s.r = (uint8_t)r;
-            // 2HS は先頭のセクタ以外の R が 10 から、2HDE は先頭のセクタ以外の H に 0x80 が立つ
-            if (type == 1 && (c || h || r != 1)) s.r = (uint8_t)(r + 9);
-            if (type == 3 && (c || h || r != 1)) s.h = (uint8_t)(h | 0x80);
-            s.n = (uint8_t)n;
+            s.c = (uint8_t)(t >> 1);
+            s.h = (uint8_t)((t & 1) | layout->headBits);
+            s.r = (uint8_t)(layout->firstR + i);
+            s.n = layout->n;
             s.status = 0;
             s.deleted = false;
-            s.offset = (uint32_t)(pos + (size_t)(r - 1) * (size_t)(128 << n));
-            s.size = (uint32_t)(128 << n);
+            s.offset = offset;
+            s.size = sectorBytes;
+            offset += sectorBytes;
         }
-        pos += len;
+        if (t == 0) {
+            sectors_[0].h = 0;
+            sectors_[0].r = 1;
+        }
     }
     format_ = DIM;
-    return used_ > 0;
+    return true;
 }
 
 static uint32_t le32(const uint8_t* p) { return (uint32_t)p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }

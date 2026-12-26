@@ -1,6 +1,7 @@
 #include "kernel.h"
 
 #include "fuk_usb.h"
+#include "usb_midi_out.h"
 #include "platform/display_select.h"
 #include "platform/dma_refill.h"
 #include "platform/net_files.h"
@@ -968,6 +969,10 @@ void CCoreRunner::IPIHandler(unsigned core, unsigned ipi) {
         if (core == 0) CFukUsb::OnIpi();
         return;
     }
+    if (ipi == CUsbMidiOut::IPI) {
+        if (core == 0) CUsbMidiOut::OnIpi();
+        return;
+    }
     CMultiCoreSupport::IPIHandler(core, ipi);
 }
 
@@ -1441,7 +1446,7 @@ TShutdownMode CKernel::Run() {
     ListBootDrive();
     if (StartMachine()) {
         const TShutdownMode mode = RunMachine();
-        // midi_out=uart なら、実機の音源が鳴り続けないよう、鳴っている音を止めてから再起動する (300ms まで待つ)
+        // midi_out=uart か usb なら、実機の音源が鳴り続けないよう、鳴っている音を止めてから再起動する (300ms まで待つ)
         SilenceMidiUart(300);
         return mode;
     }
@@ -1901,6 +1906,7 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
             for (int s = 0; s < 2; s++) k->ReleaseAnalogStick(s);
             k->m_Keys.releaseAll([emu](uint8_t u, bool d) { return emu->keyEvent(u, d); });
             __atomic_store_n(&k->m_TsToggleReq, 0u, __ATOMIC_RELAXED); // それまでの Ctrl + メニューのキーは捨てる (#476)
+            k->m_MenuGuide = k->m_PadSony[slot] ? platform::MENU_GUIDE_PAD_SONY : platform::MENU_GUIDE_PAD;
             k->m_MenuActive = true;
             return;
         }
@@ -1910,6 +1916,7 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
             k->m_CyberLive[slot] = false;
             k->ReleaseAnalogStick(slot);
             if (k->m_PadSetupActive) return; // 生の値を見る画面なので、メニューのキーにはしない
+            if (nEvents > 0) k->m_MenuGuide = k->m_PadSony[slot] ? platform::MENU_GUIDE_PAD_SONY : platform::MENU_GUIDE_PAD;
             for (int i = 0; i < nEvents; i++) k->PushMenuKey(events[i]);
             return;
         case platform::PadMenuInput::PASS:

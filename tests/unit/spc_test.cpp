@@ -1724,6 +1724,7 @@ void testBoard() {
 // ブロックへ書き、ディスクの中身で比べる
 void testDmaLocal() {
     printf("machine: scsi dma (channel 1) to local memory on 68060\n");
+    if (!x68k::Config::has020()) return; // 68030 / 68060 のコアが入っていないビルド
     const auto fc = m68k::FC_SUPER_DATA; // DMAC のレジスタはスーパーバイザのデータとして書く
     static uint8_t ipl[x68k::Machine::IPL_SIZE];
     memset(ipl, 0xff, sizeof ipl);

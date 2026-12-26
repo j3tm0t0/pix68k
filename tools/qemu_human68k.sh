@@ -563,16 +563,16 @@ print("%d pixels changed after clearing, %dx%d x%d" % (diff, w, h, k))
     MARK=$(lines)
     keys scroll_lock
     wait_for 'menu: opened' "$MARK" || fail=1
-    # 68000 の項目: FD0 FD1 HD0 CD-ROM CPU Clock RAM Max-speed State-slot Save-state Load-state Reset
-    # Save-settings Restart Close。Clock を 10MHz にして (16 から左) Save settings
-    keys down down down down down left end up up ret
+    # 最初のページ: FD0 FD1 State Disks Input Display Sound System Save-settings Reset Restart Close。英字のキーは、その字で始まる
+    # 次の項目に動く。System のページで Clock を 10MHz にして (16 から左) Save settings
+    keys s s s ret down left esc end up up up ret
     wait_for 'settings saved to' "$MARK" || fail=1
     if [ -n "${MENU_SHOT:-}" ]; then
       echo "screendump $WORK/menu.ppm" >&3 2>/dev/null || true
       for _ in 1 2 3 4 5; do [ -s "$WORK/menu.ppm" ] && break; sleep 1; done
       sleep 1
     fi
-    keys up up up ret
+    keys s ret ret # State のページの Save state
     wait_for 'menu: state saved to' "$MARK" || fail=1
     keys down ret
     wait_for 'menu: state loaded from' "$MARK" || fail=1
@@ -588,10 +588,10 @@ print("%d pixels changed after clearing, %dx%d x%d" % (diff, w, h, k))
     keys scroll_lock
     wait_for 'menu: opened' "$MARK" || fail=1
     if [ "$BOOT" != hd ]; then
-      keys ret up ret
+      keys f ret up ret # 前に選んだ State から始まるので、F で FD0 に動く
       wait_for 'fd0: SD:/pix68k/HUMAN2.XDF' "$MARK" || fail=1
     fi
-    keys end up up up ret
+    keys end up up ret
     wait_for 'menu: reset' "$MARK" || fail=1
     # 起動の途中で打ったキーは捨てられることがあるので、出るまで打ち直す
     n=0
@@ -606,11 +606,11 @@ print("%d pixels changed after clearing, %dx%d x%d" % (diff, w, h, k))
     MARK=$(lines)
     keys scroll_lock
     wait_for 'menu: opened' "$MARK" || fail=1
-    keys ret home ret
+    keys home ret home ret
     wait_for 'menu: fd0: ejected' "$MARK" || fail=1
-    keys end up up ret
+    keys end up up up ret
     wait_for 'settings saved to' "$MARK" || fail=1
-    keys down ret
+    keys down down ret
     wait_for 'restarting (requested in the settings menu)' "$MARK" || fail=1
     sleep 10
     # 再起動したあとのログ。再起動は速く (QEMU で 0.1 秒ほどで pix68k.cfg を読む)、上の wait_for が見つけたときには

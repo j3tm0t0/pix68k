@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "m68k/cpu020.h"
-#include "m68k/m68k.h"
+#include "yac68k/m68k.h"
 
 namespace {
 
@@ -62,6 +62,14 @@ void emit(const char* p, size_t n) {
     fflush(stdout);
     g_out.append(p, n);
 }
+
+// 次に実行する命令の番地
+uint32_t nextPc(const m68k::Cpu& cpu) {
+    m68k::Registers r;
+    cpu.getRegisters(r);
+    return cpu.stopped() ? r.pc + 4 : r.pc; // STOP で止まっている間の r.pc は STOP 自身の番地
+}
+uint32_t nextPc(const m68k::Cpu020& cpu) { return cpu.pc_; }
 
 template <class C> struct Runner {
     C& cpu;
@@ -226,7 +234,7 @@ template <class C> struct Runner {
         uint64_t n = 0;
         m68k::Registers r;
         while (!exited && n < limit) {
-            uint32_t pc = cpu.pc_;
+            const uint32_t pc = nextPc(cpu);
             if (cpu.halted()) {
                 fprintf(stderr, "run_x: CPU halted at $%08x\n", pc);
                 exitCode = 2;

@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "platform/usb_device_select.h"
 #include "platform/crt_preset.h"
 #include "x68k/machine.h"
 
@@ -143,6 +144,7 @@ struct Settings {
     int cyberInvertY = 0;       // cyber_invert_y= (サイバースティックにしたポート: on ならスティックの上下を反転する。platform::CYBER_INVERT_Y)
     int cyberUsbDeadzone = 12;  // cyber_usb_deadzone= (USB の CYBER STICK のスティックの遊び。中央から振れ幅の何 % か。platform::cyberUsbAnalog())
     int padLog = 0;             // pad_log= (ベアメタル版だけ。ゲームパッドのボタンとハットの生の値が変わったらログに出す)
+    int cursorNumpad = 0;       // cursor_numpad= (on なら、カーソルキーをテンキーの 8 / 2 / 4 / 6 として X68000 に送る。platform/key_remap.h)
     int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp、4 zuiki)
     int fixSramMemsize = 1;     // sram_memsize= (1 fix、0 keep)
     char sramBoot[PATH_SIZE] = {}; // sram_boot= (SRAM の起動装置の上書き。空か keep なら変えない。parseSramBoot())
@@ -164,7 +166,7 @@ struct Settings {
     char fuk[PATH_SIZE] = {};         // fuk= (FUK を内蔵の FDC の代わりに使う。空か off なら使わない。parseFuk())
     int fukLead = 0;                  // fuk_lead= (FUK から届いた Read のデータを DMAC に渡すまでの遅れ (us)。0 なら自動 (1 フレーム + 1/8 を上限に決める)。遅れなしは指定できない (1 で代用)。x68k::Fuk::setLeadUs())
     int midi = 0;               // midi= (MIDI ボード CZ-6BM1)
-    int midiOut = 0;            // midi_out= (MIDI の行き先: 0 sf2、1 uart (ベアメタル版だけ)、2 none、3 mt32、4 sc55、5 host (ホスト版だけ。ホスト OS の MIDI 出力デバイス))
+    int midiOut = 0;            // midi_out= (MIDI の行き先: 0 sf2、1 uart (ベアメタル版だけ)、2 none、3 mt32、4 sc55、5 host (ホスト版だけ。ホスト OS の MIDI 出力デバイス)、6 usb (ベアメタル版の Pi 4 / Pi 5 だけ。USB MIDI の機器))
     char midiSf2[PATH_SIZE] = {}; // midi_sf2= (SoundFont のファイル。空なら鳴らさない)
     int midiVoices = 48;        // midi_voices= (SoundFont の音源の同時に鳴らすボイスの数)
     // vol_opm=、vol_adpcm=、vol_mercury=、vol_ymf288=、vol_midi=、vol_cd=、vol_master= (音源ごとの音量と全体の音量。dB で
@@ -177,7 +179,12 @@ struct Settings {
     char midiHostPort[PATH_SIZE] = {}; // midi_host_port= (midi_out=host の出力デバイス。番号か名前の一部。空なら OS ごとの既定。host/host_midi.h)
     int midiHostDelay = 0;      // midi_host_delay= (Linux の midi_out=host で、MIDI をフレームが鳴る時刻より遅らせる ms。0-500。host/alsa_midi.h)
     int midiUart = 0;           // midi_uart= (ベアメタル版だけ。midi_out=uart で使う UART。Circle の CSerialDevice の番号)
-    int midiUartFamily = 0;     // midi_uart_family= (midi_out=uart と midi_out=host の先の音源: 0 gs、1 mt32。送り直しと音の止め方を決める)
+    int midiUartFamily = 0;     // midi_uart_family= (midi_out=uart、midi_out=usb、midi_out=host の先の音源: 0 gs、1 mt32。送り直しと音の止め方を決める)
+    char midiUsbDevice[PATH_SIZE] = {}; // midi_usb_device= (ベアメタル版だけ。midi_out=usb で使う機器。見つけた順の 1〜8 か
+                                // USB の ID (1a86:752d)。空なら 1。usb_device_select.h)
+    int midiSync = 1;           // midi_sync= (ベアメタル版だけ。midi_out=uart、usb で、MIDI を同じ所の音が出力に出る時刻まで待たせる。0 なら受けたらすぐ送る)
+    int midiDelay = 0;          // midi_delay= (ベアメタル版だけ。midi_out=uart、usb で、音に合わせた時刻 (midi_sync=off なら受けた時刻) からさらに遅らせる ms。負なら早める)
+    int midiUsbCable = 1;       // midi_usb_cable= (ベアメタル版だけ。midi_out=usb で使うケーブル (ポート) の番号。1 から)
     int writeBack = 1;          // write_back= (ベアメタル版だけ。X68000 が書いた内容をイメージのファイルに書き戻す)
     int bootWarn = 1;           // boot_warn= (SRAM からの起動と、FD のブートセクタの書き換えを知らせる。platform/boot_warn.h)
     char usbFddWrite[PATH_SIZE] = {}; // experimental_usb_fdd_write= (#386)。知らないキーとして警告しないためだけにあり、読まない (決めるのは platform/ufd_write_config.h)
@@ -219,6 +226,9 @@ struct Settings {
     // osd_bars= (ベアメタル版だけ。osd= が off でないとき、画面の右下に各コアとメモリの使用率のバーも出すか。
     // platform/osd_bars.h)。0 off (既定。右上の数字だけ出す)、1 on
     int osdBars = 0;
+    // usb_audio= (ベアメタル版の Pi 4 / Pi 400 / Pi 5 だけ。USB DAC などをつないだら、音を HDMI などの代わりにそこに出すか。
+    // baremetal/usb_audio.h)。0 off (既定)、1 on
+    int usbAudio = 0;
     // vsync_lock= (ベアメタル版だけ。#494)。1 on なら、HDMI の周期が X68000 の画面モードのフレームの周期とほぼ同じとき
     // (VsyncPhaseLock::kEngagePpm 以内)、X68000 のフレームを HDMI の vsync に合わせ、フレームバッファに写すのを HVS が画面を読んでいない間にする
     // (platform/vsync_lock.h)。0 off (既定)
@@ -325,8 +335,8 @@ static const int kHdmiRateValues[] = {0, 1};
 // fpu_board= は on / off のほか、2 で 2 枚目のボード ($E9E080) もつなぐ。1 と 0 も受け付ける (書くときは on / off)
 static const char* const kFpuBoardChoices[] = {"off", "on", "2", "0", "1", nullptr};
 static const int kFpuBoardValues[] = {0, 1, 2, 0, 1};
-static const char* const kMidiOutChoices[] = {"sf2", "uart", "none", "mt32", "sc55", "host", nullptr};
-static const int kMidiOutValues[] = {0, 1, 2, 3, 4, 5};
+static const char* const kMidiOutChoices[] = {"sf2", "uart", "none", "mt32", "sc55", "host", "usb", nullptr};
+static const int kMidiOutValues[] = {0, 1, 2, 3, 4, 5, 6};
 // 使えるかは機種で違う (Pi 3 は 0、Pi 4 は 0 と 2-5、Pi 5 は 0-4 と 10。ベアメタル版の StartMidiUart() が確かめる)
 static const int kMidiUartValues[] = {0, 1, 2, 3, 4, 5, 10, -1};
 // vol_*= は dB の整数 (-40 から 12。+6 のように + を付けてもよい) か off。書くときは + を付けない
@@ -372,6 +382,7 @@ static const SettingKey kSettingKeys[] = {
     {"cyber_usb_deadzone", SettingKey::INT, PIX68K_OFF(cyberUsbDeadzone), 0, 50, nullptr, nullptr, nullptr,                                                       true,  true},
     {"pad_log",      SettingKey::ONOFF,  PIX68K_OFF(padLog),          0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"keyboard",     SettingKey::CHOICE, PIX68K_OFF(keyboard),        0, 0,   nullptr, settings_detail::kKeyboardChoices, settings_detail::kKeyboardValues,       true,  false},
+    {"cursor_numpad", SettingKey::ONOFF, PIX68K_OFF(cursorNumpad),    0, 1,   nullptr, nullptr, nullptr,                                                          false, true},
     {"scsi_ex",      SettingKey::ONOFF,  PIX68K_OFF(scsiEx),          0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"scsi_ex_rom",  SettingKey::PATH,   PIX68K_OFF(scsiExRom),       0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"sc0",          SettingKey::PATH,   PIX68K_OFF(sc[0]),           0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
@@ -414,6 +425,10 @@ static const SettingKey kSettingKeys[] = {
     {"midi_host_delay", SettingKey::INT, PIX68K_OFF(midiHostDelay),   0, 500, nullptr, nullptr, nullptr,                                                          true,  true},
     {"midi_uart",    SettingKey::INT,    PIX68K_OFF(midiUart),        0, 10,  settings_detail::kMidiUartValues, nullptr, nullptr,                                 true,  false},
     {"midi_uart_family", SettingKey::CHOICE, PIX68K_OFF(midiUartFamily), 0, 0, nullptr, settings_detail::kMidiUartFamilyChoices, settings_detail::kMidiUartFamilyValues, true, true},
+    {"midi_usb_device", SettingKey::PATH, PIX68K_OFF(midiUsbDevice),0, 0,   nullptr, nullptr, nullptr,                                                          true,  false},
+    {"midi_sync",    SettingKey::ONOFF,  PIX68K_OFF(midiSync),        0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
+    {"midi_delay", SettingKey::INT, PIX68K_OFF(midiDelay), -100, 500, nullptr, nullptr, nullptr,                                                          true,  false},
+    {"midi_usb_cable", SettingKey::INT, PIX68K_OFF(midiUsbCable), 1, 16,  nullptr, nullptr, nullptr,                                                          true,  false},
     {"write_back",   SettingKey::ONOFF,  PIX68K_OFF(writeBack),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"boot_warn",    SettingKey::ONOFF,  PIX68K_OFF(bootWarn),        0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"experimental_usb_fdd_write", SettingKey::PATH, PIX68K_OFF(usbFddWrite), 0, 0, nullptr, nullptr, nullptr,                                                    true,  false},
@@ -436,6 +451,7 @@ static const SettingKey kSettingKeys[] = {
     {"scale_down",   SettingKey::CHOICE, PIX68K_OFF(scaleDown),       0, 0,   nullptr, kScaleDownNames, kResampleValues,                                          false, true},
     {"osd",          SettingKey::CHOICE, PIX68K_OFF(osd),             0, 0,   nullptr, settings_detail::kOsdChoices,   settings_detail::kOsdValues,               false, true},
     {"osd_bars",     SettingKey::ONOFF,  PIX68K_OFF(osdBars),         0, 1,   nullptr, nullptr, nullptr,                                                          false, false},
+    {"usb_audio",    SettingKey::ONOFF,  PIX68K_OFF(usbAudio),        0, 1,   nullptr, nullptr, nullptr,                                                          false, false},
     {"vsync_lock",   SettingKey::ONOFF,  PIX68K_OFF(vsyncLock),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"hdmi_rate",    SettingKey::CHOICE, PIX68K_OFF(hdmiRate),        0, 0,   nullptr, settings_detail::kHdmiRateChoices, settings_detail::kHdmiRateValues,       true,  false},
     {"autotype",     SettingKey::PATH,   PIX68K_OFF(autotype),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
@@ -674,6 +690,8 @@ inline SettingResult applyKnownSetting(Settings& s, const char* key, const char*
         int32_t device;
         uint32_t address;
         if (strcmp(key, "sram_boot") == 0 && !parseSramBoot(value, false, device, address)) return SettingResult::BAD_VALUE;
+        UsbDeviceSelect usb;
+        if (strcmp(key, "midi_usb_device") == 0 && !parseUsbDeviceSelect(value, usb)) return SettingResult::BAD_VALUE;
         memcpy(p, value, n + 1);
         return SettingResult::OK;
     }

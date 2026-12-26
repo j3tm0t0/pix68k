@@ -13,7 +13,9 @@
 // (SettingKey::restart) は、動いている値と違えば「*」を付け、「Restart」で反映する。
 // 拡張ボードと画面の出し方は別のページにある (主のページの「Boards」「Display」で Enter。Esc か「Back」で戻る)。主のページの行を増やすと
 // 768x512 に入りきらず、下の状態の行が出なくなるため。FPU board、Mercury Unit、Neptune-X、MIDI board は on / off を
-// 切り替える。Sprite RAM (スプライトのメモリの増設。sprite_ram=) も、本体の改造だがこのページに置く。ジョイスティックのページ (主のページの「Joystick」) には、Joystick 1 / 2 (ジョイスティックのポートにつなぐもの。joy1= / joy2=。digital か Cyber Stick)、Cyber Stick: swap sticks と Cyber Stick: invert Y (サイバースティックにしたポートの、スティックの入れ替えと上下の反転。cyber_swap= / cyber_invert_y=。すぐに反映する)、Gamepad setup を置く。MIDI の行き先 (MIDI out) は、MIDI ボードをつないだときだけ出し、この環境で選べないもの (MenuHost::hasMidiOut()) は飛ばす。
+// 切り替える。Sprite RAM (スプライトのメモリの増設。sprite_ram=) も、本体の改造だがこのページに置く。入力のページ (主のページの「Input」) には、Joystick 1 / 2 (ジョイスティックのポートにつなぐもの。joy1= / joy2=。digital か Cyber Stick)、Cyber Stick: swap sticks と Cyber Stick: invert Y (サイバースティックにしたポートの、スティックの入れ替えと上下の反転。cyber_swap= / cyber_invert_y=。すぐに反映する)、Cursor keys as numpad (カーソルキーをテンキーの 8 / 2 / 4 / 6 として送る。cursor_numpad=。すぐに反映する)、Gamepad setup を置く。MIDI の行き先 (MIDI out) は、MIDI ボードをつないだときだけ出し、この環境で選べないもの (MenuHost::hasMidiOut()) は飛ばす。USB MIDI の機器 (MIDI device。midi_usb_device=) は、MIDI out が USB MIDI のときだけ出す。
+// MenuHost::menuLayout() が MENU_LAYOUT_CLASSIC でない環境では、主のページによく使う項目だけを置き、残りを Disks / SCSI、
+// State、Sound、System などのページに分ける (#651。分け方は Menu::pageItems() の表)。項目と動作は変わらない。
 // 音源の ROM や SoundFont のファイル名はメニューでは変えない (pix68k.cfg に書く)。
 // ディスクの入れ替えと取り出し、リセット、ステートの保存と読み込みは、選んだときに MenuHost に頼む。
 // 画面の出し方は別のページにある (主のページの「Display」で Enter。値は「aspect + scanline,curve」のようにまとめて出す)。
@@ -423,9 +425,17 @@ inline void menuCdChangedText(MenuText& msg, bool inserted, bool locked) {
 // 「装置は空」が切れないよう、先に書く
 inline void menuCdEmptyText(MenuText& msg, const char* name) { msg.add("drive is empty: cannot load ").add(name); }
 
+// ページの分け方 (#651)。CLASSIC は 1 ページに並べる今までの形、PAGES はよく使う項目だけを主のページに残す形
+enum MenuLayout { MENU_LAYOUT_CLASSIC, MENU_LAYOUT_PAGES };
+// 操作の案内に出すキーの名前 (最後に使った機器に合わせる)。PAD_SONY は、○ が決定で × が戻る
+enum MenuGuide { MENU_GUIDE_KEYBOARD, MENU_GUIDE_PAD, MENU_GUIDE_PAD_SONY };
+
 class MenuHost {
 public:
     virtual ~MenuHost() {}
+    // ページの分け方 (開いている間は変えない)
+    virtual MenuLayout menuLayout() const { return MENU_LAYOUT_CLASSIC; }
+    virtual MenuGuide menuGuide() const { return MENU_GUIDE_KEYBOARD; }
     // 操作 (値の変更、ディスクの入れ替え、保存、Restart など) の前に呼ぶ。action は MenuAction。
     // カーソルの移動と、ファイルの一覧を開く / 閉じるのは操作に数えない
     virtual void beginAction(int action) { (void)action; }
@@ -529,12 +539,18 @@ public:
     virtual bool hasOsdBars() const { return false; }
     // メニューで osd_bars= を変えた (すぐに反映する。呼ぶ時機は videoChanged() と同じ)
     virtual void osdBarsChanged(int on) { (void)on; }
+    // 音を USB DAC などに出せるか (usb_audio=。ベアメタル版の Pi 4 / Pi 400 / Pi 5 だけ)
+    virtual bool hasUsbAudio() const { return false; }
+    // メニューで usb_audio= を変えた (すぐに反映する)
+    virtual void usbAudioChanged(int on) { (void)on; }
     // メニューで cyber_swap= / cyber_invert_y= (サイバースティックにしたポートの、スティックの入れ替えと上下の反転) を変えた
     // (すぐに反映する)
     virtual void cyberOptionsChanged(int swap, int invertY) {
         (void)swap;
         (void)invertY;
     }
+    // メニューで cursor_numpad= (カーソルキーをテンキーの 8 / 2 / 4 / 6 として送る) を変えた (すぐに反映する)
+    virtual void cursorNumpadChanged(int on) { (void)on; }
     // ゲームパッドのボタンの並びを決める画面 (platform/pad_setup.h) をメニューに出すか (ベアメタル版だけ)
     virtual bool hasPadSetup() const { return false; }
     // メニューで選んだ。メニューは閉じるので、閉じたあとに画面を開く
@@ -613,10 +629,22 @@ public:
         (void)msg;
         return false;
     }
-    // MIDI の行き先 (Settings::midiOut の値) をこの環境で選べるか (Pi 3 の sc55、ホスト版の uart、ベアメタル版の host は選べない)
+    // MIDI の行き先 (Settings::midiOut の値) をこの環境で選べるか (Pi 3 の sc55 と usb、ホスト版の uart と usb、ベアメタル版の host は選べない)
     virtual bool hasMidiOut(int out) const {
         (void)out;
         return true;
+    }
+    // つながっている USB MIDI の機器 (見つけた順の i 番目、0 から) の USB の ID と、機器が返した製品名 (なければ
+    // 空。そのまま渡してよい。使う側が usbProductName() を通す)。なければ false。midi_out=usb を選べる環境だけが返す
+    static constexpr int USB_MIDI_MAX = 8;
+    struct UsbMidiId {
+        uint16_t vendor, product;
+        char name[64];
+    };
+    virtual bool usbMidiDevice(int i, UsbMidiId& id) const {
+        (void)i;
+        (void)id;
+        return false;
     }
 };
 
@@ -625,6 +653,7 @@ public:
 class Menu {
 public:
     static constexpr int COLS = 48; // メニューの枠の幅 (文字)
+    static constexpr int MAX_ROWS = 44; // ページに分けない並びの主のページは、項目が全部出ると 68000 で 42 行
     // 1 行の文字列のバイト数の上限 (0 を含む)。ファイル名は UTF-8 なので、1 桁に 3 バイト (半角カタカナ) まで入るようにする
     static constexpr int LINE_BYTES = COLS * 3 + 1;
     // 開いたときの状態の行 (操作の説明)。拡張ボードのページでは、Esc が主のページに戻るので、HELP_BOARDS に替えて出す
@@ -646,10 +675,13 @@ public:
         pending_.scaleDown = running.scaleDown;
         pending_.osd = running.osd;
         pending_.osdBars = running.osdBars;
+        pending_.usbAudio = running.usbAudio;
         pending_.cyberSwap = running.cyberSwap;
         pending_.cyberInvertY = running.cyberInvertY;
+        pending_.cursorNumpad = running.cursorNumpad;
         // 音量もすぐに反映する (保存しないで閉じたあとに開き直したら、いま鳴っている音量を出す)
         for (int i = 0; i < Settings::VOLUMES; i++) pending_.volume[i] = running.volume[i];
+        copyString(midiDeviceOpened_, sizeof midiDeviceOpened_, saved.midiUsbDevice);
         open_ = true;
         prompt_ = false;
         // 保存してある値は saved から (すぐ反映される設定は、上で pending_ をいまの値に替えてあるので)
@@ -658,7 +690,9 @@ public:
             savedHash_[i] = keyHash(saved, kSettingKeys[i]);
         }
         page_ = MAIN;
+        depth_ = 0;
         cursor_ = 0;
+        restoreCursor();
         status_.clear();
         status_.add(HELP);
         restartPending_ = false;
@@ -717,9 +751,16 @@ public:
     const Settings& pending() const { return pending_; }
     const char* status() const { return status_.str(); }
 
+    // カーソルを動かすだけのキーか (描く側が、選んでいる行だけを描き直してよいかの目安。ページによっては値も変えるので、
+    // 中身が変わっていないかは MenuPainter::movedRects() が確かめる)
+    static bool movesOnly(uint8_t u) {
+        return u == menu_key::UP || u == menu_key::DOWN || u == menu_key::PAGE_UP || u == menu_key::PAGE_DOWN || u == menu_key::HOME ||
+               u == menu_key::END || (u >= 0x04 && u <= 0x27);
+    }
     // キーを押した (USB HID の usage。mods は修飾キーのビット。Shift は Wi-Fi のパスワードの入力だけが見る)。閉じたら false
     bool key(uint8_t u, uint8_t mods = 0) {
         if (!open_) return false;
+        rememberCursor(u);
         // 閉じる前の確かめを出している間は、どのページの上でも、キーはそちらが受ける (#536)
         if (prompt_) {
             promptKey(u);
@@ -743,6 +784,7 @@ public:
             writeKey(u);
             return open_;
         }
+        if (paged() && jumpKey(u)) return open_;
         // 拡張ボードと画面の出し方のページでは、Esc (か BS) は主のページに戻る
         if (page_ != MAIN && (u == menu_key::ESC || u == menu_key::BACKSPACE)) {
             leavePage();
@@ -905,17 +947,205 @@ public:
     // いまのページの行 (試験用。MAX_ROWS 行まで)。hl はカーソルの行
     int linesForTest(char (*lines)[LINE_BYTES], int& hl) const { return buildLines(lines, hl); }
     int stateSlot() const { return slot_; }
+    // 項目 it を出すページがあるか (試験用。ページに分ける並びに、足した項目を入れ忘れていないかを見る)
+    static bool placedForTest(int it, MenuLayout layout) {
+        for (int p = 0; p < PAGE_COUNT; p++) {
+            const uint8_t* list = pageItems((Page)p, layout);
+            if (list == nullptr && pageOf((Item)it) == p) return true;
+            for (; list != nullptr && *list != I_COUNT; list++)
+                if (*list == it) return true;
+        }
+        return false;
+    }
 
-private:
-    enum Page { MAIN, FILES, BOARDS, DISPLAY, MIXER, WRITE, ROLLBACK, UPDATE, WIFI, BLUETOOTH, JOYSTICK };
+    // ---- 絵で描くメニュー (platform/menu_paint.h。#651) のための、いまのページの中身 ----
+    // 文字の行 (buildLines()) と同じ項目を同じ順に並べ、名前と値を分けて渡す。描き方は使う側が決める。
+    // 大きい (約 13KB) ので、ベアメタル版はスタックに置かない
+    struct ViewRow {
+        enum Kind : uint8_t { ITEM, SPECIAL, UP, FOLDER, FILE, PROMPT, NOTE };
+        Kind kind = ITEM;
+        int item = -1;        // ITEM なら Item
+        bool changed = false; // 「*」(Restart で反映する変更)
+        bool selected = false;
+        bool adjustable = false; // ←→ で値が変わる
+        char label[LINE_BYTES] = {};
+        char value[LINE_BYTES] = {};
+    };
+    struct View {
+        // TEXT は、名前と値に分けていないページ (Wi-Fi、Bluetooth、Write XDF)。rows の label に文字の行をそのまま入れる
+        enum Kind : uint8_t { ITEMS, FILES, PROMPT, TEXT };
+        Kind kind = ITEMS;
+        int page = 0;             // Page
+        int fileKind = 0;         // FILES: MenuFileKind
+        bool fileWrite = false;   // FILES: USB-FDD に書くイメージを選んでいる
+        char title[LINE_BYTES] = {};
+        char sub[LINE_BYTES] = {};    // 見出しの下 (ファイルの一覧はいまのフォルダ、ミキサーは使える音源)
+        char note[LINE_BYTES] = {};   // 項目の下 (「* = applied after Restart」など)
+        char status[LINE_BYTES] = {}; // 状態の行
+        const char* help = "";        // 選んでいる項目の説明
+        bool restartNeeded = false;   // 再起動しないと反映されない変更がある
+        MenuGuide guide = MENU_GUIDE_KEYBOARD;
+        int count = 0;
+        int first = 0;   // FILES: rows[0] が一覧の何行目か
+        int total = 0;   // 行の数 (FILES は一覧の全部)
+        int pinned = 0;  // 最後のこの数の行 (質問と答え) は必ず見せる。入りきらなければ、ほかの行を減らして数を出す
+        ViewRow rows[MAX_ROWS];
+    };
+    void buildView(View& v) const {
+        v.count = v.first = v.total = v.pinned = 0;
+        v.title[0] = v.sub[0] = v.note[0] = v.status[0] = 0;
+        v.page = page_;
+        v.fileKind = 0;
+        v.fileWrite = false;
+        auto row = [&](ViewRow::Kind kind) -> ViewRow* {
+            if (v.count >= MAX_ROWS) return nullptr;
+            ViewRow& r = v.rows[v.count++];
+            r.kind = kind;
+            r.item = -1;
+            r.changed = r.selected = r.adjustable = false;
+            r.label[0] = r.value[0] = 0;
+            return &r;
+        };
+        // 操作の案内 (矢印、Enter、Esc) は、描く側が出す
+        const char* st = status_.str();
+        // 「* changed: ...」は、見出しの右にずっと出す (restartNeeded) ので、状態の行には出さない
+        if (strcmp(st, HELP) != 0 && strcmp(st, HELP_BOARDS) != 0 && strncmp(st, "* changed: ", 11) != 0) copyString(v.status, LINE_BYTES, st);
+        v.help = "";
+        v.restartNeeded = !prompt_ && anyChanged();
+        v.guide = host_.menuGuide();
+        if (prompt_) {
+            v.kind = View::PROMPT;
+            copyString(v.title, LINE_BYTES, promptKind_ == PROMPT_RESTART ? "Changes marked * need a restart" : "Changed settings are not saved");
+            for (int i = 0; i < PROMPT_ROWS; i++) {
+                ViewRow* r = row(ViewRow::PROMPT);
+                copyString(r->label, LINE_BYTES, promptLabel(i));
+                r->selected = i == promptCursor_;
+            }
+        } else if (page_ == FILES) {
+            v.kind = View::FILES;
+            v.fileKind = (int)fileKind_;
+            v.fileWrite = fileWrite_;
+            MenuText t(v.title, LINE_BYTES);
+            if (fileWrite_) t.add("USB-FDD ").add((long)host_.floppyWriteUnit()).add(": choose an image to write");
+            else if (fileKind_ == MenuFileKind::FLOPPY) t.add(fileDrive_ ? "FD1" : "FD0");
+            else if (fileKind_ == MenuFileKind::CDROM) t.add("CD-ROM");
+            else if (fileKind_ == MenuFileKind::SCSI_DISK) t.add("SC").add((long)fileDrive_);
+            else t.add("HD0");
+            if (!fileWrite_) t.add(": choose an image");
+            copyString(v.sub, LINE_BYTES, folderLine_[0] == ' ' ? folderLine_ + 1 : folderLine_);
+            const int total = fileRows();
+            int first = 0;
+            if (total > MAX_ROWS) {
+                first = fileCursor_ - MAX_ROWS / 2;
+                if (first > total - MAX_ROWS) first = total - MAX_ROWS;
+                if (first < 0) first = 0;
+            }
+            v.first = first;
+            v.total = total;
+            const int last = first + MAX_ROWS < total ? first + MAX_ROWS : total;
+            for (int i = first; i < last; i++) {
+                ViewRow* r;
+                if (i == 0) {
+                    r = row(ViewRow::SPECIAL);
+                    copyString(r->label, LINE_BYTES, fileWrite_ ? "Cancel" : fileKind_ == MenuFileKind::FLOPPY ? "Eject" : "None");
+                } else if (isUpRow(i)) {
+                    r = row(ViewRow::UP);
+                    copyString(r->label, LINE_BYTES, "..");
+                } else {
+                    const int e = fileEntry(i);
+                    r = row(files_.isDir(e) ? ViewRow::FOLDER : ViewRow::FILE);
+                    copyString(r->label, LINE_BYTES, files_.name(e));
+                }
+                r->selected = i == fileCursor_;
+            }
+            if (files_.count() == 0) copyString(v.note, LINE_BYTES, "no image files found");
+        } else if (page_ == WRITE) {
+            v.kind = View::TEXT;
+            copyString(v.title, LINE_BYTES, "Write XDF (experimental)");
+            const bool ask = askPartial() && !writeBusy_;
+            for (int i = 0; i < (ask ? writeInfo_.badCount : writeInfo_.count); i++)
+                copyString(row(ViewRow::NOTE)->label, LINE_BYTES, ask ? writeInfo_.bad[i] : writeInfo_.line[i]);
+            if (!writeBusy_) {
+                // 320 画素の幅にドットの字で入る長さにする
+                copyString(row(ViewRow::NOTE)->label, LINE_BYTES, ask ? "Backup is INCOMPLETE. Go on?" : "Overwrite the whole disk?");
+                ViewRow* no = row(ViewRow::PROMPT);
+                copyString(no->label, LINE_BYTES, "No");
+                no->selected = !writeYes_;
+                ViewRow* yes = row(ViewRow::PROMPT);
+                copyString(yes->label, LINE_BYTES, ask ? "Yes, without a full backup" : "Yes, overwrite the disk");
+                yes->selected = writeYes_;
+                v.pinned = 3;
+            }
+        } else if (page_ == WIFI || page_ == BLUETOOTH) {
+            v.kind = View::TEXT;
+            char lines[MAX_ROWS][LINE_BYTES];
+            int hl = -1;
+            const int n = buildLines(lines, hl);
+            // 1 行目は見出し (選んだ SSID だけのページもある)、最後の 2 行は空行と状態の行。
+            // 見出しの後ろの「(Esc: back)」は、下の操作の案内に出すので取る
+            copyString(v.title, LINE_BYTES, lines[0]);
+            char* esc = nullptr;
+            for (char* p = v.title; (p = strstr(p, " (Esc: ")) != nullptr; p++) esc = p;
+            if (esc != nullptr) {
+                while (esc > v.title && esc[-1] == ' ') esc--;
+                *esc = 0;
+            }
+            for (int i = 1; i < n - 2; i++) {
+                if (lines[i][0] == 0) continue;
+                ViewRow* r = row(ViewRow::NOTE);
+                copyString(r->label, LINE_BYTES, lines[i]);
+                r->selected = i == hl;
+            }
+        } else {
+            v.kind = View::ITEMS;
+            copyString(v.title, LINE_BYTES, page_ == BOARDS     ? "Expansion boards"
+                                            : page_ == JOYSTICK ? "Input"
+                                            : page_ == DISPLAY  ? "Display"
+                                            : page_ == MIXER    ? "Sound mixer"
+                                            : page_ == SYSTEM   ? "System"
+                                            : page_ == DISKS    ? "Disks / SCSI"
+                                            : page_ == STATE    ? "State"
+                                            : page_ == SOUND    ? "Sound"
+                                            : page_ == ROLLBACK ? "Roll back to the previous version?"
+                                            : page_ == UPDATE   ? "Update to the new version?"
+                                                                : "pix68k");
+            if (page_ == MAIN) copyString(v.sub, LINE_BYTES, "X68000 is paused");
+            if (page_ == MIXER && mixerKnown_) copyString(v.sub, LINE_BYTES, mixer_.sources);
+            const int count = itemCount();
+            for (int i = 0; i < count; i++) {
+                const Item it = item(i);
+                ViewRow* r = row(ViewRow::ITEM);
+                if (r == nullptr) break;
+                r->item = it;
+                r->changed = changed(it);
+                r->selected = i == cursor_;
+                r->adjustable = adjustable(it);
+                if (r->selected) v.help = it == I_MIDI_DEVICE ? midiDeviceHelp() : describe(it);
+                copyString(r->label, LINE_BYTES, shownLabel(it));
+                MenuText val(r->value, LINE_BYTES);
+                value(it, val);
+            }
+            if (page_ == MIXER) {
+                MenuText t(v.note, LINE_BYTES);
+                if (mixerKnown_) t.add("%: peak in the last 10 s; clipped frames: ").add((long)mixer_.clipped);
+            } else if (anyChanged()) {
+                copyString(v.note, LINE_BYTES, "* = applied after Restart");
+            }
+        }
+        if (v.kind != View::FILES) v.total = v.count;
+    }
+
+    enum Page { MAIN, FILES, BOARDS, DISPLAY, MIXER, WRITE, ROLLBACK, UPDATE, WIFI, BLUETOOTH, JOYSTICK, SYSTEM, DISKS, STATE, SOUND, PAGE_COUNT };
     enum Item {
         I_FD0, I_FD1, I_FD0_DUMP, I_FD1_DUMP, I_UFD_WRITE, I_HD0, I_CD, I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED,
-        I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_JOYSTICK, I_BOARDS, I_DISPLAY, I_MIXER, I_OSD, I_OSD_BARS,
+        I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_JOYSTICK, I_BOARDS, I_DISPLAY, I_MIXER, I_USB_AUDIO, I_OSD, I_OSD_BARS,
         I_WIFI, I_BLUETOOTH, I_SLOT, I_SAVE_STATE, I_LOAD_STATE, I_RESET, I_SAVE_SETTINGS, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_CLOSE,
+        // ページに分けるとき (menuLayout()) だけ使う項目
+        I_DISKS, I_STATE, I_SOUND, I_SYSTEM, I_PAGE_BACK,
         // ここから拡張ボードのページの項目
-        I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_MIDI, I_MIDI_OUT, I_SPRITE_RAM, I_BACK,
-        // ここからジョイスティックのページの項目
-        I_JOY1, I_JOY2, I_CYBER_SWAP, I_CYBER_INVERT_Y, I_PAD_SETUP, I_JOY_BACK,
+        I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_MIDI, I_MIDI_OUT, I_MIDI_DEVICE, I_SPRITE_RAM, I_BACK,
+        // ここから入力のページ (Input) の項目
+        I_JOY1, I_JOY2, I_CYBER_SWAP, I_CYBER_INVERT_Y, I_CURSOR_NUMPAD, I_PAD_SETUP, I_JOY_BACK,
         // ここから画面の出し方のページの項目
         I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_BEZEL, I_DISPLAY_BACK,
         // ここから音のミキサーのページの項目 (I_VOL_OPM からの並びは Settings::volume と同じ)
@@ -925,7 +1155,8 @@ private:
         // 更新してよいかを尋ねるページ (はじめは No)
         I_UPDATE_NO, I_UPDATE_YES, I_COUNT
     };
-    static constexpr int MAX_ROWS = 40;
+
+private:
     static constexpr int FOOTER = 2; // どのページも、最後の 2 行は「*」の説明 (か空行) と状態の行
 
     // 主のページの行の数 (見出し、空行、項目、「*」の説明、状態)。文字の倍率を決める (draw())
@@ -950,6 +1181,7 @@ private:
         case I_HIGH_MEM: return pending_.cpu == 68030;
         case I_LOCAL_MEM: return pending_.cpu == 68060;
         case I_MIDI_OUT: return pending_.midi != 0;
+        case I_MIDI_DEVICE: return pending_.midi != 0 && pending_.midiOut == 6 && host_.hasMidiOut(6);
         case I_DISPLAY:
         case I_SCALE:
         case I_SCANLINE:
@@ -959,6 +1191,7 @@ private:
         case I_SCALE_DOWN: return host_.hasVideo() && host_.hasResample();
         case I_BEZEL: return host_.hasVideo() && host_.hasBezel();
         case I_OSD_BARS: return host_.hasOsdBars();
+        case I_USB_AUDIO: return host_.hasUsbAudio();
         case I_MIXER: return host_.hasMixer();
         case I_ROLLBACK: return host_.rollbackVersion() != nullptr;
         case I_UPDATE_CHECK: return host_.hasUpdateCheck();
@@ -966,7 +1199,47 @@ private:
         case I_PAD_SETUP: return host_.hasPadSetup();
         case I_WIFI: return host_.wifiHost() != nullptr;
         case I_BLUETOOTH: return host_.btMenuHost() != nullptr;
+        case I_DISKS:
+        case I_STATE:
+        case I_SOUND:
+        case I_SYSTEM:
+        case I_PAGE_BACK: return paged();
         default: return true;
+        }
+    }
+    bool paged() const { return host_.menuLayout() != MENU_LAYOUT_CLASSIC; }
+    // ページに分けるとき (#651) の、ページの項目の並び (I_COUNT で終わる)。nullptr なら、項目の番号の順 (pageOf()) に並べる
+    static const uint8_t* pageItems(Page page, MenuLayout layout) {
+        static const uint8_t kMain[] = {I_FD0, I_FD1, I_STATE, I_DISKS, I_JOYSTICK, I_DISPLAY, I_SOUND, I_SYSTEM, I_SAVE_SETTINGS, I_RESET, I_RESTART, I_CLOSE, I_COUNT};
+        static const uint8_t kDisks[] = {I_HD0, I_CD, I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_FD0_DUMP, I_FD1_DUMP, I_UFD_WRITE, I_PAGE_BACK, I_COUNT};
+        static const uint8_t kState[] = {I_SAVE_STATE, I_LOAD_STATE, I_SLOT, I_PAGE_BACK, I_COUNT};
+        static const uint8_t kSound[] = {I_MIXER, I_USB_AUDIO, I_MIDI, I_MIDI_OUT, I_MIDI_DEVICE, I_PAGE_BACK, I_COUNT};
+        static const uint8_t kSystem[] = {I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED, I_BOARDS, I_WIFI, I_BLUETOOTH, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_PAGE_BACK, I_COUNT};
+        static const uint8_t kBoards[] = {I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_SPRITE_RAM, I_BACK, I_COUNT};
+        static const uint8_t kDisplay[] = {I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_BEZEL, I_OSD, I_OSD_BARS, I_DISPLAY_BACK, I_COUNT};
+        if (layout == MENU_LAYOUT_CLASSIC) return nullptr;
+        switch (page) {
+        case MAIN: return kMain;
+        case DISKS: return kDisks;
+        case STATE: return kState;
+        case SOUND: return kSound;
+        case SYSTEM: return kSystem;
+        case BOARDS: return kBoards;
+        case DISPLAY: return kDisplay;
+        default: return nullptr;
+        }
+    }
+    // 下のページを開く項目の、そのページ (ほかの項目は MAIN)
+    static Page pageOpenedBy(Item it) {
+        switch (it) {
+        case I_DISKS: return DISKS;
+        case I_STATE: return STATE;
+        case I_SOUND: return SOUND;
+        case I_SYSTEM: return SYSTEM;
+        case I_BOARDS: return BOARDS;
+        case I_DISPLAY: return DISPLAY;
+        case I_JOYSTICK: return JOYSTICK;
+        default: return MAIN;
         }
     }
     // 項目を出すページ
@@ -977,10 +1250,19 @@ private:
     bool shown(Item it) const { return usable(it) && pageOf(it) == page_; }
     int itemCount() const {
         int n = 0;
+        if (const uint8_t* p = pageItems(page_, host_.menuLayout())) {
+            for (; *p != I_COUNT; p++) n += usable((Item)*p) ? 1 : 0;
+            return n;
+        }
         for (int i = 0; i < I_COUNT; i++) n += shown((Item)i) ? 1 : 0;
         return n;
     }
     Item item(int index) const {
+        if (const uint8_t* p = pageItems(page_, host_.menuLayout())) {
+            for (; *p != I_COUNT; p++)
+                if (usable((Item)*p) && index-- == 0) return (Item)*p;
+            return page_ == MAIN ? I_CLOSE : page_ == BOARDS ? I_BACK : page_ == DISPLAY ? I_DISPLAY_BACK : I_PAGE_BACK;
+        }
         for (int i = 0; i < I_COUNT; i++) {
             if (!shown((Item)i)) continue;
             if (index-- == 0) return (Item)i;
@@ -990,10 +1272,11 @@ private:
     const char* label(Item it) const {
         static const char* const kLabels[I_COUNT] = {
             "FD0", "FD1", "Save FD0 image", "Save FD1 image", "Write XDF", "HD0 (SASI)", "CD-ROM", "CPU", "Clock", "RAM", "High memory", "Local memory", "Max speed",
-            "SCSI board", "SC0", "SC1", "SC2", "SC3", "SC4", "SC5", "SC6", "Joystick", "Boards", "Display", "Sound mixer", "OSD", "OSD bars",
+            "SCSI board", "SC0", "SC1", "SC2", "SC3", "SC4", "SC5", "SC6", "Input", "Boards", "Display", "Sound mixer", "USB audio", "OSD", "OSD bars",
             "Wi-Fi", "Bluetooth", "State slot", "Save state", "Load state", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Restart", "Close",
-            "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "Sprite RAM", "Back",
-            "Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Gamepad setup", "Back",
+            "Disks / SCSI", "State", "Sound", "System", "Back",
+            "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "MIDI device", "Sprite RAM", "Back",
+            "Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Cursor keys as numpad", "Gamepad setup", "Back",
             "Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", "Bezel", "Back",
             "OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back",
             "No", "Yes, roll back and restart",
@@ -1001,6 +1284,8 @@ private:
         };
         return kLabels[it];
     }
+    // 画面に出す名前。Restart は、変更があって保存もするときは「Save and restart」
+    const char* shownLabel(Item it) const { return it == I_RESTART && host_.restartSaves() && anyChanged() ? "Save and restart" : label(it); }
     // その項目に対応する pix68k.cfg のキー (なければ nullptr)
     static const char* cfgKey(Item it) {
         switch (it) {
@@ -1025,11 +1310,13 @@ private:
         case I_NEPTUNE: return "neptune";
         case I_MIDI: return "midi";
         case I_MIDI_OUT: return "midi_out";
+        case I_MIDI_DEVICE: return "midi_usb_device";
         case I_SPRITE_RAM: return "sprite_ram";
         case I_JOY1: return "joy1";
         case I_JOY2: return "joy2";
         case I_CYBER_SWAP: return "cyber_swap";
         case I_CYBER_INVERT_Y: return "cyber_invert_y";
+        case I_CURSOR_NUMPAD: return "cursor_numpad";
         case I_SCALE: return "video_scale";
         case I_SCALE_UP: return "scale_up";
         case I_SCALE_DOWN: return "scale_down";
@@ -1046,6 +1333,7 @@ private:
         case I_VOL_CD: return "vol_cd";
         case I_VOL_MASTER: return "vol_master";
         case I_OSD_BARS: return "osd_bars";
+        case I_USB_AUDIO: return "usb_audio";
         case I_WIFI: return "wifi";
         case I_BLUETOOTH: return "bluetooth";
         default: return nullptr;
@@ -1053,6 +1341,12 @@ private:
     }
     // 電源を入れ直さないと反映されない値を変えたか
     bool changed(Item it) const {
+        // ページに分けるときは、下のページ (その下も) のどれかを変えたか
+        if (const uint8_t* p = pageItems(pageOpenedBy(it), host_.menuLayout()); p != nullptr && pageOpenedBy(it) != MAIN) {
+            for (; *p != I_COUNT; p++)
+                if (usable((Item)*p) && changed((Item)*p)) return true;
+            return false;
+        }
         if (it == I_BOARDS) {
             // 拡張ボードのページのどれかを変えた
             for (int i = I_FPU_BOARD; i < I_BACK; i++)
@@ -1060,7 +1354,7 @@ private:
             return false;
         }
         if (it == I_JOYSTICK) {
-            // ジョイスティックのページのどれかを変えた (Joystick 1 / 2 は電源を入れ直すまで反映されない)
+            // 入力のページのどれかを変えた (Joystick 1 / 2 は電源を入れ直すまで反映されない)
             for (int i = I_JOY1; i < I_JOY_BACK; i++)
                 if (usable((Item)i) && changed((Item)i)) return true;
             return false;
@@ -1153,7 +1447,7 @@ private:
             if (pending_.fpuBoard) t.add(pending_.fpuBoard >= 2 ? "FPUx2 " : "FPU ");
             if (pending_.mercury) t.add("Mercury ");
             if (pending_.neptune) t.add("Neptune ");
-            if (pending_.midi) t.add("MIDI ");
+            if (pending_.midi && !paged()) t.add("MIDI "); // ページに分けるときは Sound のページにある
             // 全部つないでも枠の幅 (COLS) に入るよう、短い名前にする (「FPUx2 Mercury Neptune MIDI SPR 」で 31 字)
             if (pending_.spriteRam) t.add("SPR ");
             if ((int)strlen(t.str()) == before) t.add("(none)");
@@ -1184,8 +1478,14 @@ private:
         case I_CYBER_INVERT_Y: // on ならスティックの上下を反転する。すぐに反映する
             t.add(pending_.cyberInvertY ? "on" : "off");
             break;
+        case I_CURSOR_NUMPAD: // on ならカーソルキーをテンキーの 8 / 2 / 4 / 6 として送る。すぐに反映する
+            t.add(pending_.cursorNumpad ? "on" : "off");
+            break;
         case I_MIDI_OUT:
             t.add(midiOutName(pending_.midiOut));
+            break;
+        case I_MIDI_DEVICE:
+            midiDeviceText(t);
             break;
         case I_DISPLAY:
             // 拡大と効果をまとめて出す (「integer」「aspect + scanline,curve」など)。枠があれば、拡大の代わりに枠の名前
@@ -1246,6 +1546,9 @@ private:
         case I_OSD_BARS:
             t.add(pending_.osdBars ? "on" : "off");
             break;
+        case I_USB_AUDIO:
+            t.add(pending_.usbAudio ? "on" : "off");
+            break;
         case I_UFD_WRITE:
             t.add("to usb-fdd:").add((long)host_.floppyWriteUnit()).add(" EXPERIMENTAL");
             break;
@@ -1260,6 +1563,26 @@ private:
             break;
         case I_SLOT:
             t.add((long)slot_);
+            break;
+        case I_STATE:
+            t.add("slot ").add((long)slot_);
+            break;
+        case I_DISKS: {
+            // つないでいるハードディスクと CD-ROM の数
+            int n = pending_.hd0[0] ? 1 : 0;
+            for (int i = 0; i < 7; i++) n += pending_.sc[i][0] ? 1 : 0;
+            if (n == 0 && !pending_.cd[0]) t.add("(none)");
+            if (n != 0) t.add((long)n).add(n == 1 ? " disk" : " disks");
+            if (pending_.cd[0]) t.add(n != 0 ? " + CD" : "CD");
+            break;
+        }
+        case I_SOUND:
+            t.add("MIDI: ").add(pending_.midi ? midiOutName(pending_.midiOut) : "off");
+            break;
+        case I_SYSTEM:
+            t.add((long)pending_.cpu);
+            if (pending_.cpu == 68000 || pending_.cpu == 68060) t.add("  ").add((long)pending_.effectiveClockMHz()).add(" MHz");
+            t.add("  ").add((long)pending_.ramMB).add(" MB");
             break;
         case I_WIFI:
             wifi_.summary(running_, t);
@@ -1318,7 +1641,11 @@ private:
 
         } else if (page_ != FILES) {
             line(page_ == BOARDS    ? "Expansion boards  (Esc: back)"
-                 : page_ == JOYSTICK ? "Joystick  (Esc: back)"
+                 : page_ == SYSTEM  ? "System  (Esc: back)"
+                 : page_ == DISKS   ? "Disks / SCSI  (Esc: back)"
+                 : page_ == STATE   ? "State  (Esc: back)"
+                 : page_ == SOUND   ? "Sound  (Esc: back)"
+                 : page_ == JOYSTICK ? "Input  (Esc: back)"
                  : page_ == DISPLAY ? "Display  (Esc: back)"
                  : page_ == MIXER   ? "Sound mixer  (Left / Right: 1 dB, Esc: back)"
                  : page_ == ROLLBACK ? "Roll back to the previous version?  (Esc: back)"
@@ -1331,12 +1658,12 @@ private:
                 const Item it = item(i);
                 t.clear();
                 // 「*」の付いた変更があるとき、Restart は保存もすることを項目の名前で見せる (保存してから再起動する環境だけ)
-                t.add(changed(it) ? "*" : " ").add(it == I_RESTART && host_.restartSaves() && anyChanged() ? "Save and restart" : label(it));
+                t.add(changed(it) ? "*" : " ").add(shownLabel(it));
                 char pad[LINE_BYTES];
                 MenuText v(pad, sizeof pad);
                 value(it, v);
                 if (v.str()[0]) {
-                    // 値は決まった桁から書く (ジョイスティックのページは項目の名前が長いので、桁を右に寄せる)。
+                    // 値は決まった桁から書く (入力のページは項目の名前が長いので、桁を右に寄せる)。
                     // 名前がその桁より長くても、値との間は 1 字空ける
                     const size_t column = page_ == JOYSTICK ? 26 : 16;
                     do t.add(" ");
@@ -1463,6 +1790,10 @@ private:
             else pending_.cyberInvertY = !pending_.cyberInvertY;
             host_.cyberOptionsChanged(pending_.cyberSwap, pending_.cyberInvertY);
             break;
+        case I_CURSOR_NUMPAD:
+            pending_.cursorNumpad = !pending_.cursorNumpad;
+            host_.cursorNumpadChanged(pending_.cursorNumpad);
+            break;
         case I_MIDI:
             pending_.midi = !pending_.midi;
             midiHint();
@@ -1485,6 +1816,9 @@ private:
             midiHint();
             break;
         }
+        case I_MIDI_DEVICE:
+            stepMidiDevice(dir);
+            break;
         case I_SCALE: {
             // off → integer → aspect → full の順 (戻るキーは逆)。この環境で選べない組み合わせは飛ばす
             int v = pending_.videoScale;
@@ -1551,6 +1885,10 @@ private:
             pending_.osdBars = !pending_.osdBars;
             host_.osdBarsChanged(pending_.osdBars);
             break;
+        case I_USB_AUDIO:
+            pending_.usbAudio = !pending_.usbAudio;
+            host_.usbAudioChanged(pending_.usbAudio);
+            break;
         case I_VOL_OPM:
         case I_VOL_ADPCM:
         case I_VOL_MERCURY:
@@ -1577,9 +1915,85 @@ private:
         status_.clear();
         status_.add("not available on this machine");
     }
+    // USB MIDI の機器 (midi_usb_device=) の値。機器が返した名前を出し (番号で選んでいれば「No. 1」を前に付ける)、名前がなければ
+    // USB の ID を出す。つながっていなければ「(not found)」を付ける。320x240 の画面にも入るよう、MIDI_DEVICE_COLS 字まで。
+    // つながっている機器の ID は、説明の行に出す (midiDeviceHelp())
+    static constexpr int MIDI_DEVICE_COLS = 21;
+    void midiDeviceText(MenuText& t) const {
+        UsbDeviceSelect sel;
+        MenuHost::UsbMidiId id;
+        const bool found = findMidiDevice(sel, id);
+        if (!sel.byId) t.add("No. ").add((long)sel.index + 1).add(found ? " " : " (not found)");
+        if (!found) {
+            if (sel.byId) addUsbId(t, sel.vendor, sel.product), t.add(" (not found)");
+            return;
+        }
+        char name[MIDI_DEVICE_COLS + 1];
+        id.name[sizeof id.name - 1] = 0;
+        if (usbProductName(id.name, name, sizeof name - (sel.byId ? 0 : 6))) t.add(name); // 「No. 1 」は 6 字
+        else addUsbId(t, id.vendor, id.product);
+    }
+    // 選んでいる機器の書き方を sel に入れ、つながっていれば id に入れて true
+    bool findMidiDevice(UsbDeviceSelect& sel, MenuHost::UsbMidiId& id) const {
+        parseUsbDeviceSelect(pending_.midiUsbDevice, sel);
+        if (!sel.byId) return host_.usbMidiDevice((int)sel.index, id);
+        for (int i = 0; i < MenuHost::USB_MIDI_MAX; i++)
+            if (host_.usbMidiDevice(i, id) && id.vendor == sel.vendor && id.product == sel.product) return true;
+        return false;
+    }
+    // MIDI device の説明の行。どの機器か分かるよう、ID を出す (番号で選んだ機器がつながっていなければ、ふつうの説明)
+    const char* midiDeviceHelp() const {
+        UsbDeviceSelect sel;
+        MenuHost::UsbMidiId id;
+        const bool found = findMidiDevice(sel, id);
+        if (!found && !sel.byId) return describe(I_MIDI_DEVICE);
+        MenuText t(midiHelp_, sizeof midiHelp_);
+        t.add("USB ");
+        addUsbId(t, found ? id.vendor : sel.vendor, found ? id.product : sel.product);
+        t.add(". After restart");
+        return midiHelp_;
+    }
+    static void addUsbId(MenuText& t, uint16_t vendor, uint16_t product) {
+        char b[10];
+        usbDeviceIdText(vendor, product, b);
+        t.add(b);
+    }
+    // 1 番 (書いていないときと同じ)、つながっている機器の ID (同じ ID は 1 つにまとめる)、保存してあった値、の順に回す。
+    // 保存してあった値は、つながっていない機器でも、番号でも、選び直せるように残す
+    void stepMidiDevice(int dir) {
+        char list[MenuHost::USB_MIDI_MAX + 2][10];
+        int n = 0;
+        const auto add = [&](const char* s) {
+            if (strcmp(s, "1") == 0) s = "";
+            if (strlen(s) >= sizeof list[0]) return;
+            for (int i = 0; i < n; i++)
+                if (sameUsbDevice(list[i], s)) return;
+            copyString(list[n++], sizeof list[0], s);
+        };
+        add("");
+        for (int i = 0; i < MenuHost::USB_MIDI_MAX; i++) {
+            MenuHost::UsbMidiId id;
+            if (!host_.usbMidiDevice(i, id)) continue;
+            char b[10];
+            usbDeviceIdText(id.vendor, id.product, b);
+            add(b);
+        }
+        add(midiDeviceOpened_);
+        int at = 0;
+        for (int i = 0; i < n; i++)
+            if (sameUsbDevice(list[i], pending_.midiUsbDevice)) at = i;
+        at = (at + dir + n) % n;
+        // 同じ機器なら、動いている設定か保存してあった設定と同じ書き方にする (書き方だけの違いを変更とみなさないように)
+        const char* v = sameUsbDevice(list[at], running_.midiUsbDevice) ? running_.midiUsbDevice
+                        : sameUsbDevice(list[at], midiDeviceOpened_)    ? midiDeviceOpened_
+                                                                        : list[at];
+        char b[10];
+        copyString(b, sizeof b, v);
+        copyString(pending_.midiUsbDevice, sizeof pending_.midiUsbDevice, b);
+    }
     // MIDI の行き先の名前 (Settings::midiOut の値)
     static const char* midiOutName(int out) {
-        return out == 0 ? "SoundFont" : out == 1 ? "UART" : out == 2 ? "none" : out == 3 ? "MT-32" : out == 4 ? "SC-55" : out == 5 ? "host" : "?";
+        return out == 0 ? "SoundFont" : out == 1 ? "UART" : out == 2 ? "none" : out == 3 ? "MT-32" : out == 4 ? "SC-55" : out == 5 ? "host" : out == 6 ? "USB MIDI" : "?";
     }
     // MIDI の行き先に要るファイル名 (メニューでは変えられない) を書いていなければ、そのキーを知らせる。
     // 知らせることがなければ状態の行は変えない (操作の説明や「settings saved」を残す)。前に出した案内だけは消す
@@ -1596,13 +2010,140 @@ private:
         midiHint_ = hint;
     }
     void enterPage(Page page) {
-        mainCursor_ = cursor_;
+        if (depth_ < MAX_DEPTH) from_[depth_++] = {page_, cursor_};
         page_ = page;
         cursor_ = 0;
+        restoreCursor();
     }
+    // ---- ページに分けるときの、使いやすさのための動き (#651) ----
+    // 前に選んだ行を、ページごとに覚える (電源を切るまで)。続けて同じことをするとき、開いて Enter だけで済む。
+    // 選ぶとすぐに X68000 か Raspberry Pi をやり直す項目と、閉じる / 戻るだけの項目は覚えない
+    // (開いてすぐの Enter でリセットしないように)。State のページは、続けて押した Enter で読み込んでしまわないように、いつも
+    // Save state から始める
+    void rememberCursor(uint8_t u) {
+        if (!paged() || prompt_ || !remembersCursor(page_)) return;
+        const bool leaves = u == menu_key::ENTER || u == menu_key::KP_ENTER || u == menu_key::ESC || u == menu_key::BACKSPACE || isMenuKey(u, true);
+        if (!leaves) return;
+        const Item it = item(cursor_);
+        switch (it) {
+        case I_RESET: case I_RESTART: case I_CLOSE: case I_SAVE_SETTINGS: case I_UPDATE_APPLY: case I_ROLLBACK: case I_PAD_SETUP:
+        case I_BACK: case I_PAGE_BACK: case I_JOY_BACK: case I_DISPLAY_BACK: case I_MIXER_BACK: return;
+        default: lastItem_[page_] = (uint8_t)(it + 1);
+        }
+    }
+    void restoreCursor() {
+        if (!paged() || !remembersCursor(page_) || lastItem_[page_] == 0) return;
+        const int n = itemCount();
+        for (int i = 0; i < n; i++)
+            if (item(i) == (Item)(lastItem_[page_] - 1)) cursor_ = i;
+    }
+    static bool remembersCursor(Page p) {
+        return p == MAIN || p == BOARDS || p == DISPLAY || p == MIXER || p == JOYSTICK || p == SYSTEM || p == DISKS || p == SOUND;
+    }
+    // 英数字のキー (HID の usage) の文字。ほかのキーなら 0
+    static char keyChar(uint8_t u) {
+        return u >= 0x04 && u <= 0x1d ? (char)('a' + (u - 0x04)) : u >= 0x1e && u <= 0x26 ? (char)('1' + (u - 0x1e)) : u == 0x27 ? '0' : 0;
+    }
+    static bool startsWith(const char* s, char c) { return (*s >= 'A' && *s <= 'Z' ? *s + 32 : *s) == c; }
+    // 英数字のキー: その字で始まる次の項目へ (最後まで行ったら頭から)。State のページの数字は、スロットを選ぶ
+    bool jumpKey(uint8_t u) {
+        const char c = keyChar(u);
+        if (c == 0) return false;
+        if (page_ == ROLLBACK || page_ == UPDATE) return true;
+        if (page_ == STATE && c >= '0' && c <= '9') {
+            slot_ = c - '0';
+            return true;
+        }
+        const int n = itemCount();
+        for (int k = 1; k <= n; k++) {
+            const int i = (cursor_ + k) % n;
+            if (!startsWith(shownLabel(item(i)), c)) continue;
+            cursor_ = i;
+            break;
+        }
+        return true;
+    }
+    // 項目の短い説明 (選んでいる間、下に出す。640 画素の幅に 16 画素の字で入る 38 字まで)
+    static const char* describe(Item it) {
+        switch (it) {
+        case I_FD0: case I_FD1: return "Change the floppy disk now";
+        case I_FD0_DUMP: case I_FD1_DUMP: return "Copy the real disk to an image file";
+        case I_UFD_WRITE: return "Write an image to a real floppy disk";
+        case I_HD0: return "SASI hard disk. After restart";
+        case I_CD: return "CD image: ISO or CUE";
+        case I_CPU: return "68000, 68030 or 68060. After restart";
+        case I_CLOCK: return "CPU clock. After restart";
+        case I_RAM: return "Main memory, 1-12 MB. After restart";
+        case I_HIGH_MEM: case I_LOCAL_MEM: return "Memory above 16 MB. After restart";
+        case I_MAX_SPEED: return "Run at full speed. After restart";
+        case I_SCSI_EX: return "SCSI board for 68000. After restart";
+        case I_SC0: case I_SC1: case I_SC2: case I_SC3: case I_SC4: case I_SC5: case I_SC6: return "SCSI hard disk. After restart";
+        case I_JOYSTICK: return "Joysticks, gamepad, cursor keys";
+        case I_BOARDS: return "Expansion boards";
+        case I_DISPLAY: return "Picture size, CRT effects, OSD";
+        case I_MIXER: return "Volume of each sound source";
+        case I_USB_AUDIO: return "Play sound through a USB DAC";
+        case I_OSD: return "Numbers at the top right";
+        case I_OSD_BARS: return "CPU load bars at the bottom right";
+        case I_WIFI: return "Connect to a Wi-Fi network";
+        case I_BLUETOOTH: return "Pair Bluetooth gamepads";
+        case I_SLOT: return "Keys 0-9 also select a slot";
+        case I_SAVE_STATE: return "Save the X68000 to the slot below";
+        case I_LOAD_STATE: return "Load the state in the slot below";
+        case I_RESET: return "Reset the X68000 now";
+        case I_SAVE_SETTINGS: return "Keep these settings after power off";
+        case I_UPDATE_CHECK: return "Look for a new pix68k version";
+        case I_UPDATE_APPLY: return "Install the new version and restart";
+        case I_ROLLBACK: return "Go back to the previous version";
+        case I_RESTART: return "Restart to apply the * changes";
+        case I_CLOSE: return "Back to the X68000";
+        case I_DISKS: return "Hard disks, CD-ROM and SCSI";
+        case I_STATE: return "Save or load the whole X68000";
+        case I_SOUND: return "Volume and MIDI";
+        case I_SYSTEM: return "CPU, memory, boards, network, update";
+        case I_FPU_BOARD: return "Math coprocessor. After restart";
+        case I_MERCURY: return "PCM and FM sound. After restart";
+        case I_NEPTUNE: return "Ethernet board. After restart";
+        case I_MIDI: return "MIDI board. After restart";
+        case I_MIDI_OUT: return "Where MIDI is played. After restart";
+        case I_MIDI_DEVICE: return "USB MIDI device. After restart";
+        case I_SPRITE_RAM: return "More sprite memory. After restart";
+        case I_JOY1: case I_JOY2: return "Type of joystick. After restart";
+        case I_CYBER_SWAP: return "Swap the left and right sticks";
+        case I_CYBER_INVERT_Y: return "Swap up and down of the stick";
+        case I_CURSOR_NUMPAD: return "Arrow keys send numpad 8/2/4/6";
+        case I_PAD_SETUP: return "Choose the gamepad buttons";
+        case I_SCALE: return "How the picture fills the screen";
+        case I_SCALE_UP: case I_SCALE_DOWN: return "Smoothing of the picture";
+        case I_SCANLINE: return "Dark lines like a CRT";
+        case I_CURVE: return "Curved picture like a CRT";
+        case I_MASK: return "Color dots like a CRT";
+        case I_BEZEL: return "Monitor frame around the picture";
+        case I_VOL_OPM: case I_VOL_ADPCM: case I_VOL_MERCURY: case I_VOL_YMF288: case I_VOL_MIDI: case I_VOL_CD: case I_VOL_MASTER:
+            return "%: peak level in the last 10 s";
+        default: return "";
+        }
+    }
+public:
+    // 値が音量の棒 (volumeText()) の項目か
+    static bool isVolume(int it) { return it >= I_VOL_OPM && it <= I_VOL_MASTER; }
+
+private:
+    // ←→ で値が変わる項目か (選んでいる行の値を「<」「>」ではさんで見せる)
+    static bool adjustable(Item it) {
+        return (it >= I_CPU && it <= I_SCSI_EX) || it == I_USB_AUDIO || it == I_OSD || it == I_OSD_BARS || it == I_SLOT || (it >= I_FPU_BOARD && it < I_BACK) ||
+               (it >= I_JOY1 && it < I_PAD_SETUP) || (it >= I_SCALE && it < I_DISPLAY_BACK) || (it >= I_VOL_OPM && it < I_MIXER_BACK);
+    }
+    // 開いたページに戻る
     void leavePage() {
-        page_ = MAIN;
-        cursor_ = mainCursor_;
+        if (depth_ > 0) {
+            depth_--;
+            page_ = from_[depth_].page;
+            cursor_ = from_[depth_].cursor;
+        } else {
+            page_ = MAIN;
+            cursor_ = 0;
+        }
     }
     static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
     // ミキサーの 1 行の値: 「[##########...]   0 dB  53%」。棒は -40 から +12 を 13 文字で (4dB で 1 文字。0dB は 10 文字)。
@@ -1639,7 +2180,7 @@ private:
     void activate(Item it) {
         // ページを移るだけなら状態の行は残す (拡張ボードのページで出した案内を、戻ったあとも読めるように)
         if (it != I_BOARDS && it != I_BACK && it != I_DISPLAY && it != I_DISPLAY_BACK && it != I_MIXER && it != I_MIXER_BACK &&
-            it != I_JOYSTICK && it != I_JOY_BACK)
+            it != I_JOYSTICK && it != I_JOY_BACK && !(it >= I_DISKS && it <= I_PAGE_BACK))
             status_.clear();
         // ファイルの一覧を開くのは操作に数えない (FD の取り出しは一覧の中で選ぶ)。値を変える項目は change() が呼ぶ
         if (it == I_SAVE_STATE || it == I_LOAD_STATE || it == I_RESET || it == I_SAVE_SETTINGS || it == I_CLOSE ||
@@ -1684,7 +2225,11 @@ private:
             enterPage(BOARDS);
             break;
         case I_JOYSTICK:
-            enterPage(JOYSTICK);
+        case I_DISKS:
+        case I_STATE:
+        case I_SOUND:
+        case I_SYSTEM:
+            enterPage(pageOpenedBy(it));
             break;
         case I_DISPLAY:
             enterPage(DISPLAY);
@@ -1708,6 +2253,7 @@ private:
             }
             break;
         case I_BACK:
+        case I_PAGE_BACK:
         case I_JOY_BACK:
         case I_DISPLAY_BACK:
         case I_MIXER_BACK:
@@ -1831,9 +2377,9 @@ private:
     //   (前に保存せずに閉じた分は、開くたびに尋ねない)
     // ディスクのイメージの入れ替え (FD、すぐ反映された CD。cdSwapped()) は数えない (入れ替えるたびに尋ねない)
     bool unsaved() const {
-        static const char* const kLive[] = {"osd", "osd_bars", "video_scale", "scale_up", "scale_down", "video_filter", "vol_opm", "vol_adpcm",
+        static const char* const kLive[] = {"osd", "osd_bars", "usb_audio", "video_scale", "scale_up", "scale_down", "video_filter", "vol_opm", "vol_adpcm",
                                             "vol_mercury", "vol_ymf288", "vol_midi", "vol_cd", "vol_master",
-                                            "cyber_swap", "cyber_invert_y"};
+                                            "cyber_swap", "cyber_invert_y", "cursor_numpad"};
         for (int i = 0; i < kSettingKeyCount; i++) {
             const SettingKey& sk = kSettingKeys[i];
             const uint64_t h = keyHash(pending_, sk);
@@ -1971,13 +2517,17 @@ private:
     }
     // 主のページで「*」の付く変更があれば、状態の行で次にすることを知らせる (ほかの知らせが出ていれば、そのまま)。
     // ほかのページの状態の行は、Esc で戻ることの案内や、その項目の案内に使っている
-    const char* restartHintText() const { return host_.restartSaves() ? "* changed: choose Save and restart to apply" : "* changed: choose Restart to apply"; }
+    // (ページに分けるときは、Restart は System のページにある)
+    const char* restartHintText() const {
+        if (paged() && page_ != SYSTEM) return host_.restartSaves() ? "* changed: System > Save and restart" : "* changed: System > Restart to apply";
+        return host_.restartSaves() ? "* changed: choose Save and restart to apply" : "* changed: choose Restart to apply";
+    }
     void restartHint() {
-        if (page_ != MAIN) return;
+        if (page_ != MAIN && page_ != SYSTEM) return;
         const char* cur = status_.str();
         // 「settings saved...」も書き換える (保存のあとでまた変えたら、その変更は保存していない)
         // (「settings saved; disks not written」のような知らせと、保存してから何も変えていないときの文は残す)
-        const bool mine = strcmp(cur, restartHintText()) == 0 || (savedText() && unsaved());
+        const bool mine = strncmp(cur, "* changed: ", 11) == 0 || (savedText() && unsaved());
         if (!anyChanged()) {
             if (mine) status_.clear(); // 元の値に戻した
             return;
@@ -2003,8 +2553,7 @@ private:
         const int was = pending_.bluetooth;
         switch (bt_.key(*b, pending_, u, status_)) {
         case MenuBt::LEAVE:
-            page_ = MAIN;
-            cursor_ = mainCursor_;
+            leavePage();
             break;
         case MenuBt::CLOSE:
             status_.clear(); // このページの文 (消す確かめの「press Enter again...」など。確かめは取り消してある) は持ち越さない
@@ -2012,8 +2561,7 @@ private:
             break;
         case MenuBt::RESTART:
             host_.beginAction(MENU_ACTION_RESTART);
-            page_ = MAIN;
-            cursor_ = mainCursor_;
+            leavePage();
             doRestart();
             break;
         case MenuBt::STAY:
@@ -2060,8 +2608,7 @@ private:
         }
         wifi_.wipe();
         if (WifiHost* w = host_.wifiHost()) w->wifiPageOpen(false);
-        page_ = MAIN;
-        cursor_ = mainCursor_;
+        leavePage();
     }
 
     // ---- ファイルの一覧 ----
@@ -2139,6 +2686,7 @@ private:
     }
 
     void openFiles(MenuFileKind kind, int drive) {
+        filePage_ = page_;
         fileKind_ = kind;
         fileDrive_ = drive;
         fileWrite_ = false;
@@ -2259,11 +2807,20 @@ private:
         case menu_key::ESC:
             // 状態の行を消すので、断られた Restart や取り出しの「もう一度選ぶと進む」も忘れてもらう
             host_.beginAction(MENU_ACTION_OTHER);
-            page_ = MAIN;
+            page_ = filePage_;
             status_.clear();
             break;
         default:
             if (isMenuKey(u, true)) requestClose();
+            else if (const char c = paged() ? keyChar(u) : (char)0) {
+                // その字で始まる次の名前へ (フォルダとファイルを通して。最後まで行ったら頭から)
+                for (int k = 1; k <= total; k++) {
+                    const int i = (fileCursor_ + k) % total, e = fileEntry(i);
+                    if (e < 0 || !startsWith(files_.name(e), c)) continue;
+                    fileCursor_ = i;
+                    break;
+                }
+            }
             break;
         }
     }
@@ -2294,7 +2851,7 @@ private:
             writeBusy_ = true;
             host_.runFloppyWrite(partialOk_, status_);
             writeBusy_ = false;
-            page_ = MAIN;
+            page_ = filePage_;
             break;
         case menu_key::ESC:
         case menu_key::BACKSPACE:
@@ -2313,7 +2870,7 @@ private:
     void cancelWrite() {
         if (page_ != WRITE) return;
         host_.cancelFloppyWrite();
-        page_ = MAIN;
+        page_ = filePage_;
         status_.clear();
         status_.add("not written");
     }
@@ -2333,7 +2890,7 @@ private:
         status_.clear();
         if (fileWrite_) {
             host_.beginAction(MENU_ACTION_OTHER);
-            page_ = MAIN;
+            page_ = filePage_;
             if (name[0] == 0) return;
             writeInfo_.count = writeInfo_.badCount = 0;
             writeInfo_.partial = partialOk_ = false;
@@ -2342,7 +2899,7 @@ private:
             page_ = WRITE;
             const bool ok = host_.prepareFloppyWrite(name, writeInfo_, status_);
             writeBusy_ = false;
-            if (!ok) page_ = MAIN;
+            if (!ok) page_ = filePage_;
             return;
         }
         host_.beginAction(fileKind_ == MenuFileKind::FLOPPY && !name[0] ? MENU_ACTION_EJECT + fileDrive_
@@ -2388,7 +2945,7 @@ private:
             copyString(pending_.hd0, Settings::PATH_SIZE, name);
             status_.add("HD0 is changed after Restart");
         }
-        page_ = MAIN;
+        page_ = filePage_;
     }
 
     MenuHost& host_;
@@ -2399,9 +2956,19 @@ private:
     MenuHost::SoundInfo mixer_ = {}; // ミキサーのページを開いたときの音の様子
     bool mixerKnown_ = false;
     int cursor_ = 0;
-    int mainCursor_ = 0;               // 拡張ボードか画面の出し方のページに入る前のカーソル
+    // いまのページを開いたページとカーソル (主のページ → System → Boards のように 2 段まで)
+    static constexpr int MAX_DEPTH = 4;
+    struct {
+        Page page;
+        int cursor;
+    } from_[MAX_DEPTH] = {};
+    int depth_ = 0;
+    uint8_t lastItem_[PAGE_COUNT] = {}; // ページごとに、前に選んだ項目 + 1 (0 なら、まだない)
+    Page filePage_ = MAIN;             // ファイルの一覧を開いたページ
     const char* midiHint_ = nullptr;   // 状態の行に出した midiHint() の案内 (出していなければ nullptr)
     int slot_ = 0;
+    mutable char midiHelp_[40] = {};  // midiDeviceHelp() の文
+    char midiDeviceOpened_[10] = {};   // 開いたときに保存してあった midi_usb_device= (stepMidiDevice())
     Settings running_, pending_;
     // 保存と再起動の確かめ (#536)
     bool prompt_ = false;

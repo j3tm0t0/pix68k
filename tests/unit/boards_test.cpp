@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <vector>
 
+#include "old_fpu_board_state_data.h"
 #include "x68k/fpu_board.h"
 #include "x68k/machine.h"
 #include "x68k/mercury.h"
@@ -33,7 +34,28 @@ int failures = 0;
         }                                                                                              \
     } while (0)
 
+#ifndef PIX68K_NO_FPU_BOARD
 // ---------------------------------------------------------------- 数値演算プロセッサボード
+
+m68k::Mc68881State chipOf(const x68k::FpuBoard& b) {
+    m68k::Mc68881State s;
+    b.chipState(s);
+    return s;
+}
+
+// 応答レジスタを次に読んだときの値 (写しで読むので、ボードの手順は進まない)
+uint16_t nextResponse(const x68k::FpuBoard& b) {
+    m68k::Mc68881 copy;
+    CHECK_EQ(copy.loadState(chipOf(b)), true);
+    return copy.read16(0x00);
+}
+
+void setFp(x68k::FpuBoard& b, int n, uint16_t signExp, uint64_t mant) {
+    m68k::Mc68881State s = chipOf(b);
+    s.fpu.fp[n].signExp = signExp;
+    s.fpu.fp[n].mant = mant;
+    CHECK_EQ(b.setChipState(s), true);
+}
 
 // 68000 のソフトウェアから見た CIR (16 ビットの読み書き)
 struct Cir {
@@ -55,7 +77,8 @@ struct Cir {
         return hi << 16 | b.read16(0x12);
     }
     uint16_t regSelect() { return b.read16(0x14); }
-    m68k::fp::X& fp(int n) { return b.core().fp_[n]; }
+    m68k::Mc68881State chip() const { return chipOf(b); }
+    m68k::FpuExtended fp(int n) const { return chip().fpu.fp[n]; }
 };
 
 // コマンドの語 (cpGEN の 2 語目)
@@ -87,7 +110,7 @@ void testFpuBasic() {
     printf("fpu board: reset, write-only registers, general instructions\n");
     Cir c;
     CHECK_EQ(c.resp(), 0x0802);
-    CHECK_EQ(c.save(), 0x0018); // リセットの直後は NULL
+    CHECK_EQ(c.save(), 0x0000); // リセットの直後は NULL (下位バイトは決まっていない。MC68881UM 表 6-6)
     CHECK_EQ(c.b.read16(0x0a), 0xffff); // 書き込み専用
     CHECK_EQ(c.b.read16(0x1c), 0xffff);
 
@@ -126,7 +149,7 @@ void testFpuBasic() {
     CHECK_EQ(c.resp(), 0x8900);
     CHECK_EQ(c.resp(), 0xb101);
     CHECK_EQ(c.resp(), 0x8900);
-    CHECK_EQ(c.b.read16(0x10), 0xfeff);
+    CHECK_EQ(c.b.read16(0x10) >> 8, 0xfe); // 下位バイトは受け渡しに使わない (MC68881UM 図 7-4) ので、比べない
     CHECK_EQ(c.resp(), 0x0802);
     // ワード: FMOVE.W #300,FP3、FMOVE.W FP3,<ea>
     c.cmd(gen(2, W, 3, 0x00));
@@ -143,8 +166,8 @@ void testFpuBasic() {
     c.cmd(gen(2, 7, 4, 0x32));
     CHECK_EQ(c.resp(), 0x0900);
     CHECK_EQ(c.resp(), 0x0802);
-    CHECK_EQ(c.fp(4).se, 0x3fff);
-    CHECK_EQ(c.fp(4).m, 0x8000000000000000ull);
+    CHECK_EQ(c.fp(4).signExp, 0x3fff);
+    CHECK_EQ(c.fp(4).mant, 0x8000000000000000ull);
     c.cmd(gen(3, X, 4, 0));
     c.resp();
     CHECK_EQ(c.resp(), 0xb20c);
@@ -205,7 +228,7 @@ void testFpuControlAndMovem() {
     // 命令アドレス CIR は FPIAR に入る
     c.b.write16(0x18, 0x00ff);
     c.b.write16(0x1a, 0x1234);
-    CHECK_EQ(c.b.core().fpiar_, 0x00ff1234);
+    CHECK_EQ(c.chip().fpu.fpiar, 0x00ff1234);
 
     loadLong(c, 0, 10);
     loadLong(c, 2, 20);
@@ -243,8 +266,8 @@ void testFpuControlAndMovem() {
     c.put(0x00000000);
     c.put(0x00000001);
     CHECK_EQ(c.resp(), 0x0802);
-    CHECK_EQ(c.fp(5).se, 0x7fff);
-    CHECK_EQ(c.fp(5).m, 1);
+    CHECK_EQ(c.fp(5).signExp, 0x7fff);
+    CHECK_EQ(c.fp(5).mant, 1);
     // リストが空なら、レジスタ選択を読んだら終わり
     c.cmd(0xc000 | 0x1000);
     CHECK_EQ(c.resp(), 0x810c);
@@ -273,7 +296,7 @@ void testFpuCondition() {
     c.resp();
     c.cond(0x12);
     CHECK_EQ(c.resp(), 0x0800);
-    CHECK_EQ(c.b.core().fpsr_ & 0x8080, 0x8080); // BSUN と AEXC の IOP
+    CHECK_EQ(c.chip().fpu.fpsr & 0x8080, 0x8080); // BSUN と AEXC の IOP
     c.cond(0x08); // UN: 成立 (BSUN は起こさない)
     CHECK_EQ(c.resp(), 0x0801);
     // BSUN を許可すると、命令の前の例外 $5C30
@@ -283,8 +306,14 @@ void testFpuCondition() {
     c.cond(0x12);
     CHECK_EQ(c.resp(), 0x5c30);
     c.control();
-    c.cond(0x20); // 条件は 6 ビットまで
-    CHECK_EQ(c.resp(), 0x5c0b); // 命令の前の例外なので PC = 1
+    // 条件の語の 32〜63 は、0〜31 と同じ (MC68881UM 4-130)
+    c.cond(0x32);
+    CHECK_EQ(c.resp(), 0x5c30);
+    c.control();
+    c.cond(0x20); // F: 不成立
+    CHECK_EQ(c.resp(), 0x0800);
+    c.cond(0x2f); // T: 成立
+    CHECK_EQ(c.resp(), 0x0801);
 }
 
 void testFpuExceptions() {
@@ -299,7 +328,7 @@ void testFpuExceptions() {
     c.cmd(gen(0, 6, 0, 0x20));
     CHECK_EQ(c.resp(), 0x4900);
     CHECK_EQ(c.resp(), 0x0802);
-    CHECK_EQ(c.fp(0).se, 0x4001); // 5 のまま
+    CHECK_EQ(c.fp(0).signExp, 0x4001); // 5 のまま
     // ここで FSAVE: IDLE のフレームの BIU フラグ (最初に送るロング) の bit27 が 0 (保留あり)
     CHECK_EQ(c.save(), 0x1f18);
     uint32_t frame[6];
@@ -307,7 +336,7 @@ void testFpuExceptions() {
     CHECK_EQ(frame[5] & 0x08000000, 0);
     CHECK_EQ(frame[0] >> 16, gen(0, 6, 0, 0x20));
     // 保留はフレームに移ったので、次のコマンドは実行される (FPSR の例外ステータスも消える)
-    const uint32_t savedFpsr = c.b.core().fpsr_; // 例外ハンドラが FMOVEM で保存した FPSR の代わり
+    const uint32_t savedFpsr = c.chip().fpu.fpsr; // 例外ハンドラが FMOVEM で保存した FPSR の代わり
     CHECK_EQ(savedFpsr & 0x0400, 0x0400);
     loadLong(c, 1, 1, 0x00, 0xd504);
     // FRESTORE で戻し、FPSR も戻すと、また保留になる (例外の種類は FPCR の ENABLE と FPSR の EXC で決まる)
@@ -372,18 +401,18 @@ void testFpuExceptions() {
     c.control();
     CHECK_EQ(c.resp(), 0x0802);
 
-    // 正しくないフォーマット語は $0218。NULL はリセット (以後の FSAVE は NULL)
+    // 正しくないフォーマット語は $0200 (下位バイトは決まっていない)。NULL はリセット (以後の FSAVE は NULL)
     c.restore(0x1238);
-    CHECK_EQ(c.restoreRead(), 0x0218);
+    CHECK_EQ(c.restoreRead(), 0x0200);
     c.restore(0x0000);
     CHECK_EQ(c.restoreRead(), 0x0000);
-    CHECK_EQ(c.save(), 0x0018);
-    CHECK_EQ(c.fp(0).se, 0x7fff);
-    CHECK_EQ(c.b.core().fpcr_, 0);
+    CHECK_EQ(c.save(), 0x0000);
+    CHECK_EQ(c.fp(0).signExp, 0x7fff);
+    CHECK_EQ(c.chip().fpu.fpcr, 0);
 }
 
-// 例外を知らせたあとの FSAVE には例外の状態が残る。ハンドラが bit27 を立てて FRESTORE すると、もう知らせない
-// (MC68881UM 6.4.2.2)
+// 例外を知らせたあとの FSAVE。MC68881 は、受け付け (制御への書き込み) で保留を消すので、受け付ける前のフレームだけに
+// 保留が残る (MC68881UM 6-34)。ハンドラが bit27 を立てて FRESTORE すると、もう知らせない (同 5.2.2)
 void testFpuHandlerFrame() {
     printf("fpu board: FSAVE in the exception handler\n");
     Cir c;
@@ -397,13 +426,21 @@ void testFpuHandlerFrame() {
     c.resp();
     c.cmd(gen(0, 6, 0, 0x22));
     CHECK_EQ(c.resp(), 0x1c32);
-    c.control(); // 例外の受け付け
-    // ハンドラ: FSAVE のフレームは保留ありのまま
+    // 受け付ける前の FSAVE: 保留あり
     CHECK_EQ(c.save(), 0x1f18);
     uint32_t frame[6];
     for (int i = 5; i >= 0; i--) frame[i] = c.get();
     CHECK_EQ(frame[5] & 0x08000000, 0);
-    CHECK_EQ(frame[0] >> 16, gen(0, 6, 0, 0x20));
+    // 戻すと、次の演算でまた知らせる。受け付けたあとの FSAVE は保留なし
+    c.restore(0x1f18);
+    for (int i = 0; i < 6; i++) c.put(frame[i]);
+    c.cmd(gen(0, 6, 0, 0x22));
+    CHECK_EQ(c.resp(), 0x1c32);
+    c.control(); // 例外の受け付け
+    uint32_t after[6];
+    CHECK_EQ(c.save(), 0x1f18);
+    for (int i = 5; i >= 0; i--) after[i] = c.get();
+    CHECK_EQ(after[5] & 0x08000000, 0x08000000);
     // bit27 を立てて戻すと、次の演算は実行される
     frame[5] |= 0x08000000;
     c.restore(0x1f18);
@@ -417,21 +454,53 @@ void testFpuHandlerFrame() {
     CHECK_EQ(frame[5] & 0x08000000, 0x08000000);
 }
 
-// 応答とコマンドのバイトの読み書き。偶数番地は 16 ビットと同じく進み、奇数番地の応答は今の値を見るだけ
+// バイトの読み書き。MC68881 は 16 ビットのバスで、CPU がどちらのバイトを求めているかを見ないので、1 バイトの読み書きも
+// 語の読み書き 1 回と同じに進む (yac68k の docs/fpu.md)
 void testFpuBytes() {
-    printf("fpu board: byte access to the response and command CIRs\n");
+    printf("fpu board: byte access\n");
     Cir c;
     CHECK_EQ(c.b.read8(0x01), 0x02); // $0802 の下位バイト
     c.b.write8(0x0a, 0x00);          // コマンド $0000 (FMOVE FP0,FP0)
-    CHECK_EQ(c.b.read8(0x01), 0x00); // $0900 の下位バイト (進まない)
-    CHECK_EQ(c.b.read8(0x01), 0x00);
-    CHECK_EQ(c.b.read8(0x00), 0x09); // 上位バイトを読むと次の応答へ
+    CHECK_EQ(c.b.read8(0x01), 0x00); // $0900 の下位バイト。次の応答へ進む
+    CHECK_EQ(c.b.read8(0x01), 0x02);
+    c.b.write8(0x0b, 0x00);          // 奇数番地に書いても、同じ値の語を書いたのと同じ
+    CHECK_EQ(c.b.read8(0x00), 0x09); // 上位バイトを読んでも進む
     CHECK_EQ(c.resp(), 0x0802);
-    // 定義されていない命令 (opclass 001) を上位バイトだけ書く: $2020
+    // 定義されていない命令 (opclass 001) を上位バイトだけ書く: $2020。例外の応答は、受け付けるまで残る
     c.b.write8(0x0a, 0x20);
     CHECK_EQ(c.b.read8(0x00), 0x5c);
     CHECK_EQ(c.b.read8(0x01), 0x0b);
     c.b.write8(0x02, 0x00); // 制御: 待機に戻る
+    CHECK_EQ(c.resp(), 0x0802);
+    c.cmd(0x2000);
+    CHECK_EQ(c.resp(), 0x5c0b);
+    c.b.write8(0x03, 0x00); // 制御は奇数番地でもよい
+    CHECK_EQ(c.resp(), 0x0802);
+    // 奇数番地に書いても、同じバイトが語の上位と下位の両方に出る: $2020 (上位がなければ $0020 の FDIV)、$1212 と $3434
+    c.b.write8(0x0b, 0x20);
+    CHECK_EQ(c.resp(), 0x5c0b);
+    c.control();
+    c.cmd(gen(2, L, 1, 0));
+    c.resp();
+    c.b.write8(0x10, 0x12);
+    c.b.write8(0x13, 0x34);
+    CHECK_EQ(c.resp(), 0x0900);
+    CHECK_EQ(c.resp(), 0x0802);
+    CHECK_EQ(storeLong(c, 1), 0x12123434);
+    c.cmd(gen(2, B, 1, 0));
+    c.resp();
+    c.b.write8(0x11, 0x85); // バイトのオペランドは語の上位
+    CHECK_EQ(c.resp(), 0x0900);
+    CHECK_EQ(storeLong(c, 1), 0xffffff85);
+    // 1 バイトのオペランドは、$10 を 1 回読み書きする
+    c.cmd(gen(2, B, 0, 0));
+    CHECK_EQ(c.resp(), 0x9501);
+    c.b.write8(0x10, 0x85);
+    CHECK_EQ(c.resp(), 0x0900);
+    c.cmd(gen(3, B, 0, 0));
+    c.resp();
+    CHECK_EQ(c.resp(), 0xb101);
+    CHECK_EQ(c.b.read8(0x10), 0x85);
     CHECK_EQ(c.resp(), 0x0802);
 }
 
@@ -494,6 +563,7 @@ void testFpuPacked() {
     CHECK_EQ(c.resp(), 0x8c01);
     CHECK_EQ(c.resp(), 0x8900);
     c.put(2);
+    CHECK_EQ(c.resp(), 0x8900); // 変換の間 (MC68881UM 7.5.1.3、図 7-20)
     CHECK_EQ(c.resp(), 0xb20c);
     CHECK_EQ(c.resp(), 0x8900);
     uint32_t b[3] = {c.get(), c.get(), c.get()};
@@ -502,6 +572,332 @@ void testFpuPacked() {
     CHECK_EQ(a[0], 0x00030001); // 1.2E+3 (k = 2 で 2 桁)
     CHECK_EQ(a[1], 0x20000000);
 }
+
+// ボード 1 枚分の状態を読み書きする (Machine のステートの中の、ボードの部分だけ)
+bool boardState(x68k::FpuBoard& b, x68k::StateIO::Mode mode, uint8_t* buf, size_t cap, uint32_t version, size_t* used = nullptr) {
+    x68k::StateIO s(mode, buf, cap, version);
+    b.state(s);
+    if (used) *used = s.pos();
+    return s.ok();
+}
+
+// 版 29 のステートを読んで、手順の続きをする (old_fpu_board_state_data.h)
+void testOldFpuBoardState() {
+    printf("fpu board: states of version 29\n");
+    for (const OldFpuState& o : kOldFpuStates) {
+        const int before = failures;
+        uint8_t buf[378] = {};
+        memcpy(buf, o.data, o.size);
+        Cir c;
+        loadLong(c, 7, 1); // 読む前の別の状態
+        c.cmd(gen(2, D, 0, 0x22));
+        c.resp();
+        const m68k::Mc68881State was = c.chip();
+        CHECK_EQ(boardState(c.b, x68k::StateIO::CHECK, buf, sizeof buf, 29), true);
+        CHECK_EQ(c.chip().fpu.fp[7].mant, was.fpu.fp[7].mant); // 確かめるだけで、変えない
+        CHECK_EQ(c.chip().phase, was.phase);
+        size_t used = 0;
+        CHECK_EQ(boardState(c.b, x68k::StateIO::LOAD, buf, sizeof buf, 29, &used), true);
+        CHECK_EQ(used, sizeof buf);
+        // 今の版で書いて読み直したものも、同じに続く
+        uint8_t now[400];
+        size_t n = 0;
+        CHECK_EQ(boardState(c.b, x68k::StateIO::SAVE, now, sizeof now, x68k::STATE_VERSION, &n), true);
+        CHECK_EQ(n, 203);
+        Cir d;
+        CHECK_EQ(boardState(d.b, x68k::StateIO::LOAD, now, n, x68k::STATE_VERSION), true);
+        for (Cir* e : {&c, &d}) {
+            char kind;
+            unsigned off, value;
+            int len = 0;
+            for (const char* p = o.next; sscanf(p, " %c%x=%x%n", &kind, &off, &value, &len) == 3; p += len) {
+                if (kind == 'w') e->b.write16(off, (uint16_t)value);
+                else if (kind == 'r') CHECK_EQ(e->b.read16(off), value);
+                else
+                    for (unsigned i = 0; i < off; i++) {
+                        if (kind == 'S') e->get();
+                        else e->put(0);
+                    }
+            }
+        }
+        if (failures != before) printf("  in: %s\n", o.name);
+    }
+
+    // 版 29 で書いて読むと、レジスタは残り、手順は待機になる
+    Cir c;
+    loadLong(c, 3, 77);
+    c.cmd(gen(2, D, 3, 0x22));
+    c.resp();
+    c.put(0x40000000);
+    uint8_t buf[378];
+    size_t n = 0;
+    CHECK_EQ(boardState(c.b, x68k::StateIO::SAVE, buf, sizeof buf, 29, &n), true);
+    CHECK_EQ(n, sizeof buf);
+    CHECK_EQ(buf[179], 0);
+    Cir d;
+    CHECK_EQ(boardState(d.b, x68k::StateIO::LOAD, buf, sizeof buf, 29), true);
+    CHECK_EQ(d.resp(), 0x0802);
+    CHECK_EQ(storeLong(d, 3), 77);
+    // 例外の保留も残る
+    c.control();
+    loadLong(c, 0, 5);
+    loadLong(c, 6, 0);
+    c.cmd(gen(4, 4, 0, 0)); // DZ を許可
+    c.resp();
+    c.put(0x0400);
+    c.cmd(gen(0, 6, 0, 0x20)); // FDIV FP6,FP0
+    c.resp();
+    c.resp();
+    CHECK_EQ(c.chip().fpu.pending, 1);
+    CHECK_EQ(boardState(c.b, x68k::StateIO::SAVE, buf, sizeof buf, 29), true);
+    CHECK_EQ(boardState(d.b, x68k::StateIO::LOAD, buf, sizeof buf, 29), true);
+    CHECK_EQ(d.save(), 0x1f18);
+    CHECK_EQ(d.get() & 0x08000000, 0);
+    for (int i = 0; i < 4; i++) d.get();
+    CHECK_EQ(d.get() >> 16, gen(0, 6, 0, 0x20));
+}
+
+// 版 29 のステートから引き継げないもの (docs/expansion.md)。違いは書いたとおりで、手順は止まらず、次の命令から正しく動く
+void testOldFpuBoardStateLimits() {
+    printf("fpu board: what a state of version 29 loses\n");
+    auto put16 = [](uint8_t* p, uint32_t v) {
+        p[0] = (uint8_t)v;
+        p[1] = (uint8_t)(v >> 8);
+    };
+    auto put32 = [&put16](uint8_t* p, uint32_t v) {
+        put16(p, v);
+        put16(p + 2, v >> 16);
+    };
+    auto address = [](Cir& c, uint32_t v) {
+        c.b.write16(0x18, (uint16_t)(v >> 16));
+        c.b.write16(0x1a, (uint16_t)v);
+    };
+    // 続きの命令: 例外を許可したレジスタどうしの演算が番地を求め、FPIAR が正しく入る
+    auto next = [&address](Cir& c) {
+        CHECK_EQ(c.resp(), 0x0802);
+        c.cmd(gen(4, 4, 0, 0)); // FMOVE.L <ea>,FPCR: DZ を許可
+        c.resp();
+        c.put(0x0400);
+        CHECK_EQ(c.resp(), 0x0802);
+        loadLong(c, 5, 30, 0, 0xd504);
+        c.cmd(gen(0, 5, 5, 0x22)); // FADD FP5,FP5
+        CHECK_EQ(c.resp(), 0x4900);
+        address(c, 0x00fedcba);
+        CHECK_EQ(c.resp(), 0x0802);
+        CHECK_EQ(c.chip().fpu.fpiar, 0x00fedcba);
+        CHECK_EQ(c.fp(5).signExp, 0x4004); // 60
+        CHECK_EQ(c.fp(5).mant, 0xf000000000000000ull);
+    };
+    const uint32_t before = 0x00123456;
+
+    // FADD FP1,FP2 の応答 $4900 を読む前。演算は済んでいて、応答は $0900、FPIAR は前のまま
+    {
+        uint8_t buf[378] = {};
+        memcpy(buf, kFpuState4, sizeof kFpuState4);
+        CHECK_EQ(buf[171] | buf[172] << 8, 0x0900);
+        Cir plain, c;
+        CHECK_EQ(boardState(plain.b, x68k::StateIO::LOAD, buf, sizeof buf, 29), true);
+        put32(buf + 132, 0x0400); // FPCR
+        put32(buf + 140, before); // FPIAR
+        put32(buf + 194, before >> 16);
+        put16(buf + 171, 0x4900);
+        CHECK_EQ(boardState(c.b, x68k::StateIO::LOAD, buf, sizeof buf, 29), true);
+        CHECK_EQ(c.resp(), 0x0900);
+        CHECK_EQ(c.chip().fpu.fpiar, before);
+        for (int i = 0; i < 8; i++) {
+            CHECK_EQ(c.fp(i).signExp, plain.fp(i).signExp);
+            CHECK_EQ(c.fp(i).mant, plain.fp(i).mant);
+        }
+        CHECK_EQ(c.chip().fpu.fpsr, plain.chip().fpu.fpsr);
+        next(c);
+    }
+    // 番地 $00ABCDEF の上位の語だけを書いた所。下位の語を書くと、上位は前の値のまま
+    {
+        uint8_t buf[378] = {};
+        memcpy(buf, kFpuState0, sizeof kFpuState0);
+        put32(buf + 140, before);
+        put32(buf + 194, 0x00ab);
+        Cir c;
+        CHECK_EQ(boardState(c.b, x68k::StateIO::LOAD, buf, sizeof buf, 29), true);
+        CHECK_EQ(c.chip().fpu.fpiar, before);
+        c.b.write16(0x1a, 0xcdef);
+        CHECK_EQ(c.chip().fpu.fpiar, 0x0012cdef);
+        next(c);
+    }
+    // FMOVE.L <ea>,FP0 の 4 バイトのうち 1 バイトか 3 バイトを受けた所
+    for (int done : {1, 3}) {
+        uint8_t buf[378] = {};
+        memcpy(buf, kFpuState0, sizeof kFpuState0);
+        put16(buf + 171, 0x8900);
+        put16(buf + 173, 0);
+        put16(buf + 175, 0);
+        put16(buf + 177, gen(2, L, 0, 0));
+        buf[179] = 1;
+        put32(buf + 186, 4);
+        put32(buf + 190, (uint32_t)done);
+        const uint8_t operand[4] = {0x12, 0x34, 0x56, 0x78};
+        memcpy(buf + 198, operand, (size_t)done);
+        for (bool whole : {true, false}) {
+            Cir c;
+            CHECK_EQ(boardState(c.b, x68k::StateIO::LOAD, buf, sizeof buf, 29), true);
+            CHECK_EQ(c.resp(), 0x8900);
+            if (done == 1) {
+                if (whole) c.b.write16(0x10, 0x1234);
+                else c.b.write8(0x11, 0x34);
+                c.b.write16(0x12, 0x5678);
+            } else {
+                if (whole) c.b.write16(0x12, 0x5678);
+                else c.b.write8(0x13, 0x78);
+            }
+            CHECK_EQ(c.resp(), 0x0900);
+            CHECK_EQ(c.resp(), 0x0802);
+            CHECK_EQ(storeLong(c, 0), whole ? 0x12345678 : done == 1 ? 0x34345678 : 0x12347878);
+            next(c);
+        }
+    }
+}
+
+// 版 29 の並びで、読めるファイルか (手順の値の範囲)。fpu_board.cpp とは別に書いたもの
+bool readable29(const uint8_t* p) {
+    int32_t length, done;
+    memcpy(&length, p + 186, 4);
+    memcpy(&done, p + 190, 4);
+    if (p[144] > 1 || p[145] > 1 || p[146] > 1 || p[179] > 6 || p[180] > 2) return false;
+    if (length < 0 || length > 180 || done < 0 || done > length) return false;
+    if (p[179] >= 1 && p[179] <= 3 && length > 96) return false;
+    return p[179] < 5 || length == 24 || length == 180;
+}
+
+// 乱数で壊したステート (版 29 と今の版)。CHECK と LOAD の判定が同じで、断ったものは何も変えず、読んだものは、どのレジスタを
+// どう読み書きしても、今の版で書いて読み直せる
+void testRandomFpuBoardState() {
+    printf("fpu board: random states\n");
+    uint64_t seed = 88172645463325252ull;
+    auto rnd = [&seed] {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return (uint32_t)(seed >> 16);
+    };
+    auto access = [&rnd](x68k::FpuBoard& b) {
+        const uint32_t r = rnd();
+        const uint32_t off = r % 3 ? r >> 8 & 0x1f : 0x10 + (r >> 8 & 3); // オペランドレジスタを多めに
+        if (r & 0x10000) {
+            if (r & 0x20000) b.read16(off & 0x1e);
+            else b.read8(off);
+        } else {
+            if (r & 0x20000) b.write16(off & 0x1e, (uint16_t)rnd());
+            else b.write8(off, (uint8_t)rnd());
+        }
+    };
+    constexpr size_t SIZE = 203;
+    const uint32_t states = (uint32_t)(sizeof kOldFpuStates / sizeof kOldFpuStates[0]);
+    const int before = failures;
+    int accepted[2] = {}, rejected[2] = {};
+    for (int round = 0; round < 40000 && failures == before; round++) {
+        const bool old = round & 1;
+        const uint32_t version = old ? 29 : x68k::STATE_VERSION;
+        const size_t size = old ? 378 : SIZE;
+        uint8_t buf[378] = {};
+        if (old) {
+            const OldFpuState& o = kOldFpuStates[rnd() % states];
+            memcpy(buf, o.data, o.size);
+            for (uint32_t i = rnd() % 5; i > 0; i--) buf[rnd() % 4 ? 144 + rnd() % 54 : 4 + rnd() % 374] = (uint8_t)(rnd() >> rnd() % 8);
+            if (rnd() % 3 == 0) { // 段階、受けているもの、長さ、済んだ長さを、ありそうな値にする
+                static const int32_t LENGTHS[] = {1, 2, 4, 8, 12, 24, 36, 96, 180};
+                const int32_t length = LENGTHS[rnd() % 9], done = (int32_t)(rnd() % (uint32_t)(length + 1));
+                buf[179] = (uint8_t)(rnd() % 7);
+                buf[180] = (uint8_t)(rnd() % 3);
+                memcpy(buf + 186, &length, 4);
+                memcpy(buf + 190, &done, 4);
+            }
+        } else {
+            x68k::FpuBoard b;
+            for (uint32_t i = rnd() % 40; i > 0; i--) access(b);
+            CHECK_EQ(boardState(b, x68k::StateIO::SAVE, buf, size, version), true);
+            for (uint32_t i = 1 + rnd() % 3; i > 0; i--) buf[rnd() % 2 ? 112 + rnd() % 91 : 4 + rnd() % 199] = (uint8_t)(rnd() >> rnd() % 8);
+        }
+        Cir c;
+        loadLong(c, 7, 1);
+        uint8_t was[SIZE], now[SIZE];
+        boardState(c.b, x68k::StateIO::SAVE, was, SIZE, x68k::STATE_VERSION);
+        const bool ok = boardState(c.b, x68k::StateIO::CHECK, buf, size, version);
+        if (old) CHECK_EQ(ok, readable29(buf));
+        boardState(c.b, x68k::StateIO::SAVE, now, SIZE, x68k::STATE_VERSION);
+        CHECK_EQ(memcmp(was, now, SIZE), 0);
+        CHECK_EQ(boardState(c.b, x68k::StateIO::LOAD, buf, size, version), ok);
+        (ok ? accepted : rejected)[old]++;
+        if (ok) {
+            for (int i = 0; i < 60; i++) access(c.b);
+            x68k::FpuBoard d;
+            CHECK_EQ(boardState(c.b, x68k::StateIO::SAVE, was, SIZE, x68k::STATE_VERSION), true);
+            CHECK_EQ(boardState(d, x68k::StateIO::LOAD, was, SIZE, x68k::STATE_VERSION), true);
+            CHECK_EQ(boardState(d, x68k::StateIO::SAVE, now, SIZE, x68k::STATE_VERSION), true);
+            CHECK_EQ(memcmp(was, now, SIZE), 0);
+        }
+        if (failures != before) printf("  round %d\n", round);
+    }
+    if (failures != before) return;
+    // どちらの並びも、読めるものと断るものが十分にある
+    for (int i = 0; i < 2; i++) {
+        CHECK_EQ(accepted[i] > 1000, true);
+        CHECK_EQ(rejected[i] > 1000, true);
+    }
+}
+
+// 今の版の並び。壊れた値は、何も変えずに断る
+void testFpuBoardState() {
+    printf("fpu board: state\n");
+    Cir c;
+    loadLong(c, 2, 1234);
+    c.cmd(gen(2, X, 2, 0x22));
+    c.resp();
+    c.put(0x40000000);
+    uint8_t buf[203];
+    size_t n = 0;
+    CHECK_EQ(boardState(c.b, x68k::StateIO::SIZE, nullptr, 0, x68k::STATE_VERSION, &n), true);
+    CHECK_EQ(n, sizeof buf);
+    CHECK_EQ(boardState(c.b, x68k::StateIO::SAVE, buf, sizeof buf, x68k::STATE_VERSION), true);
+    CHECK_EQ(buf[4], 1);                  // Mc68881State::VERSION
+    CHECK_EQ(buf[8], 1);                  // FpuState::VERSION
+    CHECK_EQ(buf[12 + 2 * 10], 0x09);     // FP2 の符号と指数 ($4009)
+    CHECK_EQ(buf[12 + 2 * 10 + 1], 0x40);
+    CHECK_EQ(buf[117], 9);                // phase
+    CHECK_EQ(buf[118], 1);                // longs
+    CHECK_EQ(buf[122] | buf[123] << 8, gen(2, X, 2, 0x22));
+    struct Bad {
+        int at;
+        uint8_t v;
+    };
+    for (const Bad& b : {Bad{4, 2}, Bad{8, 0}, Bad{92, 1}, Bad{96, 1}, Bad{99, 0x10}, Bad{114, 2}, Bad{115, 2}, Bad{116, 1}, Bad{117, 13},
+                         Bad{117, 7}, Bad{118, 3}, Bad{119, 8}, Bad{120, 0x20}, Bad{121, 1}, Bad{201, 1}}) {
+        uint8_t bad[sizeof buf];
+        memcpy(bad, buf, sizeof buf);
+        bad[b.at] = b.v;
+        const m68k::Mc68881State was = c.chip();
+        if (boardState(c.b, x68k::StateIO::CHECK, bad, sizeof bad, x68k::STATE_VERSION)) {
+            printf("  byte %d = %d was accepted\n", b.at, b.v);
+            failures++;
+        }
+        CHECK_EQ(c.chip().phase, was.phase);
+        CHECK_EQ(c.chip().fpu.fp[2].mant, was.fpu.fp[2].mant);
+    }
+    // 途中までしかないファイル
+    CHECK_EQ(boardState(c.b, x68k::StateIO::CHECK, buf, sizeof buf - 1, x68k::STATE_VERSION), false);
+    // 時刻を戻すだけの呼び出しでは変わらない
+    CHECK_EQ(boardState(c.b, x68k::StateIO::SHIFT, nullptr, 0, x68k::STATE_VERSION), true);
+    c.put(0x80000000);
+    c.put(0);
+    CHECK_EQ(c.resp(), 0x0900);
+    CHECK_EQ(storeLong(c, 2), 1236);
+    // MC68881 が受け付けない状態を入れようとしても変わらない
+    m68k::Mc68881State bad = c.chip();
+    bad.phase = 99;
+    CHECK_EQ(c.b.setChipState(bad), false);
+    CHECK_EQ(storeLong(c, 2), 1236);
+}
+
+#endif
 
 // ---------------------------------------------------------------- 68000 から $E9E000 を読み書きする
 
@@ -542,6 +938,7 @@ m68k::Registers runRom(x68k::Machine& m, Rom& rom, int64_t cycles = 20000) {
     return r;
 }
 
+#ifndef PIX68K_NO_FPU_BOARD
 void testFpuFrom68000() {
     printf("fpu board: driven by 68000 code at $E9E000\n");
     // FMOVE.L #5,FP0; FMUL.L #6,FP0; FMOVE.L FP0,D4
@@ -577,6 +974,35 @@ void testFpuFrom68000() {
     CHECK_EQ(r.d[3] & 0xffff, 0xb104);
     CHECK_EQ(r.d[4], 25);
     CHECK_EQ(r.d[5] & 0xffff, 0x0802);
+
+    // 奇数番地への語とロングワードの読み書きは、68000 のアドレスエラー。CIR には届かず、手順は進まない
+    const std::initializer_list<uint16_t> odd[] = {
+        {0x3039, 0x00e9, 0xe001},                 // move.w $e9e001,d0
+        {0x33fc, 0x4000, 0x00e9, 0xe00b},         // move.w #$4000,$e9e00b
+        {0x33fc, 0x0000, 0x00e9, 0xe003},         // move.w #0,$e9e003
+        {0x2039, 0x00e9, 0xe011},                 // move.l $e9e011,d0
+        {0x23fc, 0x0000, 0x0005, 0x00e9, 0xe011}, // move.l #5,$e9e011
+    };
+    for (const std::initializer_list<uint16_t>& access : odd) {
+        Rom bad;
+        bad.put16(0x0f04, 0x7e02); // アドレスエラー: moveq #2,d7
+        bad.put16(0x0f06, 0x60fe);
+        bad.code({0x21fc, 0x00fe, 0x0f04, 0x000c}); // move.l #$fe0f04,$c.w
+        bad.code({0x33fc, 0x4000, 0x00e9, 0xe00a, 0x3239, 0x00e9, 0xe000}); // FMOVE.L <ea>,FP0。move.w $e9e000,d1
+        bad.code(access);
+        x68k::Machine machine;
+        CHECK_EQ(machine.setFpuBoard(true), true);
+        r = runRom(machine, bad);
+        CHECK_EQ(r.d[7], 2);
+        CHECK_EQ(r.d[1] & 0xffff, 0x9504);
+        x68k::FpuBoard& b = *machine.fpuBoard();
+        CHECK_EQ(b.read16(0x00), 0x8900); // オペランドを待ったまま
+        b.write16(0x10, 0);
+        b.write16(0x12, 7);
+        CHECK_EQ(b.read16(0x00), 0x0900);
+        CHECK_EQ(chipOf(b).fpu.fp[0].signExp, 0x4001);
+        CHECK_EQ(chipOf(b).fpu.fp[0].mant, 0xe000000000000000ull);
+    }
 
     // ボードがなければバスエラー
     Rom rom2;
@@ -626,7 +1052,7 @@ void testFpuSecondBoard() {
         load(rom, 0xe080, 7);
         store(rom, 0xe080, 4); // d4 = 7 (2 枚目)
         store(rom, 0xe000, 3); // d3 = 5 (1 枚目)
-        rom.code({0x1a39, 0x00e9, 0xe080}); // move.b $e9e080,d5 (応答の上位バイト。読んでも進まない)
+        rom.code({0x1a39, 0x00e9, 0xe080}); // move.b $e9e080,d5 (応答の上位バイト。待機中なので、進んでも同じ値)
         rom.code({0x1239, 0x00e9, 0xe081}); // move.b $e9e081,d1 (応答の下位バイト)
         x68k::Machine m(config);
         CHECK_EQ(m.setFpuBoards(2), true);
@@ -640,15 +1066,15 @@ void testFpuSecondBoard() {
         CHECK_EQ(r.d[1] & 0xff, 0x02);
         // 2 つのボードの中身は別
         CHECK_EQ(m.fpuBoard(0) != m.fpuBoard(1), true);
-        CHECK_EQ(m.fpuBoard(0)->core().fp_[0].m, 0xa000000000000000ull); // 5.0
-        CHECK_EQ(m.fpuBoard(1)->core().fp_[0].m, 0xe000000000000000ull); // 7.0
-        CHECK_EQ(m.fpuBoard(0)->response(), 0x0802);
-        CHECK_EQ(m.fpuBoard(1)->response(), 0x0802);
+        CHECK_EQ(chipOf(*m.fpuBoard(0)).fpu.fp[0].mant, 0xa000000000000000ull); // 5.0
+        CHECK_EQ(chipOf(*m.fpuBoard(1)).fpu.fp[0].mant, 0xe000000000000000ull); // 7.0
+        CHECK_EQ(nextResponse(*m.fpuBoard(0)), 0x0802);
+        CHECK_EQ(nextResponse(*m.fpuBoard(1)), 0x0802);
         // 片方の制御レジスタに書いても (手順をやめる)、もう片方の手順は続く
         m.fpuBoard(1)->write16(0x0a, 0x4000);
-        CHECK_EQ(m.fpuBoard(1)->response(), 0x9504);
+        CHECK_EQ(nextResponse(*m.fpuBoard(1)), 0x9504);
         m.fpuBoard(0)->write16(0x02, 0);
-        CHECK_EQ(m.fpuBoard(1)->response(), 0x9504);
+        CHECK_EQ(nextResponse(*m.fpuBoard(1)), 0x9504);
     }
     CHECK_EQ(ran, x68k::Config::has020() ? 3 : 1);
 
@@ -665,8 +1091,8 @@ void testFpuSecondBoard() {
         CHECK_EQ(m.setFpuBoards(2), true);
         m68k::Registers r = runRom(m, rom);
         CHECK_EQ(r.d[7], 0);
-        CHECK_EQ(m.fpuBoard(0)->response(), 0x9504);
-        CHECK_EQ(m.fpuBoard(1)->response(), 0x0802);
+        CHECK_EQ(nextResponse(*m.fpuBoard(0)), 0x9504);
+        CHECK_EQ(nextResponse(*m.fpuBoard(1)), 0x0802);
     }
 
     // CIR の外とつないでいないボードはバスエラー (d7 = 1)
@@ -712,6 +1138,7 @@ void testFpuSecondBoard() {
     CHECK_EQ(m.fpuBoardCount(), 0);
     CHECK_EQ(m.fpuBoard(2) == nullptr, true);
 }
+#endif
 
 // ---------------------------------------------------------------- まーきゅりーゆにっと
 
@@ -1375,33 +1802,47 @@ void testBoardState() {
     printf("boards: state save / load\n");
     Rom rom;
     rom.code({
+#ifndef PIX68K_NO_FPU_BOARD
         0x33fc, 0x4000, 0x00e9, 0xe00a, // move.w #$4000,$e9e00a (FMOVE.L <ea>,FP0。オペランドを待つところで止める)
+#endif
         0x13fc, 0x00be, 0x00ec, 0xc091, // move.b #$be,$ecc091
     });
     static Rom rom2, rom3;
     rom2 = rom; // IPL ROM が同じでないと読まない
     rom3 = rom;
     x68k::Machine a;
+#ifndef PIX68K_NO_FPU_BOARD
     a.setFpuBoard(true);
+#endif
     a.setMercury(true);
     runRom(a, rom);
-    a.fpuBoard()->core().fp_[3] = m68k::fp::X{0x4000, 0xc000000000000000ull}; // 3.0
+#ifndef PIX68K_NO_FPU_BOARD
+    setFp(*a.fpuBoard(), 3, 0x4000, 0xc000000000000000ull); // 3.0
+#endif
     static uint8_t buf[1 << 24];
     size_t n = 0;
     CHECK_EQ(x68k::saveState(a, buf, sizeof buf, n), true);
-    const uint16_t resp = a.fpuBoard()->response();
+#ifndef PIX68K_NO_FPU_BOARD
+    const uint16_t resp = nextResponse(*a.fpuBoard());
+#endif
 
     x68k::Machine b;
+#ifndef PIX68K_NO_FPU_BOARD
     b.setFpuBoard(true);
+#endif
     b.setMercury(true);
     runRom(b, rom2);
     b.mercury()->writeCommand(0); // 読む前の状態を変えておく
+#ifndef PIX68K_NO_FPU_BOARD
     b.fpuBoard()->reset();
+#endif
     const char* err = nullptr;
     CHECK_EQ(x68k::loadState(b, buf, n, err), true);
     CHECK_EQ(b.mercury()->command(), 0xbe);
-    CHECK_EQ(b.fpuBoard()->response(), resp);
-    CHECK_EQ(b.fpuBoard()->core().fp_[3].m, 0xc000000000000000ull);
+#ifndef PIX68K_NO_FPU_BOARD
+    CHECK_EQ(nextResponse(*b.fpuBoard()), resp);
+    CHECK_EQ(chipOf(*b.fpuBoard()).fpu.fp[3].mant, 0xc000000000000000ull);
+#endif
 
     // ボードがない Machine には読まない
     x68k::Machine c;
@@ -1521,6 +1962,7 @@ void testBoardState() {
     CHECK_EQ(x68k::loadState(c, buf, n16, err), true);
 }
 
+#ifndef PIX68K_NO_FPU_BOARD
 // 2 枚目の数値演算プロセッサボードのステート (版 16 から)
 void testSecondBoardState() {
     printf("boards: second fpu board state\n");
@@ -1537,9 +1979,9 @@ void testSecondBoardState() {
     x68k::Machine a;
     CHECK_EQ(a.setFpuBoards(2), true);
     runRom(a, rom);
-    a.fpuBoard(0)->core().fp_[3] = m68k::fp::X{0x4000, 0xc000000000000000ull}; // 3.0
-    a.fpuBoard(1)->core().fp_[3] = m68k::fp::X{0x4001, 0xa000000000000000ull}; // 5.0
-    const uint16_t resp0 = a.fpuBoard(0)->response(), resp1 = a.fpuBoard(1)->response();
+    setFp(*a.fpuBoard(0), 3, 0x4000, 0xc000000000000000ull); // 3.0
+    setFp(*a.fpuBoard(1), 3, 0x4001, 0xa000000000000000ull); // 5.0
+    const uint16_t resp0 = nextResponse(*a.fpuBoard(0)), resp1 = nextResponse(*a.fpuBoard(1));
     CHECK_EQ(resp1, 0x9504); // 2 枚目だけがオペランドを待っている
     CHECK_EQ(resp0 != resp1, true);
     size_t n = 0;
@@ -1556,12 +1998,12 @@ void testSecondBoardState() {
     b.fpuBoard(0)->reset();
     b.fpuBoard(1)->reset();
     CHECK_EQ(x68k::loadState(b, buf, n, err), true);
-    CHECK_EQ(b.fpuBoard(0)->response(), resp0);
-    CHECK_EQ(b.fpuBoard(1)->response(), resp1);
-    CHECK_EQ(b.fpuBoard(0)->core().fp_[3].se, 0x4000);
-    CHECK_EQ(b.fpuBoard(0)->core().fp_[3].m, 0xc000000000000000ull);
-    CHECK_EQ(b.fpuBoard(1)->core().fp_[3].se, 0x4001);
-    CHECK_EQ(b.fpuBoard(1)->core().fp_[3].m, 0xa000000000000000ull);
+    CHECK_EQ(nextResponse(*b.fpuBoard(0)), resp0);
+    CHECK_EQ(nextResponse(*b.fpuBoard(1)), resp1);
+    CHECK_EQ(chipOf(*b.fpuBoard(0)).fpu.fp[3].signExp, 0x4000);
+    CHECK_EQ(chipOf(*b.fpuBoard(0)).fpu.fp[3].mant, 0xc000000000000000ull);
+    CHECK_EQ(chipOf(*b.fpuBoard(1)).fpu.fp[3].signExp, 0x4001);
+    CHECK_EQ(chipOf(*b.fpuBoard(1)).fpu.fp[3].mant, 0xa000000000000000ull);
 
     // 1 枚だけの Machine には読まない
     x68k::Machine c;
@@ -1585,7 +2027,7 @@ void testSecondBoardState() {
     // 1 枚の版 15 と版 16 は同じ並び
     size_t m16 = 0;
     CHECK_EQ(x68k::saveState(c, buf, sizeof buf, m16), true);
-    CHECK_EQ(m16, m15 + 2 * 4 * x68k::Sound::RESAMPLE_TAPS + x68k::STATE_DISK_SWAP_BYTES + x68k::STATE_CYBER_STICK_BYTES + x68k::STATE_SASI_SCSI_BYTES + x68k::STATE_SRAM_BOOT_BYTES); // 版 20 の音のフィルタの履歴と、版 25 の FDC、版 26 の 8255、版 27 の SASI、版 28 の SRAM の起動の設定の分
+    CHECK_EQ(m16, m15 + 2 * 4 * x68k::Sound::RESAMPLE_TAPS + x68k::STATE_DISK_SWAP_BYTES + x68k::STATE_CYBER_STICK_BYTES + x68k::STATE_SASI_SCSI_BYTES + x68k::STATE_SRAM_BOOT_BYTES - (378 - 203)); // 版 20 の音のフィルタの履歴と、版 25 の FDC、版 26 の 8255、版 27 の SASI、版 28 の SRAM の起動の設定の分。版 30 で数値演算プロセッサボードの 378 バイトが 203 バイトになった
 
     // 2 枚のステートは、ボードのない Machine にも読まない
     x68k::Machine d;
@@ -1594,7 +2036,7 @@ void testSecondBoardState() {
     CHECK_EQ(x68k::loadState(d, buf, n, err), false);
     CHECK_EQ(strcmp(err, "expansion boards differ"), 0);
 }
-
+#endif
 
 // スプライトのメモリの増設 (sprite_ram=64k、#434) のステート: 版 23 で、ヘッダの +60 の bit7 と、拡張側の SRAM 32KB が入る
 void testSpriteRamState() {
@@ -1688,6 +2130,7 @@ void testSpriteRamState() {
 } // namespace
 
 int main() {
+#ifndef PIX68K_NO_FPU_BOARD
     testFpuBasic();
     testFpuControlAndMovem();
     testFpuCondition();
@@ -1696,8 +2139,13 @@ int main() {
     testFpuBytes();
     testFpuBusyFrame();
     testFpuPacked();
+    testFpuBoardState();
+    testOldFpuBoardState();
+    testOldFpuBoardStateLimits();
+    testRandomFpuBoardState();
     testFpuFrom68000();
     testFpuSecondBoard();
+#endif
     testMercuryRegisters();
     testMercuryDma();
     testMercuryPcl();
@@ -1708,7 +2156,9 @@ int main() {
     testMercuryOpnResample();
     testMercuryOpnState();
     testBoardState();
+#ifndef PIX68K_NO_FPU_BOARD
     testSecondBoardState();
+#endif
     testSpriteRamState();
     if (failures) {
         printf("%d failures\n", failures);

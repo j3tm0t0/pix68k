@@ -241,52 +241,112 @@ void testHatDecoder() {
     CHECK_EQ(platform::joystickBits(in), 0);
     in.hat = h.decode(5); // 下
     CHECK_EQ(platform::joystickBits(in), InputSink::JOY_DOWN);
+    // int の端の値は離している。負の値からは機種を決めない
+    for (int base = -1; base <= 1; base++) {
+        h.reset(base);
+        CHECK_EQ(h.decode(INT_MIN), 8);
+        CHECK_EQ(h.decode(-1), 8);
+        CHECK_EQ(h.base(), (uint64_t)(int64_t)base);
+        CHECK_EQ(h.decode(INT_MAX), 8);
+        CHECK_EQ(h.base(), base == 1 ? 1 : 0); // 固定した値は、9 以上が来ても変えない
+    }
+    // 機種を決め直す境目: 1-8 の機種として読んでいるとき、8 では変わらず、9 ちょうどで 0-7 に直る
+    h.reset(-1);
+    CHECK_EQ(h.decode(0), 8);
+    CHECK_EQ(h.decode(8), 7);
+    CHECK_EQ(h.base(), 1);
+    CHECK_EQ(h.decode(9), 8);
+    CHECK_EQ(h.base(), 0);
+    h.reset(-1); // まだ決まっていないときに 9 が来ても 0-7
+    CHECK_EQ(h.decode(9), 8);
+    CHECK_EQ(h.base(), 0);
+    h.reset(7); // 0 と 1 のほかは、決まっていないのと同じ
+    CHECK_EQ(h.base(), (uint64_t)(int64_t)-1);
 }
 
 // キーボードの LED: 送れなかったら間を空けて送り直し、決まった回数でやめる。値が変わればすぐ送る
+// LED の送り直し (pix68k の決めごと): 失敗したら 1 倍、2 倍、4 倍、8 倍、16 倍、16 倍 (間隔の単位は呼ぶ側が渡す) だけ
+// 待って送り直し、送り直しは 6 回 (はじめの 1 回と合わせて 7 回) でやめる
 void testLedSender() {
     printf("led sender\n");
-    platform::LedSender l(10);
-    int calls = 0;
-    bool ok = false;
-    auto send = [&](int) {
+    using platform::LedSender;
+    CHECK_EQ(LedSender::MAX_TRIES, 7);
+    LedSender l(10);
+    int calls = 0, last = -1;
+    bool ok = true;
+    auto send = [&](int v) {
         calls++;
+        last = v;
         return ok;
     };
-    CHECK_EQ(l.update(1, 0, send), platform::LedSender::FAILED);
-    CHECK_EQ(l.tries(), 1);
-    // 10 経つまでは送らない
-    CHECK_EQ(l.update(1, 9, send), platform::LedSender::IDLE);
+    // 送れた値は、もう送らない
+    CHECK_EQ(l.update(1, 0, send), LedSender::SENT);
+    CHECK_EQ(l.update(1, 1000, send), LedSender::IDLE);
     CHECK_EQ(calls, 1);
-    CHECK_EQ(l.update(1, 10, send), platform::LedSender::FAILED);
-    CHECK_EQ(calls, 2);
-    // 次は 20 空ける
-    CHECK_EQ(l.update(1, 29, send), platform::LedSender::IDLE);
-    ok = true;
-    CHECK_EQ(l.update(1, 30, send), platform::LedSender::SENT);
-    CHECK_EQ(calls, 3);
-    CHECK_EQ(l.update(1, 1000, send), platform::LedSender::IDLE);
-    CHECK_EQ(calls, 3);
-    // 送れないキーボード: MAX_TRIES 回でやめる
+    CHECK_EQ(last, 1);
+    // 失敗したら、決まった時間のちょうどそのときから送り直す
     ok = false;
-    calls = 0;
-    uint64_t t = 1000;
-    for (int i = 0; i < 100; i++, t += 1000) l.update(2, t, send);
-    CHECK_EQ(calls, platform::LedSender::MAX_TRIES);
-    // 値が変わったら、すぐにまた送る
-    CHECK_EQ(l.update(3, t, send), platform::LedSender::FAILED);
-    CHECK_EQ(calls, platform::LedSender::MAX_TRIES + 1);
+    uint64_t t = 2000;
+    CHECK_EQ(l.update(2, t, send), LedSender::FAILED);
     CHECK_EQ(l.tries(), 1);
-    // 0 を送れた → 1 を送るのをあきらめた → 0 に戻した (送ってある値なので送らない) → 1 に変えた: 1 をまた送る
-    platform::LedSender m(10);
+    const int wait[] = {10, 20, 40, 80, 160, 160};
+    for (int i = 0; i < 6; i++) {
+        t += (uint64_t)wait[i];
+        CHECK_EQ(l.update(2, t - 1, send), LedSender::IDLE);
+        CHECK_EQ(calls, 2 + i);
+        CHECK_EQ(l.update(2, t, send), LedSender::FAILED);
+        CHECK_EQ(calls, 3 + i);
+        CHECK_EQ(l.tries(), 2 + i);
+    }
+    // やめたあとは、いくら待っても送らない
+    for (int i = 0; i < 20; i++) CHECK_EQ(l.update(2, t += 1000000, send), LedSender::IDLE);
+    CHECK_EQ(calls, 8);
+    CHECK_EQ(l.tries(), LedSender::MAX_TRIES);
+    // 値が変わったら、すぐに送り、回数と間隔も最初に戻る
+    CHECK_EQ(l.update(3, t, send), LedSender::FAILED);
+    CHECK_EQ(l.tries(), 1);
+    CHECK_EQ(l.update(3, t + 9, send), LedSender::IDLE);
+    CHECK_EQ(l.update(3, t + 10, send), LedSender::FAILED);
+    CHECK_EQ(l.update(5, t + 11, send), LedSender::FAILED); // 待っている間に変わったときも同じ
+    CHECK_EQ(l.update(5, t + 20, send), LedSender::IDLE);
+    CHECK_EQ(l.update(5, t + 21, send), LedSender::FAILED);
     ok = true;
-    CHECK_EQ(m.update(0, 0, send), platform::LedSender::SENT);
+    CHECK_EQ(l.update(0, t + 21, send), LedSender::SENT);
+    CHECK_EQ(l.tries(), 0);
+    // 0 を送れた → 1 をあきらめた → 0 に戻した (送ってある値なので送らない) → 1 に変えた: 1 をまた送る
     ok = false;
-    for (int i = 0; i < 100; i++) m.update(1, 1000 * (uint64_t)i, send);
-    CHECK_EQ(m.tries(), platform::LedSender::MAX_TRIES);
-    CHECK_EQ(m.update(0, 200000, send), platform::LedSender::IDLE);
+    for (int i = 0; i < 100; i++) l.update(1, t += 1000000, send);
+    CHECK_EQ(l.update(0, t, send), LedSender::IDLE);
     ok = true;
-    CHECK_EQ(m.update(1, 200001, send), platform::LedSender::SENT);
+    CHECK_EQ(l.update(1, t, send), LedSender::SENT);
+    // reset() のあとは、同じ値でもまた送る
+    l.reset();
+    CHECK_EQ(l.update(1, t, send), LedSender::SENT);
+    // 時刻が uint64_t の上限に近くても、送り直しの時刻の計算であふれない
+    ok = false;
+    LedSender late(10);
+    CHECK_EQ(late.update(1, UINT64_MAX - 5, send), LedSender::FAILED);
+    CHECK_EQ(late.update(1, UINT64_MAX, send), LedSender::IDLE);
+}
+
+// 溜めた移動量は int の範囲で飽和する (pix68k の決めごと)
+void testMouseTrackerHuge() {
+    printf("mouse tracker: huge moves\n");
+    platform::MouseTracker t(INT_MAX);
+    long long x = 0, y = 0;
+    bool full = true;
+    auto emit = [&](int dx, int dy, uint8_t) {
+        if (full) return false;
+        x += dx;
+        y += dy;
+        return true;
+    };
+    for (int i = 0; i < 3; i++) t.report(INT_MAX, INT_MIN, 0, emit);
+    t.report(-5, 7, 0, emit); // 飽和したあとも、逆向きの動きはそのまま足す
+    full = false;
+    CHECK_EQ(t.flush(emit), true);
+    CHECK_EQ(x == (long long)INT_MAX - 5, true);
+    CHECK_EQ(y == (long long)INT_MIN + 7, true);
 }
 
 void testGamePad() {
@@ -524,6 +584,28 @@ void testPadMenuInput() {
     CHECK_EQ(q.update(false, 1, A, true, out, ev, n), P::MENU);
     CHECK_EQ(n, 1);
     CHECK_EQ(ev[0], mk::ENTER);
+    // L1 / R1 はページ送り (#651)。押し続けたら繰り返す。配置の分からないゲームパッドと、メニューの外では使わない
+    const unsigned L1 = 1u << 5, R1 = 1u << 6;
+    P l;
+    l.reset();
+    CHECK_EQ(l.update(true, L1, 0, false, out, ev, n), P::PASS);
+    CHECK_EQ(l.update(true, L1, 0, true, out, ev, n), P::MENU); // 開く前から押していた
+    CHECK_EQ(n, 0);
+    CHECK_EQ(l.holds(mk::PAGE_UP), 0);
+    CHECK_EQ(l.update(true, 0, 0, true, out, ev, n), P::MENU);
+    CHECK_EQ(l.update(true, L1, 0, true, out, ev, n), P::MENU);
+    CHECK_EQ(n, 1);
+    CHECK_EQ(ev[0], mk::PAGE_UP);
+    CHECK_EQ(l.holds(mk::PAGE_UP), 1);
+    CHECK_EQ(l.update(true, R1, U | D | R | A | B | InputSink::JOY_LEFT, true, out, ev, n), P::MENU);
+    CHECK_EQ(n, 7);
+    CHECK_EQ(ev[6], mk::PAGE_DOWN);
+    CHECK_EQ(l.holds(mk::PAGE_UP), 0);
+    CHECK_EQ(l.holds(mk::PAGE_DOWN), 1);
+    l.closed();
+    CHECK_EQ(l.holds(mk::PAGE_DOWN), 0);
+    CHECK_EQ(q.update(false, L1, 0, true, out, ev, n), P::MENU);
+    CHECK_EQ(n, 0);
 }
 
 void testPadMenuStart() {
@@ -572,7 +654,25 @@ void testPadPairInput() {
     r = pp.update(in, false);
     CHECK_EQ(r.open, 1);
     CHECK_EQ(r.reset, 0);
+    CHECK_EQ(r.from, 0);
     in[0].buttons = 0;
+    r = pp.update(in, true);
+    // 2 台目の L1 を押したままでも、1 台目の A の案内は 1 台目に合わせる。2 台目を操作したら 2 台目
+    in[1].buttons = 1u << 5; // L1
+    r = pp.update(in, true);
+    CHECK_EQ(r.nEvents, 1);
+    CHECK_EQ(r.from, 1);
+    in[0].bits = A;
+    r = pp.update(in, true);
+    CHECK_EQ(r.nEvents, 1);
+    CHECK_EQ(r.from, 0);
+    in[0].bits = 0;
+    in[1].bits = B;
+    r = pp.update(in, true);
+    CHECK_EQ(r.nEvents, 1);
+    CHECK_EQ(r.from, 1);
+    in[1].bits = 0;
+    in[1].buttons = 0;
     r = pp.update(in, true);
     // 同じ更新で、1 台目が閉じ (Home)、2 台目が Start + Select: リセットしない
     in[0].buttons = HOME;
@@ -1262,6 +1362,7 @@ int main() {
     testMouseButtonMask();
     testPadHeldAcrossMixer();
     testMouseTracker();
+    testMouseTrackerHuge();
     testHidReportDescriptorInfo();
     testHidHatRange();
     testHatDecoder();

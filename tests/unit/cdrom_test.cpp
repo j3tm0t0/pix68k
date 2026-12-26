@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <algorithm>
 #include <initializer_list>
 
 #include "old_state_data.h"
@@ -157,6 +158,22 @@ int runCommand(Spc& s, int id, std::initializer_list<uint8_t> cdb, uint8_t* data
     CHECK_EQ(transferOut(s, Spc::PH_COMMAND, buf, (uint32_t)len), Spc::INTS_COMPLETE);
     if (n && (s.read(Spc::PSNS) & 7) == Spc::PH_DATA_IN) transferIn(s, Spc::PH_DATA_IN, data, n, got);
     CHECK_EQ(s.read(Spc::PSNS), Spc::PSNS_REQ | Spc::PSNS_BSY | Spc::PH_STATUS); // データのあとはステータス
+    const int st = manualIn(s);
+    CHECK_EQ(manualIn(s), 0);
+    CHECK_EQ(s.read(Spc::PSNS), 0);
+    return st;
+}
+
+// コマンドを送り、データアウトで data を送って、ステータスを返す (MODE SELECT 用)
+int runCommandOut(Spc& s, int id, std::initializer_list<uint8_t> cdb, const uint8_t* data, uint32_t n) {
+    if (!select(s, id)) return -1;
+    uint8_t buf[12];
+    int len = 0;
+    for (uint8_t b : cdb) buf[len++] = b;
+    CHECK_EQ(transferOut(s, Spc::PH_COMMAND, buf, (uint32_t)len), Spc::INTS_COMPLETE);
+    CHECK_EQ(s.read(Spc::PSNS) & 7, Spc::PH_DATA_OUT);
+    CHECK_EQ(transferOut(s, Spc::PH_DATA_OUT, data, n), Spc::INTS_COMPLETE);
+    CHECK_EQ(s.read(Spc::PSNS), Spc::PSNS_REQ | Spc::PSNS_BSY | Spc::PH_STATUS);
     const int st = manualIn(s);
     CHECK_EQ(manualIn(s), 0);
     CHECK_EQ(s.read(Spc::PSNS), 0);
@@ -751,8 +768,13 @@ void testPlay() {
     CHECK_EQ(be32(f.buf + 8) >= kTrack3, true);
     CHECK_EQ(cd.playing(), true);
 
-    // START STOP UNIT: Start = 1 だけでは止まらず、Start = 0 で止まる。READ と SEEK でも止まる
+    // START STOP UNIT: LoEj でなければ Start の値によらず止まる
+    // (CDDRV.SYS や SUSIE.x はコントロールコールの Stop を Start = 1 で送る)。
+    // READ と SEEK でも止まる
     CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x01, 0}), 0);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_NONE);
+    CHECK_EQ(cd.playing(), false);
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 60, 0, 0, 60, 0}), 0);
     CHECK_EQ(f.status(), CdDrive::AUDIO_PLAY);
     CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x00, 0}), 0);
     CHECK_EQ(f.status(), CdDrive::AUDIO_NONE);
@@ -777,6 +799,565 @@ void testPlay() {
     f.s.write(Spc::SCMD, 0);
     f.s.write(Spc::INTS, 0xff);
     CHECK_EQ(cd.playing(), false);
+}
+
+// MODE SELECT ページ 0Eh (音量とチャネル選択)
+void testVolume() {
+    printf("mode select audio page\n");
+    Fixture f;
+    CdDrive& cd = f.cd();
+    int16_t out[2 * 588];
+    auto modeSelect6 = [&](uint8_t flags, uint8_t sel0, uint8_t vol0, uint8_t sel1, uint8_t vol1) {
+        uint8_t list[4 + 16] = {};
+        list[4] = 0x0e;
+        list[5] = 14;
+        list[6] = flags;
+        list[4 + 8] = sel0;
+        list[4 + 9] = vol0;
+        list[4 + 10] = sel1;
+        list[4 + 11] = vol1;
+        return runCommandOut(f.s, 6, {0x15, 0x10, 0, 0, sizeof list, 0}, list, sizeof list);
+    };
+    // 論理ブロック 60 から再生。既定では PCM そのまま
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 60, 0, 0, 60, 0}), 0);
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(out[0], pcmLeft(60, 0));
+    CHECK_EQ(out[1], pcmRight(60, 0));
+    // 音量を左 128、右 0 にする (フェードアウトの途中と同じ)。次のフレームから効く
+    CHECK_EQ(modeSelect6(0x04, 1, 128, 2, 0), 0);
+    CHECK_EQ(cd.audioVolume(0), 128);
+    CHECK_EQ(cd.audioVolume(1), 0);
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(out[0], pcmLeft(60, 441) * 128 / 255);
+    CHECK_EQ(out[1], 0);
+    // MODE SENSE: 今の値 (PC = 0) は設定した音量、既定の値 (PC = 2) は最大、変えられるビット (PC = 1) は音量が全部 1
+    CHECK_EQ(f.run({0x1a, 0x08, 0x0e, 0, 255, 0}, 255), 0);
+    CHECK_EQ(f.buf[13], 128);
+    CHECK_EQ(f.buf[15], 0);
+    CHECK_EQ(f.run({0x1a, 0x08, 0x8e, 0, 255, 0}, 255), 0);
+    CHECK_EQ(f.buf[13], 0xff);
+    CHECK_EQ(f.buf[15], 0xff);
+    CHECK_EQ(f.run({0x1a, 0x08, 0x4e, 0, 255, 0}, 255), 0);
+    CHECK_EQ(f.buf[12], 0x0f);
+    CHECK_EQ(f.buf[13], 0xff);
+    // チャネルを入れ替える (出力 0 にチャネル 1、出力 1 にチャネル 0)
+    CHECK_EQ(modeSelect6(0x04, 2, 255, 1, 255), 0);
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(out[0], pcmRight(61, 294));
+    CHECK_EQ(out[1], pcmLeft(61, 294));
+    // MODE SELECT(10) でも戻せる (ヘッダ 8 バイト + ページ)
+    {
+        uint8_t list[8 + 16] = {};
+        list[8] = 0x0e;
+        list[9] = 14;
+        list[10] = 0x04;
+        list[8 + 8] = 1;
+        list[8 + 9] = 255;
+        list[8 + 10] = 2;
+        list[8 + 11] = 255;
+        CHECK_EQ(runCommandOut(f.s, 6, {0x55, 0x10, 0, 0, 0, 0, 0, 0, sizeof list, 0}, list, sizeof list), 0);
+    }
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(out[0], pcmLeft(62, 147));
+    CHECK_EQ(out[1], pcmRight(62, 147));
+    // SOTC: トラックの境目 (トラック 2 の終わり = 論理ブロック 150) で止まる
+    CHECK_EQ(modeSelect6(0x06, 1, 255, 2, 255), 0);
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 145, 0, 0, 20, 0}), 0);
+    uint32_t lba = 145, fr = 0;
+    CHECK_EQ(checkFrames(cd, 4000000, lba, fr), 5 * 588);
+    CHECK_EQ(lba, 150);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_DONE);
+    CHECK_EQ(modeSelect6(0x04, 1, 255, 2, 255), 0);
+}
+
+// START STOP UNIT (コマンド 1Bh): LoEj でないときは Start の値によらず止まる。
+// CDDRV.SYS や SUSIE.x は CD コントロールコールの Stop を Start = 1 で送るため
+void testStartStopUnit() {
+    printf("start stop unit\n");
+    Fixture f;
+    CdDrive& cd = f.cd();
+    int16_t out[2 * 588];
+    // 再生していないときの Start = 1 はエラーではない
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x01, 0}), 0);
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 60, 0, 0, 60, 0}), 0);
+    CHECK_EQ(cd.produce(40000, out, 441), 441);
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x01, 0}), 0);
+    CHECK_EQ(cd.playing(), false);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_NONE);
+    CHECK_EQ(cd.produce(40000, out, 441), 0);
+}
+
+// START STOP UNIT: 一時停止中、トレイの操作 (LoEj = 1) との違い、媒体がないとき
+void testStartStopStates() {
+    printf("start stop unit: paused / load and eject / no medium\n");
+    Fixture f;
+    CdDrive& cd = f.cd();
+    int16_t out[2 * 588];
+    for (uint8_t start : {(uint8_t)0, (uint8_t)1}) {
+        // 一時停止中でも止まる。位置はそのままで、再開はできない (COMMAND SEQUENCE ERROR)
+        CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 60, 0, 0, 60, 0}), 0);
+        CHECK_EQ(cd.produce(80000, out, 588), 588);
+        CHECK_EQ(cd.produce(0, out, 588), 882 - 588);
+        CHECK_EQ(f.run({0x4b, 0, 0, 0, 0, 0, 0, 0, 0, 0}), 0);
+        CHECK_EQ(f.status(), CdDrive::AUDIO_PAUSED);
+        CHECK_EQ(f.run({0x1b, 0, 0, 0, start, 0}), 0);
+        CHECK_EQ(f.status(), CdDrive::AUDIO_NONE);
+        CHECK_EQ(cd.position(), 61);
+        CHECK_EQ(f.run({0x4b, 0, 0, 0, 0, 0, 0, 0, 1, 0}), 2);
+        CHECK_EQ(f.sense(), 0x052c00);
+        // 止まっているときに 2 回目を送っても正常に終わる。Immed (バイト 1 の bit0) が 1 でも同じ
+        CHECK_EQ(f.run({0x1b, 1, 0, 0, start, 0}), 0);
+        CHECK_EQ(f.run({0x00, 0, 0, 0, 0, 0}), 0); // 媒体はそのまま使える
+    }
+    // トレイが閉じているときの LoEj = 1、Start = 1 (入れる) は何もしない
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 60, 0, 0, 60, 0}), 0);
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x03, 0}), 0);
+    CHECK_EQ(cd.playing(), true);
+    // 取り出しを禁止しているときの LoEj = 1、Start = 0 (取り出す) はエラーで、再生は続く。LoEj = 0 なら禁止していても止まる
+    CHECK_EQ(f.run({0x1e, 0, 0, 0, 1, 0}), 0);
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x02, 0}), 2);
+    CHECK_EQ(f.sense(), 0x055302);
+    CHECK_EQ(cd.playing(), true);
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x01, 0}), 0);
+    CHECK_EQ(cd.playing(), false);
+    CHECK_EQ(cd.trayOpen(), false);
+    CHECK_EQ(f.run({0x1e, 0, 0, 0, 0, 0}), 0);
+    // 取り出すと止まる。媒体がなくても LoEj = 0 はエラーにならない
+    CHECK_EQ(f.run({0x45, 0, 0, 0, 0, 60, 0, 0, 60, 0}), 0);
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x02, 0}), 0);
+    CHECK_EQ(cd.playing(), false);
+    CHECK_EQ(cd.trayOpen(), true);
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x01, 0}), 0);
+    CHECK_EQ(cd.trayOpen(), true);
+}
+
+// ページ 0Eh の 16 バイト
+struct AudioPage {
+    uint8_t b[16] = {0x0e, 14, 0x04, 0, 0, 0, 0, 0, 1, 255, 2, 255, 0, 0, 0, 0};
+    AudioPage(uint8_t flags, uint8_t sel0, uint8_t vol0, uint8_t sel1, uint8_t vol1) {
+        b[2] = flags;
+        b[8] = sel0;
+        b[9] = vol0;
+        b[10] = sel1;
+        b[11] = vol1;
+    }
+};
+
+// MODE SELECT のパラメータの長さと形: 正しいものだけを反映し、断るときは何も変えない
+void testModeSelectList() {
+    printf("mode select parameter list\n");
+    Fixture f;
+    CdDrive& cd = f.cd();
+    uint8_t list[600];
+    // MODE SELECT(6)。pf は CDB のバイト 1
+    auto select6 = [&](uint32_t n, uint8_t pf = 0x10) {
+        return n ? runCommandOut(f.s, 6, {0x15, pf, 0, 0, (uint8_t)n, 0}, list, n) : f.run({0x15, pf, 0, 0, 0, 0});
+    };
+    auto put = [&](uint32_t at, const AudioPage& p) { memcpy(list + at, p.b, 16); };
+    const AudioPage half(0x04, 1, 128, 2, 64);
+    // 今の値が既定のままか / half になったか。どちらでも、次の試験のために既定に戻す
+    auto isDefault = [&]() {
+        const bool d = cd.audioVolume(0) == 255 && cd.audioVolume(1) == 255;
+        cd.resetAudioPage();
+        return d;
+    };
+    auto isHalf = [&]() {
+        const bool h = cd.audioVolume(0) == 128 && cd.audioVolume(1) == 64;
+        cd.resetAudioPage();
+        return h;
+    };
+    memset(list, 0, sizeof list);
+    // 長さ 0: 何も転送せず、エラーではない。ヘッダだけも同じ
+    CHECK_EQ(select6(0), 0);
+    CHECK_EQ(select6(4), 0);
+    CHECK_EQ(isDefault(), true);
+    // ヘッダの途中、ページの途中 (1 バイト目だけ、最後の 1 バイトが足りない) で終わる: PARAMETER LIST LENGTH ERROR
+    put(4, half);
+    for (uint32_t n : {1u, 3u, 5u, 6u, 19u}) {
+        CHECK_EQ(select6(n), 2);
+        CHECK_EQ(f.sense(), 0x051a00);
+        CHECK_EQ(isDefault(), true);
+        CHECK_EQ(select6(n, 0), 0); // PF = 0 ではエラーにしない
+        CHECK_EQ(isDefault(), true);
+    }
+    CHECK_EQ(select6(20), 0);
+    CHECK_EQ(isHalf(), true);
+    CHECK_EQ(select6(20, 0), 0); // PF = 0 でも、ページの並びとして読めれば反映する
+    CHECK_EQ(isHalf(), true);
+    // ページ 0Eh の長さが違う: INVALID FIELD IN PARAMETER LIST
+    for (uint8_t len : {0, 13, 15, 255}) {
+        memset(list, 0, sizeof list);
+        put(4, half);
+        list[5] = len;
+        const uint32_t n = len > 14 ? 24 : 6u + len;
+        CHECK_EQ(select6(n), 2);
+        CHECK_EQ(f.sense(), 0x052600);
+        CHECK_EQ(isDefault(), true);
+    }
+    // ブロックディスクリプタ付き。ブロックディスクリプタが途中で終わる / 長さの値だけが大きい
+    memset(list, 0, sizeof list);
+    list[3] = 8;
+    list[4 + 6] = 8; // 2048 バイト
+    CHECK_EQ(select6(12), 0);
+    CHECK_EQ(select6(12, 0), 0);
+    put(12, half);
+    CHECK_EQ(select6(28), 0);
+    CHECK_EQ(isHalf(), true);
+    CHECK_EQ(select6(11), 2);
+    CHECK_EQ(f.sense(), 0x051a00);
+    list[3] = 255;
+    CHECK_EQ(select6(28), 2);
+    CHECK_EQ(f.sense(), 0x051a00);
+    CHECK_EQ(isDefault(), true);
+    // ほかのページのあと。知らないページは飛ばす。0Eh が 2 つあれば、あとのもの
+    memset(list, 0, sizeof list);
+    list[4] = 0x01;
+    list[5] = 6;
+    list[12] = 0x2a;
+    list[13] = 3;
+    put(17, AudioPage(0x04, 1, 1, 2, 1));
+    put(33, half);
+    CHECK_EQ(select6(49), 0);
+    CHECK_EQ(isHalf(), true);
+    // 正しい 0Eh のあとのページが途中で終わる: 0Eh も反映しない
+    memset(list, 0, sizeof list);
+    put(4, half);
+    list[20] = 0x01;
+    list[21] = 6;
+    CHECK_EQ(select6(24), 2);
+    CHECK_EQ(f.sense(), 0x051a00);
+    CHECK_EQ(isDefault(), true);
+    // MODE SELECT(10): ヘッダは 8 バイト、ブロックディスクリプタの長さは 16 ビット
+    memset(list, 0, sizeof list);
+    list[7] = 8;
+    put(16, half);
+    CHECK_EQ(runCommandOut(f.s, 6, {0x55, 0x10, 0, 0, 0, 0, 0, 0, 32, 0}, list, 32), 0);
+    CHECK_EQ(isHalf(), true);
+    CHECK_EQ(runCommandOut(f.s, 6, {0x55, 0x10, 0, 0, 0, 0, 0, 0, 7, 0}, list, 7), 2);
+    CHECK_EQ(f.sense(), 0x051a00);
+    list[6] = 1; // 264 バイト
+    CHECK_EQ(runCommandOut(f.s, 6, {0x55, 0x10, 0, 0, 0, 0, 0, 0, 32, 0}, list, 32), 2);
+    CHECK_EQ(f.sense(), 0x051a00);
+    CHECK_EQ(f.run({0x55, 0x10, 0, 0, 0, 0, 0, 0, 0, 0}), 0);
+    CHECK_EQ(isDefault(), true);
+    // 256 バイト (SPC の中のバッファの大きさ) より長くても、送る側の言った長さまで確かめて反映する。
+    // 0Eh は、境目の前、境目をまたぐところ、境目のあとのどこにあってもよい
+    auto select10 = [&](uint32_t n, uint8_t flags = 0x10) {
+        return runCommandOut(f.s, 6, {0x55, flags, 0, 0, 0, 0, 0, (uint8_t)(n >> 8), (uint8_t)n, 0}, list, n);
+    };
+    for (uint32_t at : {8u, 240u, 250u, 255u, 256u, 400u, 584u}) {
+        memset(list, 0, sizeof list);
+        if (at > 8) { // 手前は、知らないページ 2 つで埋める (長さは 1 バイトなので、1 つでは届かない)
+            const uint32_t first = (at - 8) / 2, second = at - 8 - first;
+            list[8] = 0x2a;
+            list[9] = (uint8_t)(first - 2);
+            list[8 + first] = 0x2b;
+            list[9 + first] = (uint8_t)(second - 2);
+        }
+        put(at, half);
+        CHECK_EQ(select10(at + 16), 0);
+        CHECK_EQ(isHalf(), true);
+        CHECK_EQ(select10(at + 15), 2); // 1 バイト足りない
+        CHECK_EQ(f.sense(), 0x051a00);
+        CHECK_EQ(isDefault(), true);
+    }
+    // 257 バイト: 正しい 0Eh のあとのページが、送る長さより 1 バイト長い。0Eh も反映しない
+    memset(list, 0, sizeof list);
+    put(8, half);
+    list[24] = 0x2a;
+    list[25] = 232;
+    CHECK_EQ(select10(257), 2);
+    CHECK_EQ(f.sense(), 0x051a00);
+    CHECK_EQ(isDefault(), true);
+    CHECK_EQ(select10(257, 0), 0); // PF = 0 ではエラーにせず、反映もしない
+    CHECK_EQ(isDefault(), true);
+    list[25] = 231; // ちょうど
+    CHECK_EQ(select10(257), 0);
+    CHECK_EQ(isHalf(), true);
+    // ブロックディスクリプタの長さが、送る長さを超える / 256 バイトを超えて続く
+    memset(list, 0, sizeof list);
+    list[6] = 2; // 512 バイト
+    CHECK_EQ(select10(519), 2);
+    CHECK_EQ(f.sense(), 0x051a00);
+    CHECK_EQ(select10(520), 0);
+    put(520, half);
+    CHECK_EQ(select10(536), 0);
+    CHECK_EQ(isHalf(), true);
+    // 256 バイトより後ろの 0Eh の長さが違う
+    list[521] = 13;
+    CHECK_EQ(select10(536), 2);
+    CHECK_EQ(f.sense(), 0x052600);
+    CHECK_EQ(isDefault(), true);
+    // ハード転送でなく、1 バイトずつのマニュアル転送でも同じ
+    memset(list, 0, sizeof list);
+    put(4, half);
+    CHECK_EQ(select(f.s, 6), true);
+    const uint8_t cdb[6] = {0x15, 0x10, 0, 0, 20, 0};
+    transferOut(f.s, Spc::PH_COMMAND, cdb, 6);
+    f.s.write(Spc::PCTL, Spc::PH_DATA_OUT);
+    for (int i = 0; i < 20; i++) {
+        f.s.write(Spc::TEMP, list[i]);
+        f.s.write(Spc::SCMD, Spc::CMD_SET_ACK);
+        f.s.write(Spc::SCMD, Spc::CMD_RESET_ACK);
+    }
+    f.s.write(Spc::PCTL, Spc::PH_STATUS);
+    CHECK_EQ(manualIn(f.s), 0);
+    CHECK_EQ(manualIn(f.s), 0);
+    CHECK_EQ(isHalf(), true);
+    CHECK_EQ(f.run({0x00, 0, 0, 0, 0, 0}), 0);
+}
+
+// 規格 (SCSI-2 の 8.2.8) ではエラーになるが、受け入れる送り方。MODE SELECT を受け取って捨てていたときは GOOD だったので、
+// 動いていたソフトをエラーにしないため
+void testModeSelectLenient() {
+    printf("mode select: accepted although scsi-2 rejects them\n");
+    Fixture f;
+    CdDrive& cd = f.cd();
+    uint8_t list[80];
+    const AudioPage half(0x04, 1, 128, 2, 64);
+    auto start = [&](uint32_t at) {
+        memset(list, 0, sizeof list);
+        memcpy(list + at, half.b, 16);
+        cd.resetAudioPage();
+    };
+    auto accepted = [&](uint32_t n, bool ten = false, uint8_t flags = 0x10) {
+        const int st = ten ? runCommandOut(f.s, 6, {0x55, flags, 0, 0, 0, 0, 0, 0, (uint8_t)n, 0}, list, n)
+                           : runCommandOut(f.s, 6, {0x15, flags, 0, 0, (uint8_t)n, 0}, list, n);
+        return st == 0 && cd.audioVolume(0) == 128 && cd.audioVolume(1) == 64;
+    };
+    // 正しいページのあとに 0 だけが余っている (奇数個でも偶数個でも)
+    for (uint32_t extra = 0; extra <= 19; extra++) {
+        for (bool ten : {false, true}) {
+            const uint32_t at = ten ? 8 : 4;
+            start(at);
+            CHECK_EQ(accepted(at + 16 + extra, ten), true);
+        }
+    }
+    // 余りが 0 でなければ、途中で終わったページとしてエラーになる
+    start(4);
+    list[20] = 0x01;
+    CHECK_EQ(accepted(21), false);
+    CHECK_EQ(f.sense(), 0x051a00);
+    CHECK_EQ(cd.audioVolume(0), 255);
+    start(4);
+    list[22] = 0x01; // 00 00 のあとに 1 バイト
+    CHECK_EQ(accepted(23), false);
+    CHECK_EQ(f.sense(), 0x051a00);
+    // SP = 1 (設定を保存する)。規格では、保存できない装置は INVALID FIELD IN CDB。設定は反映するが、保存はしない
+    for (bool ten : {false, true}) {
+        const uint32_t at = ten ? 8 : 4;
+        start(at);
+        CHECK_EQ(accepted(at + 16, ten, 0x11), true);
+    }
+    // PS = 1、予約のビット、Immed = 0、1 秒あたりのブロック数、扱えないブロックの大きさ。規格では INVALID FIELD IN PARAMETER LIST
+    start(4);
+    list[4] |= 0x80;
+    CHECK_EQ(accepted(20), true);
+    start(4);
+    list[4 + 2] = 0xf9;
+    list[4 + 3] = list[4 + 4] = 0xff;
+    list[4 + 8] |= 0xf0;
+    CHECK_EQ(accepted(20), true);
+    start(4);
+    list[4 + 5] = 0x88;
+    list[4 + 7] = 75;
+    CHECK_EQ(accepted(20), true);
+    start(12);
+    list[0] = list[1] = list[2] = 0xff;
+    list[3] = 8;
+    list[4 + 6] = 2; // 512 バイト
+    CHECK_EQ(accepted(28), true);
+    // 受け入れても、変えられない値は変わらない
+    CHECK_EQ(f.run({0x1a, 0, 0x0e, 0, 255, 0}, 255), 0);
+    CHECK_EQ(be32(f.buf + 8), 2048);
+    CHECK_EQ(f.buf[12 + 2], 0x04);
+    CHECK_EQ(f.buf[12 + 5] | f.buf[12 + 7], 0);
+}
+
+// チャネルの選択と音量の組み合わせ、MODE SENSE の 4 つの PC、リセットと媒体の入れ替えのあとの値
+void testAudioPageValues() {
+    printf("audio page: channels, volumes, mode sense, reset\n");
+    Fixture f;
+    CdDrive& cd = f.cd();
+    int16_t out[2 * 588];
+    auto set = [&](const AudioPage& p) {
+        uint8_t list[20] = {};
+        memcpy(list + 4, p.b, 16);
+        return runCommandOut(f.s, 6, {0x15, 0x10, 0, 0, sizeof list, 0}, list, sizeof list);
+    };
+    // 出力 0 の選択 16 通りと、いくつかの音量。音量 255 と既定の選択では元の値のまま、0 では無音
+    for (int sel = 0; sel < 16; sel++) {
+        for (int vol : {0, 1, 127, 255}) {
+            CHECK_EQ(set(AudioPage(0x04, (uint8_t)sel, (uint8_t)vol, (uint8_t)(15 - sel), 255)), 0);
+            CHECK_EQ(cd.play(60, 120), true);
+            CHECK_EQ(cd.produce(40000, out, 588), 441);
+            int diff = 0;
+            for (uint32_t i = 0; i < 441; i++) {
+                const int l = pcmLeft(60, i), r = pcmRight(60, i);
+                auto pick = [&](int s) { return (s & 3) == 3 ? (l + r) / 2 : s & 1 ? l : s & 2 ? r : 0; };
+                diff += out[2 * i] != pick(sel) * vol / 255;
+                diff += out[2 * i + 1] != pick(15 - sel);
+            }
+            CHECK_EQ(diff, 0);
+        }
+    }
+    // MODE SENSE: 今の値に、出力 2 / 3 の値と SOTC も入る。Immed に 0 を送っても 1 のまま、予約のところは 0
+    // (予約のビットや変えられない項目を送るのは規格に合わない。testModeSelectLenient() を参照)
+    AudioPage p(0xfb, 0xf2, 10, 0xf1, 20);
+    p.b[5] = 0x88;
+    p.b[7] = 75;
+    p.b[12] = 0x04;
+    p.b[13] = 30;
+    p.b[14] = 0x08;
+    p.b[15] = 40;
+    CHECK_EQ(set(p), 0);
+    const uint8_t now[16] = {0x0e, 14, 0x06, 0, 0, 0, 0, 0, 2, 10, 1, 20, 4, 30, 8, 40};
+    const uint8_t mask[16] = {0x0e, 14, 0x02, 0, 0, 0, 0, 0, 0x0f, 0xff, 0x0f, 0xff, 0x0f, 0xff, 0x0f, 0xff};
+    const uint8_t def[16] = {0x0e, 14, 0x04, 0, 0, 0, 0, 0, 1, 255, 2, 255, 0, 0, 0, 0};
+    const uint8_t* const want[3] = {now, mask, def};
+    for (int pc = 0; pc < 3; pc++) {
+        CHECK_EQ(f.run({0x1a, 0x08, (uint8_t)(pc << 6 | 0x0e), 0, 255, 0}, 255), 0);
+        CHECK_EQ(f.got, 20);
+        CHECK_EQ(memcmp(f.buf + 4, want[pc], 16), 0);
+        // 3Fh (全部) と MODE SENSE(10) でも同じ。変えられるビットでは、ほかのページは全部 0
+        CHECK_EQ(f.run({0x5a, 0x08, (uint8_t)(pc << 6 | 0x3f), 0, 0, 0, 0, 0, 255, 0}, 255), 0);
+        CHECK_EQ(f.got, 8 + 8 + 8 + 16);
+        CHECK_EQ(memcmp(f.buf + 8 + 16, want[pc], 16), 0);
+        CHECK_EQ(f.buf[8 + 8 + 5], pc == 1 ? 0 : 60);
+        CHECK_EQ(f.buf[8 + 8 + 7], pc == 1 ? 0 : 75);
+        CHECK_EQ(f.buf[8 + 8 + 3], pc == 1 ? 0 : 0x0d);
+    }
+    CHECK_EQ(f.run({0x1a, 0x08, 0xce, 0, 255, 0}, 255), 2);
+    CHECK_EQ(f.sense(), 0x053900);
+    // 媒体の入れ替え、トレイの開け閉めでは変わらない。媒体がなくても読み書きできる
+    f.s.changeCd(&f.img, &f.toc);
+    CHECK_EQ(cd.audioVolume(0), 10);
+    CHECK_EQ(f.run({0x00, 0, 0, 0, 0, 0}), 2); // UNIT ATTENTION
+    CHECK_EQ(f.run({0x1b, 0, 0, 0, 0x02, 0}), 0);
+    CHECK_EQ(cd.audioVolume(0), 10);
+    p.b[9] = 11;
+    CHECK_EQ(set(p), 0);
+    CHECK_EQ(cd.audioVolume(0), 11);
+    // SPC (X68000) のリセット、SCSI バスのリセット、BUS DEVICE RESET では既定に戻り、再生も止まる
+    auto check = [&]() {
+        CHECK_EQ(cd.playing(), false);
+        CHECK_EQ(f.run({0x1a, 0x08, 0x0e, 0, 255, 0}, 255), 0);
+        CHECK_EQ(memcmp(f.buf + 4, def, 16), 0);
+        CHECK_EQ(set(p), 0);
+        CHECK_EQ(cd.play(60, 120), true);
+    };
+    // 本体と SCSI バスのリセットでは UNIT ATTENTION を出さない (check() の MODE SENSE が GOOD になる)
+    initSpc(f.s);
+    check();
+    f.s.write(Spc::SCMD, Spc::SCMD_RST);
+    f.s.write(Spc::SCMD, 0);
+    f.s.write(Spc::INTS, 0xff);
+    check();
+    // BUS DEVICE RESET では、次のコマンドに 1 回だけ UNIT ATTENTION (06/29/00) を返す (SCSI-2 の 6.6.3)
+    auto deviceReset = [&]() {
+        f.s.write(Spc::SCMD, Spc::CMD_SET_ATN);
+        CHECK_EQ(select(f.s, 6), true);
+        CHECK_EQ(f.s.read(Spc::PSNS) & 7, Spc::PH_MSG_OUT);
+        const uint8_t message = 0x0c;
+        transferOut(f.s, Spc::PH_MSG_OUT, &message, 1);
+        CHECK_EQ(f.s.read(Spc::PSNS) & Spc::PSNS_BSY, 0);
+    };
+    deviceReset();
+    CHECK_EQ(f.run({0x12, 0, 0, 0, 36, 0}, 36), 0); // INQUIRY では消えない
+    CHECK_EQ(f.run({0x00, 0, 0, 0, 0, 0}), 2);
+    CHECK_EQ(f.sense(), 0x062900);
+    CHECK_EQ(f.run({0x00, 0, 0, 0, 0, 0}), 0);
+    check();
+    deviceReset(); // 次のコマンドが REQUEST SENSE なら、そこで返す
+    CHECK_EQ(f.sense(), 0x062900);
+    CHECK_EQ(f.sense(), 0);
+    check();
+    // 知らせる前に媒体を入れ替えたら、リセット、入れ替えの順に 1 回ずつ
+    deviceReset();
+    f.s.changeCd(&f.img, &f.toc);
+    CHECK_EQ(f.run({0x00, 0, 0, 0, 0, 0}), 2);
+    CHECK_EQ(f.sense(), 0x062900);
+    CHECK_EQ(f.run({0x00, 0, 0, 0, 0, 0}), 2);
+    CHECK_EQ(f.sense(), 0x062800);
+    // 媒体がなくても知らせる。そのあとは NOT READY
+    f.s.changeCd(nullptr, nullptr);
+    deviceReset();
+    CHECK_EQ(f.run({0x00, 0, 0, 0, 0, 0}), 2);
+    CHECK_EQ(f.sense(), 0x062900);
+    CHECK_EQ(f.run({0x00, 0, 0, 0, 0, 0}), 2);
+    CHECK_EQ(f.sense(), 0x023a00);
+    f.s.changeCd(&f.img, &f.toc);
+    CHECK_EQ(f.sense(), 0x062800);
+    // 知らせる前に本体か SCSI バスをリセットしたら、消える
+    deviceReset();
+    initSpc(f.s);
+    check();
+    deviceReset();
+    f.s.write(Spc::SCMD, Spc::SCMD_RST);
+    f.s.write(Spc::SCMD, 0);
+    f.s.write(Spc::INTS, 0xff);
+    check();
+}
+
+// SOTC (Stop On Track Crossing): 再生の途中と一時停止中に変えてもすぐ反映する。PLAY AUDIO TRACK INDEX
+void testTrackCrossing() {
+    printf("stop on track crossing\n");
+    Fixture f;
+    CdDrive& cd = f.cd();
+    auto sotc = [&](bool on) {
+        uint8_t list[20] = {};
+        memcpy(list + 4, AudioPage(on ? 0x06 : 0x04, 1, 255, 2, 255).b, 16);
+        CHECK_EQ(runCommandOut(f.s, 6, {0x15, 0x10, 0, 0, sizeof list, 0}, list, sizeof list), 0);
+    };
+    const uint32_t kBlock = 53334; // 1 ブロック (588 フレーム) に足りるクロック数
+    // 始めてから SOTC = 1: トラック 2 の終わりで止まる
+    CHECK_EQ(cd.play(148, 160), true);
+    uint32_t lba = 148, fr = 0;
+    CHECK_EQ(checkFrames(cd, kBlock, lba, fr), 588);
+    sotc(true);
+    CHECK_EQ(checkFrames(cd, 40 * kBlock, lba, fr), 588);
+    CHECK_EQ(lba, 150);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_DONE);
+    // SOTC = 1 で始めて、一時停止中に 0 に戻す: PLAY AUDIO で指定した終わりまで続く
+    CHECK_EQ(cd.play(148, 160), true);
+    lba = 148;
+    fr = 0;
+    CHECK_EQ(checkFrames(cd, kBlock, lba, fr), 588);
+    CHECK_EQ(cd.pause(false), true);
+    sotc(false);
+    CHECK_EQ(cd.pause(true), true);
+    CHECK_EQ(checkFrames(cd, 40 * kBlock, lba, fr), 11 * 588);
+    CHECK_EQ(lba, 160);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_DONE);
+    // トラック 3 に入ってから SOTC = 1: トラック 3 の中の、指定した終わりまで
+    CHECK_EQ(cd.play(149, 153), true);
+    lba = 149;
+    fr = 0;
+    CHECK_EQ(checkFrames(cd, kBlock, lba, fr), 588);
+    sotc(true);
+    CHECK_EQ(checkFrames(cd, 40 * kBlock, lba, fr), 3 * 588);
+    CHECK_EQ(lba, 153);
+    // 境目まで来て、まだ「終わった」になっていないところで SOTC = 0 にしても、次のトラックへは進まない
+    CHECK_EQ(cd.play(149, 160), true);
+    static int16_t out[2 * 588];
+    CHECK_EQ(cd.produce(kBlock, out, 588), 588);
+    CHECK_EQ(cd.playing(), true);
+    sotc(false);
+    CHECK_EQ(cd.produce(kBlock, out, 588), 0);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_DONE);
+    // PLAY AUDIO TRACK INDEX: 始まりがないインデックスなら、SOTC = 0 では次のトラックから、1 ではエラー (今の再生は続く)
+    CHECK_EQ(f.run({0x48, 0, 0, 0, 2, 2, 0, 3, 1, 0}), 0);
+    CHECK_EQ(cd.position(), kTrack3);
+    sotc(true);
+    CHECK_EQ(f.run({0x48, 0, 0, 0, 2, 2, 0, 3, 1, 0}), 2);
+    CHECK_EQ(f.sense(), 0x052400);
+    CHECK_EQ(cd.playing(), true);
+    // トラック 2 から 3 までを指定しても、トラック 2 の終わりで止まる
+    CHECK_EQ(f.run({0x48, 0, 0, 0, 2, 1, 0, 3, 1, 0}), 0);
+    int total = 0, n = 0;
+    for (uint32_t c = 300 * kBlock; (n = cd.produce(c, out, 588)) > 0; c = 0) total += n;
+    CHECK_EQ(total, (int)(kTrack3 - kTrack2) * 588);
+    CHECK_EQ(f.status(), CdDrive::AUDIO_DONE);
 }
 
 // 再生がデータトラックに入ったら止まり、次のコマンドに遅れて知らせるエラーを返す
@@ -1633,6 +2214,10 @@ void testJournal() {
                 }
                 CHECK_EQ(cd.playing(), true);
             }
+            if (i == 12 || i == 45) {
+                // 音量とチャネルは記録する側が掛ける (読み手には掛けたあとのフレームだけが届く)
+                cd.setAudioPage(AudioPage(0x04, i == 12 ? 2 : 3, 90, 1, i == 12 ? 0 : 200).b);
+            }
             if (i == 20) CHECK_EQ(cd.pause(false), true);
             if (i == 25) CHECK_EQ(cd.pause(true), true);
             if (i == 40) CHECK_EQ(cd.play(3, 30), true);
@@ -1784,6 +2369,333 @@ void testState() {
     delete m;
 }
 
+// 中身を書き換えたステートの、ヘッダの CRC を直す
+void fixCrc(uint8_t* data, size_t size) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = x68k::STATE_HEADER_SIZE; i < size; i++) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; k++) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0);
+    }
+    crc = ~crc;
+    for (int i = 0; i < 4; i++) data[56 + i] = (uint8_t)(crc >> (8 * i));
+}
+
+// MODE SELECT(10) のパラメータを送っている途中でステートを保存し、ほかのことをしてから読んで、続きを送る
+void testStateMidModeSelect() {
+    printf("machine: state in the middle of a mode select\n");
+    makeBin();
+    CdToc toc;
+    makeToc(toc);
+    x68k::HardDiskImage img;
+    img.load(g_bin, sizeof g_bin, 1, true);
+    x68k::Machine* m = makeMachine();
+    if (!m) {
+        failures++;
+        return;
+    }
+    m->attachScsi(6, &img, true, &toc);
+    m->powerOn();
+    Spc& s = m->spc();
+    CdDrive& cd = *m->cdDrive();
+    const size_t cap = x68k::stateSize(*m) + 4096;
+    uint8_t* st = new uint8_t[cap];
+    // ヘッダ 8、ブロックディスクリプタ 8、ページ 0Eh、知らないページ (ok なら 284 バイトちょうどまで。でなければ 1 バイト足りない)
+    uint8_t list[284] = {};
+    list[7] = 8;
+    memcpy(list + 16, AudioPage(0x04, 1, 128, 2, 64).b, 16);
+    list[32] = 0x2a;
+    const uint8_t cdb[10] = {0x55, 0x10, 0, 0, 0, 0, 0, 1, 28, 0};
+    auto start = [&]() {
+        initSpc(s);
+        CHECK_EQ(select(s, 6), true);
+        transferOut(s, Spc::PH_COMMAND, cdb, 10);
+    };
+    auto send = [&](uint32_t from, uint32_t to) {
+        if (from == to) return;
+        startTransfer(s, Spc::PH_DATA_OUT, to - from);
+        for (uint32_t i = from; i < to; i++) s.write(Spc::DREG, list[i]);
+        CHECK_EQ(takeInts(s), Spc::INTS_COMPLETE);
+    };
+    auto finish = [&]() {
+        s.write(Spc::PCTL, Spc::PH_STATUS);
+        const int status = manualIn(s);
+        CHECK_EQ(manualIn(s), 0);
+        return status;
+    };
+    // 保存したあとに、形も値も違う MODE SELECT(6) を途中まで送っておく (読んだあとに残っていないことを見る)
+    auto disturb = [&](uint32_t bytes) {
+        uint8_t other[20] = {};
+        memcpy(other + 4, AudioPage(0x06, 2, 11, 1, 22).b, 16);
+        initSpc(s);
+        CHECK_EQ(select(s, 6), true);
+        const uint8_t cdb6[6] = {0x15, 0x10, 0, 0, 20, 0};
+        transferOut(s, Spc::PH_COMMAND, cdb6, 6);
+        transferOut(s, Spc::PH_DATA_OUT, other, bytes);
+        if (bytes == 20) CHECK_EQ(finish(), 0);
+    };
+    const char* err = nullptr;
+    for (uint32_t version : {30u, x68k::STATE_VERSION}) {
+        for (bool ok : {true, false}) {
+            list[33] = ok ? 250 : 251;
+            for (uint32_t cut : {1u, 6u, 7u, 8u, 12u, 16u, 17u, 18u, 25u, 32u, 33u, 34u, 256u, 270u, 283u}) {
+                // 版 30 までのステートには、先頭の 256 バイトしか残っていない。それより後ろなら、反映せずに正常に終わる
+                const bool lost = version == 30 && cut > 256;
+                for (bool acked : {false, true}) { // true: マニュアル転送で、ACK を出したところで保存する
+                    for (uint32_t other : {5u, 12u, 20u}) {
+                        start();
+                        send(0, cut);
+                        if (acked) {
+                            s.write(Spc::PCTL, Spc::PH_DATA_OUT);
+                            s.write(Spc::TEMP, list[cut]);
+                            s.write(Spc::SCMD, Spc::CMD_SET_ACK);
+                        }
+                        size_t n = 0;
+                        CHECK_EQ(x68k::saveState(*m, st, cap, n, version), true);
+                        disturb(other);
+                        CHECK_EQ(x68k::loadState(*m, st, n, err), true);
+                        if (acked) s.write(Spc::SCMD, Spc::CMD_RESET_ACK);
+                        send(cut + acked, 284);
+                        CHECK_EQ(finish(), ok || lost ? 0 : 2);
+                        CHECK_EQ(cd.audioVolume(0), ok && !lost ? 128 : 255);
+                        CHECK_EQ(cd.audioVolume(1), ok && !lost ? 64 : 255);
+                    }
+                }
+            }
+        }
+    }
+    // 今の Machine がページ 0Eh を受け取り終えて、続きのページを待っているときも、正しいステートを読める
+    // (読めるかどうかは、今の解析の状態によらない)
+    {
+        uint8_t two[24] = {}; // ヘッダ 4、ページ 0Eh (16)、ページ 2Ah (4)
+        memcpy(two + 4, AudioPage(0x04, 1, 100, 2, 101).b, 16);
+        two[20] = 0x2a;
+        two[21] = 2;
+        const uint8_t cdb6[6] = {0x15, 0x10, 0, 0, sizeof two, 0};
+        auto sendTwo = [&](uint32_t bytes) {
+            initSpc(s);
+            CHECK_EQ(select(s, 6), true);
+            transferOut(s, Spc::PH_COMMAND, cdb6, 6);
+            startTransfer(s, Spc::PH_DATA_OUT, bytes);
+            for (uint32_t i = 0; i < bytes; i++) s.write(Spc::DREG, two[i]);
+            CHECK_EQ(takeInts(s), Spc::INTS_COMPLETE);
+        };
+        size_t n = 0;
+        initSpc(s); // 何もしていないとき
+        cd.setAudioPage(AudioPage(0x04, 1, 11, 2, 22).b);
+        CHECK_EQ(x68k::saveState(*m, st, cap, n), true);
+        for (uint32_t live : {19u, 20u, 21u, 22u, 23u}) {
+            sendTwo(live);
+            cd.resetAudioPage();
+            err = nullptr;
+            CHECK_EQ(x68k::loadState(*m, st, n, err), true);
+            CHECK_EQ(cd.audioVolume(0), 11);
+            CHECK_EQ(cd.audioVolume(1), 22);
+            CHECK_EQ(s.read(Spc::PSNS) & Spc::PSNS_BSY, 0);
+        }
+        // ページ 0Eh の途中で保存したもの: 読んだあと続きを送ると、最後まで受け取れる
+        cd.resetAudioPage();
+        sendTwo(10);
+        CHECK_EQ(x68k::saveState(*m, st, cap, n), true);
+        sendTwo(21);
+        err = nullptr;
+        CHECK_EQ(x68k::loadState(*m, st, n, err), true);
+        startTransfer(s, Spc::PH_DATA_OUT, 14);
+        for (uint32_t i = 10; i < 24; i++) s.write(Spc::DREG, two[i]);
+        CHECK_EQ(takeInts(s), Spc::INTS_COMPLETE);
+        CHECK_EQ(finish(), 0);
+        CHECK_EQ(cd.audioVolume(0), 100);
+        CHECK_EQ(cd.audioVolume(1), 101);
+    }
+    // 同じ ID に CD-ROM 装置がないときのステートは、途中のコマンドを捨てる
+    x68k::Machine* disk = makeMachine();
+    if (disk) {
+        x68k::HardDiskImage hd;
+        static uint8_t bytes[65536];
+        hd.load(bytes, sizeof bytes, 512);
+        disk->attachScsi(6, &hd);
+        disk->powerOn();
+        Spc& d = disk->spc();
+        initSpc(d);
+        CHECK_EQ(select(d, 6), true);
+        transferOut(d, Spc::PH_COMMAND, cdb, 10);
+        transferOut(d, Spc::PH_DATA_OUT, list, 100);
+        size_t n = 0;
+        CHECK_EQ(x68k::saveState(*disk, st, cap, n), true);
+        disturb(12);
+        CHECK_EQ(x68k::loadState(*m, st, n, err), true);
+        CHECK_EQ(s.read(Spc::PSNS) & Spc::PSNS_BSY, 0);
+        CHECK_EQ(cd.audioVolume(0), 255);
+        delete disk;
+    }
+    // MODE SELECT が終わるか途中で捨てられたら、解析の状態はステートに残らない ("CD  " の最後の 21 バイトが 0)
+    auto idle = [&]() {
+        size_t size = 0;
+        CHECK_EQ(x68k::saveState(*m, st, cap, size), true);
+        const uint8_t tag[4] = {0x20, 0x20, 0x44, 0x43}; // "CD  "
+        const uint8_t* c = std::search(st, st + size, tag, tag + 4);
+        if (st + size - c < 4 + 22 + 1024 + 35) return false;
+        c += 4 + 22 + 1024 + 14; // 区切り、版 8 からの値、応答、ページと停止位置と通知
+        for (int i = 0; i < 21; i++)
+            if (c[i]) return false;
+        return true;
+    };
+    auto command = [&](std::initializer_list<uint8_t> c) {
+        initSpc(s);
+        CHECK_EQ(select(s, 6), true);
+        transferOut(s, Spc::PH_COMMAND, c.begin(), (int)c.size());
+    };
+    CHECK_EQ(idle(), true);
+    command({0x15, 0x10, 0, 0, 0, 0}); // 長さ 0
+    CHECK_EQ(finish(), 0);
+    CHECK_EQ(idle(), true);
+    command({0x55, 0x10, 0, 0, 0, 0, 0, 0, 0, 0});
+    CHECK_EQ(finish(), 0);
+    CHECK_EQ(idle(), true);
+    disturb(20); // 最後まで受け取った
+    CHECK_EQ(idle(), true);
+    disturb(12); // 途中
+    CHECK_EQ(idle(), false);
+    m->changeCd(&img, &toc); // 媒体の入れ替えで、コマンドが捨てられる
+    CHECK_EQ(s.read(Spc::PSNS) & Spc::PSNS_BSY, 0);
+    CHECK_EQ(idle(), true);
+    cd.takeAttention();
+    disturb(12);
+    initSpc(s); // リセット
+    CHECK_EQ(idle(), true);
+    // 媒体がないときも、BUS DEVICE RESET の通知は残る
+    m->changeCd(nullptr, nullptr);
+    cd.deviceReset();
+    size_t n = 0;
+    CHECK_EQ(x68k::saveState(*m, st, cap, n), true);
+    CHECK_EQ(cd.takeAttention(), 0x29);
+    CHECK_EQ(x68k::loadState(*m, st, n, err), true);
+    CHECK_EQ(cd.takeAttention(), 0x29);
+    CHECK_EQ(cd.takeAttention(), 0);
+    delete[] st;
+    delete m;
+}
+
+// オーディオ制御ページのステート: 保存と読み込み、版 30 までの並び、壊れた値、装置の有無
+void testAudioPageState() {
+    printf("machine: state keeps the audio page\n");
+    makeBin();
+    CdToc toc;
+    CHECK_EQ(makeToc(toc), true);
+    x68k::HardDiskImage img;
+    CHECK_EQ(img.load(g_bin, sizeof g_bin, 1, true), true);
+    x68k::Machine* m = makeMachine();
+    x68k::Machine* bare = makeMachine(); // CD-ROM 装置なし
+    if (!m || !bare) {
+        printf("  cannot make the machines\n");
+        failures++;
+        return;
+    }
+    m->attachScsi(6, &img, true, &toc);
+    m->powerOn();
+    bare->powerOn();
+    CdDrive& cd = *m->cdDrive();
+    const AudioPage p(0x06, 2, 100, 3, 0);
+    const uint32_t kClocks = 53334;
+    static int16_t out[2 * 588];
+    cd.setAudioPage(p.b);
+    CHECK_EQ(cd.play(148, 160), true); // SOTC = 1 なので 150 で止まる
+    const size_t cap = x68k::stateSize(*m) + 4096;
+    uint8_t* st = new uint8_t[cap];
+    uint8_t* bad = new uint8_t[cap];
+    size_t size = 0;
+    const char* err = nullptr;
+    auto page = [&](uint8_t* b) { cd.audioPage(b); };
+    uint8_t want[16], got[16], def[16];
+    page(want);
+    CHECK_EQ(x68k::saveState(*m, st, cap, size), true);
+    cd.reset();
+    page(def);
+    CHECK_EQ(memcmp(want, def, 16) != 0, true);
+    CHECK_EQ(x68k::loadState(*m, st, size, err), true);
+    page(got);
+    CHECK_EQ(memcmp(got, want, 16), 0);
+    // SOTC を 0 に戻すと、保存する前に指定した終わり (160) まで続く
+    CHECK_EQ(cd.playing(), true);
+    cd.setAudioPage(AudioPage(0x04, 1, 255, 2, 255).b);
+    int total = 0, n = 0;
+    for (uint32_t c = 40 * kClocks; (n = cd.produce(c, out, 588)) > 0; c = 0) total += n;
+    CHECK_EQ(total, 12 * 588);
+    // 版 28 から 30 の並び: ページは既定の値になる。止まる位置は、保存したときに決まっていたところ
+    for (uint32_t version : {28u, 29u, 30u}) {
+        cd.setAudioPage(p.b);
+        CHECK_EQ(cd.play(148, 160), true);
+        size_t old = 0;
+        CHECK_EQ(x68k::saveState(*m, bad, cap, old, version), true);
+        CHECK_EQ(bad[8], version);
+        if (version == 30) CHECK_EQ(size, old + x68k::STATE_CD_AUDIO_PAGE_BYTES);
+        CHECK_EQ(x68k::loadState(*m, bad, old, err), true);
+        page(got);
+        CHECK_EQ(memcmp(got, def, 16), 0);
+        CHECK_EQ(cd.playing(), true);
+        total = 0;
+        for (uint32_t c = 40 * kClocks; (n = cd.produce(c, out, 588)) > 0; c = 0) total += n;
+        CHECK_EQ(total, 2 * 588);
+        // CD-ROM 装置がなければ、版 30 と 31 の大きさは同じ
+        size_t a = 0, b = 0;
+        CHECK_EQ(x68k::saveState(*bare, bad, cap, a, 30), true);
+        CHECK_EQ(x68k::saveState(*bare, bad, cap, b), true);
+        CHECK_EQ(a, b);
+    }
+    // 版 31 で、止まる位置が SOTC と TOC に合わない: 決め直す。148 から始めて、トラック 3 は 150 から
+    const uint8_t tag[4] = {0x20, 0x20, 0x44, 0x43}; // "CD  "
+    struct Mismatch {
+        uint8_t sotc;
+        uint32_t end;
+        int blocks; // 止まるまでのブロック数
+        uint8_t audio;
+    } const mismatches[] = {{1, 160, 2, CdDrive::AUDIO_PLAY},    // SOTC = 1 なのに、次のトラックの中
+                            {1, 149, 2, CdDrive::AUDIO_PLAY},    // 境目より前
+                            {0, 150, 12, CdDrive::AUDIO_PLAY},   // SOTC = 0 なのに、指定された終わりより前
+                            {1, 160, 2, CdDrive::AUDIO_PAUSED}}; // 一時停止中
+    for (const Mismatch& x : mismatches) {
+        cd.setAudioPage(AudioPage(x.sotc ? 0x06 : 0x04, 1, 255, 2, 255).b);
+        CHECK_EQ(cd.play(148, 160), true);
+        size_t len = 0;
+        CHECK_EQ(x68k::saveState(*m, bad, cap, len), true);
+        uint8_t* c = std::search(bad, bad + len, tag, tag + 4);
+        CHECK_EQ(c < bad + len, true);
+        if (c == bad + len) break;
+        c[4 + 3] = x.audio;
+        c[4 + 6 + 4] = (uint8_t)x.end;
+        fixCrc(bad, len);
+        CHECK_EQ(x68k::loadState(*m, bad, len, err), true);
+        if (x.audio == CdDrive::AUDIO_PAUSED) CHECK_EQ(cd.pause(true), true);
+        total = 0;
+        for (uint32_t k = 40 * kClocks; (n = cd.produce(k, out, 588)) > 0; k = 0) total += n;
+        CHECK_EQ(total, x.blocks * 588);
+    }
+    // BUS DEVICE RESET の UNIT ATTENTION を知らせる前に保存しても残る。装置なしのステートを読むと消える
+    cd.setAudioPage(p.b);
+    cd.deviceReset();
+    size_t reset = 0;
+    CHECK_EQ(x68k::saveState(*m, bad, cap, reset), true);
+    CHECK_EQ(cd.takeAttention(), 0x29);
+    CHECK_EQ(cd.takeAttention(), 0);
+    CHECK_EQ(x68k::loadState(*m, bad, reset, err), true);
+    CHECK_EQ(cd.takeAttention(), 0x29);
+    cd.deviceReset();
+    // 装置なしで保存したものを、装置をつないで読む: 既定の値になる。逆 (装置ありを、装置なしで) も読める
+    cd.setAudioPage(p.b);
+    CHECK_EQ(cd.play(148, 160), true);
+    size_t none = 0;
+    CHECK_EQ(x68k::saveState(*bare, bad, cap, none), true);
+    CHECK_EQ(x68k::loadState(*m, bad, none, err), true);
+    page(got);
+    CHECK_EQ(memcmp(got, def, 16), 0);
+    CHECK_EQ(cd.playing(), false);
+    CHECK_EQ(cd.takeAttention(), 0);
+    CHECK_EQ(x68k::loadState(*bare, st, size, err), true);
+    delete[] st;
+    delete[] bad;
+    delete m;
+    delete bare;
+}
+
 // データインの途中でステートを保存し、ほかのことをしてから読んで、続きを受け取る。受け取った全体を out に入れ、
 // バイト数を返す (2352 バイト / セクタのイメージの READ では、セクタの並びが戻らないと続きが違うデータになる)
 int midTransfer(const uint8_t* cdb, uint32_t total, uint32_t cut, uint8_t* out) {
@@ -1906,6 +2818,15 @@ int main() {
     testModePages();
     testMediumChange();
     testPlay();
+    testVolume();
+    testStartStopUnit();
+    testStartStopStates();
+    testModeSelectList();
+    testModeSelectLenient();
+    testAudioPageValues();
+    testTrackCrossing();
+    testAudioPageState();
+    testStateMidModeSelect();
     testPlayIntoData();
     testMixer();
     testMixerStep();

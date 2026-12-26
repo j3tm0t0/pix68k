@@ -1,6 +1,6 @@
 // MC68030 / MC68060 の CPU コア (68020 以降の命令セット)
 //
-// 68000 のコア (m68k.h の Cpu) とは別のクラスにしている。68000 はバスサイクルの順序まで合わせているが、
+// 68000 のコア (yac68k/m68k.h の Cpu。external/yac68k) とは別のクラスにしている。68000 はバスサイクルの順序まで合わせているが、
 // こちらは命令単位で動かす。68030 のサイクル数は概算 (68000 で同じ命令にかかるサイクル数の 3/5)。68060 のサイクル数は
 // MC68060UM 10 章の表から作る (cpu060_cycles.inc)。68000 の経路には手を入れないので、68000 の速さとタイミングは変わらない。
 //
@@ -17,7 +17,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "m68k/m68k.h"
+#include "yac68k/m68k.h"
 
 namespace x68k {
 class StateIO;
@@ -253,6 +253,11 @@ public:
     void xwrite32(uint32_t a, uint32_t v);
     uint16_t xfetch16();
     uint32_t xfetch32();
+    // 68030 で、上の読み書き 1 回にこのコアが足す時間のうち、0 ウェイトに当たる分 (1/SUB サイクル単位)。setBusWait() の
+    // 分は入らない。16 は xfetch16() と 16 ビット以下の xread* / xwrite*、32 は xfetch32() と 32 ビットの xread32 / xwrite32。
+    // 68060 では 0。FPU が 881UM 8.5 の表の値 (0 ウェイトの転送を含む) から引くのに使う (#627)
+    int zeroWaitSub16() const { return 4 * cost_; }
+    int zeroWaitSub32() const { return 8 * cost_; }
 
     // ---- 例外 ----
     // format: 0 / 2・3 (+$08 に instrAddr を積む) / 4 (68060。+$08 に instrAddr、+$0C に ea) /

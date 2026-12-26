@@ -18,7 +18,7 @@ struct SoundSources {
     bool mercury = false; // まーきゅりーゆにっと (PCM と YMF288)
     bool cd = false;      // CD-ROM 装置
     bool midi = false;    // MIDI ボード
-    int midiOut = 0;      // Settings::midiOut (0 sf2、1 uart、2 none、3 mt32、4 sc55、5 host)
+    int midiOut = 0;      // Settings::midiOut (0 sf2、1 uart、2 none、3 mt32、4 sc55、5 host、6 usb)
     int midiFault = OSD_MIDI_OK; // MIDI の音源を用意できなかったか (OsdMidiFault。#362)
 };
 

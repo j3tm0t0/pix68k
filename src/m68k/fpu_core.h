@@ -1,66 +1,76 @@
-// MC68881 / MC68882 の計算の部分 (レジスタ、演算、条件、オペランドの形の変換)。CPU に依存しない。
+// FPU の CPU に依存しない層 (#627 で資料から書き直したもの)。
 //
-// fpu.h の Fpu (68030 / 68060 の F ライン命令) と、x68k/fpu_board.h の数値演算プロセッサボード
-// (68000 からコプロセッサインターフェースレジスタを叩いて使う 68881) が共通に使う。
-// 68000 だけのビルド (PIX68K_NO_CPU020) でもボードのために入れるので、Cpu020 には触らない。
-// 演算の結果とフラグの決め方は fpu.h の説明のとおり (68882 として作ったものを、68881 にもそのまま使う)。
+// レジスタ (FP0〜FP7、FPCR、FPSR、FPIAR)、演算、条件、オペランドの形の変換を持つ。68030 の 68882 と 68060 の
+// 内蔵 FPU (m68k/fpu.h の Fpu が継承する) と、68000 の機種の数値演算プロセッサボード (src/x68k/fpu_board.cpp)
+// が使う。Cpu020 には触れない。
+//
+// 根拠: 881UM (MC68881/MC68882 User's Manual) 2 章 (レジスタ)、3 章 (データの形)、4 章 (命令と条件)、6.1 (例外)。
 #pragma once
 
 #include <stdint.h>
 
-#include "m68k/fpu_math.h"
+#include "m68k/fpu_xfloat.h"
 
 namespace m68k {
 
 class FpuCore {
 public:
+    // FPSR の条件コードのバイト (881UM 2.3.1)。
+    enum : uint32_t {
+        CC_N = 1u << 27,
+        CC_Z = 1u << 26,
+        CC_I = 1u << 25,
+        CC_NAN = 1u << 24,
+    };
+
     fp::X fp_[8];
-    uint32_t fpcr_ = 0, fpsr_ = 0, fpiar_ = 0;
+    uint32_t fpcr_ = 0;
+    uint32_t fpsr_ = 0;
+    uint32_t fpiar_ = 0;
 
-    // FPSR の条件コードのビット
-    enum : uint32_t { CC_N = 1u << 27, CC_Z = 1u << 26, CC_I = 1u << 25, CC_NAN = 1u << 24 };
-    static uint32_t ccOf(const fp::X& x);
-    // 条件 (6 ビット) が成り立つか (68881 / 68882。bit4 は BSUN を起こすかどうかだけで、条件は下位 4 ビットで決まる)
-    bool cond881(int cc) const;
-    // FPCR の精度と丸めの方向
+    FpuCore();
+
+    // 今の FPCR の丸めの精度と方向 (881UM 2.2.2) を入れた Ctx。
     fp::Ctx ctx() const;
-    // FPSR の例外ステータスから AEXC を作って足す
-    void accrue();
-    // FPCR で許可された例外のうち、FPSR に立っているもの (オーバーフローで INEX だけ許可なら INEX)
-    uint32_t enabledExceptions() const;
-    // 例外のビット (優先順位の高いもの) のベクタ番号 (48-54)
-    static int excVector(uint32_t mask);
-    // 既定の NaN (演算の結果の NaN)
-    static fp::X defaultNan();
-    // NaN を既定の NaN に、0 と無限大を正しい形に、ほかを正規化する
-    static fp::X canon(const fp::X& x);
 
-    // 演算 (opmode $00-$3F)。結果は fp_[n] に入れ、条件コードを ccOut に返す。false なら定義されていない opmode
+    // 演算 (opmode $00〜$3F。881UM 表 4-13 の opmode)。結果を fp_[n] (FSINCOS は fp_[opmode & 7] も) に入れ、
+    // FMOD / FREM は FPSR の商のバイトも書く。立った例外は c.exc に足し、条件コードは ccOut に返す
+    // (FPSR の条件コードは書かない)。定義されていない opmode なら false。
     bool arith(int opmode, const fp::X& src, int n, fp::Ctx& c, uint32_t& ccOut, bool& setCc);
-    // FMOVECR: ROM の定数 off を fp_[n] に入れ、FPSR の条件コードと例外ステータスを決める
-    void fmovecr(int off, int n, fp::Ctx& c);
+    // 丸めの精度を決めて行う演算 (68060 の FSxxx / FDxxx、060UM 6.3.2)。op は $00〜$3F の基の opmode。
+    bool arithPrec(int op, const fp::X& src, int n, fp::Ctx& c, uint32_t& ccOut);
 
-    // オペランドの形 (命令の語の bit12-10: 0 L、1 S、2 X、3 P、4 W、5 D、6 B) のバイト数
+    // FMOVECR (881UM 4.5 の FMOVECR)。fp_[n] に定数を入れ、FPSR の条件コードと例外ステータスのバイトを書く。
+    void fmovecr(int off, int n, fp::Ctx& c);
+    // 本物の 68882 の FMOVECR (off は $00〜$3F)。上は 68060 (060SP の代わり) で使う。
+    void fmovecr882(int off, int n, fp::Ctx& c);
+
+    // 例外ステータスのバイトから累積例外のバイトへ (881UM 2.3.4)。
+    void accrue();
+    // 許可されていて立っている例外 (881UM 6.1.7 の NOTE: OVFL が立っていて INEX2 が許可されていれば INEX2 も)。
+    uint32_t enabledExceptions() const;
+    // 最も優先順位の高い例外のベクタ番号 (881UM 6.1.9 の優先順位、表 6-1 のベクタ)。mask が 0 なら 0。
+    static int excVector(uint32_t mask);
+
+    // 条件 (881UM 4.4 の式。predicate の 6 ビット)。BSUN は立てない。
+    bool cond881(int cc) const;
+
+    static fp::X defaultNan();
+    // その形のメモリ上のバイト数 (881UM 3 章)。format は命令の語の bit12-10。
     static int operandSize(int format);
-    // メモリに置かれた形 (w は上位の語から並べたもの。B は w[0] の上位 8 ビット、W は上位 16 ビット) を読む。
-    // 拡張精度のシグナリング NaN は c.exc に SNAN を立てる。NaN は既定の NaN にする
+    // メモリの形から拡張精度へ (881UM 3.5.1)。w は上位から 32 ビットずつ (B は w[0] の上位 8 ビット、W は上位 16)。
+    // SNaN は SNAN を立て、SNaN のまま返す (静かな NaN に直すのは arith)。
     static fp::X loadOperand(int format, const uint32_t* w, fp::Ctx& c);
-    // x を format の形にして w に書く (k はパック 10 進の k ファクタ)。並びは loadOperand と同じ
+    // 拡張精度からメモリの形へ (881UM 3.5.2、4.5 の FMOVE の Register-to-Memory)。
     static void storeOperand(const fp::X& x, int format, int k, fp::Ctx& c, uint32_t* w);
 
-    // 演算のサイクル数を足す先 (Fpu が CPU のサイクルを指す。nullptr なら数えない)
-    uint64_t* cycleSink_ = nullptr;
-    const int* cycleCost_ = nullptr;
-    const int* cycleCost060_ = nullptr; // 68060 の内蔵 FPU の 1 サイクル (Cpu020::unit060_。68030 では 0)
+    // 値の条件コード (881UM 4.5.5.1)。
+    static uint32_t ccOf(const fp::X& x);
+    // 881UM 表 4-13 の注 3 の「重複する」opmode を、同じ動きをする定義済みの opmode にする ($00〜$3F)。
+    static int canonicalOpmode(int opmode);
 
 protected:
-    void resetRegisters();
-    // n は 68882 のサイクル数 (68030 のとき)、n060 は 68060 の内蔵 FPU のサイクル数 (MC68060UM 表 10-25。FPn どうしの値)
-    void cycles(int n, int n060 = 0) {
-        if (!cycleSink_) return;
-        *cycleSink_ += (uint64_t)n * *cycleCost_;
-        if (cycleCost060_) *cycleSink_ += (uint64_t)n060 * *cycleCost060_;
-    }
+    bool arithWith(int op, const fp::X& src, int n, fp::Ctx& c, uint32_t& ccOut, const fp::Fmt* forced);
 };
 
 } // namespace m68k

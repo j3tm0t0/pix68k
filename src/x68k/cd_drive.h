@@ -19,6 +19,7 @@
 #include <stdint.h>
 
 #include "x68k/hdd.h"
+#include "x68k/scsi_disk.h"
 
 namespace x68k {
 
@@ -180,22 +181,60 @@ public:
     void setPrevent(bool on) { prevent_ = on; }
     // トレイを開ける / 閉じる (START STOP UNIT の LoEj)。閉じて媒体があれば、次のコマンドに UNIT ATTENTION を返す
     void setTray(bool open);
-    // 次のコマンドに UNIT ATTENTION を返すなら true を返して、消す
-    bool takeAttention() {
+    // 次のコマンドに UNIT ATTENTION を返すなら、その追加センスコードを返して消す (なければ 0)。
+    // BUS DEVICE RESET と媒体の入れ替えの両方があれば、リセットを先に、1 つずつ返す
+    uint8_t takeAttention() {
+        if (resetAttention_) {
+            resetAttention_ = false;
+            return scsi::ASC_RESET;
+        }
         const bool a = attention_;
         attention_ = false;
-        return a;
+        return a ? (uint8_t)scsi::ASC_MEDIUM_CHANGED : (uint8_t)0;
     }
-    // X68000 のリセット、SCSI バスのリセット: 再生を止め、取り出しの禁止を解き、トレイを閉じ、知らせていない
-    // UNIT ATTENTION を消す
+    // X68000 のリセットと SCSI バスのリセット: 再生を止め、取り出しの禁止を解き、トレイを閉じ、
+    // 知らせていない UNIT ATTENTION を消し、オーディオ制御ページを既定に戻す
     // (CdMixer は Machine が Sound と同じときにリセットする)
     void reset();
+    // BUS DEVICE RESET: 同じようにリセットし、次のコマンドに UNIT ATTENTION を返す (SCSI-2 の 6.6.3。媒体がなくても)
+    void deviceReset() {
+        reset();
+        resetAttention_ = true;
+    }
+
+    void clearResetAttention() { resetAttention_ = false; } // CD-ROM 装置なしのステートを読んだとき
+
+    // ---- MODE SELECT のパラメータ ----
+    // 受け取りながら 1 バイトずつ読む (ヘッダ、ブロックディスクリプタ、ページの並び)。全体を溜めないので、
+    // CDB で言える長さ (65535 バイト) まで確かめられる。ページ 0Eh は写しておき、全体を確かめてから反映する
+    void modeSelectBegin(bool ten); // ten: MODE SELECT(10) (ヘッダが 8 バイト。(6) は 4 バイト)
+    void modeSelectByte(uint8_t v);
+    // 受け取り終えた。正しければページ 0Eh (あれば最後のもの) を反映して 0 を返す。正しくなければ何も変えず、追加センスコードを返す
+    uint8_t modeSelectEnd();
+    // 解析の状態を片付ける: コマンドが途中で捨てられたとき。始めからのバイトが分からないとき (古いステートの続き) は、
+    // このあと残りを読み捨て、反映しないで正常に終わる
+    void modeSelectForget();
 
     // ---- オーディオ ----
     // [lba, end) を再生する。始まりがオーディオのトラックでなければ false (何も変えない)
     bool play(uint32_t lba, uint32_t end);
     // 再生を止める (状態は AUDIO_NONE)
     void stop();
+    // オーディオ制御ページ (MODE SELECT / SENSE のページ 0Eh。SCSI-2 の 14.3.3.1)。
+    // 出力ポートは 0 (左) と 1 (右) の 2 つだけを音に反映する。ポート 2 / 3 は値だけ覚えて MODE SENSE で返す。
+    // チャネル選択は下位 2 ビット: bit0 = チャネル 0 (左)、bit1 = チャネル 1 (右)。0 は無音、3 は左右の平均。
+    // 音量は 0 (無音) から 255 (最大) までで、線形に掛ける
+    // SOTC (Stop On Track Crossing) が 1 なら、次のトラックの始まり (プリギャップを含む) で再生を止める。
+    // どれも、このあとの PLAY AUDIO だけでなく、再生中と一時停止中の再生にもすぐ反映する (規格の 14.3.3.1)。
+    // PLAY AUDIO はいつも、始めたらすぐ終わる (Immed は 1 のまま)。音量は produce() で、X68000 を動かすコアが掛ける:
+    // 音の合成を別のコアで行うときも、合成のコアが受け取るのは掛けたあとのフレームだけで、この値は読まない
+    static constexpr uint32_t AUDIO_PAGE_BYTES = 16;
+    void setAudioPage(const uint8_t* page);          // MODE SELECT のページ (ページコードから AUDIO_PAGE_BYTES バイト)
+    void resetAudioPage();                           // 既定の値にする
+    void audioPage(uint8_t* out) const;              // MODE SENSE で返す今の値 (AUDIO_PAGE_BYTES バイト)
+    static void audioPageChangeable(uint8_t* out);   // MODE SENSE (PC = 1) で返す、変えられるビット
+    bool stopOnTrackCrossing() const { return sotc_; }
+    uint8_t audioVolume(int port) const { return portVol_[port & 3]; }
     // 一時停止 / 再開。再生中でも一時停止中でもなければ false
     bool pause(bool resume);
     bool playing() const { return audio_ == AUDIO_PLAY; }
@@ -225,6 +264,7 @@ public:
     CdMixer& mixer() { return mixer_; }
 
 private:
+    void updateEnd(); // end_ を、playEnd_ と SOTC から決める
     bool openRun();
     void fail(uint8_t key, uint8_t asc) {
         stop();
@@ -238,11 +278,38 @@ private:
     CdToc toc_;
     bool trayOpen_ = false;
     bool prevent_ = false;
-    bool attention_ = false;
+    bool attention_ = false;      // 媒体の入れ替えを知らせていない
+    bool resetAttention_ = false; // BUS DEVICE RESET を知らせていない
+    // MODE SELECT のパラメータの、次のバイトの種類
+    enum ModePart : uint8_t {
+        MODE_NONE,      // 読まない
+        MODE_HEADER,    // ヘッダの、ブロックディスクリプタの長さより前
+        MODE_BLOCKS_HI, // ブロックディスクリプタの長さの上位 (MODE SELECT(10) だけ)
+        MODE_BLOCKS_LO, // 下位
+        MODE_BLOCKS,    // ブロックディスクリプタ
+        MODE_CODE,      // ページコード (ページの境目)
+        MODE_LENGTH,    // ページの長さ
+        MODE_BODY,      // ページの中身
+        MODE_BAD,       // ページ 0Eh の長さが違う。残りは読み捨てる
+        MODE_PART_COUNT
+    };
+    static bool isAudioPage(uint8_t code) { return (code & 0x3f) == 0x0e; }
+    bool modeAudio() const { return isAudioPage(modeCode_); }
+    // 解析の途中としてありうる値の組み合わせか (ステートの読み込みで確かめる)
+    static bool modeValid(uint8_t part, uint8_t code, uint16_t left, bool found, const uint8_t* page);
+    uint8_t modePart_ = MODE_NONE;
+    uint8_t modeCode_ = 0;      // 今のページの 1 バイト目 (ブロックディスクリプタの終わりまでは、MODE SELECT(10) なら 1)
+    uint16_t modeLeft_ = 0;     // MODE_HEADER、MODE_BLOCKS、MODE_BODY の残りのバイト数 (1 以上)
+    bool modeFound_ = false;    // modePage_ に、最後まで受け取ったページ 0Eh がある
+    uint8_t modePage_[AUDIO_PAGE_BYTES] = {};
     uint8_t audio_ = AUDIO_NONE;
+    bool sotc_ = false;                     // ページ 0Eh の SOTC
+    uint8_t portSel_[4] = {1, 2, 0, 0};     // 出力ポートごとのチャネル選択
+    uint8_t portVol_[4] = {255, 255, 0, 0}; // 出力ポートごとの音量
     uint8_t deferKey_ = 0, deferAsc_ = 0; // 再生が止まったエラー (まだ知らせていない)
     uint32_t pos_ = 0;    // 今の論理ブロック
-    uint32_t end_ = 0;    // 再生の終わり (この論理ブロックの前まで)
+    uint32_t end_ = 0;    // 再生を止める位置 (この論理ブロックの前まで)。SOTC = 1 なら、今のトラックの終わりを超えない
+    uint32_t playEnd_ = 0; // PLAY AUDIO で指定された終わり (end_ 以上)。再生中に SOTC を 0 に戻したら、ここまで続ける
     uint32_t frame_ = 0;  // 今の論理ブロックの中のフレーム (0..587)
     uint32_t acc_ = 0;    // クロックの端数 (4MHz のクロック x 441 を 40000 で割った余り)
     uint32_t owed_ = 0;   // 進めたがまだ取り出していないフレーム数

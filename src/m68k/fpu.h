@@ -1,36 +1,19 @@
-// MC68882 (X68030 の FPU) の命令。計算は fpu_math.h
+// FPU の命令の層 (#627 で資料から書き直したもの)。
 //
-// 根拠は MC68881/MC68882 User's Manual (MC68881UM)。演算の結果とフラグは、XEiJ の fputest.x の期待値に合わせている
-// (期待値は計算で求めた値で、実機の結果とは限らない。FMOVECR だけは実機の値)。主な点:
-// - NaN の仮数は保たない。演算の結果の NaN は常に 7FFF FFFFFFFF FFFFFFFF (fputest.x の結果)
-// - シグナリング NaN は、演算のオペランドになったとき (メモリからでもレジスタからでも) SNAN を立てる。
-//   FMOVEM はレジスタの値をそのまま読み書きする
-// - 浮動小数点の例外は、FPCR で許可した例外が FPSR に立ったときに起こす。68882 は次の FPU の命令を始めるときに
-//   知らせる (保留し、次の FPU の命令の前の例外にする。fpu.cpp の fpException())。FMOVE FPn,<ea> は書いたあとの
-//   命令の途中の例外 (フォーマット $9、+$10 に書いた先のアドレス)。SNAN、OPERR、DZ が許可されていれば
-//   デスティネーションのレジスタは変えない
-// - FSAVE は NULL か IDLE のフレームを書く (68882 の IDLE は $1F38 で 60 バイト)。命令の途中の状態は持たない。
-//   FRESTORE は IDLE の BIU フラグの例外の保留 (bit27 が 0) を見て、次の FPU の命令の前に例外を起こす
-// - コプロセッサとの並行動作 (FPU が計算している間に CPU が先に進む) はしない。サイクル数は概算
+// F ラインの命令 (コプロセッサ ID 1) を Cpu020 の上で実行する。68030 につないだ 68882 と、68060 の内蔵 FPU の両方を
+// 受け持つ。数の計算、条件、オペランドの形の変換は FpuCore (m68k/fpu_core.h) にある。
 //
-// 68060 の FPU (MC68060UM 6 章) では次が違う:
-// - 未実装の命令 (表 6-11: 超越関数、FMOD、FREM、FSCALE、FGETEXP、FGETMAN、FMOVECR、FScc、FDBcc、FTRAPcc) は
-//   ベクタ 11 (フォーマット $2、PC は次の命令、メモリのオペランドの実効アドレスを積む)。定義されていない命令の語
-//   (68882 で別名になっているもの) も未実装として扱う
-// - 未実装の実効アドレス (F<op>.X / .P #imm、FMOVEM.L #imm で 2 つ以上の制御レジスタ、FMOVEM.X の動的リスト) は
-//   ベクタ 60 (フォーマット $0、PC はこの命令)。パック 10 進のオペランドはベクタ 55 (フォーマット $2)
-// - FSxxx / FDxxx (単精度 / 倍精度に丸める演算) がある
-// - 非正規化数と非正規化された拡張精度のオペランドは、未実装のデータ型の例外 (ベクタ 55)。FPn に書く命令は
-//   命令の前の例外 (フォーマット $0)、FMOVE OUT は命令の後の例外 (フォーマット $3)、パック 10 進はフォーマット $2
-// - アンダーフロー (ベクタ 51) と、丸める前にあふれるオーバーフロー (ベクタ 53) は、許可していなくても例外にし、
-//   060FPSP が結果を作る
-// - FPn に書く命令の例外 (51 / 53 と、許可した SNAN / OPERR / DZ / INEX) は、FPU を例外の状態 (EXCP) にするだけで、
-//   次の FPU の命令 (FSAVE を除く) を始めるときに、その命令の前の例外 (フォーマット $0、PC はその命令) として起こす。
-//   FMOVE OUT の例外は、すぐに命令の後の例外 (フォーマット $3、PC は次の命令) にする
-// - FSAVE のフレームは 3 ロング (NULL $00、IDLE $60、EXCP $E0。MC68060UM 図 6-10、6-11)
-// - PCR の DFP が 1 なら、FPU の命令はベクタ 11 (フォーマット $4)
-// 実機と違う点: EXCP のフレームの例外のオペランドは、どの例外でもソースのオペランドにする
-// 060SP がない環境 (Cpu020::setUnimplementedAssist) では、未実装の命令も 68882 と同じに実行する
+// 根拠の資料と略号:
+//   881UM = MC68881/MC68882 User's Manual (4.7 命令の符号、5.2.2 と 6.4 FSAVE / FRESTORE、6.1 / 6.2 例外、8 章 時間)
+//   030UM = MC68030 User's Manual (10 章 コプロセッサのつなぎ方、図 10-41 / 10-43 の例外のフレーム)
+//   060UM = MC68060 User's Manual (6 章 FPU、8.2.4 未実装の命令、8.4 例外のフレーム、10.15 時間)
+//   PRM   = M68000 Family Programmer's Reference Manual (5 章 各命令)
+//
+// 作りの要点 (詳しくは fpu.cpp の先頭):
+// - 68882 の並行動作はしない。演算で許可された例外が立ったら「保留」にし、次の FPU の命令の始めに知らせる
+//   (881UM 6.1 の各例外の Trap Enabled Results、6.4.2.2 の EXC PEND)
+// - 68060 は 060UM 6.7 の NULL / IDLE / EXCP の 3 つの状態で持つ
+// - メモリを全部読んでから状態を変える。バスエラーやページフォルトで命令をやり直しても同じ結果になる
 #pragma once
 
 #include <stdint.h>
@@ -45,74 +28,77 @@ namespace m68k {
 
 class Cpu020;
 
-// レジスタと演算は FpuCore (fpu_core.h)。ここは Cpu020 の命令としての実行 (オペランドの読み書き、例外、FSAVE / FRESTORE)
 class Fpu : public FpuCore {
 public:
-    void state(x68k::StateIO& s); // 状態の保存と復元 (x68k/state.h、state.cpp)
     explicit Fpu(Cpu020* cpu);
+
+    // CPU のリセット (881UM 6.4.2.1 の NULL の状態、2.1〜2.4、060UM 6.7)。
     void reset();
-    // F ライン (コプロセッサ ID 1) の命令。op は命令の最初の語
+    // 68030 で、FPU の命令の途中のバスエラー / ページフォルト。状態はメモリを全部読み書きしてから変えるので、
+    // 戻すものはない。
+    void undoFault() {}
+    // ステート (定義は src/x68k/state.cpp)。
+    void state(x68k::StateIO& s);
+
+    // F ラインの命令 (コプロセッサ ID 1) を実行する。Cpu020::opFpu から呼ぶ。
     void execute(uint16_t op);
+    // FPU をつないでいない 68030 (030UM 10.5.2.2、881UM 6.2.6)。
+    void lineFTrap();
 
-    bool nullState_ = true; // リセット後、まだ FPU の命令を実行していない (FSAVE は NULL のフレームを書く)
-    // 68030: 演算の命令がオペランドを読む前の FPSR。条件コードと例外のバイトを消してから読むので、読み出しの
-    // バスエラー (ページフォルト) で命令を打ち切るときに戻す (RTE のやり直しで、消したあとの値を「命令の前の値」と
-    // して使わないように)。命令の中だけで使い、ステートには入れない
-    bool undoFpsrValid_ = false;
-    uint32_t undoFpsr_ = 0;
-    void undoFault() {
-        if (undoFpsrValid_) fpsr_ = undoFpsr_;
-        undoFpsrValid_ = false;
-    }
-    bool excPending_ = false; // FRESTORE した IDLE のフレームで例外が保留されていた
-    uint32_t pendingFrame_[14] = {}; // そのときの IDLE のフレームのヘッダより後 (FSAVE でそのまま書き戻す)
-    // 68060: 例外の状態 (EXCP)。0 ならなし、そうでなければ 0x80 | 例外の種類 (MC68060UM 図 6-11 の V2-V0)
+    // 68882: 例外を保留している (881UM 6.4.2.2 の BIU フラグの bit27 が 0)。次の FPU の命令の始めに知らせる。
+    bool excPending_ = false;
+    // 68060: EXCP の状態 (060UM 6.7)。0 ならなし。そうでなければ 0x80 | 図 6-11 の V2〜V0。
     uint8_t excp060_ = 0;
-    fp::X excpOp_ = {0, 0}; // EXCP のフレームの例外のオペランド
-
-    // 条件 (6 ビット) が成り立つか (68882。68060 では表 6-9 の式)
-    bool cond(int cc) const;
 
 private:
-    void general(uint16_t op);
-    void scc(uint16_t op);
-    void bcc(uint16_t op, bool longDisp);
-    void fsave(uint16_t op);
-    void frestore(uint16_t op);
-
-    // ソースのオペランドを読む (format は命令の語の bit12-10)。addr にメモリのアドレスを返す
-    bool readSource(uint16_t op, int format, fp::X& out, fp::Ctx& c, uint32_t& addr);
-    void writeDest(uint16_t op, uint16_t w, int format, int n, fp::Ctx& c, uint32_t& addr);
-    void moveControl(uint16_t op, uint16_t w, bool toMem);
-    void movemData(uint16_t op, uint16_t w, bool toMem);
-    bool checkBsun(int cc);
-    // 許可された例外を起こしたら true (68882 の FPn に書く命令の例外は保留するだけで false)。mid は FMOVE FPn,<ea> の
-    // 命令の途中の例外 (フォーマット $9、ea を積む)。cmd と operand は保留したときのフレームの中身
-    bool fpException(bool mid, uint32_t ea, uint16_t cmd, const fp::X& operand);
-    bool takePending();
-    // EA: モード 7 の 4 (イミディエイト) は、命令の後ろにあるデータを指す (size バイト進める)
-    uint32_t eaData(int mode, int reg, int size);
-    // 68060 (fpu.h の先頭)
-    bool m060() const;
-    bool fpDisabled060(uint16_t op);
-    bool takeExcp060();
-    bool unimplemented060(uint16_t op, int vector, int format, int eaSize, bool out = false);
-    uint32_t frameEa060(int mode, int reg, int size, bool out);
-    uint32_t foutEa060(uint16_t op, int format, uint32_t addr);
-    bool unimpEa060();
-    void fpException060(uint32_t mask, bool post, uint32_t ea);
-    void fsave060(int mode, int reg);
-    void frestore060(int mode, int reg);
-    fp::X lastSrc_ = {0, 0}; // 直前の演算のソースのオペランド (EXCP のフレームに入れる)
-    // readSource() が読んだソースのオペランドを、68060 が EXCP のフレームに入れる形にしたもの (単精度・倍精度は
-    // 指数のバイアスを付け替えただけの形) と、68060 が扱わない形 (非正規化数、非正規化の拡張精度) だったか
-    fp::X frameSrc_ = {0, 0};
-    bool srcUnsupported_ = false;
-    static bool unsupportedX(const fp::X& x);
-    void singleFrame(uint32_t v);
-    bool unsupported060(int vector, uint32_t ea, int format, const fp::X& operand);
-
     Cpu020* cpu_;
+    // NULL の状態 (881UM 6.4.2.1、060UM 6.7)。リセットと NULL のフレームの FRESTORE のあと、まだ命令を実行していない。
+    bool nullState_ = true;
+    // 68882 の IDLE のフレームのうち、フォーマットの語より後ろの 14 ロング ($04〜$38。881UM 図 6-5)。
+    uint32_t frame882_[14];
+    // 例外のオペランド (881UM 6.4.2.2 の exceptional operand、060UM 図 6-10)。
+    fp::X excOperand_{0, 0};
+
+    // 命令の種類ごと (fpu.cpp)
+    void general(uint16_t op);
+    void arithmetic(uint16_t op, uint16_t cmd);
+    void moveConstant(uint16_t op, uint16_t cmd);
+    void moveOut(uint16_t op, uint16_t cmd);
+    void moveControl(uint16_t op, uint16_t cmd);
+    void moveMultiple(uint16_t op, uint16_t cmd);
+    void conditional(uint16_t op);
+    void branch(uint16_t op);
+    void save(uint16_t op);
+    void restore(uint16_t op);
+
+    // 例外と知らせ
+    bool takePending();
+    void fline();
+    void notifyUnimplemented(int vector);
+    bool disabled060() const;
+    void disabledTrap(uint32_t ea);
+    void unimplementedTrap(uint32_t ea);
+    void unsupportedPacked(uint32_t ea);
+    bool bsun(int predicate);
+    void raise(uint32_t report, const fp::X& eop);
+    void addCycles(uint32_t c882, uint32_t c060);
+    // c.xeaAddr() を呼び、060UM 表 10-25 の実効アドレスの列による追加のクロックを eaExtra060_ に残す。
+    uint32_t eaAddr(int mode, int reg, int size);
+    uint32_t eaExtra060_ = 0; // 命令の中だけで使う (ステートには入れない)
+    // 68882 の時間から引く「呼び出し側が 0 ウェイトで足した分」の数 (境目の文書 6.1)。16 ビット以下と 32 ビットの
+    // 読み書きの回数。命令の中だけで使う。
+    uint32_t acc16_ = 0, acc32_ = 0;
+    uint16_t fetch16();
+    uint32_t fetch32();
+    uint8_t read8(uint32_t a);
+    uint16_t read16(uint32_t a);
+    uint32_t read32(uint32_t a);
+    void write8(uint32_t a, uint8_t v);
+    void write16(uint32_t a, uint16_t v);
+    void write32(uint32_t a, uint32_t v);
+    bool eaFull060_ = false;
+    void loadFpiar();
+    void resetFrame882();
 };
 
 } // namespace m68k

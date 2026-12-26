@@ -1,5 +1,5 @@
 // SingleStepTests (68000) のランナー
-//   使い方: sst_runner [-v N] [-c] [-a] <file.sst>...
+//   使い方: sst_runner [-v N] [-c] [-x] [-e 一覧] [-l] [-a F | -A F] <file.sst>...
 //     -v N  失敗したテストを最初の N 件まで詳しく表示する
 //     -c    サイクル数 (length) も比較する
 //     -x    SSP が変わるテストを除外して数える
@@ -7,15 +7,25 @@
 //           一覧のテストは失敗してよい。一覧にないテストの失敗と、一覧にあるのに合格したテストを数え、
 //           どちらも 0 なら終了コード 0 を返す
 //     -l    失敗したテストを「ファイル名<TAB>テスト名」で出力する
+//     -a F  データがアドレスエラーになるテストは、データと同じかではなく、下の addressErrorOk() の範囲の違いだけか、
+//           結果がファイル F の値と同じかで見る。F は 1 行に「ファイル名<TAB>件数<TAB>結果のハッシュ」
+//     -A F  -a と同じ見方をして、今の結果から F を書く。書いたら、変わった理由を確かめてからコミットする
+//
+// アドレスエラーを分けて見る理由: 68000 のコア (yac68k) は、アドレスエラーのサイクル数と、積む PC などを、
+// SingleStepTests/m68000 (MAME のマイクロコードの 68000 で作ったデータ) に合わせている。ここで使う
+// SingleStepTests/680x0 (CLK で作ったデータ) とは、アドレスエラーのテスト約 18 万件のすべてが、少なくともサイクル数で
+// 食い違う。1 件ずつ一覧に書く代わりに、違ってよい所を決めて、結果全体をハッシュで固定する。
+// m68000 のデータとは、yac68k の CI が全件を比べている (external/yac68k/docs/accuracy.md の Address errors)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
 
-#include "m68k/m68k.h"
+#include "yac68k/m68k.h"
 
 namespace {
 
@@ -28,6 +38,7 @@ struct Test {
     std::string name;
     State init, fin;
     uint32_t length;
+    bool addressError; // データがアドレスエラーのベクタ ($C) を読む
 };
 
 struct Reader {
@@ -81,7 +92,15 @@ bool loadFile(const char* path, std::vector<Test>& tests) {
         readState(rd, t.fin);
         t.length = rd.u32();
         uint32_t ntr = rd.u32();
-        rd.p += ntr * 16;
+        t.addressError = false;
+        for (uint32_t k = 0; k < ntr; k++) { // 種別、fc、大きさ、予備、サイクル数、番地、値 (tools/sst2bin.py)
+            const uint8_t kind = rd.u8();
+            rd.p += 3;
+            rd.u32();
+            const uint32_t addr = rd.u32();
+            rd.u32();
+            if (kind == 'r' && (addr & 0xffffff) == 0xc) t.addressError = true;
+        }
     }
     return true;
 }
@@ -129,12 +148,78 @@ void fromRegs(const m68k::Registers& r, uint32_t* out) {
     out[20] = r.prefetch[1];
 }
 
+// アドレスエラーのテストで、680x0 のデータと違ってよい所だけが違うか。違いはどれも yac68k の docs/accuracy.md にある:
+// - サイクル数は 8 多い (奇数番地のバスサイクル 4 と、内部の 8 サイクル。680x0 のデータは内部 4 サイクルだけ)
+// - 積む PC。状態語の I/N と FC (分岐先が奇数のときの I/N は 0、PC 相対のオペランドの FC はプログラム空間)
+// - MOVE.w の -(An) への書き込みでは、積む命令の語 (IR) と状態語の上位は、先読みした次の命令
+// - アドレスレジスタ 1 本: ロングの (An)+ と、ADDX / SUBX / MOVE.l の -(An)、MOVEM は An を変えない。CMPM は途中まで
+// - DBcc は、分岐先が奇数なら Dn を減らさない
+// - MOVE.l は、書き込みで起きたときの N、Z、V、C (SR と、積む SR)
+// この関数は、起きたのが読み出しか書き込みか、An を変える番地指定か、積む PC がいくつかまでは見ない (上の説明より広く
+// 通す)。細かい違いはハッシュで見つける。-A で一覧を作り直すときは、yac68k の m68000 のデータとの試験の結果も確かめること
+bool addressErrorOk(const Test& t, const uint32_t* got, uint32_t used, const uint8_t* mem) {
+    if (used != t.length + 8) return false;
+    const uint32_t op = t.init.r[19];
+    const bool moveL = (op & 0xf000) == 0x2000, dbcc = (op & 0xf0f8) == 0x50c8;
+    const bool moveWPreDec = (op & 0xf1c0) == 0x3100; // MOVE.w <ea>,-(An)
+    // Bcc / BSR、DBcc、JSR / JMP、RTE、RTS、RTR
+    const bool branch = (op & 0xf000) == 0x6000 || dbcc || (op & 0xff80) == 0x4e80 || op == 0x4e73 || op == 0x4e75 || op == 0x4e77;
+    const bool pcRel = !branch && ((op & 0x3f) == 0x3a || (op & 0x3f) == 0x3b);
+    const uint32_t srMask = moveL ? 0x0f : 0;
+    const uint8_t statusMask = (branch ? 0x08 : 0) | (pcRel ? 0x03 : 0) | (moveWPreDec ? 0xe0 : 0); // 状態語の下位
+    int an = 0;
+    for (int i = 0; i < 21; i++) {
+        const uint32_t want = t.fin.r[i];
+        if (got[i] == want) continue;
+        const uint32_t d = got[i] - want;
+        if (i < 8) {
+            if (!dbcc || i != (int)(op & 7) || got[i] != t.init.r[i]) return false;
+        } else if (i < 15) {
+            const int n = i - 8;
+            if (n != (int)(op & 7) && n != (int)(op >> 9 & 7)) return false; // 命令が指すレジスタだけ
+            if (an++ || (d != 2 && d != (uint32_t)-2 && d != (uint32_t)-4)) return false;
+        } else if (i == 17) {
+            if ((got[i] ^ want) & ~srMask) return false;
+        } else {
+            return false; // USP、SSP、PC (処理ルーチンの番地)、先読みの 2 語は同じ
+        }
+    }
+    const uint32_t sp = t.fin.r[16] & 0xffffff;
+    for (auto& m : t.fin.ram) {
+        const uint32_t a = m.first & 0xffffff;
+        const uint8_t x = mem[a] ^ m.second;
+        if (!x) continue;
+        switch ((a - sp) & 0xffffff) { // フレーム: 状態語、番地 (4 バイト)、IR、SR、PC (4 バイト)
+        case 0:
+        case 6:
+        case 7: if (!moveWPreDec) return false; break;
+        case 1: if (x & ~statusMask) return false; break;
+        case 9: if (x & ~srMask) return false; break;
+        case 10:
+        case 11:
+        case 12:
+        case 13: break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
+// 結果のハッシュ (FNV-1a、64 ビット)
+struct Hash {
+    uint64_t h = 14695981039346656037ull;
+    void add(uint32_t v) {
+        for (int i = 0; i < 4; i++) h = (h ^ (uint8_t)(v >> (8 * i))) * 1099511628211ull;
+    }
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
     int verbose = 0;
     bool checkCycles = false, excludeExc = false, list = false;
-    const char* expectedPath = nullptr;
+    const char *expectedPath = nullptr, *aePath = nullptr;
+    bool aeWrite = false;
     std::vector<const char*> files;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-v") && i + 1 < argc)
@@ -147,8 +232,15 @@ int main(int argc, char** argv) {
             list = true;
         else if (!strcmp(argv[i], "-e") && i + 1 < argc)
             expectedPath = argv[++i];
-        else
+        else if ((!strcmp(argv[i], "-a") || !strcmp(argv[i], "-A")) && i + 1 < argc) {
+            aeWrite = argv[i][1] == 'A';
+            aePath = argv[++i];
+        } else
             files.push_back(argv[i]);
+    }
+    if (aePath && excludeExc) {
+        fprintf(stderr, "-x cannot be used with -a or -A\n"); // -x はアドレスエラーのテストを除くので、件数が合わない
+        return 2;
     }
     std::set<std::string> expected;
     if (expectedPath) {
@@ -169,6 +261,30 @@ int main(int argc, char** argv) {
         }
         fclose(f);
     }
+    std::map<std::string, std::string> aeWant; // ファイル名 → 「件数<TAB>ハッシュ」
+    FILE* aeOut = nullptr;
+    if (aePath) {
+        FILE* f = fopen(aePath, aeWrite ? "w" : "r");
+        if (!f) {
+            fprintf(stderr, "cannot open %s\n", aePath);
+            return 2;
+        }
+        if (aeWrite) {
+            aeOut = f;
+            fprintf(f, "# アドレスエラーになるテストの結果 (sst_runner -A で生成。説明は sst_runner.cpp の先頭)\n"
+                       "# ファイル名\t件数\t結果のハッシュ\n");
+        } else {
+            char line[256];
+            while (fgets(line, sizeof line, f)) {
+                line[strcspn(line, "\r\n")] = 0;
+                char* tab = strchr(line, '\t');
+                if (line[0] == '#' || !tab) continue;
+                aeWant[std::string(line, tab - line)] = tab + 1;
+            }
+            fclose(f);
+        }
+    }
+    long aeTotal = 0, aeBad = 0;
     long unexpectedFail = 0, unexpectedPass = 0;
     static TestBus bus;
     memset(bus.mem, 0, sizeof bus.mem);
@@ -181,7 +297,8 @@ int main(int argc, char** argv) {
             fprintf(stderr, "cannot load %s\n", path);
             return 2;
         }
-        long pass = 0, run = 0, cycleFail = 0;
+        long pass = 0, run = 0, cycleFail = 0, ae = 0;
+        Hash hash;
         for (const Test& t : tests) {
             bool exc = t.init.r[16] != t.fin.r[16] || t.init.r[15] != t.fin.r[15];
             if (excludeExc && exc) continue;
@@ -204,6 +321,17 @@ int main(int argc, char** argv) {
             bool cyc = used == t.length;
             if (!cyc) cycleFail++;
             if (checkCycles && !cyc) ok = false;
+            if (aePath && t.addressError) {
+                // オペランドの番地がたまたま $C のテスト (2 件) は、データと同じになる
+                ok = ok || addressErrorOk(t, got, used, bus.mem);
+                ae++;
+                for (uint32_t v : got) hash.add(v);
+                hash.add(used);
+                for (uint32_t a : bus.written) {
+                    hash.add(a);
+                    hash.add(bus.mem[a]);
+                }
+            }
             run++;
             if (ok) pass++;
             const char* base0 = strrchr(path, '/');
@@ -237,16 +365,34 @@ int main(int argc, char** argv) {
         const char* base = strrchr(path, '/');
         printf("%-22s %5ld/%5ld %s cyc-mismatch=%ld\n", base ? base + 1 : path, pass, run,
                pass == run ? "OK  " : "FAIL", cycleFail);
+        if (ae || aeWant.count(base ? base + 1 : path)) { // 一覧にあるのに 0 件になったときも、違いとして出す
+            char v[64];
+            snprintf(v, sizeof v, "%ld\t%016llx", ae, (unsigned long long)hash.h);
+            const std::string name = base ? base + 1 : path;
+            if (aeWrite) {
+                fprintf(aeOut, "%s\t%s\n", name.c_str(), v);
+            } else if (!aeWant.count(name) || aeWant[name] != v) {
+                printf("ADDRESS ERROR RESULTS CHANGED %s: got %s, want %s\n", name.c_str(), v,
+                       aeWant.count(name) ? aeWant[name].c_str() : "(none)");
+                aeBad++;
+            }
+            aeTotal += ae;
+        }
         totalPass += pass;
         totalRun += run;
         totalCycleFail += cycleFail;
     }
     printf("TOTAL %ld/%ld (%.3f%%) cyc-mismatch=%ld\n", totalPass, totalRun,
            totalRun ? 100.0 * totalPass / totalRun : 0.0, totalCycleFail);
+    if (aeOut && fclose(aeOut) != 0) {
+        fprintf(stderr, "cannot write %s\n", aePath);
+        return 2;
+    }
+    if (aePath) printf("address errors=%ld files with changed results=%ld\n", aeTotal, aeBad);
     if (expectedPath) {
         printf("known discrepancies=%zu unexpected-fail=%ld unexpected-pass=%ld\n", expected.size(), unexpectedFail,
                unexpectedPass);
-        return unexpectedFail == 0 && unexpectedPass == 0 ? 0 : 1;
+        return unexpectedFail == 0 && unexpectedPass == 0 && aeBad == 0 ? 0 : 1;
     }
-    return totalPass == totalRun ? 0 : 1;
+    return totalPass == totalRun && aeBad == 0 ? 0 : 1;
 }

@@ -90,11 +90,12 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | `--mercury`、`--no-mercury` | `mercury` | まーきゅりーゆにっと (16 ビットの PCM と YMF288 2 個、`$ECC080`) をつなぐ / 外す |
 | `--mercury-rhythm DIR` | `mercury_rhythm` | YMF288 のリズム音源の WAV (`2608_BD.WAV` など 6 つ) を置いたディレクトリ。指定すると `--mercury` も付けたことになる。なければ ROM のディレクトリから探す |
 | `--neptune`、`--no-neptune` | `neptune` | ネットワークボード Neptune-X (NE2000 互換、`$ECE000`) をつなぐ / 外す |
-| `--neptune-link L` | `neptune_link` | フレームの送受信の先 (`echo` (既定)、`loopback`、`pcap:IF`、`tap:NAME`)。`--neptune` も付けたことになる |
+| `--neptune-link L` | `neptune_link` | フレームの送受信の先 (`echo` (既定)、`loopback`、`pcap:IF`、`tap:NAME`、`nat` (Windows 版にはない))。`--neptune` も付けたことになる |
 | `--neptune-mac M` | `neptune_mac` | ボードの MAC アドレス (既定 `02:68:6b:00:00:01`) |
 | `--rs232c SPEC` | `rs232c` | RS-232C (SCC のチャネル A) の相手。`tcp:PORT` で 127.0.0.1 の PORT に待ち受け、`tcp:ADDR:PORT` で ADDR に待ち受ける。`off` (既定) はつながない |
 | `--stereo off\|sbs` | `stereo` | 立体視端子 (3D スコープ) を使うソフトの絵の出し方。`sbs` は左右の目の絵を左右に並べて出す |
 | `--stereo-swap`、`--no-stereo-swap` | `stereo_swap` | 左右の目を入れ替える / 入れ替えない |
+| `--ts6bga 0\|1\|2` | - | TS-6BGA 互換のグラフィックボードの VRAM の窓を `$EE0000` (1) か `$EF0000` (2) に置く。0 (既定) はつながない ([ts6bga.md](ts6bga.md)) |
 | `--midi`、`--no-midi` | `midi` | MIDI ボード CZ-6BM1 (YM3802、`$EAFA00`) をつなぐ / 外す |
 
 ## 画面の出し方
@@ -125,7 +126,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | `--no-audio` | - | 音を出さない (`--no-wait` のときも出さない) |
 | `--wav FILE` | - | 音を出す代わりに、48kHz の WAV に書く (`--no-wait` でも書ける) |
 | `--vol NAME=dB` | `vol_opm` など | 音量。NAME は `opm`、`adpcm`、`mercury`、`ymf288`、`midi`、`cd`、`master`。dB は -40〜12 の整数か `off` (既定 0)。何度でも書ける。設定ファイルでは `vol_opm=-6` のように書く |
-| `--midi-out OUT` | `midi_out` | MIDI の音源。`sf2` (既定)、`mt32`、`sc55`、`host` (ホスト OS の MIDI 出力デバイス)、`uart` (ベアメタル版向け。バイト列を `--midi-dump` に書く)、`none` (捨てる) |
+| `--midi-out OUT` | `midi_out` | MIDI の音源。`sf2` (既定)、`mt32`、`sc55`、`host` (ホスト OS の MIDI 出力デバイス)、`uart` (ベアメタル版向け。バイト列を `--midi-dump` に書く)、`usb` (ベアメタル版だけ。ホスト版では知らせて鳴らさない。USB MIDI の機器には `host` で送る)、`none` (捨てる) |
 | `--midi-sf2 FILE` | `midi_sf2` | SoundFont (SF2)。`--midi` と `--midi-out sf2` も付けたことになる |
 | `--midi-voices N` | `midi_voices` | SoundFont の同時に鳴らすボイスの数 (4〜256、既定 48) |
 | `--midi-mt32-ctrl FILE`、`--midi-mt32-pcm FILE` | `midi_mt32_ctrl`、`midi_mt32_pcm` | MT-32 / CM-32L の CONTROL と PCM の ROM。`--midi` と `--midi-out mt32` も付けたことになる |
@@ -143,6 +144,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | `--joy1 D`、`--joy2 D` | `joy1`、`joy2` | ジョイスティックのポート 1 / 2 につなぐもの。`digital` (既定) か `cyber` (サイバースティックのアナログモード。[cyberstick.md](cyberstick.md)) |
 | `--cyber-swap` | `cyber_swap` | サイバースティックのポートで、左スティックをスティック、右スティックの上下をスロットルにする |
 | `--cyber-invert-y` | `cyber_invert_y` | サイバースティックのポートで、スティックの上下を反転する |
+| `--cursor-numpad`、`--no-cursor-numpad` | `cursor_numpad` | カーソルキーを、テンキーの 8 / 2 / 4 / 6 (上 / 下 / 左 / 右) として X68000 に送る / 送らない (既定は送らない。[keyboard.md](keyboard.md)) |
 | `--cyber-usb-deadzone N` | `cyber_usb_deadzone` | USB の CYBER STICK の、スティックの遊び (%、0〜50、既定 12。[cyberstick.md](cyberstick.md)) |
 | `--cyber-debug` | - | サイバースティックの軸の値を標準エラーに出す (環境変数 `PIX68K_CYBER_DEBUG` でも同じ) |
 
@@ -159,11 +161,13 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | Alt + Enter | フルスクリーンを切り替える |
 | Shift + F12 | 音を鳴らしたまま音量を変えるミキサーを開く、閉じる |
 
-- 値を変えただけでは保存しない。**Save settings** で `--config` のファイルに書く。`--profile` を付けたときは、ネットワークや画面の出し方などの共通の項目を `--config` のファイルに、ほかの項目を `pix68k-NAME.cfg` に書く。共通の項目でも、`pix68k-NAME.cfg` に行があればそちらに書く。保存していない変更があるまま閉じようとすると、尋ねる。
+- 値を変えただけでは保存しない。**Save settings** で `--config` のファイルに書く (`--config` を付けていなければ保存できない)。`--profile` を付けたときは、ネットワークや画面の出し方などの共通の項目を `--config` のファイルに、ほかの項目を `pix68k-NAME.cfg` に書く。共通の項目でも、`pix68k-NAME.cfg` に行があればそちらに書く。保存していない変更があるまま閉じようとすると、尋ねる。
 - 電源を入れ直さないと反映されない項目は、動いている値と違うとき項目の横に `*` が付く。**Restart** で反映する (設定ファイルには書かない)。
 - 画面の出し方、画面の隅の数字 (OSD)、音量、サイバースティックの設定は、変えるとすぐに反映する。
 
-### 主のページ
+### 項目
+
+設定メニューは、よく使う項目を最初のページに置き、ほかを State、Disks / SCSI、Input、Display、Sound、System のページに分けている (どの項目がどのページにあるかは [settings-menu.md](settings-menu.md))。
 
 | 項目 | 設定ファイルのキー | 内容 |
 |---|---|---|
@@ -173,10 +177,11 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | RAM、High memory、Local memory | `ram`、`high_mem`、`local_mem` | メモリの量 (High memory は 68030、Local memory は 68060 のとき) |
 | Max speed | `max_speed` | 実時間に間に合う範囲で一番速く動かす |
 | SCSI board、SC0〜SC6 | `scsi_ex`、`sc0`〜`sc6` | 外付け SCSI ボード (68000 のとき) と、SCSI のハードディスクのイメージ |
-| Joystick | - | ジョイスティックのページを開く |
+| Input | - | 入力 (ジョイスティックとカーソルキー) のページを開く |
 | Boards | - | 拡張ボードのページを開く |
 | Display | - | 画面の出し方のページを開く (値は「aspect + scanline,curve」のようにまとめて出す) |
 | Sound mixer | `vol_*` | ミキサーのページを開く |
+| USB audio | `usb_audio` | USB DAC に音を出す (ベアメタル版の Raspberry Pi 4 / 400 / 5 だけ) |
 | OSD | `osd` | 画面の右上の数字。`off`、`on`、`fps` |
 | State slot、Save state、Load state | - | ステートの保存と読み込み (スロット 0〜9) |
 | Reset | - | X68000 をリセットする |
@@ -188,8 +193,8 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 
 | ページ | 項目 |
 |---|---|
-| Joystick | Joystick 1、Joystick 2 (`joy1`、`joy2`。`digital` か Cyber Stick)、Cyber Stick: swap sticks (`cyber_swap`)、Cyber Stick: invert Y (`cyber_invert_y`) |
-| Boards | FPU board (`fpu_board`)、Mercury Unit (`mercury`)、Neptune-X (`neptune`)、MIDI board (`midi`)、MIDI out (`midi_out`。MIDI board をつなぐときだけ)、Sprite RAM (`sprite_ram`) |
+| Input | Joystick 1、Joystick 2 (`joy1`、`joy2`。`digital` か Cyber Stick)、Cyber Stick: swap sticks (`cyber_swap`)、Cyber Stick: invert Y (`cyber_invert_y`)、Cursor keys as numpad (`cursor_numpad`) |
+| Boards | FPU board (`fpu_board`)、Mercury Unit (`mercury`)、Neptune-X (`neptune`)、MIDI board (`midi`)、MIDI out (`midi_out`。MIDI board をつなぐときだけ)、MIDI device (`midi_usb_device`。MIDI out が USB MIDI のときだけ)、Sprite RAM (`sprite_ram`) |
 | Display | Scale (`video_scale`。off、integer、aspect、full)、Scale up (`scale_up`。nearest、linear、sharp)、Scale down (`scale_down`。nearest、linear、area)、Scanlines、Curve、Mask (`video_filter`。それぞれ on / off) |
 | Sound mixer | OPM、ADPCM、Mercury PCM、YMF288、MIDI、CD、Master (`vol_*`。-40〜12dB、または off) |
 
@@ -209,6 +214,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | オプション | 内容 |
 |---|---|
 | `--screenshot FILE` | 終了時の画面を PPM で書き出す |
+| `--ts6bga-screenshot FILE` | 終了時の TS-6BGA の VRAM を、元の解像度の PPM で書き出す (`--ts6bga 1` か `2` も要る) |
 | `--dump-text` | 終了時のテキスト画面を、読めた半角の字で書き出す |
 | `--cpu-diagnostics` | 終了時に、CPU の状態を JSON で標準出力に出す (読み取りだけ) |
 | `--test-pattern` | X68000 を動かさず、M0 のテストパターンを出す (キーを押すと色が変わる)。画面のオプションは `--window-size`、`--fullscreen`、`--scale-up`、`--scale-down` だけを使い、Alt + Enter では切り替わらない |

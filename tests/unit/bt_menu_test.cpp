@@ -46,8 +46,11 @@ struct FakeBt : BtMenuHost {
     }
 };
 
+bool g_paged = false; // ページに分けた並び (#651) で同じ試験をする。Wi-Fi と Bluetooth は System のページにある
+
 class Host : public MenuHost {
 public:
+    MenuLayout menuLayout() const override { return g_paged ? MENU_LAYOUT_PAGES : MENU_LAYOUT_CLASSIC; }
     FakeBt* bt = nullptr;
     int restarts = 0;
     bool restartSaves() const override { return true; } // ベアメタル版と同じ
@@ -67,7 +70,16 @@ public:
     BtMenuHost* btMenuHost() override { return bt; }
 };
 
+bool onPage(Menu& m, const char* label) {
+    for (int i = 0; i < 60; i++) {
+        if (strcmp(m.currentLabel(), label) == 0) return true;
+        m.key(menu_key::DOWN);
+    }
+    return false;
+}
 bool moveTo(Menu& m, const char* label) {
+    // ページに分けた並びで、このページになければ、最初のページからは System に入り、System からは最初のページに戻る
+    if (g_paged && !onPage(m, label)) m.key(onPage(m, "System") ? menu_key::ENTER : menu_key::ESC);
     for (int i = 0; i < 60; i++) {
         if (strcmp(m.currentLabel(), label) == 0) return true;
         m.key(menu_key::DOWN);
@@ -327,10 +339,16 @@ void testStartingAndFailed() {
 
 } // namespace
 
-int main() {
+void runAll() {
     testNoItem();
     testOff();
     testFindAndRemove();
     testStartingAndFailed();
+}
+
+int main() {
+    runAll();
+    g_paged = true;
+    runAll();
     return finish();
 }

@@ -77,6 +77,9 @@ public:
     // ---- 読み手 (音を出す側) ----
     // たまっている分を返す (足りなくても埋めない)。WAV に書くときなど
     int drain(int16_t* out, int maxFrames);
+    // たまっている分が keep フレームより多ければ、古いほうから捨てて keep にする。捨てたフレーム数を返す
+    // (足りなくなったとは数えない。written() は変わらない)。出力先が止まっていて、しばらく読まなかったあとに使う
+    unsigned trim(unsigned keep);
     // 読み手・書き手を止めているときだけ使う、フロントエンドのステート用。
     int copyPending(int16_t* out, int maxFrames) const;
     void clearStopped();
@@ -322,6 +325,15 @@ public:
             out->midiReset();
         }
     }
+    // 音源の設定を送り直し始める (MidiOut::midiRestore())。記録のしかたは midiWrite() と同じ
+    void midiRestore(MidiOut* out, uint32_t request) {
+        if (journal_) {
+            flushPending();
+            journal_->push(J_MIDI << 28 | (request & MidiOut::RESTORE_REQUEST_MASK) << 10 | 0x200);
+        } else if (out) {
+            out->midiRestore(request);
+        }
+    }
 
     // ---- 合成を別のコアで行うとき (sound_replay.h) ----
     // 記録の形 (32 ビット): bit31-28 が種類。9..15 は使っていない
@@ -331,7 +343,7 @@ public:
         J_ADPCM = 2,   // 同上
         J_LINES = 3,   // bit4: clock4M、bit3-2: rate、bit1-0: pan
         J_RESET = 4,
-        J_MIDI = 5,    // bit8: 1 なら音源の音をすべて止める、0 なら bit7-0 の MIDI のバイトを送る
+        J_MIDI = 5,    // bit9: 1 なら設定の送り直しの始まり (bit27-10 は頼みの番号)、bit8: 1 なら音源の音をすべて止める、どちらも 0 なら bit7-0 の MIDI のバイトを送る
         J_CD = 6,      // CD-ROM 装置のオーディオ。bit16: 0 なら左のサンプル (bit15-0)、1 なら右のサンプル (これで 1 フレーム)
         J_CD_DELTA = 7, // CD-ROM 装置のオーディオの 1 フレーム。前のフレームとの差 (bit27-14 が左、bit13-0 が右。14 ビットの符号つき)
         J_MERCURY = 8, // bit27-24: 0 つなぐ、1 外す、2 コマンド (bit7-0)、3 DMAC のモード (bit7-0)、4 データ (bit15-0)、

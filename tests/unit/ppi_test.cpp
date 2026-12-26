@@ -487,6 +487,7 @@ void testCyberMachine() {
         int cpu, mhz, port;
     } cases[] = {{68000, 10, 0}, {68000, 16, 0}, {68000, 16, 1}, {68030, 0, 0}, {68060, 0, 0}, {68060, 75, 1}};
     for (const auto& c : cases) {
+        if (c.cpu != 68000 && !x68k::Config::has020()) continue; // 68030 / 68060 のコアが入っていないビルド
         const int before = failures;
         // 68000 では、実際のソフトと同じ 800 回の待ちで読める。68030 と 68060 はループが速いので、待ちを長くして読む
         x68k::Machine* m = runStickReader(c.cpu, c.mhz, a, c.port, c.cpu == 68000 ? 800 : 60000);

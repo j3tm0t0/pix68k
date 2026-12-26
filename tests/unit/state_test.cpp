@@ -23,12 +23,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <functional>
 #include <initializer_list>
 #include <new>
 #include <vector>
 
 #include "../bench/scene.h"
+#include "old_fpu_state_data.h"
 #include "platform/settings.h"
 #include "test_check.h"
 #include "x68k/machine.h"
@@ -338,7 +340,7 @@ void fpuPendingRun(const char* name, int cpu, const uint16_t* prog, size_t words
     CHECK_EQ(b.checksum(), wantSum);
 }
 
-// 68882 (Fpu の excPending_ と pendingFrame_)。処理ルーチンは FSAVE した IDLE のフレーム (BIU フラグの bit27 が 0 で
+// 68882 (保留した例外)。処理ルーチンは FSAVE した IDLE のフレーム (BIU フラグの bit27 が 0 で
 // 保留を表す) を写し、bit27 を立てて FRESTORE する
 void fpuPending() {
     static const uint16_t prog[] = {
@@ -365,11 +367,10 @@ void fpuPending() {
     };
     fpuPendingRun("68882 pending exception", 68030, prog, sizeof prog / 2, [](x68k::Machine& m) {
         CHECK_EQ(peek32(m, 0x310100 + 0x38) & 0x08000000u, 0u); // FSAVE したフレームは保留を表す
-        CHECK_EQ(peek32(m, 0x310100 + 0x04) >> 16, 0x4020u);    // コマンドの語は FDIV
     });
 }
 
-// 68060 (Fpu の excp060_ と excpOp_)。FPU は例外の状態 (EXCP) になり、次の FPU の命令の前の例外 (フォーマット $0、
+// 68060 (例外の状態)。FPU は例外の状態 (EXCP) になり、次の FPU の命令の前の例外 (フォーマット $0、
 // PC はその命令) として起こす。処理ルーチンは FSAVE した EXCP のフレーム (3 ロング。FSAVE で EXCP は解ける) を写し、
 // フレームを捨てて RTE する。戻った先の FNOP は例外を起こさずに進む
 void fpuPending060() {
@@ -396,6 +397,82 @@ void fpuPending060() {
         CHECK_EQ(peek32(m, 0x310100) & 0xffffu, 0xe002u); // EXCP、DZ (ベクタ 50)
         CHECK_EQ(peek32(m, 0x31010c), scene::kCode + 0x28); // FNOP の番地
     });
+}
+
+// FPU を差し替える前のビルドが書いた固定データ (old_fpu_state_data.h) を読む。往復の試験 (上の 2 つ) は、保存と読み込みが
+// 同時に変わると通ってしまう。読んだあとゲストのプログラムを進め、FP レジスタ、FPCR、FPSR、FPIAR と、保留の例外の
+// ベクタ、FSAVE のフレーム (例外オペランドが入る) を、書いたビルドで動かしたときの値と比べる
+void fpuOldState() {
+    printf("FPU state written before #663\n");
+    struct Old {
+        const char* name;
+        int cpu;
+        const uint8_t* data;
+        size_t size;
+        uint32_t vector;
+        uint32_t frame[15];
+        uint32_t fp3[3];
+        uint32_t fpcr, fpsr;
+    };
+    static const Old olds[] = {
+        {"68882 SNAN", 68030, kOldFpuState68030Snan, sizeof kOldFpuState68030Snan, 0xd8,
+         {0x1f380000, 0x14220000, 0, 0, 0, 0, 0, 0, 0, 0, 0x7fff0000, 0x80000000, 0x00001234, 0, 0x7400ffff},
+         {0x70000000, 0xc1234567, 0x89abcdef}, 0x4000, 0x0a554088},
+        {"68882 OVFL", 68030, kOldFpuState68030Ovfl, sizeof kOldFpuState68030Ovfl, 0xd4,
+         {0x1f380000, 0x0da30000, 0, 0, 0, 0, 0, 0, 0, 0, 0x70000000, 0xc1234567, 0x89abcdef, 0, 0x7400ffff},
+         {0x7fff0000, 0, 0}, 0x1000, 0x02551248},
+        {"68060 SNAN", 68060, kOldFpuState68060Snan, sizeof kOldFpuState68060Snan, 0xd8,
+         {0x7fffe006, 0x80000000, 0x00001234},
+         {0x70000000, 0xc1234567, 0x89abcdef}, 0x4000, 0x0a554088},
+        {"68060 OVFL", 68060, kOldFpuState68060Ovfl, sizeof kOldFpuState68060Ovfl, 0xd4,
+         {0x7000e005, 0xc1234567, 0x89abcdef},
+         {0x70000000, 0xc1234567, 0x89abcdef}, 0x1000, 0x0a551208},
+    };
+    static const uint32_t fpRegs[8][3] = {
+        {0x3fff0000, 0x80000000, 0},          // 1.0
+        {0xc0000000, 0xa0000000, 0},          // -2.5
+        {0, 0, 0},                            // 0
+        {0, 0, 0},                            // FP3 は olds[] の値
+        {0x01000000, 0x81234567, 0x89abcdef}, // 小さい数
+        {0x7fff0000, 0x80000000, 0x00001234}, // SNaN
+        {0x40000000, 0xc0000000, 0},          // 3.0
+        {0x40000000, 0xc90fdaa2, 0x2168c235}, // 円周率
+    };
+    static Rom rom;
+    for (const Old& o : olds) {
+        std::vector<uint8_t> state;
+        for (size_t i = 0; i + 1 < o.size; i += 2) state.insert(state.end(), o.data[i], o.data[i + 1]);
+        for (uint8_t version : {30, 29}) {
+            printf("  %s, version %d\n", o.name, version);
+            CHECK_EQ(state[8], 30); // 版の番号
+            std::vector<uint8_t> v = state;
+            v[8] = version;
+            x68k::Config config;
+            config.setCpu(o.cpu);
+            Box b(config);
+            b.m->setIplRom(rom.b, sizeof rom.b);
+            b.m->powerOn();
+            b.frames(2);
+            startScene(b, false); // 保留のない別の場面
+            b.frames(3);
+            const char* err = nullptr;
+            CHECK_EQ(x68k::loadState(*b.m, v.data(), v.size(), err), true);
+            if (err) printf("  %s\n", err);
+            CHECK_EQ(peek32(*b.m, 0x310008), 0u); // まだ例外は起きていない
+            scene::poke8(*b.m, 0x310003, 1);
+            b.frames(3);
+            CHECK_EQ(peek32(*b.m, 0x310004), 1u);
+            CHECK_EQ(peek32(*b.m, 0x310008), 1u); // 例外は 1 回だけ
+            CHECK_EQ(peek32(*b.m, 0x310140) >> 16, o.vector);
+            for (uint32_t i = 0; i < 15; i++) CHECK_EQ(peek32(*b.m, 0x310100 + 4 * i), o.frame[i]);
+            for (uint32_t r = 0; r < 8; r++)
+                for (uint32_t i = 0; i < 3; i++)
+                    CHECK_EQ(peek32(*b.m, 0x310200 + 12 * r + 4 * i), r == 3 ? o.fp3[i] : fpRegs[r][i]);
+            CHECK_EQ(peek32(*b.m, 0x310300), o.fpcr);
+            CHECK_EQ(peek32(*b.m, 0x310304), o.fpsr);
+            CHECK_EQ(peek32(*b.m, 0x310308), 0x0030002cu); // 保留にした命令の番地。FNOP では変わらない
+        }
+    }
 }
 #endif
 
@@ -1120,6 +1197,149 @@ void soundCopy() {
     CHECK_EQ(b.outputRate(), 0);
     CHECK_EQ(b.opm().reg(0x14), 0x2a);
     CHECK_EQ(b.opm().read(3), a.opm().read(3));
+}
+
+// OPM の BUSY (まだ立っていない間、立っている間) と、そのずれの続きも写る
+void opmBusyCopy() {
+    printf("OPM BUSY in the state\n");
+    for (uint32_t gap : {0u, 2u, 3u, 4u, 5u, 6u, 30u, 63u, 66u, 67u, 68u, 69u, 70u, 200u}) {
+        x68k::Sound a, b;
+        a.setOutputRate(0);
+        b.setOutputRate(0);
+        a.opmWrite(1, 0x02);
+        for (int i = 0; i < 7; i++) { // ずれの状態を進めておく
+            a.opmWrite(3, 0);
+            a.advance(100);
+        }
+        a.opmWrite(3, 0);
+        a.advance(gap);
+        x68k::copySoundState(a, b);
+        for (int i = 0; i < 2000; i++) {
+            CHECK_EQ(b.opm().read(3), a.opm().read(3));
+            if (i % 90 == 89) {
+                a.opmWrite(3, 0);
+                b.opmWrite(3, 0);
+            }
+            a.advance(1);
+            b.advance(1);
+        }
+    }
+}
+
+// 2 つの Sound の BUSY が、count 回書く間、1 クロックごとに同じか (ずれの擬似乱数の続きも比べることになる)
+void checkSameBusy(x68k::Sound& a, x68k::Sound& b, int count) {
+    int bad = 0;
+    for (int i = 0; i < count; i++) {
+        for (int c = 0; c < 90; c++) {
+            bad += a.opm().read(3) != b.opm().read(3);
+            a.advance(1);
+            b.advance(1);
+        }
+        a.opmWrite(3, 0);
+        b.opmWrite(3, 0);
+    }
+    CHECK_EQ(bad, 0);
+}
+
+// 立つ前と立ったあとの BUSY を Sound のステートに書いて読むと、続きが同じになる。書いた瞬間に BUSY を立てていた前の版の
+// ステート (ずれの擬似乱数の場所は詰め物で 0、BUSY の残りは 0 から 64) も読め、残りの分だけ立ち、ずれは始めからになる
+void opmBusyState() {
+    printf("OPM BUSY: save and load, and states of the older version\n");
+    x68k::Sound a;
+    a.setOutputRate(0);
+    a.opmWrite(1, 0x02);
+    x68k::StateIO size(x68k::StateIO::SIZE, nullptr, 0);
+    a.state(size);
+    std::vector<uint8_t> buf(size.pos());
+    auto store = [&] {
+        x68k::StateIO io(x68k::StateIO::SAVE, buf.data(), buf.size());
+        a.state(io);
+        CHECK_EQ(io.ok(), true);
+    };
+    auto load = [&](x68k::Sound& s) {
+        s.setOutputRate(0);
+        x68k::StateIO io(x68k::StateIO::LOAD, buf.data(), buf.size());
+        s.state(io);
+        CHECK_EQ(io.ok(), true);
+    };
+    for (uint32_t gap : {0u, 1u, 2u, 3u, 5u, 30u, 65u}) {
+        a.advance(100);
+        a.opmWrite(3, 0);
+        a.advance(gap);
+        store();
+        x68k::Sound b;
+        load(b);
+        checkSameBusy(a, b, 20);
+    }
+    // OPM の始めの位置: レジスタ 256 バイトの中の、書いた印から探す
+    a.advance(100);
+    for (int i = 0; i < 8; i++) {
+        a.opmWrite(1, (uint8_t)(0x60 + i));
+        a.opmWrite(3, (uint8_t)(0x71 - 3 * i));
+    }
+    store();
+    size_t opm = 0;
+    int found = 0;
+    for (size_t at = 0; at + sizeof(x68k::Opm) <= buf.size(); at++) {
+        bool same = true;
+        for (int i = 0; i < 8; i++) same = same && buf[at + 0x60 + (size_t)i] == (uint8_t)(0x71 - 3 * i);
+        if (same) {
+            opm = at;
+            found++;
+        }
+    }
+    CHECK_EQ(found, 1);
+    if (found != 1) return;
+    CHECK_EQ(buf[opm + 258] != 0 || buf[opm + 259] != 0, true); // 今の版では擬似乱数が入っている
+    for (uint32_t left = 0; left <= 64; left++) {
+        buf[opm + 258] = buf[opm + 259] = 0;
+        buf[opm + 260] = (uint8_t)left;
+        buf[opm + 261] = buf[opm + 262] = buf[opm + 263] = 0;
+        x68k::Sound b, fresh;
+        load(b);
+        fresh.setOutputRate(0);
+        uint32_t seen = 0;
+        while (seen < 100 && (b.opm().read(3) & 0x80)) {
+            b.advance(1);
+            seen++;
+        }
+        CHECK_EQ(seen, left);
+        b.opmWrite(1, 0x02);
+        fresh.opmWrite(1, 0x02);
+        checkSameBusy(b, fresh, 5);
+    }
+}
+
+// 合成する側 (別のコア) は、音を作りながら記録を当てる。BUSY もずれの擬似乱数も、記録した側と同じになる
+void opmBusyReplay() {
+    printf("OPM BUSY after replaying the journal\n");
+    static uint32_t ring[1u << 12];
+    static int16_t audio[2 * 4096];
+    x68k::VideoJournal j;
+    j.init(ring, 12);
+    x68k::Sound m, r;
+    m.setOutputRate(0);
+    r.setOutputRate(48000);
+    m.setJournal(&j);
+    x68k::Mercury* unit = nullptr;
+    m.opmWrite(1, 0x02);
+    for (uint32_t i = 0; i < 600; i++) {
+        m.opmWrite(3, 0);
+        // 立つ前、立つころ、立っている間、消えたあとのどこでも比べる
+        m.advance(i % 3 == 0 ? i % 8 : i % 3 == 1 ? 40 + i % 32 : 80 + i % 7);
+        m.flushJournal();
+        const uint32_t* e;
+        while (unsigned n = j.available(e)) {
+            for (unsigned k = 0; k < n; k++) r.replay(e[k], unit);
+            j.consume(n);
+        }
+        CHECK_EQ(r.opm().read(3), m.opm().read(3));
+        while (r.ring().drain(audio, 4096) > 0) {
+        }
+    }
+    m.setJournal(nullptr);
+    r.setOutputRate(0);
+    checkSameBusy(m, r, 200);
 }
 
 // ステートを読んだあと、ADPCM のクロック・左右・分周を読む前の値に戻すと、合成する側 (記録を当てる Sound) にも届く
@@ -2214,15 +2434,17 @@ void corrupted(const char* name, const x68k::Config& config, bool midi, bool boa
                 printf("  round %d: running the loaded state took %.1f s\n", round, secs);
                 failures++;
             }
+#ifndef PIX68K_NO_FPU_BOARD
             if (fpu) {
                 x68k::FpuBoard& f = *dst.box.m->fpuBoard();
-                for (int i = 0; i < 8; i++) f.write16(0x10, (uint16_t)(0x4000 + i));
-                for (int i = 0; i < 8; i++) f.read16(0x10);
+                for (int i = 0; i < 8; i++) f.write16(0x10 + (i & 1) * 2, (uint16_t)(0x4000 + i));
+                for (int i = 0; i < 8; i++) f.read16(0x10 + (i & 1) * 2);
                 f.read16(0x14);
                 f.read16(0x04);
-                for (int i = 0; i < 8; i++) f.read16(0x10);
+                for (int i = 0; i < 8; i++) f.read16(0x10 + (i & 1) * 2);
                 f.write16(0x0a, 0x4000);
             }
+#endif
             if (mercury) {
                 for (uint32_t r : {0x90u, 0x91u, 0xa1u}) dst.in(0xecc000 + r);
                 dst.out(0xecc080, 0x12);
@@ -2269,18 +2491,27 @@ void corruptedAll() {
     // 外付け SCSI ボードに CD-ROM 装置 (READ TOC の応答を読んでいる途中)
     corrupted("corrupted state (68000, SCSI board with CD-ROM)", c68000, false, true, cpuLoop, 4390, false, false, true);
     // 数値演算プロセッサボード (オペランドを待っている途中) とまーきゅりーゆにっと (FIFO にデータがある)
+    // ボードを外したビルドでは、まーきゅりーゆにっとだけで行う
+#ifdef PIX68K_NO_FPU_BOARD
+    const bool fpu = false;
+#else
+    const bool fpu = true;
+#endif
     corrupted("corrupted state (68000, FPU board, Mercury unit)", c68000, false, false,
               [&](Env& e) {
                   cpuLoop(e);
+#ifndef PIX68K_NO_FPU_BOARD
                   e.box.m->fpuBoard()->write16(0x0a, 0x4000);
+                  e.box.m->fpuBoard()->read16(0x00);
                   e.box.m->fpuBoard()->write16(0x10, 0x0001);
+#endif
                   e.out(0xecc091, 0xbe); // 等倍、48kHz、L と R、ステレオ
                   for (uint32_t i = 0; i < 6; i++) { // PCM のデータを 3 語
                       e.out(0xecc080, (uint8_t)(0x10 + i));
                       e.out(0xecc081, (uint8_t)(0x80 + i));
                   }
               },
-              6881, true, true);
+              6881, fpu, true);
 #ifndef PIX68K_NO_CPU020
     x68k::Config c030;
     c030.setCpu(68030);
@@ -2650,6 +2881,115 @@ void craftedStates() {
         tryLoad("CD-ROM clock fraction", e, bad, kLayout);
         put32le(bad.data() + acc, 39999);
         CHECK_EQ(tryLoad("CD-ROM clock fraction at the limit", e, bad, nullptr), true);
+        // 応答の次 (版 31): SOTC 1、チャネルの選択 4、音量 4、PLAY AUDIO で指定された終わり 4 (止まる位置以上)
+        const size_t sotc = acc + 4 + 1024;
+        const size_t playEnd = sotc + 1 + 4 + 4;
+        struct Bad {
+            const char* what;
+            size_t at;
+            uint8_t v;
+            const char* want;
+        } const bads[] = {{"CD-ROM SOTC", sotc, 2, kLayout},
+                          {"CD-ROM channel selection 0", sotc + 1, 0x10, kLayout},
+                          {"CD-ROM channel selection 3", sotc + 4, 0xff, kLayout},
+                          {"CD-ROM channel selection at the limit", sotc + 4, 0x0f, nullptr},
+                          {"CD-ROM volume", sotc + 5, 0, nullptr}};
+        for (const Bad& b : bads) {
+            bad.assign(good.data, good.data + good.size);
+            bad[b.at] = b.v;
+            tryLoad(b.what, e, bad, b.want);
+        }
+        bad.assign(good.data, good.data + good.size);
+        const size_t end = cdTag + 4 + 6 + 4;
+        put32le(bad.data() + end, 5);
+        put32le(bad.data() + playEnd, 4);
+        tryLoad("CD-ROM requested end before the stop position", e, bad, kLayout);
+        put32le(bad.data() + playEnd, 0xffffffffu);
+        CHECK_EQ(tryLoad("CD-ROM requested end at the limit", e, bad, nullptr), true);
+        bad[cdTag + 4 + 3] = x68k::CdDrive::AUDIO_PLAY; // 指定された終わりが媒体の外なら、再生を止める
+        CHECK_EQ(tryLoad("CD-ROM requested end outside the medium", e, bad, nullptr), true);
+        CHECK_EQ(e.box.m->cdDrive()->playing(), false);
+        // その次: リセットの通知、MODE SELECT のパラメータの次の種類、ページコード、残り (16 ビット)、0Eh があるか、0Eh の写し 16
+        const size_t mode = playEnd + 4;
+        struct Mode {
+            const char* what;
+            uint8_t reset, part, code;
+            uint16_t left;
+            uint8_t found, page0, page1;
+            const char* want;
+        } const modes[] = {{"CD-ROM reset attention", 2, 0, 0, 0, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select part", 0, 9, 0, 0, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select page found", 0, 5, 0, 0, 2, 0x0e, 14, kLayout},
+                           {"CD-ROM mode select header, 0 left", 0, 1, 0, 0, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select(6) header, 4 left", 0, 1, 0, 4, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select(6) header at the limit", 0, 1, 0, 3, 0, 0, 0, nullptr},
+                           {"CD-ROM mode select(10) header, 7 left", 0, 1, 1, 7, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select(10) header at the limit", 0, 1, 1, 6, 0, 0, 0, nullptr},
+                           {"CD-ROM mode select header of neither", 0, 1, 2, 1, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select(6) with the upper length", 0, 2, 0, 0, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select length before the upper byte", 0, 2, 1, 0x100, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select upper length", 0, 3, 1, 0xff00, 0, 0, 0, nullptr},
+                           {"CD-ROM mode select upper length with lower bits", 0, 3, 1, 0x0101, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select(6) upper length", 0, 3, 0, 0x0100, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select blocks, 0 left", 0, 4, 1, 0, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select(10) blocks at the limit", 0, 4, 1, 0xffff, 0, 0, 0, nullptr},
+                           {"CD-ROM mode select(6) blocks at the limit", 0, 4, 0, 255, 0, 0, 0, nullptr},
+                           {"CD-ROM mode select(6) blocks, 256 left", 0, 4, 0, 256, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select left at the boundary", 0, 5, 0, 1, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select page, 0 left", 0, 7, 0x2a, 0, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select page, 256 left", 0, 7, 0x2a, 256, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select page at the limit", 0, 7, 0x2a, 255, 0, 0, 0, nullptr},
+                           {"CD-ROM mode select page 0Eh, 15 left", 0, 7, 0x8e, 15, 0, 0x8e, 14, kLayout},
+                           {"CD-ROM mode select page 0Eh at the limit", 1, 7, 0x8e, 14, 0, 0x8e, 14, nullptr},
+                           {"CD-ROM mode select page 0Eh without its header", 0, 7, 0x0e, 14, 0, 0, 0, kLayout},
+                           {"CD-ROM mode select page 0Eh already found", 0, 7, 0x0e, 3, 1, 0x0e, 14, kLayout},
+                           // 0Eh を受け取り終えているのは、ページの境目から後ろだけ。写しは 0Eh で、長さは 14
+                           {"CD-ROM mode select found at the boundary", 0, 5, 0x0e, 0, 1, 0x0e, 14, nullptr},
+                           {"CD-ROM mode select found before another page", 0, 7, 0x2a, 9, 1, 0x4e, 14, nullptr},
+                           {"CD-ROM mode select found, not 0Eh", 0, 5, 0x0e, 0, 1, 0x0d, 14, kLayout},
+                           {"CD-ROM mode select found, wrong length", 0, 6, 0x0e, 0, 1, 0x0e, 13, kLayout},
+                           {"CD-ROM mode select found in the header", 0, 1, 0, 1, 1, 0x0e, 14, kLayout},
+                           {"CD-ROM mode select found in the blocks", 0, 4, 1, 1, 1, 0x0e, 14, kLayout},
+                           {"CD-ROM mode select found after an error", 0, 8, 0x0e, 0, 1, 0x0e, 14, kLayout},
+                           {"CD-ROM mode select found without a command", 0, 0, 0, 0, 1, 0x0e, 14, kLayout},
+                           {"CD-ROM mode select left without a command", 0, 0, 0, 1, 0, 0, 0, kLayout}};
+        for (const Mode& x : modes) {
+            bad.assign(good.data, good.data + good.size);
+            const uint8_t v[8] = {x.reset, x.part, x.code, (uint8_t)x.left, (uint8_t)(x.left >> 8), x.found, x.page0, x.page1};
+            memcpy(bad.data() + mode, v, 8);
+            // 今の Machine は、解析の途中でなく、ファイルと違う音量にしておく。断るときは、Machine を何も変えない
+            x68k::CdDrive& cd = *e.box.m->cdDrive();
+            cd.modeSelectForget();
+            const uint8_t live[16] = {0x0e, 14, 0x04, 0, 0, 0, 0, 0, 1, 200, 2, 201, 0, 0, 0, 0};
+            cd.setAudioPage(live);
+            Blob before, after;
+            save(*e.box.m, before);
+            const bool ok = tryLoad(x.what, e, bad, x.want);
+            CHECK_EQ(ok, x.want == nullptr);
+            CHECK_EQ(cd.audioVolume(0), ok ? 255 : 200);
+            CHECK_EQ(cd.audioVolume(1), ok ? 255 : 201);
+            if (!ok) {
+                save(*e.box.m, after);
+                if (before.size != after.size || memcmp(before.data, after.data, before.size) != 0) {
+                    printf("  %s: refused, but the machine has changed\n", x.what);
+                    failures++;
+                }
+            }
+        }
+        // 公開リポジトリの PR #23 のビルドが版 29 として書いたステート (応答の次に 9 バイトある) は断る
+        std::vector<uint8_t> v29(x68k::stateSize(*e.box.m) + 4096);
+        size_t n29 = 0;
+        const char* err29 = nullptr;
+        x68k::loadState(*e.box.m, good.data, good.size, err29);
+        CHECK_EQ(x68k::saveState(*e.box.m, v29.data(), v29.size(), n29, 29), true);
+        v29.resize(n29);
+        const uint8_t pr23[9] = {0x04, 1, 2, 0, 0, 255, 255, 0, 0};
+        const uint8_t cdTagBytes[4] = {0x20, 0x20, 0x44, 0x43};
+        const size_t cd29 = (size_t)(std::search(v29.begin(), v29.end(), cdTagBytes, cdTagBytes + 4) - v29.begin());
+        CHECK_EQ(cd29 < n29, true);
+        tryLoad("version 29", e, v29, nullptr);
+        v29.insert(v29.begin() + (std::ptrdiff_t)(cd29 + 4 + 6 + 4 * 4 + 1024), pr23, pr23 + 9);
+        tryLoad("version 29 written by the build of the public PR #23", e, v29, kLayout);
     }
     // MFP のプリスケーラの残りが大きい (タイマを進める繰り返しが、その数だけ回る)。音のフィルタの補間の前の値が
     // 32 ビットの下限 (次のサンプルとの引き算があふれる)
@@ -2739,8 +3079,8 @@ void craftedStates() {
             uint64_t value;
             bool loads;
         };
-        // OPM: 区切りのあとにレジスタ 256、番地、状態、(詰め物)、+260 BUSY の残り、+264 タイマ A、+268 タイマ B、
-        // +272 タイマ A が動いている、+273 タイマ B が動いている
+        // OPM: 区切りのあとにレジスタ 256、番地、状態、+258 BUSY のずれの擬似乱数 (2 バイト。前の版では詰め物で、いつも 0)、
+        // +260 BUSY の残り、+264 タイマ A、+268 タイマ B、+272 タイマ A が動いている、+273 タイマ B が動いている
         const size_t opm = snd + 4;
         CHECK_EQ(good.data[opm + 272], 1);
         CHECK_EQ(get32(good.data + opm + 264) >= 1 && get32(good.data + opm + 264) <= 62, true);
@@ -2768,7 +3108,7 @@ void craftedStates() {
                  Case{"OPM timer A", opm + 264, 4, 1025, false}, Case{"OPM timer A", opm + 264, 4, 1024, true},
                  Case{"OPM timer A running at 0", opm + 264, 4, 0, false},
                  Case{"OPM timer B", opm + 268, 4, 4097, false}, Case{"OPM timer B", opm + 268, 4, 4096, true},
-                 Case{"OPM busy", opm + 260, 4, 65, false}, Case{"OPM busy", opm + 260, 4, 64, true},
+                 Case{"OPM busy", opm + 260, 4, 71, false}, Case{"OPM busy", opm + 260, 4, 70, true},
                  Case{"ADPCM signal", adpcm + 9, 4, 2048, false}, Case{"ADPCM signal", adpcm + 9, 4, m1 - 2048, false},
                  Case{"ADPCM signal", adpcm + 9, 4, 2047, true}, Case{"ADPCM signal", adpcm + 9, 4, m1 - 2047, true},
                  Case{"ADPCM step", adpcm + 13, 4, 49, false}, Case{"ADPCM step", adpcm + 13, 4, m1, false},
@@ -2845,7 +3185,7 @@ void craftedStates() {
             e.box.frames(2);
         }
     }
-    // マウスの移動量が範囲の外 (次に移動量を足すとあふれる)
+    // マウスの移動量は int のどの値でも読める。続けて動かしてもあふれない
     {
         Env e(config, false, false);
         e.box.m->input().onMouse(5, -7, 0);
@@ -2855,18 +3195,15 @@ void craftedStates() {
         CHECK_EQ(mouse != 0, true);
         CHECK_EQ(get32(good.data + mouse + 4), 5u); // dx
         for (int which = 0; which < 2; which++) {
-            for (uint32_t v : {0x7fffffffu, 0x80000000u, (1u << 20) + 1, 0u - (1u << 20) - 1}) {
-                std::vector<uint8_t> bad(good.data, good.data + good.size);
-                put32le(bad.data() + mouse + 4 + (size_t)which * 4, v);
-                tryLoad("mouse movement", e, bad, kLayout);
+            for (uint32_t v : {0x7fffffffu, 0x80000000u}) {
+                std::vector<uint8_t> edge(good.data, good.data + good.size);
+                put32le(edge.data() + mouse + 4 + (size_t)which * 4, v);
+                CHECK_EQ(tryLoad("mouse movement at the limit", e, edge, nullptr), true);
+                e.box.m->input().onMouse(1, 1, 0);
+                e.box.m->input().onMouse(-2, -2, 0);
+                e.box.frames(1);
             }
         }
-        std::vector<uint8_t> edge(good.data, good.data + good.size); // 範囲の端は読める
-        put32le(edge.data() + mouse + 4, 1u << 20);
-        put32le(edge.data() + mouse + 8, 0u - (1u << 20));
-        CHECK_EQ(tryLoad("mouse movement at the limit", e, edge, nullptr), true);
-        e.box.m->input().onMouse(1, -1, 0);
-        e.box.frames(1);
     }
 #ifndef PIX68K_NO_CPU020
     // 68060 の ATC の使っていない項目は、物理ページと書き込み可の値が決まっていない。保存と、読むときの確かめで
@@ -2896,19 +3233,29 @@ void craftedStates() {
         CHECK_EQ(same(saved, again), true);
     }
 #endif
-    // 数値演算プロセッサボード: オペランドを受け取る途中で、長さが作業用の配列 (24 語) を超えている
+#ifndef PIX68K_NO_FPU_BOARD
+    // 数値演算プロセッサボードの、版 29 までの並び。オペランドを受け取る途中で、長さや位置が受け渡すデータの範囲を超えている
     {
         Env e(config, false, false, true, true);
         x68k::FpuBoard& f = *e.box.m->fpuBoard();
-        f.write16(0x0a, 0x4000); // FMOVE.L <ea>,FP0: 4 バイトのオペランドを待つ
-        Blob good;
-        save(*e.box.m, good);
-        const size_t at = findTag(good, "6881");
-        CHECK_EQ(at != 0, true);
-        // +179 フェーズ、+180 受け取ったオペランドの用途、+186 長さ、+190 位置
-        CHECK_EQ(good.data[at + 179], 1); // P_IN
-        CHECK_EQ(get32(good.data + at + 186), 4u);
-        CHECK_EQ(get32(good.data + at + 190), 0u);
+        std::vector<uint8_t> good(x68k::stateSize(*e.box.m) + 4096);
+        size_t size = 0;
+        CHECK_EQ(x68k::saveState(*e.box.m, good.data(), good.size(), size, x68k::STATE_FPU_CHIP - 1), true);
+        good.resize(size);
+        const uint8_t tag[4] = {0x31, 0x38, 0x38, 0x36}; // "6881"
+        const size_t at = (size_t)(std::search(good.begin(), good.end(), tag, tag + 4) - good.begin());
+        CHECK_EQ(at + 378 <= good.size(), true);
+        if (at + 378 > good.size()) return; // 下で書き換える所がない
+        // +171 次の応答、+173 その次、+177 コマンド語、+179 段階、+180 受けているもの、+186 長さ、+190 位置
+        CHECK_EQ(good[at + 171] | good[at + 172] << 8, 0x0802);
+        CHECK_EQ(good[at + 179], 0); // 古い版には、いつも待機の形で書く
+        CHECK_EQ(get32(good.data() + at + 186), 0u);
+        good[at + 171] = 0x04; // $9504: FMOVE.L <ea>,FP0 が 4 バイトのオペランドを求めている
+        good[at + 172] = 0x95;
+        good[at + 173] = 0x00;
+        good[at + 174] = 0x89;
+        good[at + 177] = 0x00;
+        good[at + 178] = 0x40;
         struct Bad {
             const char* what;
             uint8_t phase, kind;
@@ -2921,54 +3268,56 @@ void craftedStates() {
                              Bad{"unknown phase", 7, 0, 4, 0, false}, Bad{"unknown use", 1, 3, 4, 0, false},
                              Bad{"length past the buffer", 0, 0, 181, 0, false}, Bad{"position past the length", 1, 0, 4, 5, false},
                              Bad{"FMOVEM of 8 registers", 1, 2, 96, 95, true}, Bad{"BUSY frame", 6, 0, 180, 179, true},
-                             Bad{"IDLE frame", 5, 0, 24, 23, true}, Bad{"position at the end", 1, 0, 4, 4, true}}) {
-            std::vector<uint8_t> bad(good.data, good.data + good.size);
+                             Bad{"IDLE frame", 5, 0, 24, 23, true}, Bad{"position at the end", 1, 0, 4, 4, true},
+                             Bad{"negative length", 1, 0, 0xfffffffcu, 0, false}, Bad{"negative position", 1, 0, 4, 0xfffffffcu, false}}) {
+            std::vector<uint8_t> bad(good);
             bad[at + 179] = b.phase;
             bad[at + 180] = b.kind;
             put32le(bad.data() + at + 186, b.len);
             put32le(bad.data() + at + 190, b.pos);
             if (!tryLoad(b.what, e, bad, b.loads ? nullptr : kLayout)) continue;
             // 読めたものは、オペランドを読み書きしても範囲の外に出ない
-            for (int i = 0; i < 100; i++) f.write16(0x10, (uint16_t)(0x1234 + i));
-            for (int i = 0; i < 100; i++) f.read16(0x10);
+            for (int i = 0; i < 100; i++) f.write16(0x10 + (i & 1) * 2, (uint16_t)(0x1234 + i));
+            for (int i = 0; i < 100; i++) f.read16(0x10 + (i & 1) * 2);
         }
         // X68000 のソフトが FRESTORE する BUSY のフレーム (ステートとは別の経路) でも同じ。フレームを FSAVE で取り出し、
-        // フェーズ、長さ、位置を書き換えて戻す。範囲の外の組み合わせなら、待機に戻る (オペランドを書くと手順の違反)
+        // 最初のロングワード (yac68k が決めた並びで、段階、済んだロングワードの数、済んだレジスタの数、例外) を書き換えて
+        // 戻す。ありえない組み合わせなら、待機に戻る
         struct Frame {
-            uint8_t phase;
-            uint32_t len, pos;
+            uint32_t first;
             bool kept;
         };
-        for (const Frame& fr : {Frame{1, 180, 179, false}, Frame{1, 97, 0, false}, Frame{1, 96, 96, false}, Frame{2, 4, 4, false},
-                                Frame{5, 180, 0, false}, Frame{6, 180, 0, false}, Frame{1, 0xffff, 0xfffe, false},
-                                Frame{1, 4, 2, true}}) {
+        for (const Frame& fr : {Frame{0x09020000, false}, Frame{0x09ff0000, false}, Frame{0x09000100, false}, Frame{0x0900ff00, false},
+                                Frame{0x0a000000, false}, Frame{0x0b000000, false}, Frame{0x0c000000, false}, Frame{0xff000000, false},
+                                Frame{0x07000000, false}, Frame{0x09000020, false}, Frame{0x00000000, false}, Frame{0x40000000, false},
+                                Frame{0x09010000, true}, Frame{0x09000000, true}}) {
             f.write16(0x02, 0);      // 手順を止める
-            f.write16(0x0a, 0x4000); // オペランドを待つ状態にする
+            f.write16(0x0a, 0x5400); // FMOVE.D <ea>,FP0
+            CHECK_EQ(f.read16(0x00), 0x9608u); // オペランドを待つ状態になる
             const uint16_t format = f.read16(0x04); // FSAVE: BUSY のフレーム
             uint32_t w[45];
             for (int i = 44; i >= 0; i--) { // 高いアドレスから来る
                 const uint32_t hi = f.read16(0x10);
-                w[i] = hi << 16 | f.read16(0x10);
+                w[i] = hi << 16 | f.read16(0x12);
             }
-            CHECK_EQ((w[0] >> 8) & 0xff, 1u); // P_IN
-            CHECK_EQ(w[3], 4u << 16);         // 長さ 4、位置 0
-            w[0] = (w[0] & 0xffff00ffu) | (uint32_t)fr.phase << 8;
-            w[3] = fr.len << 16 | fr.pos;
+            CHECK_EQ(w[0], 0x09000000u);
+            w[0] = fr.first;
             f.write16(0x06, format); // FRESTORE
             for (int i = 0; i < 45; i++) {
                 f.write16(0x10, (uint16_t)(w[i] >> 16));
-                f.write16(0x10, (uint16_t)w[i]);
+                f.write16(0x12, (uint16_t)w[i]);
             }
             // 待機に戻っていれば、FSAVE は IDLE のフレームを返す (BUSY のままなら BUSY)
             const uint16_t after = f.read16(0x04);
             if ((after == format) != fr.kept) {
-                printf("  FRESTORE of phase %d len %u pos %u: format %04x (BUSY is %04x)\n", fr.phase, fr.len, fr.pos, after, format);
+                printf("  FRESTORE of %08x: format %04x (BUSY is %04x)\n", (unsigned)fr.first, after, format);
                 failures++;
             }
-            for (int i = 0; i < 100; i++) f.read16(0x10);
-            for (int i = 0; i < 100; i++) f.write16(0x10, (uint16_t)i);
+            for (int i = 0; i < 100; i++) f.read16(0x10 + (i & 1) * 2);
+            for (int i = 0; i < 100; i++) f.write16(0x10 + (i & 1) * 2, (uint16_t)i);
         }
     }
+#endif
     // CD-ROM 装置から媒体を取り出してある (装置はあるが、イメージがない)。装置はセレクションに答え、INQUIRY や
     // REQUEST SENSE を実行するので、コマンドの受け取りや応答の転送の途中のステートは、読んだあとも続きができる
     {
@@ -3748,6 +4097,7 @@ int main(int argc, char** argv) {
     roundTrip("68060 (gfx scene, 16MB local memory)", c060);
     fpuPending();
     fpuPending060();
+    fpuOldState();
     sizeKeepsTiming060();
     timingState060();
     loadStoppedCpu(68030);
@@ -3772,6 +4122,9 @@ int main(int argc, char** argv) {
     corruptedAll();
     craftedStates();
     soundCopy();
+    opmBusyCopy();
+    opmBusyState();
+    opmBusyReplay();
     soundLinesAfterLoad();
     return finish();
 }

@@ -2,7 +2,7 @@
 // - 領域ごとのウェイト (10MHz、16MHz、24MHz、読みと書き、1/4 クロックの端数の持ち越し)
 // - Config::busWait68000 = false と 68030 ではウェイトを入れない
 // - CPU を動かす区切りの外の読み書き (Machine を直接呼ぶ) のウェイトを、次の区切りのリフレッシュの計算から引かない
-//   (速さ 100 と、最高速モードの runCpu000Scaled())
+//   (速さ 100 と、最高速モードの runScaledSlice())
 // - ステートを読んだあとの動きが、読む前の Machine の状態によらない
 // - メインメモリの上のループはリフレッシュで約 2.2% 遅くなる
 //
@@ -12,6 +12,7 @@
 //   最高速モードのどれでも 1 周 1.6 マイクロ秒 (実機の 177.82% = 毎秒 625000 周)
 // - si.r の processor performance のループは 1 周 1 サイクルのまま
 #include <initializer_list>
+#include <vector>
 #include <string.h>
 
 #include "test_check.h"
@@ -588,7 +589,7 @@ void testBusAreas() {
         for (int j = 1; j < i; j++) CHECK_EQ(strcmp(C::busAreaName(i), C::busAreaName(j)) != 0, true);
     }
     for (const At& a : ats) CHECK_EQ((int)C::busAreaAt(a.addr), (int)a.area);
-    // 既定の表: 060turbo は I/O が period = 1600 だけ、68030 は pre = 120 も。VRAM とスプライトは 0 (#218)。
+    // 既定の表: 060turbo は I/O が period = 1600 だけ、68030 は pre = 120 も。VRAM とスプライトは 0 (#218)。OPM だけは別の値。
     // setBusSyncSprite(true) (pix68k.cfg の bus_sync_sprite=on) で、スプライトも I/O と同じになる。false で既定に戻る
     for (int cpu : {68030, 68060}) {
         C cfg;
@@ -601,12 +602,32 @@ void testBusAreas() {
                 const bool sprite = i >= C::BUS_AREA_SPRITE && i <= C::BUS_AREA_BG;
                 const bool sync = !vram && (!sprite || spriteOn);
                 for (const C::BusTiming* t : {&cfg.busArea[i].read, &cfg.busArea[i].write}) {
-                    CHECK_EQ(t->period, sync ? 1600 : 0);
-                    CHECK_EQ(t->pre, sync && cpu == 68030 ? 120 : 0);
+                    // OPM は測った値 (決まった長さ)。060turbo の 440 は、この前に足す busWait060 の 120ns を除いた分
+                    const bool opm = i == C::BUS_AREA_OPM;
+                    CHECK_EQ(t->period, sync && !opm ? 1600 : 0);
+                    CHECK_EQ(t->pre, opm ? (cpu == 68030 ? 560 : 440) : sync && cpu == 68030 ? 120 : 0);
                     CHECK_EQ(t->post, 0);
                 }
             }
         }
+    }
+    // OPM の値は、クロックを選び直しても、周期を変えても同じ。そろえないとき (0) と、I/O を外したときは 0
+    {
+        C cfg;
+        cfg.setCpu(68060);
+        cfg.setClockMHz(75);
+        CHECK_EQ(cfg.busArea[C::BUS_AREA_OPM].read.pre, 440);
+        cfg.setBusSync(800);
+        CHECK_EQ(cfg.busArea[C::BUS_AREA_OPM].write.pre, 440);
+        CHECK_EQ(cfg.busArea[C::BUS_AREA_OPM].write.period, 0);
+        cfg.setBusSync(1600, C::BUS_SYNC_SPRITE);
+        CHECK_EQ(cfg.busArea[C::BUS_AREA_OPM].read.pre, 0);
+        CHECK_EQ(cfg.busArea[C::BUS_AREA_OPM].read.period, 0);
+        cfg.setBusSync(0);
+        CHECK_EQ(cfg.busArea[C::BUS_AREA_OPM].read.pre, 0);
+        CHECK_EQ(cfg.busArea[C::BUS_AREA_OPM].read.period, 0);
+        cfg.setCpu(68030);
+        CHECK_EQ(cfg.busArea[C::BUS_AREA_OPM].read.pre, 560);
     }
     // 68000 では何もしない (表は 0 のまま)
     {
@@ -810,6 +831,119 @@ void testBusAreas() {
 
 } // namespace
 
+// OPM にデータを書いた直後に状態を読み、BUSY なら待って書き直すループ。X68030 用のソフトにある書き方で、BUSY が書いた瞬間に
+// 立つと、いつまでも抜けられない。実機の X68030 では 300 回の試行で 432 回書き、1 回の試行で最大 7 回だった (docs/x68030.md)
+struct OpmRewrite {
+    uint32_t writes, tries;
+    uint32_t longest; // 1 回の試行で書いた回数の最大 (終わっていない試行も数える)
+};
+
+// X68000 の時間で ms ミリ秒回す。gap は書いてから読むまでの NOP、wait は BUSY を待つループの NOP、lead はループの前の NOP
+OpmRewrite rewriteOpm(int cpu, int mhz, int gap, int wait, int lead, uint32_t ms) {
+    std::vector<uint16_t> code = {
+        0x43f9, 0x00e9, 0x0003,         // lea $e90003,a1
+        0x13fc, 0x0002, 0x00e9, 0x0001, // move.b #2,$e90001 (使っていないレジスタ)
+        0x7000, 0x7200, 0x7400, 0x7800, // moveq #0,d0 (書いた回数) / d1 (試行の回数) / d2 (書く値) / d4 (最大)
+    };
+    auto branch = [&](uint16_t op, size_t to) {
+        code.push_back((uint16_t)(op | (uint8_t)(((int)to - (int)code.size() - 1) * 2)));
+    };
+    code.insert(code.end(), (size_t)lead, 0x4e71);
+    const size_t outer = code.size();
+    code.push_back(0x7600); // moveq #0,d3 (この試行で書いた回数)
+    const size_t inner = code.size();
+    code.insert(code.end(), (size_t)wait, 0x4e71);
+    code.push_back(0x4a11); // tst.b (a1)
+    branch(0x6b00, inner);  // bmi.s inner
+    for (uint16_t w : {0x5280, 0x5283, 0x1282}) code.push_back(w); // addq.l #1,d0 / addq.l #1,d3 / move.b d2,(a1)
+    code.insert(code.end(), (size_t)gap, 0x4e71);
+    code.push_back(0x4a11); // tst.b (a1)
+    branch(0x6b00, inner);  // bmi.s inner
+    // addq.l #1,d1 / cmp.l d3,d4 / bcc.s +2 / move.l d3,d4
+    for (uint16_t w : {0x5281, 0xb883, 0x6402, 0x2803}) code.push_back(w);
+    branch(0x6000, outer); // bra.s outer
+
+    x68k::Machine* m;
+    m68k::Registers r;
+    if (cpu == 68000) {
+        m = make(mhz);
+        jumpToRam(*m, code.data(), (int)code.size());
+    } else {
+        Opt060 o;
+        o.cpu = cpu;
+        o.mhz = mhz;
+        m = make060(o, {0x4e7a, 0x6002}); // movec cacr,d6
+        // 68060 では ROM の前置きがキャッシュを有効にする。終わりの bra.s * まで動かしてから移る
+        for (int i = 0; i < 20; i++) m->run(100);
+        m->getRegisters(r);
+        if (cpu == 68060) CHECK_EQ(r.d[6], 0x80808000u);
+        for (size_t i = 0; i < code.size(); i++) m->write16((uint32_t)(CODE + i * 2), code[i], SD);
+        r.pc = CODE;
+        m->setRegisters(r);
+    }
+    const uint64_t end = m->cycles() + (uint64_t)m->cpuHz() * ms / 1000;
+    while (m->cycles() < end) m->run(10000);
+    m->getRegisters(r);
+    const OpmRewrite result = {r.d[0], r.d[1], r.d[3] > r.d[4] ? r.d[3] : r.d[4]};
+    delete m;
+    return result;
+}
+
+// 書き直しのループを、X68000 の時間で 0.5 秒ずつ回し、どの試行も限られた回数で抜けることを確かめる。次の 2 つを変える:
+// - 書いてから読むまでの NOP (gap): 読む時刻が、BUSY の立つ時刻の幅の中を動く。多いほど BUSY が見えて書き直しが増える
+// - BUSY を待つループの NOP (wait): 待つループの周期が変わり、次に書く時刻の、4MHz のクロックとのずれ方が変わる
+// 68000 は 1 命令が長いので、gap が 10MHz で 1 個以上、16MHz で 2 個以上、24MHz で 3 個以上だと、読むのがいつも BUSY の
+// 立ったあとになり、抜けられない (実機でも、その条件では 500 回とも BUSY だった)。68060 の 25MHz も、NOP 1 個が 9 クロック
+// (360ns) なので 2 個で同じになる (これは実機の値がない)。抜けられる条件だけを回す
+void testOpmRewriteLoop() {
+    printf("writing the OPM again while BUSY always ends\n");
+    struct Case {
+        int cpu, mhz;
+        int gaps, waits; // gap を 0 から gaps - 1、wait を 0 から waits - 1 まで
+        uint32_t average; // 1 回の試行で書く回数の平均の上限 (gap が最大のとき)
+    };
+    const Case cases[] = {
+        {68030, 25, 3, 8, 5},  {68060, 50, 3, 8, 5},  {68060, 25, 2, 2, 5},  {68060, 61, 3, 2, 5}, {68060, 75, 3, 8, 5},
+        {68060, 100, 3, 2, 5}, {68060, 196, 3, 2, 5}, {68000, 10, 1, 4, 10}, {68000, 16, 2, 4, 45}, {68000, 24, 3, 4, 20},
+    };
+    for (const Case& c : cases) {
+        if (c.cpu != 68000 && !x68k::Config::has020()) continue;
+        for (int gap = 0; gap < c.gaps; gap++) {
+            uint32_t allWrites = 0, allTries = 0, allLongest = 0;
+            for (int wait = 0; wait < c.waits; wait++) {
+                const OpmRewrite w = rewriteOpm(c.cpu, c.mhz, gap, wait, 0, 500);
+                // 書くたびに BUSY が消えるまで待っている (1 回 16 マイクロ秒より長い)
+                CHECK_EQ(w.writes > 10000 && w.writes <= 500000 / 16, true);
+                CHECK_EQ(w.writes <= w.tries * c.average, true);
+                CHECK_EQ(w.longest >= 1 && w.longest <= c.average * 15, true);
+                allWrites += w.writes;
+                allTries += w.tries;
+                if (w.longest > allLongest) allLongest = w.longest;
+            }
+            printf("  %d %dMHz, %d nops before the read: %u writes in %u tries, max %u\n", c.cpu, c.mhz, gap, allWrites,
+                   allTries, allLongest);
+            // 書いた直後の読み出しで BUSY を見て、書き直すことがある
+            CHECK_EQ(allWrites > allTries, true);
+        }
+    }
+}
+
+// 書き直しのループの周期が 4MHz のクロックの切れ目とかみ合い、読むのがいつも 5 個目の切れ目のあとになる条件。立つのが
+// 5 個目までだと、書いてから読むまでが 5 クロックより短いのに、何万回書いても抜けられなかった。始まりの位相を変えて回す
+void testOpmRewritePhaseLock() {
+    printf("writing the OPM again ends even when the loop is locked to the 4MHz clock\n");
+    for (int wait : {2, 24}) {
+        for (int lead = 0; lead < 6; lead++) {
+            const OpmRewrite w = rewriteOpm(68060, 75, 4, wait, lead, 500);
+            printf("  68060 75MHz, 4 nops before the read, %d in the wait loop, %d before the loop: %u writes in %u tries, max %u\n",
+                   wait, lead, w.writes, w.tries, w.longest);
+            // かみ合っている間は 64 回に 1 回しか抜けられないので、平均はその手前、最大はその 15 倍までとする
+            CHECK_EQ(w.writes > 10000 && w.writes <= w.tries * 64, true);
+            CHECK_EQ(w.longest <= 64 * 15, true);
+        }
+    }
+}
+
 int main() {
     if (x68k::Config::has020()) {
         testSync060Regions();
@@ -824,5 +958,7 @@ int main() {
     testOutsideAccess(300);
     testState();
     testRefresh();
+    testOpmRewriteLoop();
+    if (x68k::Config::has020()) testOpmRewritePhaseLock();
     return finish();
 }

@@ -4,17 +4,13 @@
 CIRCLEHOME ?= ../external/circle
 PIX68K_SRC ?= ../src
 
-# FPU の計算の部分 (FpuCore) は、68000 の機種の数値演算プロセッサボード (x68k/fpu_board.h) も使うので、68030 / 68060 の
-# コアを入れないビルドにも入れる。PIX68K_FPU_BOARD=0 のときだけ、ボードごと入れない (Pi 2 版。FPU の計算は 128 ビットの
-# 整数 (unsigned __int128) を使い、32 ビットの ARM の GCC にはない。tools/build_baremetal.sh 2 がそう呼ぶ)
+# 数値演算プロセッサボード (x68k/fpu_board.h)。MC68881 は yac68k のもの。PIX68K_FPU_BOARD=0 のときは、ボードごと入れない
+# (Pi 1 と Pi 2 版。tools/build_baremetal.sh がそう呼ぶ)
 ifeq ($(strip $(PIX68K_FPU_BOARD)),0)
-ifeq ($(strip $(PIX68K_CPU020)),1)
-$(error PIX68K_FPU_BOARD=0 のときは PIX68K_CPU020=1 にできない (68030 / 68060 の FPU も同じ計算を使う))
-endif
 DEFINE	+= -DPIX68K_NO_FPU_BOARD
 else
-FPU_OBJS = m68k_fpu_core.o m68k_fpu_math.o
-FPU_BOARD_OBJS = x68k_fpu_board.o
+FPU_BOARD_OBJS = x68k_fpu_board.o yac68k_fpu.o yac68k_fpu_arith.o yac68k_fpu_clocks.o yac68k_fpu_decimal.o \
+	yac68k_fpu_functions.o yac68k_fpu_registers.o yac68k_mc68881.o
 endif
 
 # X68000 本体 (src/x68k)
@@ -23,7 +19,7 @@ X68K_OBJS = x68k_machine.o x68k_mfp.o x68k_rtc.o x68k_video.o x68k_devices.o x68
 	x68k_scc.o x68k_mouse.o x68k_ppi.o x68k_sasi.o x68k_spc.o x68k_scsi_disk.o x68k_cd_drive.o x68k_opm.o x68k_adpcm.o x68k_sound.o x68k_video_replay.o x68k_sound_replay.o x68k_state.o \
 	x68k_ts6bga.o $(FPU_BOARD_OBJS) x68k_mercury.o x68k_opn3.o x68k_neptune.o x68k_ym3802.o
 
-OBJS	= main.o mem_fast.o single_core.o kernel.o emulator.o machine_run.o hdmi_rate.o machine_menu.o boot_menu.o update_menu.o wifi_menu.o config_switch.o bt_pads.o bt_menu.o bt_uart_pl011.o bt_uart_2712.o net_bridge.o host_net.o mdns_task.o fuk_usb.o pi5_fan.o m68k.o $(FPU_OBJS) $(X68K_OBJS) \
+OBJS	= main.o mem_fast.o single_core.o kernel.o emulator.o machine_run.o hdmi_rate.o machine_menu.o boot_menu.o update_menu.o wifi_menu.o config_switch.o bt_pads.o bt_menu.o bt_uart_pl011.o bt_uart_2712.o net_bridge.o host_net.o mdns_task.o fuk_usb.o usb_removing.o usb_midi_out.o usb_audio.o pi5_fan.o m68k.o yac68k_m68k_state.o $(X68K_OBJS) \
 	platform_sf2_synth.o platform_mt32_synth.o munt_libc.o $(MUNT_OBJS) platform_sc55_synth.o $(NUKED_OBJS)
 
 # MT-32 の音源 Munt (external/munt、LGPL 2.1 以降)。ソースは変えずに、C++ の標準ライブラリと libm のかわりに
@@ -48,7 +44,7 @@ NUKED_INCLUDE = -I $(NUKED_DIR) -I $(PIX68K_SRC)/platform/sc55_shim -I shim_sc55
 
 # 68030 / 68060 のコアと FPU (X68030、060turbo)。PIX68K_CPU020=1 のときだけ入れる (tools/build_baremetal.sh は既定で入れる。PIX68K_CPU020=0 なら入れず、68000 だけになる)
 ifeq ($(strip $(PIX68K_CPU020)),1)
-OBJS	+= m68k_cpu020.o m68k_fpu.o
+OBJS	+= m68k_cpu020.o m68k_fpu.o m68k_fpu_core.o m68k_fpu_xfloat.o m68k_fpu_trans.o m68k_fpu_decimal.o
 else
 DEFINE	+= -DPIX68K_NO_CPU020
 endif
@@ -84,6 +80,13 @@ LIBS	+= libbearssl.a
 endif
 
 INCLUDE	+= -I $(PIX68K_SRC) -I $(CIRCLEHOME)/addon
+# 68000 のコア (submodule の external/yac68k、MIT)。ソースの一覧は yac68k.mk の YAC68K_SRCS にあるが、オブジェクトは
+# 下の m68k.o と yac68k_%.o の規則で並べている (yac68k のソースが増えたら、OBJS と FPU_BOARD_OBJS に足す)。
+# Circle には libc がないので、setjmp / longjmp は Circle のものを使う
+YAC68K_DIR = $(PIX68K_SRC)/../external/yac68k
+include $(YAC68K_DIR)/yac68k.mk
+INCLUDE	+= $(YAC68K_INCLUDES)
+DEFINE	+= -DYAC68K_SETJMP_HEADER='<circle/setjmp.h>'
 # Wi-Fi (#407、試作。Pi 3 / Zero 2 W (#425)、Pi 4 / Pi 400、Pi 5 (#436) だけ。tools/build_baremetal.sh の PIX68K_WIFI=1)
 ifeq ($(strip $(PIX68K_WIFI)),1)
 DEFINE	+= -DPIX68K_WIFI
@@ -163,9 +166,13 @@ LIBS	:= $(CIRCLEHOME)/addon/nvme/libnvme.a $(LIBS) $(CIRCLEHOME)/lib/sched/libsc
 endif
 
 # CPU コアは別ディレクトリにあり、Circle の規則では依存ファイル (.d) が作られないので、ヘッダを直接並べる
-M68K_DEPS = $(wildcard $(PIX68K_SRC)/m68k/*.h $(PIX68K_SRC)/m68k/*.inc)
+M68K_DEPS = $(wildcard $(PIX68K_SRC)/m68k/*.h $(PIX68K_SRC)/m68k/*.inc) $(YAC68K_DEPS)
 
-m68k.o: $(PIX68K_SRC)/m68k/m68k.cpp $(M68K_DEPS)
+m68k.o: $(YAC68K_DIR)/src/m68k.cpp $(M68K_DEPS)
+	@echo "  CPP   $@"
+	@$(CPP) $(CPPFLAGS) -c -o $@ $<
+
+yac68k_%.o: $(YAC68K_DIR)/src/%.cpp $(M68K_DEPS)
 	@echo "  CPP   $@"
 	@$(CPP) $(CPPFLAGS) -c -o $@ $<
 
@@ -175,7 +182,7 @@ m68k_%.o: $(PIX68K_SRC)/m68k/%.cpp $(M68K_DEPS)
 	@$(CPP) $(CPPFLAGS) -fcheck-new -c -o $@ $<
 
 # -fcheck-new: Circle の new は確保に失敗すると 0 を返すので、Machine::ok() で失敗を返せるようにする
-X68K_DEPS = $(wildcard $(PIX68K_SRC)/x68k/*.h $(PIX68K_SRC)/m68k/*.h)
+X68K_DEPS = $(wildcard $(PIX68K_SRC)/x68k/*.h $(PIX68K_SRC)/m68k/*.h) $(YAC68K_DEPS)
 
 x68k_%.o: $(PIX68K_SRC)/x68k/%.cpp $(X68K_DEPS)
 	@echo "  CPP   $@"
@@ -239,8 +246,8 @@ ota_net.o ota_update.o: $(wildcard $(PIX68K_SRC)/platform/*.h) ota_net.h ota_upd
 endif
 
 kernel.o: $(wildcard $(PIX68K_SRC)/bench/*.h $(PIX68K_SRC)/m68k/*.h)
-kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o host_net.o fuk_usb.o pi5_fan.o: $(X68K_DEPS) $(wildcard $(PIX68K_SRC)/platform/*.h) emulator.h kernel.h sound_out.h host_net.h pi5_fan.h fuk_usb.h
+kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o host_net.o fuk_usb.o usb_removing.o usb_midi_out.o usb_audio.o pi5_fan.o: $(X68K_DEPS) $(wildcard $(PIX68K_SRC)/platform/*.h) emulator.h kernel.h sound_out.h host_net.h pi5_fan.h fuk_usb.h usb_removing.h usb_midi_out.h usb_audio.h
 # Machine など (pi5_fan.o は CGPIOClock と CGPIOPin) を new するので、確保の失敗を nullptr で受け取れるようにする
-kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o pi5_fan.o: CPPFLAGS += -fcheck-new
+kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o pi5_fan.o usb_audio.o: CPPFLAGS += -fcheck-new
 
 -include $(DEPS)

@@ -1,6 +1,8 @@
 // src/platform/menu.h のテスト: メニューの操作 (項目の移動、値の変更、ディスクの入れ替え、保存、再起動)、
 // 開いている間と閉じたあとのキーの扱い (MenuKeyFilter)、小さな画面に描いても枠の外に書かないこと
 #include "platform/menu.h"
+#include "platform/menu_glyphs.h"
+#include "platform/menu_paint.h"
 #include "platform/settings_file.h"
 #include "platform/sound_info.h"
 #include "test_check.h"
@@ -8,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <algorithm>
 #include <vector>
 #include "x68k/keyboard.h"
 
@@ -317,7 +320,7 @@ void testUpdateCheck() {
     CHECK_EQ(strcmp(m.status(), "v0.2.6 is available (running v0.2.5)"), 0);
     CHECK_EQ(strcmp(m.currentLabel(), "Check for update"), 0);
     // 項目の横に結果が出る
-    char lines[40][Menu::LINE_BYTES];
+    char lines[44][Menu::LINE_BYTES];
     int hl = 0;
     const int n = m.linesForTest(lines, hl);
     CHECK_EQ(hl >= 0 && hl < n && strstr(lines[hl], "v0.2.6 available") != nullptr, true);
@@ -348,7 +351,7 @@ void testUpdateApply() {
     CHECK_EQ(strcmp(m.currentLabel(), "Check for update"), 0);
     m.key(mk::DOWN);
     CHECK_EQ(strcmp(m.currentLabel(), "Update"), 0);
-    char lines[40][Menu::LINE_BYTES];
+    char lines[44][Menu::LINE_BYTES];
     int hl = 0;
     int n = m.linesForTest(lines, hl);
     CHECK_EQ(hl >= 0 && hl < n && strstr(lines[hl], "to v0.2.6") != nullptr, true);
@@ -952,7 +955,7 @@ void testDraw() {
     static uint32_t small[256 * 64];
     m.draw(small, 256, 256, 64);
 
-    // 行の上限 (40) より多いイメージがあっても、選んでいる行 (青) を描く
+    // 行の上限 (44) より多いイメージがあっても、選んでいる行 (青) を描く
     struct ManyHost : FakeHost {
         bool listFiles(MenuFileKind kind, const char*, MenuFileList& list) override {
             if (kind != MenuFileKind::FLOPPY) return true;
@@ -1389,7 +1392,7 @@ void testPadSetup() {
     m.open(s, s);
     // どの行を選んでいても、その行 (青) がすべての高さで見える
     static uint32_t buf[960 * 540];
-    static const char* const kEnds[] = {"FD0", "Joystick", "Close"};
+    static const char* const kEnds[] = {"FD0", "Input", "Close"};
     for (const char* label : kEnds) {
         CHECK_EQ(moveTo(m, label), 1);
         for (size_t i = 0; i < sizeof buf / 4; i++) buf[i] = 0;
@@ -1404,8 +1407,8 @@ void testPadSetup() {
         CHECK_EQ(sel > 0, 1);
         CHECK_EQ(rows, 16); // 1 行の全体
     }
-    // Gamepad setup はジョイスティックのページにある (#526)
-    CHECK_EQ(moveTo(m, "Joystick"), 1);
+    // Gamepad setup は入力のページ (Input)にある (#526)
+    CHECK_EQ(moveTo(m, "Input"), 1);
     m.key(mk::ENTER);
     CHECK_EQ(moveTo(m, "Gamepad setup"), 1);
     m.key(mk::ENTER);
@@ -1470,6 +1473,74 @@ void testOsdBars() {
     if (k) {
         CHECK_EQ(k->restart, 0);
         CHECK_EQ(k->host, 0);
+    }
+}
+
+// USB DAC に音を出すか (usb_audio=。#650) の項目は、hasUsbAudio() のときだけ出す。変えたらすぐに知らせ、再起動は要らない
+void testUsbAudio() {
+    printf("usb_audio\n");
+    CHECK_EQ(Settings().usbAudio, 0);
+    Settings running, saved;
+    {
+        FakeHost h;
+        Menu m(h);
+        m.open(running, saved);
+        int found = 0;
+        for (int i = 0; i < 40; i++, m.key(mk::DOWN)) found += strcmp(m.currentLabel(), "USB audio") == 0;
+        CHECK_EQ(found, 0);
+    }
+    struct UsbHost : FakeHost {
+        int on = -1;
+        bool hasUsbAudio() const override { return true; }
+        void usbAudioChanged(int v) override { on = v; }
+    } uh;
+    Menu m(uh);
+    m.open(running, saved);
+    CHECK_EQ(moveTo(m, "USB audio"), 1);
+    char v[Menu::COLS + 1];
+    CHECK_EQ(strcmp(m.currentValue(v, sizeof v), "off"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(uh.on, 1);
+    CHECK_EQ(strcmp(m.currentValue(v, sizeof v), "on"), 0);
+    m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), true); // 保存していないので尋ねる
+    m.key(mk::SCROLL_LOCK);
+    running.usbAudio = uh.on; // ベアメタル版の usbAudioChanged() は、いま動いている設定を書き換える
+    m.open(running, saved);
+    CHECK_EQ(moveTo(m, "USB audio"), 1);
+    CHECK_EQ(strcmp(m.currentValue(v, sizeof v), "on"), 0);
+    CHECK_EQ(moveTo(m, "Save settings"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(uh.saved.usbAudio, 1);
+    const SettingKey* k = findSettingKey("usb_audio");
+    CHECK_EQ(k != nullptr && !k->restart && !k->host, 1);
+    // ページに分ける並び: Sound のページの Sound mixer の次。「*」は付かず、説明が出る。使えない機種では出ない
+    struct PagedUsbHost : UsbHost {
+        bool usb = true;
+        bool hasUsbAudio() const override { return usb; }
+        bool hasMixer() const override { return true; }
+        MenuLayout menuLayout() const override { return MENU_LAYOUT_PAGES; }
+    } ph;
+    static Menu::View view;
+    for (bool usb : {true, false}) {
+        ph.usb = usb;
+        Menu n(ph);
+        n.open(saved, saved);
+        CHECK_EQ(moveTo(n, "Sound"), 1);
+        n.key(mk::ENTER);
+        CHECK_EQ(strcmp(n.currentLabel(), "Sound mixer"), 0);
+        n.key(mk::DOWN);
+        CHECK_EQ(strcmp(n.currentLabel(), usb ? "USB audio" : "MIDI board"), 0);
+        if (!usb) break;
+        n.key(mk::RIGHT);
+        n.buildView(view);
+        CHECK_EQ(ph.on, 1);
+        CHECK_EQ(menuIconFor(view.rows[1].item) != MenuIcon::NONE, 1);
+        CHECK_EQ(strcmp(view.rows[1].label, "USB audio"), 0);
+        CHECK_EQ(strcmp(view.rows[1].value, "on"), 0);
+        CHECK_EQ(view.rows[1].adjustable && view.rows[1].selected, 1);
+        CHECK_EQ(view.rows[1].changed || view.restartNeeded, 0);
+        CHECK_EQ(view.help[0] != 0 && strlen(view.help) <= 36, 1);
     }
 }
 
@@ -1546,7 +1617,7 @@ void testMixer() {
     CHECK_EQ(strcmp(m.currentValue(v, sizeof v), "[##########...]   0 dB 100%"), 0);
     // 行はメニューの幅に入る。見出しの下に音源、下に止めたフレームの数
     {
-        char lines[40][Menu::LINE_BYTES];
+        char lines[44][Menu::LINE_BYTES];
         int hl = -1;
         const int n = m.linesForTest(lines, hl);
         CHECK_EQ(n >= 12, 1);
@@ -1910,11 +1981,14 @@ void testBoards() {
     CHECK_EQ(m.pending().mercury, 0);
     m.key(mk::LEFT);
     CHECK_EQ(m.pending().mercury, 1);
-    // MIDI の行き先は pix68k.cfg の選択肢の順 (sf2、uart、none、mt32、sc55、host) に回る
+    // MIDI の行き先は pix68k.cfg の選択肢の順 (sf2、uart、none、mt32、sc55、host、usb) に回る
     if (!moveTo(m, "MIDI out")) return;
     CHECK_EQ(m.pending().midiOut, 0);
     m.key(mk::LEFT);
-    CHECK_EQ(m.pending().midiOut, 5); // host (ホスト OS の MIDI デバイス) は要るファイルがない
+    CHECK_EQ(m.pending().midiOut, 6); // usb (USB MIDI の機器) は要るファイルがない
+    CHECK_EQ(m.status()[0], 0);
+    m.key(mk::LEFT);
+    CHECK_EQ(m.pending().midiOut, 5); // host (ホスト OS の MIDI デバイス) も要るファイルがない
     CHECK_EQ(m.status()[0], 0);
     // ファイル名を書いていない行き先では、要るキーを知らせる
     m.key(mk::LEFT);
@@ -1922,6 +1996,8 @@ void testBoards() {
     CHECK_EQ(strcmp(m.status(), "SC-55 needs midi_sc55= in pix68k.cfg"), 0);
     m.key(mk::RIGHT);
     CHECK_EQ(m.pending().midiOut, 5);
+    m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().midiOut, 6);
     m.key(mk::RIGHT);
     CHECK_EQ(m.pending().midiOut, 0);
     CHECK_EQ(strcmp(m.status(), "SoundFont needs midi_sf2= in pix68k.cfg"), 0);
@@ -2035,11 +2111,11 @@ void testBoards() {
     ms.key(mk::UP);
     CHECK_EQ(strcmp(ms.currentLabel(), "Save settings"), 0);
 
-    // この環境で選べない行き先 (Pi 3 の sc55、ホスト版の uart、ベアメタル版の host) は飛ばす。
+    // この環境で選べない行き先 (Pi 3 の sc55 と usb、ホスト版の uart と usb、ベアメタル版の host) は飛ばす。
     // 設定ファイルに書いてあった値は開いたときはそのまま
     struct NoHost : FakeHost {
         bool none = false;
-        bool hasMidiOut(int out) const override { return !none && out != 1 && out != 4 && out != 5; }
+        bool hasMidiOut(int out) const override { return !none && out != 1 && out != 4 && out != 5 && out != 6; }
     } nh;
     Menu mn(nh);
     Settings saved = withSf2;
@@ -2136,7 +2212,7 @@ struct Cells {
 // 日本語のファイル名 (#275): UTF-8 の名前を切らずに行にし、全角と半角カタカナを CGROM の字で描く。桁があふれたら
 // 最後を「…」にする。CGROM がなければ全角は豆腐、半角カタカナは「?」。NAME バイトに入らない名前は一覧に出さない
 bool anyLineHas(Menu& m, const char* text) {
-    char lines[40][Menu::LINE_BYTES];
+    char lines[44][Menu::LINE_BYTES];
     int hl = -1;
     const int n = m.linesForTest(lines, hl);
     for (int i = 0; i < n; i++)
@@ -2937,7 +3013,7 @@ void testFitPages() {
                 m.key(mk::UP);
                 items++;
             }
-            CHECK_EQ(items, (cpu == 68030 ? 25 : 26) + withScale); // クロックの項目は 68000 と 68060。Joystick (#526) で 1 行増えた
+            CHECK_EQ(items, (cpu == 68030 ? 25 : 26) + withScale); // クロックの項目は 68000 と 68060。Input (#526) で 1 行増えた
             // 拡張ボードのページ: 7 項目。どれを選んでも、見出し、「*」の説明、状態が描かれる
             if (!openBoards(m)) continue;
             int boards = 0;
@@ -3160,7 +3236,7 @@ constexpr TreeHost::Node TreeHost::kNodes[];
 // いまのページの行を lines に入れ、行の数を返す。hl は選んでいる行
 int fileLines(const Menu& m, char (*lines)[Menu::LINE_BYTES], int& hl) { return m.linesForTest(lines, hl); }
 bool hasLine(const Menu& m, const char* text) {
-    static char lines[40][Menu::LINE_BYTES];
+    static char lines[44][Menu::LINE_BYTES];
     int hl = -1;
     const int n = fileLines(m, lines, hl);
     for (int i = 0; i < n; i++)
@@ -3168,7 +3244,7 @@ bool hasLine(const Menu& m, const char* text) {
     return false;
 }
 const char* selectedLine(const Menu& m) {
-    static char lines[40][Menu::LINE_BYTES];
+    static char lines[44][Menu::LINE_BYTES];
     int hl = -1;
     fileLines(m, lines, hl);
     return hl >= 0 ? lines[hl] : "";
@@ -3186,7 +3262,7 @@ void testFolders() {
     m.key(mk::ENTER);
     CHECK_EQ(host.lists, before + 1); // 開いたときだけ読む
     // 根: [Eject]、フォルダ (名前の順、大文字と小文字は区別しない)、ファイル。隠しのもの、. で始まるもの、Windows のフォルダは出さない
-    static char lines[40][Menu::LINE_BYTES];
+    static char lines[44][Menu::LINE_BYTES];
     int hl = -1;
     int n = fileLines(m, lines, hl);
     CHECK_EQ(n, 9);
@@ -3582,7 +3658,7 @@ void testJoystickPageLeavePrompt() {
         Menu m(host);
         Settings s;
         m.open(s, s);
-        if (!moveTo(m, "Joystick")) return;
+        if (!moveTo(m, "Input")) return;
         m.key(mk::ENTER);
         if (!moveTo(m, which ? "Cyber Stick: invert Y" : "Cyber Stick: swap sticks")) return;
         m.key(mk::RIGHT);
@@ -3594,7 +3670,44 @@ void testJoystickPageLeavePrompt() {
     }
 }
 
-// ジョイスティックのページ (#526): 主のページの「Joystick」から入る。Joystick 1 / 2、Cyber Stick: swap sticks、
+// Cursor keys as numpad (cursor_numpad=。#676): 変えるとすぐ知らせ、保存せずに閉じようとすると尋ねる。Save settings で保存する
+void testCursorNumpadItem() {
+    printf("cursor_numpad item\n");
+    class Host : public FakeHost {
+    public:
+        int on = -1, calls = 0;
+        void cursorNumpadChanged(int v) override {
+            on = v;
+            calls++;
+        }
+    } host;
+    Menu m(host);
+    Settings running, saved;
+    CHECK_EQ(running.cursorNumpad, 0);
+    m.open(running, saved);
+    if (!moveTo(m, "Input")) return;
+    m.key(mk::ENTER);
+    if (!moveTo(m, "Cursor keys as numpad")) return;
+    char value[Menu::LINE_BYTES];
+    CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "off"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(host.on, 1);
+    CHECK_EQ(host.calls, 1);
+    CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "on"), 0);
+    m.key(mk::ESC);
+    m.key(mk::ESC);
+    CHECK_EQ(m.isOpen(), 1);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    // 保存せずに閉じて開き直すと、いま動いている値が出る
+    running.cursorNumpad = 1;
+    m.open(running, saved);
+    CHECK_EQ(m.pending().cursorNumpad, 1);
+    if (!moveTo(m, "Save settings")) return;
+    m.key(mk::ENTER);
+    CHECK_EQ(host.saved.cursorNumpad, 1);
+}
+
+// 入力のページ (#526、#676): 主のページの「Input」から入る。Joystick 1 / 2、Cyber Stick: swap sticks、
 // Cyber Stick: invert Y、(ベアメタル版だけ Gamepad setup)、Back
 void testJoystickPage() {
     printf("joystick page\n");
@@ -3602,7 +3715,7 @@ void testJoystickPage() {
     Menu m(host);
     Settings s;
     m.open(s, s);
-    if (!moveTo(m, "Joystick")) return;
+    if (!moveTo(m, "Input")) return;
     {
         char value[Menu::LINE_BYTES];
         CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "digital / digital"), 0);
@@ -3639,12 +3752,12 @@ void testJoystickPage() {
     CHECK_EQ(m.pending().cyberSwap, 1);
     // 値は決まった桁から書く。名前が長くても、値との間が空く
     {
-        char lines[40][Menu::LINE_BYTES];
+        char lines[44][Menu::LINE_BYTES];
         int hl = 0;
         const int n = m.linesForTest(lines, hl);
         bool title = false, swap = false, invert = false, joy1 = false;
         for (int i = 0; i < n; i++) {
-            title = title || strcmp(lines[i], "Joystick  (Esc: back)") == 0;
+            title = title || strcmp(lines[i], "Input  (Esc: back)") == 0;
             swap = swap || strcmp(lines[i], " Cyber Stick: swap sticks on") == 0;
             invert = invert || strcmp(lines[i], " Cyber Stick: invert Y    on") == 0;
             joy1 = joy1 || strcmp(lines[i], "*Joystick 1               Cyber Stick") == 0; // 動いている値と違うので「*」
@@ -3655,25 +3768,921 @@ void testJoystickPage() {
         CHECK_EQ(invert, 1);
         CHECK_EQ(joy1, 1);
     }
-    // Esc で主のページに戻る。主のページの Joystick の行に、つなぐものが出る
+    // Esc で主のページに戻る。主のページの Input の行に、つなぐものが出る
     m.key(mk::ESC);
-    CHECK_EQ(strcmp(m.currentLabel(), "Joystick"), 0);
+    CHECK_EQ(strcmp(m.currentLabel(), "Input"), 0);
     {
         char value[Menu::LINE_BYTES];
         CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "Cyber Stick / digital"), 0);
     }
     CHECK_EQ(m.isOpen(), 1);
     // cyber_swap / cyber_invert_y はすぐに反映する項目 (Restart は要らない) で、ホスト版でも使う
-    static const char* const kLive[] = {"cyber_swap", "cyber_invert_y"};
+    static const char* const kLive[] = {"cyber_swap", "cyber_invert_y", "cursor_numpad"};
     for (const char* key : kLive) {
         const SettingKey* k = findSettingKey(key);
         CHECK_EQ(k != nullptr && !k->restart && k->host, 1);
     }
 }
 
+// ---- ページに分けた並び (MENU_LAYOUT_PAGES) と、板とアイコンの描画 (#651) ----
+class PagedHost : public FakeHost {
+public:
+    MenuGuide guide = MENU_GUIDE_KEYBOARD;
+    MenuLayout menuLayout() const override { return MENU_LAYOUT_PAGES; }
+    MenuGuide menuGuide() const override { return guide; }
+    bool hasVideo() const override { return true; }
+    bool hasMixer() const override { return true; }
+    int files = 0;       // 0 なら FakeHost の一覧。-1 なら空。ほかは長い日本語の名前をこの数だけ
+    bool radio = false;  // Wi-Fi と Bluetooth のページを出す
+    int badLines = 0;    // Write XDF: 読めないセクタの行
+    bool listFiles(MenuFileKind kind, const char* dir, MenuFileList& list) override {
+        if (files == 0) return FakeHost::listFiles(kind, dir, list);
+        if (files < 0) return true;
+        menuAddEntry(list, kind, "とても長い名前の日本語のフォルダその一とその二", true, false);
+        for (int i = 0; i < files; i++) {
+            char name[96];
+            snprintf(name, sizeof name, "%02d鬱とても長い名前のディスク%s (%d).xdf", i, i % 3 ? "" : "ABCのその続きの漢字", i);
+            menuAddEntry(list, kind, name, false, false);
+        }
+        return true;
+    }
+    bool prepareFloppyWrite(const char* name, FloppyWriteInfo& info, MenuText& msg) override {
+        if (badLines == 0) return FakeHost::prepareFloppyWrite(name, info, msg);
+        info.partial = true;
+        for (int i = 0; i < badLines; i++) info.addBad("C10 H0: sector 1, 2, 3");
+        return true;
+    }
+    struct Wifi : WifiHost {
+        void wifiState(WifiState& s) override {
+            s.live = s.connected = true;
+            memcpy(s.ssid, "home", 4), s.ssidLen = 4;
+        }
+        int wifiScanResults(WifiScanEntry*, int) override { return 0; }
+        bool wifiScan() override { return true; }
+        bool wifiReconnect() override { return true; }
+        char cfg[256] = "";
+        bool wifiReadConfig(char* b, size_t n, size_t& len) override {
+            copyString(b, n, cfg);
+            len = strlen(b);
+            return true;
+        }
+        bool wifiWriteConfig(const char*, size_t, MenuText&) override { return true; }
+    } wifi;
+    struct Bt : BtMenuHost {
+        void btMenuState(BtMenuState&) override {}
+        int btMenuPads(BtMenuPad*, int) override { return 0; }
+        bool btMenuSearch(bool) override { return true; }
+        bool btMenuForget(const char*) override { return true; }
+    } bt;
+    WifiHost* wifiHost() override { return radio ? &wifi : nullptr; }
+    BtMenuHost* btMenuHost() override { return radio ? &bt : nullptr; }
+};
+void pagedOpen(Menu& m) {
+    Settings s;
+    s.cpu = 68000;
+    m.open(s, s);
+}
+
+// 行を覚える、頭文字での移動、数字でのスロットの選択
+void testPaged() {
+    PagedHost host;
+    Menu m(host);
+    const auto at = [&m](const char* label) { return strcmp(m.currentLabel(), label) == 0; };
+    pagedOpen(m);
+    CHECK_EQ(at("FD0"), 1);
+    m.key(0x16); // S
+    CHECK_EQ(at("State"), 1);
+    m.key(0x16);
+    CHECK_EQ(at("Sound"), 1);
+    m.key(0x16);
+    CHECK_EQ(at("System"), 1);
+    m.key(0x16);
+    CHECK_EQ(at("Save settings"), 1);
+    m.key(0x16); // 頭に戻る
+    CHECK_EQ(at("State"), 1);
+    m.key(0x1d); // Z で始まる項目はない
+    CHECK_EQ(at("State"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(at("Save state"), 1);
+    m.key(0x22); // 5
+    m.key(mk::ENTER);
+    CHECK_EQ(host.saves, 1);
+    CHECK_EQ(host.lastSlot, 5);
+    CHECK_EQ(m.isOpen(), 1);
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(m.isOpen(), 0);
+    // 開き直すと State、Save state から始まる。スロットは 5 のまま
+    pagedOpen(m);
+    CHECK_EQ(at("State"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(at("Save state"), 1);
+    m.key(mk::DOWN);
+    m.key(mk::ENTER);
+    CHECK_EQ(host.loads, 1);
+    CHECK_EQ(host.lastSlot, 5);
+    // State のページは、読み込んだあとも、Load state や State slot に置いたまま戻ったり閉じたりしたあとも、Save state から始める
+    pagedOpen(m);
+    CHECK_EQ(at("State"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(at("Save state"), 1);
+    for (const char* leave : {"Load state", "State slot"})
+        for (uint8_t key : {mk::ESC, mk::SCROLL_LOCK}) {
+            CHECK_EQ(moveTo(m, leave), true);
+            m.key(key);
+            if (!m.isOpen()) pagedOpen(m);
+            CHECK_EQ(at("State"), 1);
+            m.key(mk::ENTER);
+            CHECK_EQ(at("Save state"), 1);
+        }
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(host.loads, 1);
+    // 覚えた項目が、次に開いたときにない: 先頭から (Clock は 68030 では出ない)
+    pagedOpen(m);
+    moveTo(m, "System");
+    m.key(mk::ENTER);
+    moveTo(m, "Clock");
+    m.key(mk::SCROLL_LOCK);
+    Settings s030;
+    s030.cpu = 68030;
+    m.open(s030, s030);
+    CHECK_EQ(at("System"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(at("CPU"), 1);
+    m.key(mk::SCROLL_LOCK);
+    pagedOpen(m);
+    moveTo(m, "State");
+    m.key(mk::ENTER);
+    m.key(mk::SCROLL_LOCK);
+    // 変更があって「Save and restart」と出ている行は、S で見つかり、R では見つからない
+    {
+        PagedHost h;
+        h.savesOnRestart = true;
+        Menu n(h);
+        pagedOpen(n);
+        moveTo(n, "System");
+        n.key(mk::ENTER);
+        moveTo(n, "RAM");
+        n.key(mk::RIGHT);
+        n.key(mk::ESC);
+        n.key(0x16); // S: Save settings
+        n.key(0x16);
+        CHECK_EQ(strcmp(n.currentLabel(), "Restart"), 0);
+        n.key(0x15); // R: Reset
+        CHECK_EQ(strcmp(n.currentLabel(), "Reset"), 0);
+        n.key(0x15);
+        CHECK_EQ(strcmp(n.currentLabel(), "Reset"), 0);
+    }
+    // どちらの並びでも、すべての項目に出すページがある (足した項目の入れ忘れを見つける)
+    for (int it = 0; it < Menu::I_COUNT; it++) {
+        CHECK_EQ(Menu::placedForTest(it, MENU_LAYOUT_CLASSIC), true);
+        if (!Menu::placedForTest(it, MENU_LAYOUT_PAGES)) printf("item %d is on no page\n", it);
+        CHECK_EQ(Menu::placedForTest(it, MENU_LAYOUT_PAGES), true);
+    }
+    // Reset は覚えない (開いてすぐの Enter でリセットしない)
+    pagedOpen(m);
+    m.key(0x15); // R
+    CHECK_EQ(at("Reset"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(host.resets, 1);
+    pagedOpen(m);
+    CHECK_EQ(at("State"), 1);
+    m.key(mk::ESC);
+    // どのページの項目も、並べる一覧のどれか 1 つにある (Restart は最初のページと System の両方)
+    static const char* const kAll[] = {"HD0 (SASI)", "CD-ROM", "SCSI board", "Clock", "RAM", "Max speed", "FPU board", "MIDI board", "Sound mixer", "Scanlines", "OSD"};
+    for (const char* want : kAll) {
+        int found = 0;
+        static const uint8_t kDown[] = {0, 1, 2, 3, 4, 5, 6, 7};
+        for (uint8_t d : kDown) {
+            PagedHost h;
+            Menu n(h);
+            pagedOpen(n);
+            for (int i = 0; i < d; i++) n.key(mk::DOWN);
+            if (d >= 2) n.key(mk::ENTER);
+            static Menu::View v;
+            n.buildView(v);
+            for (int i = 0; i < v.count; i++) found += strcmp(v.rows[i].label, want) == 0;
+            // System の中の Boards
+            if (d == 7) {
+                n.key(0x05);
+                n.key(mk::ENTER);
+                n.buildView(v);
+                for (int i = 0; i < v.count; i++) found += strcmp(v.rows[i].label, want) == 0;
+            }
+        }
+        if (found != 1) printf("%s: %d\n", want, found);
+        CHECK_EQ(found, 1);
+    }
+}
+
+// ページに分けた並びで、下のページから開いたページから戻る先、閉じる前の確かめ、更新、前の版に戻すページ
+void testPagedReturn() {
+    const auto at = [](Menu& m, const char* label) { return strcmp(m.currentLabel(), label) == 0; };
+    const auto open = [](Menu& m, const char* page) {
+        pagedOpen(m);
+        moveTo(m, page);
+        m.key(mk::ENTER);
+    };
+    PagedHost host;
+    host.savesOnRestart = true;
+    host.updateCheck = true;
+    Menu m(host);
+    open(m, "System");
+    moveTo(m, "Boards");
+    m.key(mk::ENTER);
+    CHECK_EQ(at(m, "FPU board"), 1);
+    m.key(mk::ESC);
+    CHECK_EQ(at(m, "Boards"), 1);
+    m.key(mk::ESC);
+    CHECK_EQ(at(m, "System"), 1);
+    m.key(mk::ESC);
+    CHECK_EQ(m.isOpen(), 0);
+    open(m, "Sound");
+    moveTo(m, "Sound mixer");
+    m.key(mk::ENTER);
+    CHECK_EQ(at(m, "OPM"), 1);
+    m.key(mk::ESC);
+    CHECK_EQ(at(m, "Sound mixer"), 1);
+    m.key(mk::ESC);
+    CHECK_EQ(at(m, "Sound"), 1);
+    m.key(mk::ESC);
+    // 下のページのファイルの一覧から戻る
+    open(m, "Disks / SCSI");
+    moveTo(m, "HD0 (SASI)");
+    m.key(mk::ENTER);
+    m.key(mk::ESC);
+    CHECK_EQ(at(m, "HD0 (SASI)"), 1);
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(m.isOpen(), 0);
+    // 新しい版が見つかると、Check for update の下に Update が出る。No で System に戻る
+    open(m, "System");
+    CHECK_EQ(moveTo(m, "Check for update"), true);
+    m.key(mk::ENTER);
+    CHECK_EQ(m.takeUpdateCheck(), true);
+    host.newVersion = "v9.9.9";
+    m.updateChecked("v9.9.9 is available");
+    CHECK_EQ(at(m, "Check for update"), 1);
+    m.key(mk::DOWN);
+    CHECK_EQ(at(m, "Update"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(at(m, "No"), 1);
+    m.key(0x1c); // Y を押しても、確かめるページでは動かない
+    CHECK_EQ(at(m, "No"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(at(m, "Update"), 1);
+    CHECK_EQ(host.updatesStarted, 0);
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(m.isOpen(), 0);
+    // System のページで RAM を変えて、メニューのキーで閉じる: 尋ねる。Esc で System に戻り、もう一度なら保存して再起動
+    open(m, "System");
+    moveTo(m, "RAM");
+    m.key(mk::RIGHT);
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), false);
+    CHECK_EQ(at(m, "RAM"), 1);
+    m.key(mk::SCROLL_LOCK);
+    m.key(mk::ENTER);
+    CHECK_EQ(host.restarts, 1);
+    CHECK_EQ(host.saved.ramMB, m.pending().ramMB);
+    CHECK_EQ(m.isOpen(), 0);
+}
+
+// 説明、再起動しないと反映されない変更の知らせ、操作の案内。説明は、8x16 の字で 320 画素の幅 (左右に余白を残す) に入る
+void testPagedView() {
+    PagedHost host;
+    host.guide = MENU_GUIDE_PAD;
+    Menu m(host);
+    static Menu::View v;
+    pagedOpen(m);
+    m.buildView(v);
+    CHECK_EQ(v.guide, MENU_GUIDE_PAD);
+    CHECK_EQ(v.restartNeeded, 0);
+    CHECK_EQ(v.help[0] != 0, 1);
+    for (int i = 0; i < 3; i++) m.key(0x16);
+    m.key(mk::ENTER);
+    m.key(mk::DOWN); // Clock
+    m.buildView(v);
+    CHECK_EQ(v.rows[1].adjustable && v.rows[1].selected, 1);
+    m.key(mk::RIGHT);
+    m.buildView(v);
+    CHECK_EQ(v.restartNeeded, 1);
+    CHECK_EQ(v.rows[1].changed, 1);
+    CHECK_EQ(v.status[0], 0);
+    for (int p = 0; p < 8; p++) {
+        Menu n(host);
+        pagedOpen(n);
+        for (int i = 0; i < p; i++) n.key(mk::DOWN);
+        if (p >= 2) n.key(mk::ENTER);
+        n.buildView(v);
+        for (int i = v.count; i-- > 0;) {
+            n.buildView(v);
+            CHECK_EQ(strlen(v.help) <= 36, 1);
+            n.key(mk::DOWN);
+        }
+    }
+}
+
+// カーソルを動かしただけのときの描き直し (movedRects() の範囲だけ) が、すべて描いた絵と同じになること。
+// 板の外と、描き直す範囲の外に書かないこと
+void testPaint() {
+    static uint8_t memory[MenuGlyphCache::BYTES + 8];
+    MenuGlyphCache glyphs;
+    glyphs.init((void*)(((uintptr_t)memory + 7) & ~(uintptr_t)7));
+    std::vector<uint8_t> cg(0xc0000);
+    for (size_t i = 0; i < cg.size(); i++) cg[i] = (uint8_t)(i * 37 >> 3);
+    glyphs.setCgrom(cg.data(), cg.size());
+    static const struct {
+        int w, h;
+    } kSizes[] = {{1920, 1080}, {1920, 540}, {960, 540}, {768, 512}, {640, 480}, {640, 240}, {320, 240}, {160, 120}, {1920, 240}, {2560, 1440}, {100, 100}};
+    static Menu::View v;
+    for (const auto& z : kSizes) {
+        const size_t n = (size_t)z.w * z.h;
+        std::vector<uint32_t> under(n), a(n + 8, 0x12345678), b(n);
+        for (size_t i = 0; i < n; i++) under[i] = 0xff000000u | (uint32_t)(i * 2654435761u >> 8);
+        for (int page = 0; page < 9; page++) {
+            PagedHost host;
+            Menu m(host);
+            pagedOpen(m);
+            for (int i = 0; i < page; i++) m.key(mk::DOWN);
+            if (page != 8) m.key(mk::ENTER);
+            MenuPainter p(menuLookFor(z.w, z.h, true)), q(p.look());
+            CHECK_EQ(p.look() == MenuLook::DOTS, z.h < 400);
+            memcpy(a.data(), under.data(), n * 4);
+            m.buildView(v);
+            p.draw(a.data(), z.w, z.w, z.h, v, &glyphs, 0xff000000u, cg.data(), cg.size());
+            if (z.w < 160) {
+                CHECK_EQ(memcmp(a.data(), under.data(), n * 4), 0);
+                continue;
+            }
+            const MenuPainter::Rect panel = p.panelRect();
+            int partial = 0;
+            static const uint8_t kKeys[] = {mk::DOWN, mk::DOWN, mk::UP, mk::END, mk::HOME, mk::PAGE_DOWN, mk::UP, mk::PAGE_UP, 0x16, 0x07};
+            for (uint8_t key : kKeys) {
+                CHECK_EQ(Menu::movesOnly(key), 1);
+                m.key(key);
+                m.buildView(v);
+                MenuPainter::Rect r[MenuPainter::MAX_RECTS];
+                const int count = p.movedRects(z.w, z.h, v, r);
+                partial += count > 1;
+                CHECK_EQ(count > 0, 1);
+                for (int i = 0; i < count; i++) {
+                    for (int y = r[i].y0; y < r[i].y1; y++)
+                        memcpy(&a[(size_t)y * z.w + r[i].x0], &under[(size_t)y * z.w + r[i].x0], (size_t)(r[i].x1 - r[i].x0) * 4);
+                    p.draw(a.data(), z.w, z.w, z.h, v, &glyphs, 0xff000000u, cg.data(), cg.size(), &r[i]);
+                }
+                // 同じ位置から始めて、すべて描く
+                memcpy(b.data(), under.data(), n * 4);
+                q = p;
+                q.draw(b.data(), z.w, z.w, z.h, v, &glyphs, 0xff000000u, cg.data(), cg.size());
+                CHECK_EQ(memcmp(a.data(), b.data(), n * 4), 0);
+            }
+            CHECK_EQ(partial > 0, 1);
+            bool outside = true;
+            for (int y = 0; y < z.h; y++)
+                for (int x = 0; x < z.w; x++)
+                    if ((x < panel.x0 || x >= panel.x1 || y < panel.y0 || y >= panel.y1) && a[(size_t)y * z.w + x] != under[(size_t)y * z.w + x]) outside = false;
+            CHECK_EQ(outside, 1);
+            CHECK_EQ(a[n], 0x12345678u);
+        }
+        // 値を変えたら、すべて描き直す
+        if (z.w < 160) continue;
+        PagedHost host;
+        Menu m(host);
+        MenuPainter p(menuLookFor(z.w, z.h, true));
+        pagedOpen(m);
+        m.key(0x16), m.key(mk::ENTER);
+        m.buildView(v);
+        p.draw(a.data(), z.w, z.w, z.h, v, &glyphs);
+        m.key(0x20); // 3: スロットが変わる
+        m.buildView(v);
+        MenuPainter::Rect r[MenuPainter::MAX_RECTS];
+        CHECK_EQ(p.movedRects(z.w, z.h, v, r), 0);
+        CHECK_EQ(p.movedRects(z.w + 1, z.h, v, r), 0);
+    }
+}
+
+// 上の testPaint() と同じ比べ方を、項目のページのほかで: 長い日本語の名前の一覧 (真ん中と頭の省略、40 行を超える数)、空の一覧、
+// 閉じる前の確かめ、Wi-Fi、Bluetooth、Write XDF。倍率が 2 以上のドットの字でも
+void testPaintPages() {
+    static uint8_t memory[MenuGlyphCache::BYTES + 8];
+    MenuGlyphCache glyphs;
+    glyphs.init((void*)(((uintptr_t)memory + 7) & ~(uintptr_t)7));
+    // すべての画素が塗られた字にして、行の外にはみ出す分が必ず見えるようにする
+    std::vector<uint8_t> cg(0xc0000, 0xff);
+    glyphs.setCgrom(cg.data(), cg.size());
+    static const struct {
+        int w, h;
+        bool dots;
+    } kSizes[] = {{1920, 1080, false}, {1920, 1080, true}, {1280, 720, true}, {640, 480, false}, {640, 480, true}, {1920, 540, true}, {640, 240, true}, {320, 240, true}, {160, 120, true}};
+    enum { LONG_LIST, LONG_FOLDER, EMPTY, PROMPT, WIFI, BLUETOOTH, WRITE, WRITE_BAD, PAGES };
+    static Menu::View v;
+    for (const auto& z : kSizes) {
+        const size_t n = (size_t)z.w * z.h;
+        std::vector<uint32_t> under(n), a(n), b(n);
+        for (size_t i = 0; i < n; i++) under[i] = 0xff000000u | (uint32_t)(i * 2654435761u >> 8);
+        for (int page = 0; page < PAGES; page++) {
+            PagedHost host;
+            host.radio = true;
+            host.files = page == LONG_LIST || page == LONG_FOLDER ? 60 : page == EMPTY ? -1 : 0;
+            host.badLines = page == WRITE_BAD ? 10 : 0;
+            host.writeUnit = 1;
+            Menu m(host);
+            pagedOpen(m);
+            const auto enter = [&m](const char* label) {
+                CHECK_EQ(moveTo(m, label), true);
+                m.key(mk::ENTER);
+            };
+            if (page <= EMPTY) enter("FD0");
+            if (page == LONG_FOLDER) m.key(mk::HOME), m.key(mk::DOWN), m.key(mk::ENTER);
+            if (page == PROMPT) enter("System"), moveTo(m, "RAM"), m.key(mk::RIGHT), m.key(mk::SCROLL_LOCK);
+            if (page == WIFI) enter("System"), enter("Wi-Fi");
+            if (page == BLUETOOTH) enter("System"), enter("Bluetooth");
+            if (page == WRITE || page == WRITE_BAD) enter("Disks / SCSI"), enter("Write XDF"), m.key(mk::DOWN), m.key(mk::ENTER);
+            m.buildView(v);
+            CHECK_EQ((int)v.kind, (int)(page <= EMPTY ? Menu::View::FILES : page == PROMPT ? Menu::View::PROMPT : Menu::View::TEXT));
+            if (page == LONG_LIST) CHECK_EQ(v.total > Menu::MAX_ROWS, 1);
+            if (page == LONG_FOLDER) CHECK_EQ(strlen(v.sub) > 40, 1);
+            const auto draw = [&](MenuPainter& p, std::vector<uint32_t>& d, const MenuPainter::Rect* clip) {
+                p.draw(d.data(), z.w, z.w, z.h, v, z.dots ? nullptr : &glyphs, 0xff000000u, cg.data(), cg.size(), clip);
+            };
+            MenuPainter p(z.dots ? MenuLook::DOTS : MenuLook::SMOOTH), q(p.look());
+            a = under;
+            draw(p, a, nullptr);
+            int partial = 0;
+            static const uint8_t kKeys[] = {mk::DOWN, mk::UP, mk::DOWN, mk::DOWN, mk::UP, mk::PAGE_DOWN, mk::PAGE_DOWN, mk::UP, mk::UP, mk::END, mk::UP, mk::UP, mk::HOME, mk::DOWN};
+            for (uint8_t key : kKeys) {
+                m.key(key);
+                m.buildView(v);
+                MenuPainter::Rect r[MenuPainter::MAX_RECTS];
+                const int count = p.movedRects(z.w, z.h, v, r);
+                partial += count > 1;
+                for (int i = 0; i < count; i++) {
+                    for (int y = r[i].y0; y < r[i].y1; y++)
+                        memcpy(&a[(size_t)y * z.w + r[i].x0], &under[(size_t)y * z.w + r[i].x0], (size_t)(r[i].x1 - r[i].x0) * 4);
+                    draw(p, a, &r[i]);
+                }
+                if (count == 0) a = under, draw(p, a, nullptr);
+                b = under;
+                q = p;
+                draw(q, b, nullptr);
+                if (a != b) printf("%dx%d dots %d page %d key %02x\n", z.w, z.h, z.dots, page, key);
+                CHECK_EQ(a == b, 1);
+            }
+            if (page != EMPTY && page != WIFI && page != BLUETOOTH) CHECK_EQ(partial > 0, 1);
+            if (page != WRITE && page != WRITE_BAD) continue;
+            // 質問と No / Yes は、いつも見える (書き換えると絵が変わる)。ほかの行は、入らない分の数を出す
+            CHECK_EQ(v.pinned, 3);
+            CHECK_EQ(strcmp(v.rows[v.count - 2].label, "No"), 0);
+            a = under;
+            q = MenuPainter(p.look());
+            draw(q, a, nullptr);
+            for (int i = 0; i < 3; i++) {
+                char keep[Menu::LINE_BYTES];
+                copyString(keep, sizeof keep, v.rows[v.count - 1 - i].label);
+                copyString(v.rows[v.count - 1 - i].label, Menu::LINE_BYTES, "#");
+                b = under;
+                q = MenuPainter(p.look());
+                draw(q, b, nullptr);
+                CHECK_EQ(a != b, 1);
+                copyString(v.rows[v.count - 1 - i].label, Menu::LINE_BYTES, keep);
+            }
+        }
+    }
+}
+
+// 描いた絵に、字 text があるか。字の絵は 8x16 のドット (DOTS は Spleen、SMOOTH は下の PlainGlyphs) なので、明るい画素が
+// 字のドットとちょうど合う場所を探す。sx / sy は 1 ドットの画素の数
+bool seen(const std::vector<uint32_t>& a, int w, int h, const char* text, int sx, int sy, int y0, int y1) {
+    const int n = (int)strlen(text);
+    std::vector<uint32_t> bits((size_t)n * 8 * 16);
+    for (int i = 0; i < n; i++) {
+        const uint16_t cell = (uint8_t)text[i];
+        if (cell != ' ') drawCells(bits.data(), n * 8, n * 8, 16, i * 8, 0, &cell, 1, 1, 1, nullptr, 0);
+    }
+    const auto lit = [&a, w](int x, int y) {
+        const uint32_t p = a[(size_t)y * w + x];
+        return (p >> 16 & 255) >= 0x80 && (p >> 8 & 255) >= 0x80;
+    };
+    for (int y = y0; y + 16 * sy <= h && y + 16 * sy <= y1; y++)
+        for (int x = 0; x + n * 8 * sx <= w; x++) {
+            bool same = true;
+            for (int j = 0; same && j < 16; j++)
+                for (int i = 0; same && i < n * 8; i++) same = (bits[(size_t)j * n * 8 + i] != 0) == lit(x + i * sx, y + j * sy);
+            if (same) return true;
+        }
+    return false;
+}
+// SMOOTH の描き方で、どの大きさでも 8x16 のドットの字を渡す (seen() で読むため)
+struct PlainGlyphs : MenuGlyphs {
+    uint8_t dots[128][8 * 16];
+    MenuGlyph g[128];
+    PlainGlyphs() {
+        for (int c = 0; c < 128; c++) {
+            uint32_t bits[8 * 16] = {};
+            const uint16_t cell = (uint16_t)c;
+            if (c > ' ' && c < 127) drawCells(bits, 8, 8, 16, 0, 0, &cell, 1, 1, 1, nullptr, 0);
+            for (int i = 0; i < 8 * 16; i++) dots[c][i] = bits[i] ? 255 : 0;
+            g[c].a = dots[c], g[c].w = 8, g[c].h = 16, g[c].y0 = -12, g[c].adv = 8 * 64;
+        }
+    }
+    const MenuGlyph* glyph(uint32_t cp, int, int) override { return cp < 128 ? &g[cp] : nullptr; }
+    const MenuGlyph* icon(MenuIcon, int, int) override { return nullptr; }
+};
+
+// 全体を描いた絵に、選んでいる行の名前と値、見出しが実際に描かれていること (描き直しの比べ方では、どちらの絵にも
+// ない字を見つけられない)。対応するいちばん小さい画面 (320x240) と、よく使う大きさで見る。160x120 は番号と名前だけ
+void testPaintShowsText() {
+    static PlainGlyphs plain;
+    static const struct {
+        int w, h;
+    } kSizes[] = {{320, 240}, {640, 240}, {640, 480}, {1280, 720}, {160, 120}};
+    static Menu::View v;
+    for (const auto& z : kSizes) {
+        std::vector<uint32_t> a((size_t)z.w * z.h);
+        const bool tiny = z.w < 320;
+        MenuPainter p(menuLookFor(z.w, z.h, true));
+        const bool dots = p.look() == MenuLook::DOTS;
+        const MenuPainter::Metrics mt = MenuPainter::metrics(p.look(), z.w, z.h);
+        const int sy = dots ? mt.px / 16 : 1, sx = dots ? sy * mt.xs : 1;
+        const auto draw = [&](Menu& m) {
+            m.buildView(v);
+            std::fill(a.begin(), a.end(), 0xff000000u);
+            p.draw(a.data(), z.w, z.w, z.h, v, &plain, 0xff000000u);
+        };
+        const auto has = [&](const char* text, bool title = false) {
+            const bool ok = seen(a, z.w, z.h, text, sx, sy, title ? 0 : mt.listY, title ? mt.listY : mt.listY + mt.rows * mt.rowH);
+            if (!ok) printf("%dx%d: \"%s\" is not drawn\n", z.w, z.h, text);
+            CHECK_EQ(ok, 1);
+        };
+        const auto enter = [](Menu& m, const char* label) {
+            CHECK_EQ(moveTo(m, label), true);
+            m.key(mk::ENTER);
+        };
+        PagedHost host;
+        host.radio = true;
+        // どのページの、どの項目を選んでも、名前と値が見える
+        static const char* const kPages[] = {"", "State", "Disks / SCSI", "Input", "Display", "Sound", "System", "Boards", "Sound mixer"};
+        for (const char* page : kPages) {
+            Menu m(host);
+            pagedOpen(m);
+            if (strcmp(page, "Boards") == 0) enter(m, "System");
+            if (strcmp(page, "Sound mixer") == 0) enter(m, "Sound");
+            if (page[0]) enter(m, page);
+            m.buildView(v);
+            for (int i = 0; i < v.count; i++, m.key(mk::DOWN)) {
+                draw(m);
+                const Menu::ViewRow& r = v.rows[i];
+                CHECK_EQ(r.selected, true);
+                const bool volume = Menu::isVolume(r.item);
+                if (tiny && !volume && r.item != Menu::I_SLOT) continue;
+                if (!tiny || strcmp(r.label, "Mercury PCM") != 0) has(r.label);
+                if (volume) {
+                    char val[Menu::LINE_BYTES];
+                    const char* s = strchr(r.value, ']') + 1;
+                    while (*s == ' ') s++;
+                    copyString(val, sizeof val, s);
+                    if (char* e = strstr(val, " dB"); e && tiny) e[3] = 0;
+                    has(val);
+                } else if (r.value[0] && (dots || (strcmp(r.value, "on") != 0 && strcmp(r.value, "off") != 0))) {
+                    has(r.value);
+                }
+            }
+        }
+        // 右を押すとスロットの番号が変わる
+        {
+            Menu m(host);
+            pagedOpen(m);
+            enter(m, "State");
+            moveTo(m, "State slot");
+            for (int slot = 1; slot < 10; slot++) {
+                m.key(mk::RIGHT);
+                draw(m);
+                const char want[] = {(char)('0' + slot), 0};
+                CHECK_EQ(strcmp(v.rows[2].value, want), 0);
+                has(want);
+            }
+        }
+        if (tiny) continue;
+        // 「[」で始まるファイル名は、音量の棒にしない
+        {
+            PagedHost h;
+            copyString(h.disk[0], sizeof h.disk[0], "[Disk 1] Game.xdf");
+            Settings s;
+            s.cpu = 68000;
+            copyString(s.fd[0], sizeof s.fd[0], "[Disk 1] Game.xdf");
+            copyString(s.hd0, sizeof s.hd0, "[A.hdf");
+            Menu m(h);
+            m.open(s, s);
+            draw(m);
+            has("[Disk 1] Game.xdf");
+            enter(m, "Disks / SCSI");
+            draw(m);
+            has("[A.hdf");
+        }
+        // Wi-Fi と Bluetooth の見出し。消す確かめのあいだも、消す SSID (32 桁まで) が見える
+        {
+            Menu m(host);
+            pagedOpen(m);
+            enter(m, "System");
+            enter(m, "Bluetooth");
+            draw(m);
+            has("Bluetooth", true);
+        }
+        static const char* const kSsids[] = {"home", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", "a (Esc: b) c", "on"};
+        for (const char* ssid : kSsids) {
+            PagedHost h;
+            h.radio = true;
+            snprintf(h.wifi.cfg, sizeof h.wifi.cfg, "network={\n\tssid=\"%s\"\n\tpsk=\"password\"\n}\n", ssid);
+            Menu m(h);
+            pagedOpen(m);
+            enter(m, "System");
+            enter(m, "Wi-Fi");
+            draw(m);
+            has("Wi-Fi", true);
+            enter(m, "Saved networks");
+            draw(m);
+            has("Saved Wi-Fi networks", true);
+            has(ssid);
+            m.key(mk::ENTER);
+            enter(m, "Delete");
+            draw(m);
+            CHECK_EQ(strcmp(v.title, ssid), 0);
+            has(ssid, true);
+            has("Delete (Enter again)");
+            enter(m, "Change password");
+            draw(m);
+            has("Wi-Fi: password", true);
+            if (strlen(ssid) >= 32) continue;
+            // SSID の行だけを見る (「on」は「Save and connect」にも入っている。スイッチの絵にしていないこと)
+            int k = 0;
+            while (k < v.count && strncmp(v.rows[k].label, " SSID ", 6) != 0) k++;
+            CHECK_EQ(k < v.count && v.total <= mt.rows, 1);
+            const int y = mt.listY + k * mt.rowH;
+            CHECK_EQ(seen(a, z.w, z.h, ssid, sx, sy, y, y + mt.rowH), 1);
+        }
+    }
+}
+
+// USB MIDI の機器を選ぶ項目 (midi_usb_device=、#649)
+void testMidiDevice() {
+    printf("midi device\n");
+    struct Host : PagedHost {
+        std::vector<UsbMidiId> ids;
+        bool usbMidiDevice(int i, UsbMidiId& id) const override {
+            if (i < 0 || i >= (int)ids.size() || ids[(size_t)i].vendor == 0) return false; // 0 は、出力のない機器
+            id = ids[(size_t)i];
+            return true;
+        }
+    } h;
+    static Menu::View v;
+    const auto open = [](Menu& m, const char* device, const char* running = nullptr) {
+        Settings s;
+        s.cpu = 68000;
+        s.midi = 1;
+        s.midiOut = 6;
+        copyString(s.midiUsbDevice, sizeof s.midiUsbDevice, device);
+        Settings r = s;
+        if (running) copyString(r.midiUsbDevice, sizeof r.midiUsbDevice, running);
+        m.open(r, s);
+        moveTo(m, "Sound");
+        m.key(mk::ENTER);
+        CHECK_EQ(moveTo(m, "MIDI device"), true);
+    };
+    const auto shows = [](const Menu& m, const char* value, bool changed) {
+        m.buildView(v);
+        const Menu::ViewRow* r = nullptr;
+        for (int i = 0; i < v.count; i++)
+            if (v.rows[i].selected) r = &v.rows[i];
+        const bool ok = r != nullptr && strcmp(r->value, value) == 0 && r->changed == changed && r->adjustable;
+        if (!ok) printf("want \"%s\" %d, got \"%s\" %d\n", value, changed, r ? r->value : "", r ? r->changed : 0);
+        CHECK_EQ(ok, true);
+    };
+    // 何もつながっていない
+    {
+        Menu m(h);
+        open(m, "");
+        shows(m, "No. 1 (not found)", false);
+        m.key(mk::RIGHT);
+        shows(m, "No. 1 (not found)", false);
+        open(m, "1A86:752D"); // 保存してある機器は、外れていても選び直せる
+        shows(m, "1a86:752d (not found)", false);
+        m.key(mk::RIGHT);
+        shows(m, "No. 1 (not found)", true);
+        m.key(mk::LEFT);
+        shows(m, "1a86:752d (not found)", false);
+    }
+    // ミキサーと変換ケーブル。同じ ID が 2 つと、出力のない機器もある
+    h.ids = {{0x0499, 0x1757, ""}, {0, 0, ""}, {0x1a86, 0x752d, ""}, {0x1a86, 0x752d, ""}}; // 名前なし
+    {
+        Menu m(h);
+        open(m, "1"); // 「1」と書いてあれば、戻したときに変更なしになる
+        shows(m, "No. 1 0499:1757", false);
+        m.key(mk::RIGHT);
+        shows(m, "0499:1757", true);
+        m.key(mk::RIGHT);
+        shows(m, "1a86:752d", true);
+        CHECK_EQ(strcmp(m.pending().midiUsbDevice, "1a86:752d"), 0);
+        m.key(mk::RIGHT);
+        shows(m, "No. 1 0499:1757", false);
+        m.key(mk::LEFT);
+        shows(m, "1a86:752d", true);
+        // 番号で選んであれば、その番号も残す
+        open(m, "4");
+        shows(m, "No. 4 1a86:752d", false);
+        m.key(mk::RIGHT);
+        shows(m, "No. 1 0499:1757", true);
+        m.key(mk::LEFT);
+        shows(m, "No. 4 1a86:752d", false);
+        open(m, "2");
+        shows(m, "No. 2 (not found)", false);
+        // 動いている設定と、保存してある設定が違う
+        open(m, "1a86:752d", "");
+        shows(m, "1a86:752d", true);
+        m.key(mk::RIGHT);
+        shows(m, "No. 1 0499:1757", false);
+    }
+    // 機器の名前。ID は説明の行に出す
+    h.ids = {{0x0499, 0x1757, "Yamaha AG06MK2"}, {0, 0, ""}, {0x1a86, 0x752d, "USB MIDI Interface"}, {0x1234, 0xabcd, "\x1b[31m A  very\tlong \xe3\x81\x82 product name "}};
+    {
+        Menu m(h);
+        open(m, "");
+        shows(m, "No. 1 Yamaha AG06MK2", false);
+        CHECK_EQ(strcmp(v.help, "USB 0499:1757. After restart"), 0);
+        m.key(mk::RIGHT);
+        shows(m, "Yamaha AG06MK2", true);
+        m.key(mk::RIGHT);
+        shows(m, "USB MIDI Interface", true);
+        CHECK_EQ(strcmp(v.help, "USB 1a86:752d. After restart"), 0);
+        CHECK_EQ(strcmp(m.pending().midiUsbDevice, "1a86:752d"), 0); // 書くのは ID
+        m.key(mk::RIGHT);
+        shows(m, "[31m A verylong pr...", true); // 見えない字を除き、21 字に切る
+        open(m, "3");
+        shows(m, "No. 3 USB MIDI Int...", false);
+        open(m, "1a86:ffff");
+        shows(m, "1a86:ffff (not found)", false);
+        CHECK_EQ(strcmp(v.help, "USB 1a86:ffff. After restart"), 0);
+        open(m, "2");
+        shows(m, "No. 2 (not found)", false);
+        CHECK_EQ(strcmp(v.help, "USB MIDI device. After restart"), 0);
+        // 終わりの 0 がない名前でも、読みすぎない
+        memset(h.ids[0].name, 'x', sizeof h.ids[0].name);
+        open(m, "1");
+        shows(m, "No. 1 xxxxxxxxxxxx...", false);
+        h.ids[0] = {0x0499, 0x1757, "Yamaha AG06MK2"};
+    }
+    // USB MIDI を選んでいるときだけ出す
+    {
+        Menu m(h);
+        open(m, "");
+        moveTo(m, "MIDI out");
+        m.key(mk::LEFT);
+        m.buildView(v);
+        for (int i = 0; i < v.count; i++) CHECK_EQ(strcmp(v.rows[i].label, "MIDI device") != 0, true);
+        moveTo(m, "MIDI out");
+        m.key(mk::RIGHT);
+        CHECK_EQ(moveTo(m, "MIDI device"), true);
+    }
+    // 絵のメニューでも、対応するいちばん小さい画面 (320x240) から、いちばん長い値と説明が見える
+    static PlainGlyphs plain;
+    static const struct {
+        int w, h;
+    } kSizes[] = {{320, 240}, {640, 240}, {640, 480}, {768, 512}, {1280, 720}};
+    static const struct {
+        const char *device, *value, *help;
+    } kTexts[] = {{"ffff:ffff", "ffff:ffff (not found)", "USB ffff:ffff. After restart"},
+                  {"3", "No. 3 USB MIDI Int...", "USB 1a86:752d. After restart"},
+                  {"8", "No. 8 (not found)", "USB MIDI device. After restart"}};
+    for (const auto& z : kSizes)
+        for (const auto& x : kTexts) {
+            Menu m(h);
+            open(m, x.device);
+            m.buildView(v);
+            std::vector<uint32_t> a((size_t)z.w * z.h, 0xff000000u);
+            MenuPainter p(menuLookFor(z.w, z.h, true));
+            const bool dots = p.look() == MenuLook::DOTS;
+            const MenuPainter::Metrics mt = MenuPainter::metrics(p.look(), z.w, z.h);
+            const int sy = dots ? mt.px / 16 : 1, sx = dots ? sy * mt.xs : 1;
+            p.draw(a.data(), z.w, z.w, z.h, v, &plain, 0xff000000u);
+            for (const char* text : {"MIDI device", x.value, x.help}) {
+                const bool ok = seen(a, z.w, z.h, text, sx, sy, mt.listY, z.h);
+                if (!ok) printf("%dx%d: \"%s\" is not drawn\n", z.w, z.h, text);
+                CHECK_EQ(ok, 1);
+            }
+        }
+}
+
+// 今までの並び (CLASSIC。MenuHost の既定) の、ページごとの項目の順
+void testClassicOrder() {
+    struct ClassicHost : PagedHost {
+        MenuLayout menuLayout() const override { return MENU_LAYOUT_CLASSIC; }
+        bool hasOsdBars() const override { return true; }
+        bool hasResample() const override { return true; }
+        bool hasBezel() const override { return true; }
+        bool hasPadSetup() const override { return true; }
+        bool hasUsbAudio() const override { return true; }
+    } host;
+    host.radio = host.updateCheck = host.realFloppy[0] = host.realFloppy[1] = true;
+    host.writeUnit = 0;
+    host.newVersion = "v9.9.9";
+    host.prevVersion = "v0.0.1";
+    static const char* const kMain[] = {"FD0", "FD1", "Save FD0 image", "Save FD1 image", "Write XDF", "HD0 (SASI)", "CD-ROM", "CPU", "Clock", "RAM",
+        "High memory", "Local memory", "Max speed", "SCSI board", "SC0", "SC1", "SC2", "SC3", "SC4", "SC5", "SC6", "Input", "Boards", "Display",
+        "Sound mixer", "USB audio", "OSD", "OSD bars", "Wi-Fi", "Bluetooth", "State slot", "Save state", "Load state", "Reset", "Save settings", "Check for update",
+        "Update", "Roll back", "Restart", "Close", nullptr};
+    static const char* const kBoards[] = {"FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "Sprite RAM", "Back", nullptr};
+    static const char* const kBoardsUsb[] = {"FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "MIDI device", "Sprite RAM", "Back", nullptr};
+    static const char* const kJoystick[] = {"Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Cursor keys as numpad", "Gamepad setup", "Back", nullptr};
+    static const char* const kDisplay[] = {"Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", "Bezel", "Back", nullptr};
+    static const char* const kMixer[] = {"OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back", nullptr};
+    static const struct {
+        const char* open;
+        const char* const* items;
+    } kPages[] = {{nullptr, kMain}, {"Boards", kBoards}, {"Boards", kBoardsUsb}, {"Input", kJoystick}, {"Display", kDisplay}, {"Sound mixer", kMixer}};
+    static Menu::View v;
+    for (int cpu : {68000, 68030, 68060})
+        for (const auto& page : kPages) {
+            Settings s;
+            s.cpu = cpu;
+            s.midi = 1;
+            s.midiOut = page.items == kBoardsUsb ? 6 : 0; // MIDI device は、MIDI out が USB MIDI のときだけ
+            Menu m(host);
+            m.open(s, s);
+            if (page.open) moveTo(m, page.open), m.key(mk::ENTER);
+            m.buildView(v);
+            int n = 0;
+            for (const char* const* want = page.items; *want; want++) {
+                if (page.items == kMain) {
+                    if (cpu == 68030 && strcmp(*want, "Clock") == 0) continue;
+                    if (cpu != 68030 && strcmp(*want, "High memory") == 0) continue;
+                    if (cpu != 68060 && strcmp(*want, "Local memory") == 0) continue;
+                    if (cpu != 68000 && strcmp(*want, "SCSI board") == 0) continue;
+                }
+                if (n >= v.count || strcmp(v.rows[n].label, *want) != 0) printf("%d: row %d is not %s\n", cpu, n, *want);
+                CHECK_EQ(n < v.count && strcmp(v.rows[n].label, *want) == 0, 1);
+                n++;
+            }
+            CHECK_EQ(n, v.count);
+        }
+}
+
+// 字とアイコンの絵: 範囲、覚えた字が変わらないこと、いっぱいになったら捨てること、CGROM がなくても動くこと
+void testGlyphs() {
+    static uint8_t memory[MenuGlyphCache::BYTES + 8];
+    MenuGlyphCache g;
+    CHECK_EQ(g.glyph('A', 20, 1) == nullptr, 1);
+    g.init((void*)(((uintptr_t)memory + 7) & ~(uintptr_t)7));
+    static const int kPx[] = {1, 11, 14, 20, 30, 40, 63};
+    int most = 0;
+    for (int px : kPx)
+        for (int xs = 1; xs <= 2; xs++) {
+            for (uint32_t cp = 0x20; cp < 0x7f; cp++) {
+                const MenuGlyph* e = g.glyph(cp, px, xs);
+                CHECK_EQ(e != nullptr && (e->adv > 0 || px == 1), 1);
+                if (cp != ' ' && px >= 11 && px <= 40) CHECK_EQ(e->a != nullptr, 1);
+                CHECK_EQ(e->w <= 128 && e->h <= 64, 1);
+            }
+            for (int i = 1; i < (int)MenuIcon::UPDOWN; i++) {
+                const MenuGlyph* e = g.icon((MenuIcon)i, px, xs);
+                CHECK_EQ(e->h == px || e->a == nullptr, 1);
+                if (px >= 11 && px <= 40) {
+                    int sum = 0;
+                    for (int k = 0; k < e->w * e->h; k++) sum += e->a[k];
+                    CHECK_EQ(sum > 255 * px * px * xs / 50 && sum < 255 * px * px * xs * 3 / 4, 1);
+                }
+            }
+            if (g.count() > most) most = g.count();
+        }
+    CHECK_EQ(most <= 1024 * 3 / 4, 1);
+    // 「-」は横棒なので、塗った面積が幅 x 高さに近い。「I」の真ん中の行は、線の太さだけ塗られる
+    const MenuGlyph* dash = g.glyph('-', 40, 1);
+    int sum = 0;
+    for (int k = 0; k < dash->w * dash->h; k++) sum += dash->a[k];
+    CHECK_EQ(sum > 255 * (dash->w - 2) * (dash->h - 2) && sum <= 255 * dash->w * dash->h, 1);
+    // 覚えた字は同じ絵を返す
+    const MenuGlyph* one = g.glyph('A', 24, 1);
+    const uint8_t* const p = one->a;
+    g.glyph('B', 24, 1);
+    CHECK_EQ(g.glyph('A', 24, 1)->a == p, 1);
+    // 漢字を多く使う: いっぱいになっても、作り直して続ける
+    for (uint32_t cp = 0x4e00; cp < 0x4e00 + 3000; cp++) CHECK_EQ(g.glyph(cp, 40, 2) != nullptr, 1);
+    CHECK_EQ(g.used() <= 256 * 1024, 1);
+    for (uint32_t cp : {0u, 1u, 0x80u, 0xffffu, 0x1f600u, 0x10ffffu}) CHECK_EQ(g.glyph(cp, 20, 1) != nullptr, 1);
+}
+
 int main() {
+    testPaged();
+    testPagedReturn();
+    testPagedView();
+    testPaint();
+    testPaintPages();
+    testPaintShowsText();
+    testMidiDevice();
+    testClassicOrder();
+    testGlyphs();
     testJoystickPage();
     testJoystickPageLeavePrompt();
+    testCursorNumpadItem();
     testBoards();
     testBoardsMainRow();
     testFit480();
@@ -3689,6 +4698,7 @@ int main() {
     testOsd();
     testPadSetup();
     testOsdBars();
+    testUsbAudio();
     testDiscardConfirm();
     testLeavePrompt();
     testNavigate();

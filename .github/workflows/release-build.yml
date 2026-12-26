@@ -210,9 +210,9 @@ jobs:
 
           ---
 
-          ソースの場所は zip の中の SOURCE.txt と、このタグのソースを参照。Circle は submodule (external/circle) なので、GitHub が自動で付けるソースの zip と tar.gz には入らない。Circle は https://github.com/rsta2/circle の、SOURCE.txt に書いたコミットを使う。添付のファイルの SHA-256 は SHA256SUMS にある。
+          ソースの場所は zip の中の SOURCE.txt と、このタグのソースを参照。Circle (external/circle) と 68000 のコアの yac68k (external/yac68k) は submodule なので、GitHub が自動で付けるソースの zip と tar.gz には入らない。https://github.com/rsta2/circle と https://github.com/j3tm0t0/yac68k の、SOURCE.txt に書いたコミットを使う。添付のファイルの SHA-256 は SHA256SUMS にある。
 
-          See SOURCE.txt in the zip and the source at this tag. Circle is a submodule (external/circle), so it is not included in the source zip and tar.gz that GitHub generates; use the commit of https://github.com/rsta2/circle written in SOURCE.txt. SHA-256 checksums of the attached files are in SHA256SUMS.
+          See SOURCE.txt in the zip and the source at this tag. Circle (external/circle) and the 68000 core yac68k (external/yac68k) are submodules, so they are not included in the source zip and tar.gz that GitHub generates; use the commits of https://github.com/rsta2/circle and https://github.com/j3tm0t0/yac68k written in SOURCE.txt. SHA-256 checksums of the attached files are in SHA256SUMS.
           EOF
           mv notes.md dist/notes.md
           ls -l dist

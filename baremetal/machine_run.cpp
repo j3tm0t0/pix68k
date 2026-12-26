@@ -41,6 +41,7 @@
 //                                           0 (0-7、離すと 8 以上)、1 (1-8、離すと 0)
 //                         keyboard=auto     キーボードの種類: auto (VID:PID と、Pi 400 では rpi-country-code から決める、既定)、usb (普通の
 //                                           USB キーボード)、pi400us / pi400jp (Pi 400 の英語版 / 日本語版。platform/key_remap.h)
+//                         cursor_numpad=off on なら、USB キーボードのカーソルキーをテンキーの 8 / 2 / 4 / 6 として X68000 に送る
 //                         sram_memsize=fix  fix (既定) なら電源投入のたびに、SRAM に書かれたメインメモリの容量を ram= の
 //                                           値に書き換える。keep なら SRAM の値をそのまま使う
 //                         sram_boot=keep    keep (既定) 以外なら電源投入のたびに、SRAM の起動装置を書き換える (SWITCH.X の
@@ -75,7 +76,8 @@
 //                                           mt32 (midi_mt32_ctrl= と midi_mt32_pcm= の ROM で Munt を鳴らし、音に混ぜる)、
 //                                           sc55 (midi_sc55= の ROM で Nuked-SC55 を鳴らし、音に混ぜる。Pi 4 と Pi 5 だけ)、
 //                                           uart (midi_uart= の UART から 31.25kbps で出し、実機の音源を鳴らす。ログと同じ
-//                                           UART なら、ログは UART に出さなくなる)、none (捨てる)
+//                                           UART なら、ログは UART に出さなくなる)、
+//                                           usb (USB につないだ USB MIDI の機器に送る。Pi 4 と Pi 5 だけ)、none (捨てる)
 //                         midi_sf2=...      SoundFont (SF2) のファイル (/ で始まらなければ /pix68k から)。標本を float に
 //                                           直して持つので、ファイルの大きさの 2 倍ほどのヒープを使う (読んだあとも減った
 //                                           まま)。X68000 を動かし始めてから読み、読み終えるまでに送った MIDI のうち、
@@ -93,7 +95,11 @@
 //                         midi_uart=0       midi_out=uart で使う UART (Circle の CSerialDevice の番号)。0 は GPIO 14 (どの機種も)。
 //                                           Pi 4 は 2-5 (TXD は GPIO 0、4、8、12)、Pi 5 は 1-4 (GPIO 0、4、8、12) と 10 (UART の端子)。
 //                                           Pi 3 と Pi 4 の 0、Pi 5 の 10 はログと同じ UART なので、ログを UART に出さなくなる
-//                         midi_uart_family=gs  midi_out=uart の先の音源: gs (GS / GM の音源、既定) か mt32 (MT-32 / CM-32L)。
+//                         midi_usb_device=1 midi_out=usb で使う機器 (見つけた順の 1 から 8 か、USB の ID (1a86:752d))
+//                         midi_sync=on      midi_out=uart と usb で、MIDI を X68000 の音が出る時刻まで待たせる (off なら、受けたらすぐ送る)
+//                         midi_delay=0      midi_out=uart と usb で、音に合わせた時刻からさらに遅らせる ms (-100 から 500。負なら早める)
+//                         midi_usb_cable=1  midi_out=usb で使うケーブル (ポート) の番号 (1 から 16)。機器になければ 1 番
+//                         midi_uart_family=gs  midi_out=uart と usb の先の音源: gs (GS / GM の音源、既定) か mt32 (MT-32 / CM-32L)。
 //                                           ステートを読んだときの送り直しと、鳴っている音の止め方を決める
 //                         sc0=HUMAN.HDS     SCSI ID 0 (sc0 から sc6) のハードディスクのイメージ (HDS、512 バイト / ブロック)。
 //                                           外付け SCSI ボードがあればそちら、なければ内蔵 SCSI (X68030 と 060turbo)
@@ -126,6 +132,7 @@
 //   pix68k_textdump=N   N 秒ごとにテキスト画面を読み、変わっていれば UART のログに出す (テスト用)
 //   pix68k_sound=X      音の出力先: hdmi (既定)、pwm (Pi 3 は 3.5mm のジャック、Pi 5 は GPIO 12 / 13)、
 //                       i2s (GPIO 18 / 19 / 21 の I2S の DAC)、off、
+//                       usb (hdmi で起動し、usb_audio=on と同じに USB DAC に出す。Pi 4 / Pi 400 / Pi 5)、
 //                       null (試験用。音を作って捨てる)。QEMU 用のビルドでは既定は off (QEMU の raspi3b は HDMI の音を持たない)
 //   pix68k_i2s_dac=X    pix68k_sound=i2s の DAC の設定: auto (既定。I2C (GPIO 2 / 3) で PCM512x (0x4C / 0x4D) と
 //                       WM8960 (0x1A) を探し、なければ設定の要らない DAC として動かす)、none (I2C を使わない。PCM5102A など)、
@@ -170,6 +177,7 @@
 #include "platform/ufd_write_config.h"
 #include "platform/real_floppy.h"
 #include "fuk_usb.h"
+#include "usb_midi_out.h"
 #include "x68k/fuk.h"
 #include "platform/floppy_restore.h"
 #include "platform/floppy_write_text.h"
@@ -2350,7 +2358,7 @@ bool CKernel::StartMachine() {
         const int boards = m_Settings.fpuBoard >= 2 ? 2 : 1;
         ok = emu->machine().setFpuBoards(boards);
 #ifdef PIX68K_NO_FPU_BOARD
-        // Pi 2 版にはボードが入っていない (FPU の計算が 128 ビットの整数を使い、32 ビットの GCC にはないため)
+        // Pi Zero / Pi 2 版にはボードを入れていない (tools/build_baremetal.sh)
         const char* why = ": not in this build";
 #else
         const char* why = ": out of memory";
@@ -2607,10 +2615,15 @@ TShutdownMode CKernel::RunMachine() {
         // 装置をつないだり外したりしたあとは、UpdatePlugAndPlay() が装置を登録するまで 0.1 秒ほど戻らない。
         // メニューを開く途中と開いている間は任せない。コア 0 がメニューを重ねて描き、その下には最後にコア 0 が
         // 受け取ったフレーム (m_pLastFrame) を写すので、止める直前のフレームもコア 0 が受け取るようにする
-        if (m_MenuActive)
+        // USB DAC の設定 (ServiceUsbAudio()) も、機器の答えを待つ (ふつうは数 ms)
+        const auto usb = [this] {
             UpdateUsbDevices();
+            ServiceUsbAudio();
+        };
+        if (m_MenuActive)
+            usb();
         else
-            WithComposerPresenting([this] { UpdateUsbDevices(); });
+            WithComposerPresenting(usb);
         ServiceFuk();
         // ファームウェアの読み込みと鍵の保存で SD カードを読み書きすることがある。ほかの読み書きと同じく、その間は
         // 合成するコアに画面を写させる
@@ -2648,6 +2661,7 @@ TShutdownMode CKernel::RunMachine() {
             renderReported = true;
         }
         if (m_pUartMidi != nullptr) ServiceMidiUart();
+        if (m_pUsbMidi != nullptr) ServiceMidiUsb();
         DrainNullAudio();
         ShowNextFrame();
         ExpireOsd();
@@ -3398,6 +3412,17 @@ u8* CKernel::MenuCanvas() {
     }
     m_pMenuCanvas = new u8[bytes];
     m_MenuCanvasBytes = bytes;
+    // なめらかな字を覚えるメモリと、板の下の画面の控え。どちらもなくても描ける (ドット文字になる、毎回すべて描く)
+    if (HeapHasRoom(platform::MenuGlyphCache::BYTES, freeBytes)) m_MenuGlyphs.init(new u64[platform::MenuGlyphCache::BYTES / 8 + 1]);
+    const int w = (int)m_Screen.GetWidth(), h = (int)m_Screen.GetHeight();
+    const platform::MenuPainter::Rect one = platform::MenuPainter::metrics(platform::menuLookFor(w, h, m_MenuGlyphs.ready()), w, h).panel;
+    const platform::MenuPainter::Rect half = platform::MenuPainter::metrics(platform::menuLookFor(w / 2, h, m_MenuGlyphs.ready()), w / 2, h).panel;
+    const size_t onePixels = (size_t)(one.x1 - one.x0) * (one.y1 - one.y0), halfPixels = 2 * (size_t)(half.x1 - half.x0) * (half.y1 - half.y0);
+    const size_t under = onePixels > halfPixels ? onePixels : halfPixels;
+    if (HeapHasRoom(under * sizeof(u32), freeBytes)) {
+        m_pMenuUnder = new u32[under];
+        m_MenuUnderPixels = under;
+    }
     // 描く側はふつう全面を書くが、書き残しがあっても前の中身やゴミが出ないよう、不透明の黒にしておく
     for (size_t i = 0; i + 4 <= bytes; i += 4) *(u32*)(m_pMenuCanvas + i) = 0xff000000u;
     return m_pMenuCanvas;
@@ -3519,7 +3544,7 @@ void CKernel::ServiceDuringUsbScan(bool insideUsbTransfer) {
     // Bluetooth のパッド: 受信を処理する (USB の装置を探している間は 2 秒を超えて主ループが回らないことがあり、放っておくと
     // 受信のリングバッファがあふれて、パッドが切れる)。ファイルは読み書きしない
     m_Bt.Service(false);
-    // midi_out=uart: 主ループに入る前 (USB の装置を探す間、ROM を読む間) も、送るコアを決めて送る
+    // midi_out=uart か usb: 主ループに入る前 (USB の装置を探す間、ROM を読む間) も、送るコアを決めて送る
     if (m_pUartMidi != nullptr) ServiceMidiUart();
     if (WatchdogOn() && now - m_ScanLastAlive >= CLOCKHZ) {
         KeepAlive();
@@ -4299,6 +4324,30 @@ void CKernel::DumpText() {
     m_pEmulator->textDumpDone();
 }
 
+platform::AudioSource* CKernel::SoundSource() {
+#if RASPPI >= 4
+    m_UsbAudio.SetSource(m_pEmulator->audioSource(), [](void* emu) { return static_cast<Emulator*>(emu)->audioFill(); },
+                         [](void* emu) { return static_cast<Emulator*>(emu)->trimAudio(); }, m_pEmulator);
+    return m_UsbAudio.Base();
+#else
+    return m_pEmulator->audioSource();
+#endif
+}
+
+// メニューの USB audio。切り替えるのは次の ServiceUsbAudio()
+void CKernel::usbAudioChanged(int on) {
+    m_Settings.usbAudio = on;
+    if (on && m_pSound == nullptr && !m_NullAudio)
+        m_Logger.Write(FromMachine, LogWarning, "usb_audio=on: the sound is off; save the settings and restart");
+}
+
+void CKernel::ServiceUsbAudio() {
+#if RASPPI >= 4
+    if (m_pSound == nullptr && !m_NullAudio) return; // 音を作っていない
+    m_UsbAudio.Service(m_Logger, m_Settings.usbAudio != 0);
+#endif
+}
+
 // 音のデバイスを用意して動かす (コア 1 を動かす前に、Machine の音の出力を有効にする)
 void CKernel::StartSound() {
 #ifdef PIX68K_QEMU
@@ -4307,33 +4356,51 @@ void CKernel::StartSound() {
     const char* def = "hdmi";
 #endif
     const char* mode = m_Options.GetAppOptionString("pix68k_sound", def);
+    if (strcmp(mode, "usb") == 0) {
+        mode = "hdmi";
+        m_Settings.usbAudio = 1;
+    }
+    if (m_Settings.usbAudio != 0 && !hasUsbAudio()) {
+        m_Logger.Write(FromMachine, LogWarning, "USB audio needs a Pi 4, Pi 400 or Pi 5; using %s", mode);
+        m_Settings.usbAudio = 0;
+    }
+    // リングバッファのたまり具合の最小値の目標 (ms)。小さくすると遅れが減り、音は途切れやすくなる
+    unsigned bufferMs = m_Options.GetAppOptionDecimal("pix68k_sound_buffer", 20);
+    if (bufferMs < 5 || bufferMs > 100) bufferMs = 20;
+    // USB にだけ出すとき (pix68k_sound=off、またはほかの出力を動かせない) は、USB につながるまで音を取り出して捨てる
+    const auto discard = [this, bufferMs] {
+        m_pEmulator->enableSound(pix68k_sound::RATE, pix68k_sound::RATE * bufferMs / 1000);
+        m_NullAudio = true;
+        m_NullAudioClock.start(CTimer::GetClockTicks64());
+    };
     CSoundBaseDevice* dev = nullptr;
     if (strcmp(mode, "null") == 0) {
         // 試験用: 音のデバイスを使わず、コア 0 が実時間に合わせて音を取り出して捨てる (DrainNullAudio())。
         // QEMU には音のデバイスがないので、音を作る経路 (コア 3 か、コア 1) をこれで動かす
-        m_pEmulator->enableSound(pix68k_sound::RATE, pix68k_sound::RATE * 20 / 1000);
-        m_NullAudio = true;
-        m_NullAudioClock.start(CTimer::GetClockTicks64());
+        discard();
         m_Logger.Write(FromMachine, LogNotice, "sound: null (discarded), %u Hz", pix68k_sound::RATE);
         return;
     }
-    if (strcmp(mode, "hdmi") == 0) dev = new CHdmiSoundOut(&m_Interrupt, m_pEmulator->audioSource());
-    else if (strcmp(mode, "pwm") == 0) dev = new CPwmSoundOut(&m_Interrupt, m_pEmulator->audioSource());
+    if (strcmp(mode, "hdmi") == 0) dev = new CHdmiSoundOut(&m_Interrupt, SoundSource());
+    else if (strcmp(mode, "pwm") == 0) dev = new CPwmSoundOut(&m_Interrupt, SoundSource());
     else if (strcmp(mode, "i2s") == 0) dev = NewI2sSound();
     else if (strcmp(mode, "off") != 0) m_Logger.Write(FromMachine, LogWarning, "pix68k_sound=%s: unknown; sound off", mode);
     if (dev == nullptr) {
-        m_Logger.Write(FromMachine, LogNotice, "sound: off");
+        if (m_Settings.usbAudio != 0) discard();
+        m_Logger.Write(FromMachine, LogNotice, m_Settings.usbAudio != 0 ? "sound: usb only" : "sound: off");
         return;
     }
-    // リングバッファのたまり具合の最小値の目標は 20ms (音のデバイスは 11-16ms ずつ取り出す)
-    m_pEmulator->enableSound(pix68k_sound::RATE, pix68k_sound::RATE * 20 / 1000);
+    // リングバッファのたまり具合の最小値の目標は、ふつう 20ms (音のデバイスは 11-16ms ずつ取り出す)
+    m_pEmulator->enableSound(pix68k_sound::RATE, pix68k_sound::RATE * bufferMs / 1000);
     pix68k_dma_refill_reset();
     if (!dev->Start()) {
-        m_Logger.Write(FromMachine, LogWarning, "sound: cannot start %s output; sound off", mode);
+        m_Logger.Write(FromMachine, LogWarning, "sound: cannot start %s output; %s", mode,
+                       m_Settings.usbAudio != 0 ? "usb only" : "sound off");
         delete dev;
         delete m_pI2CMaster; // I2S の DAC を設定するために作ったもの (dev より後に消す)
         m_pI2CMaster = nullptr;
         m_pEmulator->enableSound(0, 0);
+        if (m_Settings.usbAudio != 0) discard();
         return;
     }
     m_pSound = dev;
@@ -4393,7 +4460,7 @@ CSoundBaseDevice* CKernel::NewI2sSound() {
     } else {
         m_Logger.Write(FromMachine, LogNotice, "sound: i2s, no DAC control (pix68k_i2s_dac=none)");
     }
-    CSoundBaseDevice* dev = new CI2sSoundOut(&m_Interrupt, m_pEmulator->audioSource(), m_pI2CMaster, (u8)address);
+    CSoundBaseDevice* dev = new CI2sSoundOut(&m_Interrupt, SoundSource(), m_pI2CMaster, (u8)address);
     // Start() で止まったときに、どこまで進んだかをログで分かるようにする (DAC の探索は Start() の中で行う)
     m_Logger.Write(FromMachine, LogNotice, "sound: i2s device created; starting");
     return dev;
@@ -4421,6 +4488,10 @@ void CKernel::StartMidi() {
     }
     if (m_Settings.midiOut == 1) {
         StartMidiUart();
+        return;
+    }
+    if (m_Settings.midiOut == 6) {
+        StartMidiUsb();
         return;
     }
     if (m_Settings.midiOut == 3) {
@@ -4602,7 +4673,7 @@ void CKernel::StartBluetooth() {
         return;
     }
     if (CBtPads::HwSharesLogUart()) {
-        if (m_pUartMidi != nullptr && m_UartMidiDevice == 0) {
+        if (m_pUartMidi != nullptr && m_pUsbMidi == nullptr && m_UartMidiDevice == 0) {
             m_Logger.Write(FromBt, LogWarning, "bluetooth=on: UART 0 is used by midi_out=uart; Bluetooth is not started");
             m_BtOffWhy = "UART 0 is used by midi_out=uart";
             return;
@@ -4705,27 +4776,114 @@ void CKernel::StartMidiUart() {
         m_MidiFault = platform::OSD_MIDI_FAILED;
         return;
     }
+    m_MidiClock.emulator = m_pEmulator;
+    m_pUartMidi->setClock(m_Settings.midiSync ? &m_MidiClock : nullptr, m_Settings.midiDelay * 1000);
     m_pMidiOut = m_pUartMidi;
     m_pEmulator->setMidiOut(m_pUartMidi);
 }
 
-// 主ループから呼ぶ (midi_out=uart のとき)。コア 1 が音を合成するコアを決めたら、送るコアを決める: コア 3 で合成するなら
+// midi_out=usb: USB MIDI の機器 (usb_midi_out.h) を MIDI ボードの音源にする (StartMidi() から呼ぶ)。この時点では USB の装置を
+// 探していないことが多い。機器を探してつなぐのは主ループの ServiceMidiUsb() で、それまで (と、外している間) のデータは捨てる
+void CKernel::StartMidiUsb() {
+    static const char FromMidi[] = "midi";
+#if RASPPI <= 3
+    m_Logger.Write(FromMidi, LogWarning, "midi_out=usb needs a Pi 4 or later; MIDI is not played");
+    m_MidiFault = platform::OSD_MIDI_FAILED;
+#else
+    const x68k::MidiOut::Family family = m_Settings.midiUartFamily == 1 ? x68k::MidiOut::MT32 : x68k::MidiOut::GENERAL;
+    platform::UsbDeviceSelect device; // 設定を読むときに調べてあるので、読めないことはない
+    platform::parseUsbDeviceSelect(m_Settings.midiUsbDevice, device);
+    m_pUsbMidi = new CUsbMidiOut(family, device, (unsigned)m_Settings.midiUsbCable);
+    if (m_pUsbMidi == nullptr) {
+        m_MidiFault = platform::OSD_MIDI_FAILED;
+        return;
+    }
+    m_Logger.Write(FromMidi, LogNotice, "midi_out=usb: MIDI goes to USB MIDI device %s, cable %d; sound module: %s",
+                   m_Settings.midiUsbDevice[0] ? m_Settings.midiUsbDevice : "1", m_Settings.midiUsbCable,
+                   family == x68k::MidiOut::MT32 ? "MT-32 (midi_uart_family=mt32)" : "GS (midi_uart_family=gs)");
+    m_MidiFault = platform::OSD_MIDI_NO_DEVICE; // つながるまで
+    m_pUartMidi = m_pUsbMidi;
+    m_MidiClock.emulator = m_pEmulator;
+    m_pUartMidi->setClock(m_Settings.midiSync ? &m_MidiClock : nullptr, m_Settings.midiDelay * 1000);
+    m_pMidiOut = m_pUsbMidi;
+    m_pEmulator->setMidiOut(m_pUsbMidi);
+#endif
+}
+
+// 音のデバイスが取り出したあと、まだ線に出ていないフレームを求め、リングのどのフレームがいつ線に出るかを m_MidiClock に
+// 教える (1ms ごと)。HDMI、PWM、I2S は、Circle が 2 つのバッファを交互に使う: 取り出した分は、いま送り始めたもう 1 つの
+// バッファのあとに出るので、残りは取り出した直後に 2 つ分で、時間とともに減る。USB DAC (#650) も転送を 2 つ出しておき、
+// 1 つ終わるたびに次の分を取り出すので、同じ計算になる
+void CKernel::UpdateMidiClock() {
+    const u64 now = CTimer::GetClockTicks64();
+    if (now - m_MidiClockAt < 1000) return;
+    m_MidiClockAt = now;
+    Emulator::AudioPosition p;
+    EnterCritical();
+    const u64 at = CTimer::GetClockTicks64();
+    const bool ok = m_pEmulator->audioPosition(p);
+    LeaveCritical();
+    if (!ok) return;
+    const u64 gone = (at - p.readAt) * pix68k_sound::RATE / 1000000;
+    const unsigned queued = 2 * p.readFrames - (gone < p.readFrames ? (unsigned)gone : p.readFrames);
+    // 書いている途中で割り込みが入ると、その間ほかのコアが時刻を読めず、そのとき受けた MIDI のバイトが音と合わなくなる
+    EnterCritical();
+    m_MidiClock.update(at, p.next, queued + p.wait, p.playing);
+    LeaveCritical();
+}
+
+// 主ループから呼ぶ (midi_out=usb のとき)。機器を探してつなぎ、変わったときだけログに出す。つないだあとに、鳴っている音を止め、
+// それまでに送ったプログラムチェンジなどの設定を送り直すのは、UsbMidi が Machine に頼む (MidiOut::takeRestoreRequest())
+void CKernel::ServiceMidiUsb() {
+    static const char FromMidi[] = "midi";
+    CString list;
+    if (m_pUsbMidi->ListChanged(list))
+        m_Logger.Write(FromMidi, LogNotice, "USB MIDI devices: %s", (const char*)list);
+    switch (m_pUsbMidi->Service()) {
+    case CUsbMidiOut::NONE: return;
+    case CUsbMidiOut::ATTACHED:
+        m_MidiFault = platform::OSD_MIDI_OK;
+        m_Logger.Write(FromMidi, LogNotice, "midi_out=usb: connected to %s", m_pUsbMidi->Describe());
+        if (m_pUsbMidi->CableMissing())
+            m_Logger.Write(FromMidi, LogWarning, "midi_usb_cable=%d: the device has no such cable; using cable 1",
+                           m_Settings.midiUsbCable);
+        return;
+    case CUsbMidiOut::NO_DEVICE:
+        m_Logger.Write(FromMidi, LogWarning,
+                       "midi_out=usb: USB MIDI device %s is not connected; MIDI is discarded until it is connected",
+                       m_Settings.midiUsbDevice[0] ? m_Settings.midiUsbDevice : "1");
+        break;
+    case CUsbMidiOut::REMOVED:
+        m_Logger.Write(FromMidi, LogWarning, "midi_out=usb: the device was removed; MIDI is discarded until it is connected again");
+        break;
+    case CUsbMidiOut::FAILED:
+        m_Logger.Write(FromMidi, LogWarning,
+                       "midi_out=usb: a transfer failed or did not finish; MIDI is discarded until the device is reconnected");
+        break;
+    }
+    m_MidiFault = platform::OSD_MIDI_NO_DEVICE;
+}
+
+// 主ループから呼ぶ (midi_out=uart か usb のとき)。コア 1 が音を合成するコアを決めたら、送るコアを決める: コア 3 で合成するなら
 // コア 3 (記録を処理するたびと、空いたとき。送るものが残っている間は眠らずに呼び続ける)、そうでなければコア 0 (ここ)。
 // 決めるまでは、受けたバイトはリングに溜める
 void CKernel::ServiceMidiUart() {
+    UpdateMidiClock();
     if (m_pUartMidi->pumper() == platform::UartMidi::NONE) {
         if (!m_pEmulator->soundCoreDecided()) return;
         const bool core3 = m_pEmulator->soundCoreActive();
         m_pUartMidi->setPumper(core3 ? platform::UartMidi::SELF : platform::UartMidi::OTHER);
-        m_Logger.Write("midi", LogNotice, "midi_out=uart: bytes are sent from core %u", core3 ? 3u : 0u);
+        m_Logger.Write("midi", LogNotice, "midi_out=%s: bytes are sent from core %u",
+                       m_pUsbMidi != nullptr ? "usb" : "uart", core3 ? 3u : 0u);
     }
     if (m_pUartMidi->pumper() == platform::UartMidi::OTHER) m_pUartMidi->pump(CTimer::GetClockTicks64());
 }
 
-// midi_out=uart: 鳴っている音を止める (メニューを開いて X68000 を止めたとき、再起動の前)。溜まったバイトを送ってから止める。
+// midi_out=uart か usb: 鳴っている音を止める (メニューを開いて X68000 を止めたとき、再起動の前)。溜まったバイトを送ってから止める。
 // waitMs が 0 なら待たない (メニュー)。0 でなければ (再起動の前)、止めるバイトが UART から出終えるまで (FIFO の分も含めて)
 // waitMs まで待つ。そのとき、溜まったバイトを送っていては間に合わなければ、読み手が溜まったバイトを捨てて止めるバイトを先に送る
-// (platform/uart_midi.h の requestSilence() の期限。1ms は読み手が気づくまでの余裕)。送るのがコア 3 なら sev で起こす
+// (platform/uart_midi.h の requestSilence() の期限。1ms は読み手が気づくまでの余裕)。送るのがコア 3 なら sev で起こす。
+// usb では、そのあと転送が終わるまでも待つ (転送を続けるのは割り込み。機器がなければ待たない)
 void CKernel::SilenceMidiUart(unsigned waitMs) {
     if (m_pUartMidi == nullptr) return;
     const u64 t0 = CTimer::GetClockTicks64();
@@ -4739,11 +4897,15 @@ void CKernel::SilenceMidiUart(unsigned waitMs) {
     }
     // FIFO に入れた分 (最大 12 バイト、3.8ms) が UART から出終えるまで。drainedAt() は silenced() のあとに読む
     if (m_pUartMidi->silenced(gen)) {
-        const u64 drained = m_pUartMidi->drainedAt() + platform::UartMidi::BYTE_US;
-        while (CTimer::GetClockTicks64() < drained && CTimer::GetClockTicks64() < end) {
+        // (usb では、転送が終わるたびに変わるので、毎回読む)
+        for (u64 now; (now = CTimer::GetClockTicks64()) < end;) {
+            const bool sent = m_pUsbMidi == nullptr || m_pUsbMidi->txIdle();
+            if (sent && now >= m_pUartMidi->drainedAt() + platform::UartMidi::BYTE_US) break;
         }
+        if (m_pUsbMidi != nullptr && !m_pUsbMidi->txIdle())
+            m_Logger.Write("midi", LogWarning, "usb: the note-off transfers did not finish in %u ms", waitMs);
     } else {
-        m_Logger.Write("midi", LogWarning, "uart: could not send the note-off bytes in %u ms", waitMs);
+        m_Logger.Write("midi", LogWarning, "could not send the note-off bytes in %u ms", waitMs);
     }
 }
 
@@ -5101,9 +5263,19 @@ void CKernel::ReportSpeed() {
     // midi_out=uart: 送ったバイト、捨てたバイト (リングがあふれた)、溜まった量の最大、音を止めた回数 (起動からの合計)
     if (m_pUartMidi != nullptr)
         m_Logger.Write("midi", LogNotice,
-                       "uart: %u bytes sent, %u dropped, %u flushed, %u queued at most, %u silenced (in total)",
-                       m_pUartMidi->sent(), m_pUartMidi->dropped(), m_pUartMidi->flushed(), m_pUartMidi->maxBacklog(),
-                       m_pUartMidi->resets());
+                       "%s: %u bytes sent, %u dropped in %u overflow(s), %u flushed, %u queued at most, %u silenced (in total)",
+                       m_pUsbMidi != nullptr ? "usb" : "uart", m_pUartMidi->sent(), m_pUartMidi->dropped(),
+                       m_pUartMidi->overflows(), m_pUartMidi->flushed(), m_pUartMidi->maxBacklog(), m_pUartMidi->resets());
+    if (m_pUartMidi != nullptr)
+        m_Logger.Write("midi", LogNotice, "%s: the last byte was held for %u us (midi_sync=%s, midi_delay=%d ms included)",
+                       m_pUsbMidi != nullptr ? "usb" : "uart", m_pUartMidi->holdUs(), m_Settings.midiSync ? "on" : "off",
+                       m_Settings.midiDelay);
+    // midi_out=usb: 送り終えたパケット、作ったあとで機器が替わって捨てたパケット、機器がないか設定の送り直しを待っていて捨てた
+    // バイト、USB MIDI で送れないので捨てたバイト
+    if (m_pUsbMidi != nullptr)
+        m_Logger.Write("midi", LogNotice, "usb: %s; %u packets sent, %u discarded, %u bytes not sent (no device), %u bytes ignored (in total)",
+                       m_pUsbMidi->online() ? "connected" : "not connected", m_pUsbMidi->packets(), m_pUsbMidi->discarded(),
+                       m_pUsbMidi->muted(), m_pUsbMidi->ignored());
     // フレームごとの時間の区間を区切るよう頼む。コア 1 が次のフレームの終わりで区切り、主ループの
     // ReportFrameTiming() が受け取って出す (コア 0 はここで待たない)
     m_FrameTimingPending = true;
@@ -5208,6 +5380,9 @@ void CKernel::ReportSpeed() {
                        "sound: %u underrun(s), %u ms buffered, aiming for at least %u ms, %u DMA resync(s)",
                        m_pEmulator->audioUnderruns(), m_pEmulator->audioFill() * 1000 / pix68k_sound::RATE,
                        m_pEmulator->audioGoal() * 1000 / pix68k_sound::RATE, (unsigned)pix68k_dma_resyncs);
+#if RASPPI >= 4
+    m_UsbAudio.Report(m_Logger);
+#endif
     ReportSoundLevels();
     ReportDisks();
     if (m_pEmulator->soundCoreActive()) {
@@ -5679,6 +5854,7 @@ void CKernel::SendKeyReport(u8 mods, const u8 down[32]) {
     case platform::MenuKeyFilter::OPEN:
         m_Keys.releaseAll([emu](uint8_t u, bool d) { return emu->keyEvent(u, d); });
         __atomic_store_n(&m_TsToggleReq, 0u, __ATOMIC_RELAXED); // それまでの Ctrl + メニューのキーは捨てる
+        m_MenuGuide = platform::MENU_GUIDE_KEYBOARD;
         m_MenuActive = true; // 主ループがコア 1 を止めてから開く
         return;
     case platform::MenuKeyFilter::OPEN_MIXER:
@@ -5692,11 +5868,14 @@ void CKernel::SendKeyReport(u8 mods, const u8 down[32]) {
         m_MixerActive = true;
         return;
     case platform::MenuKeyFilter::MENU:
+        if (nEvents > 0) m_MenuGuide = platform::MENU_GUIDE_KEYBOARD;
         for (int i = 0; i < nEvents; i++) PushMenuKey(events[i], mods);
         return;
     case platform::MenuKeyFilter::PASS:
         break;
     }
+    // USB キーボードのカーソルキーをテンキーにする (cursor_numpad=on)。設定メニューには上でカーソルキーのまま渡してある
+    if (__atomic_load_n(&m_Settings.cursorNumpad, __ATOMIC_RELAXED)) platform::cursorKeysToNumpad(outDown, m_KeyMerge, MaxKeyboards);
     m_Keys.reportBits(outMods, outDown, [emu](uint8_t u, bool d) { return emu->keyEvent(u, d); });
 }
 
@@ -5790,7 +5969,7 @@ void CKernel::ResetFromGamePad() {
             return;
         }
     }
-    // midi_out=uart なら、実機の音源で鳴っている音を止める (メニューを開いたときと同じ)
+    // midi_out=uart か usb なら、実機の音源で鳴っている音を止める (メニューを開いたときと同じ)
     SilenceMidiUart(0);
     resetMachine();
     // 止めていた間は数えない。画面の隅の数字は数え直し、数え終えるまで出さない (CloseMenu() と同じ)
@@ -5907,7 +6086,7 @@ void CKernel::ReportMouse() {
                    (unsigned)packets);
 }
 
-// pix68k_sound=null のとき、前に呼んでから経った時間の分の音を取り出して捨てる (コア 0 の繰り返しから呼ぶ)
+// 音を捨てるとき (m_NullAudio)、前に呼んでから経った時間の分を取り出して捨てる (コア 0 の繰り返しから呼ぶ)
 void CKernel::DrainNullAudio() {
     if (!m_NullAudio) return;
     static int16_t buf[2 * 256];
@@ -5915,7 +6094,7 @@ void CKernel::DrainNullAudio() {
     u64 due = m_NullAudioClock.due(CTimer::GetClockTicks64(), pix68k_sound::RATE);
     while (due > 0) {
         const unsigned n = due > 256 ? 256 : (unsigned)due;
-        m_pEmulator->audioSource()->readAudio(buf, (int)n);
+        SoundSource()->readAudio(buf, (int)n);
         due -= n;
     }
 }

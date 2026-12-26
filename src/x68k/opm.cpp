@@ -1,5 +1,4 @@
 // この OPM の実装は ymfm (https://github.com/aaronsgiles/ymfm) をもとにしている。
-// 表 (DT2、EG の変化量など) と式 (周波数、エンベロープ、フィードバック、LFO、PMS、ノイズ) は ymfm と同じ。
 // ymfm の著作権表示、条件、免責は次のとおり:
 //
 // BSD 3-Clause License
@@ -165,6 +164,23 @@ inline int32_t opOutput(uint32_t phase, int32_t mod, int32_t att) {
     return (p & 0x200) ? -v : v;
 }
 
+// LFO の波形の、位置 p (1 周を 256 段) での値。am は 0 から 255、pm は -128 から 127。
+// ymfm の opm_registers::opm_registers() が作る LFO の波形の表をもとに、同じ値を折れ線の式にした
+struct LfoLevel {
+    int32_t am, pm;
+};
+inline LfoLevel lfoLevel(int wave, int p, uint8_t noise) {
+    const bool late = p >= 128; // 後の半周
+    if (wave == 3) return {noise, (int8_t)noise};
+    if (wave == 1) return late ? LfoLevel{0, -128} : LfoLevel{255, 127};
+    if (wave == 0) return {255 - p, late ? p - 256 : p};
+    // 三角波。PM は 1/4 周ごとに、1 から 127 へ上がり、126 から 0 へ下がり、-1 から -127 へ下がり、-128 から -2 へ上がる
+    if (p < 64) return {254 - 2 * p, 2 * p + 1};
+    if (!late) return {254 - 2 * p, 254 - 2 * p};
+    if (p < 192) return {2 * p - 256, 255 - 2 * p};
+    return {2 * p - 256, 2 * p - 512};
+}
+
 } // namespace
 
 Opm::Opm() {
@@ -176,6 +192,7 @@ void Opm::reset() {
     for (int i = 0; i < 256; i++) reg_[i] = 0;
     addr_ = 0;
     status_ = 0;
+    busyRandom_ = 0;
     busy_ = 0;
     timerA_ = timerB_ = 0;
     runA_ = runB_ = false;
@@ -199,7 +216,7 @@ void Opm::reset() {
 }
 
 uint8_t Opm::read(uint32_t offset) const {
-    if ((offset & 3) == 3) return (uint8_t)(status_ | (busy_ ? 0x80 : 0));
+    if ((offset & 3) == 3) return (uint8_t)(status_ | (busy_ && busy_ <= BUSY_VISIBLE ? 0x80 : 0));
     return 0xff;
 }
 
@@ -207,8 +224,28 @@ void Opm::write(uint32_t offset, uint8_t v) {
     if ((offset & 3) == 1) {
         addr_ = v;
     } else if ((offset & 3) == 3) {
+        // BUSY の間に書いても捨てずに受け取る (実機では乱れるかもしれないが、測っていない)
         writeReg(addr_, v);
-        busy_ = CLOCKS_PER_SAMPLE;
+        if (busy_ == 0) {
+            // BUSY は少し遅れて立つ。X68030 用のソフトには、書いた直後に状態を読み、BUSY なら書き直すものがあり、すぐに
+            // 立てると抜けられない。実機では、立つ時刻が書くたびに約 0.5 マイクロ秒の幅でばらつく (CPU と OPM の
+            // クロックが別なので)。エミュレータの中の時刻で決めると、ループの長さとかみ合って同じ側が続くことが
+            // あるので、擬似乱数 (周期 65536 の線形合同法の上の 6 ビット) で決める。
+            // 時刻は 4MHz のクロックの切れ目で数える (Machine::advanceDevices() が端数を次に回す) ので、書いてから n 個目の
+            // 切れ目で立てると、CPU から見て n - 1 から n クロックのどこかになる。n は 3、4、5、6 なので、実際に立つのは 2 から
+            // 6 クロック (0.5 から 1.5 マイクロ秒) の間。実測からの見積もりは 2.4 から 4.4 クロックで、どこで立つのも同じ割合と
+            // すると、2 から 3、3 から 4、4 から 5 クロックに入る量は 0.6 : 1 : 0.4。n の割合の 18 : 32 : 13 : 1 は、この 1 クロック
+            // ごとの量を 64 分の 1 の刻みで合わせ、n = 5 のうち 1 つを 6 に回したもの。
+            // n = 6 は見積もりの外だが、要る。書いてから n - 1 クロックより前に読めば、切れ目との位置によらず BUSY の前になる。
+            // ループの長さが 4MHz の切れ目とかみ合い、読むのがいつも 5 個目の切れ目のあとになると、n が 5 まででは、実機なら
+            // 抜けられる 4 から 4.4 クロックの読み出しでも抜けられない。6 があれば、5 クロックより前に読むループは必ず抜けられる
+            busyRandom_ = (uint16_t)(busyRandom_ * 25173u + 13849u);
+            const uint32_t r = busyRandom_ >> 10;
+            busy_ = BUSY_VISIBLE + BUSY_RISE + (r >= 18) + (r >= 50) + (r >= 63);
+        } else if (busy_ <= BUSY_VISIBLE) {
+            busy_ = BUSY_VISIBLE; // もう立っているなら、立ったまま数え直す (仮定)
+        }
+        // 書いたがまだ立っていない (約 1 マイクロ秒の間) なら、前の書き込みからの時刻のままにする (仮定)
     }
 }
 
@@ -257,12 +294,11 @@ void Opm::writeReg(uint8_t r, uint8_t v) {
         case 0x18: // LFRQ: 下位 4 ビットが仮数、上位 4 ビットが指数
             lfoStep_ = (16u + (v & 15)) << (v >> 4);
             break;
-        case 0x19:
-            if (v & 0x80) pmd_ = v & 0x7f;
-            else amd_ = v & 0x7f;
-            lfoDirty_ = true; // 次のサンプルで AM / PM の値を計算し直す (ノイズの値は取り直さない)
+        case 0x19: // bit7 が 1 なら PMD、0 なら AMD (ymfm の opm_registers::write() が 2 つに分けて持つのと同じ)
+            (v & 0x80 ? pmd_ : amd_) = v & 0x7f;
+            lfoDirty_ = true;
             break;
-        case 0x1b:
+        case 0x1b: // 下位 2 ビットが LFO の波形 (CT1 / CT2 は ct1() / ct2() が reg_[] を読む)
             lfoDirty_ = true;
             break;
         }
@@ -411,57 +447,37 @@ void Opm::clockTimers() {
     }
 }
 
-// LFO: 30 ビットのカウンタに LFRQ で決まる値を足し、上位 8 ビットを波形の位置にする
-// (LFRQ = $FF で 1 周 1057 サンプル = 59Hz (4MHz)、0 でおよそ 1000 秒)
+// LFO を 1 サンプル進める。数え方と段の決め方は ymfm の opm_registers::clock_noise_and_lfo() の後半をもとにした
 void Opm::clockLfo() {
-    if (reg_[0x01] & 0x02) {
-        lfoCounter_ = 0;
-    } else {
-        lfoCounter_ += lfoStep_;
+    const bool held = (reg_[0x01] & 0x02) != 0; // TEST の bit1 が 1 の間は、先頭で止まる
+    lfoCounter_ = held ? 0 : lfoCounter_ + lfoStep_;
+    const uint8_t position = (uint8_t)(lfoCounter_ >> 22); // 1 周を 256 段に分けた位置
+    const bool stepped = position != lfoPhase_;
+    if (stepped) {
+        // ノイズの波形の値は、波形の設定によらず段が変わるたびに取り直す。ymfm は次の段の値を毎サンプル用意するので、
+        // 段が進んだときの値は、前のサンプルの LFSR のもの。clockNoise() はこのあとに呼ばれるので、noiseLfsr_ がそれに当たる。
+        // TEST の bit1 で途中の段から先頭に戻ったときも取り直す (pix68k の決めごと。#639。ymfm は波形の表の 0 番に
+        // 残っている値を出すが、ここにはその値を持つ所がない)
+        lfoPhase_ = position;
+        lfoNoise_ = (uint8_t)(noiseLfsr_ >> 17);
     }
-    uint8_t ph = (uint8_t)(lfoCounter_ >> 22);
-    if (ph != lfoPhase_) {
-        lfoPhase_ = ph;
-        lfoNoise_ = (uint8_t)(noiseLfsr_ >> 17); // LFSR の bit17-24 (ノイズと同じ LFSR)
-    } else if (!lfoDirty_) {
-        return; // 波形の位置も AMD / PMD / 波形も変わらなければ、AM / PM の値も変わらない
+    if (stepped || lfoDirty_) {
+        const LfoLevel level = lfoLevel(reg_[0x1b] & 3, position, lfoNoise_);
+        lfoAm_ = (level.am * amd_) >> 7;
+        lfoPm_ = (level.pm * pmd_) >> 7;
+        lfoDirty_ = false;
     }
-    // AMD / PMD / 波形を書いただけなら、ノイズの値は前のまま (ymfm と同じ)
-    lfoDirty_ = false;
-    int am, pm;
-    switch (reg_[0x1b] & 3) {
-    case 0: // のこぎり波
-        am = 255 - ph;
-        pm = (int8_t)ph;
-        break;
-    case 1: // 矩形波
-        am = ph < 128 ? 255 : 0;
-        pm = ph < 128 ? 127 : -128;
-        break;
-    case 2: // 三角波 (ymfm と同じ形)
-        am = ph < 128 ? ((ph ^ 0xff) << 1) & 0xff : (ph << 1) & 0xff;
-        pm = (int8_t)(uint8_t)((ph & 64) ? am : ~am);
-        break;
-    default: // ノイズ
-        am = lfoNoise_;
-        pm = (int8_t)lfoNoise_;
-        break;
-    }
-    lfoAm_ = (am * amd_) >> 7;
-    lfoPm_ = (pm * pmd_) >> 7;
 }
 
-// ノイズ (ymfm と同じ): 17 ビットの LFSR は 32 クロックごとに (1 サンプルに 2 回) 進め続け、
-// NFRQ で決まる回数 ((NFRQ ^ 31) + 1 回) ごとに bit17 を取り出してノイズの値にする。
-// LFSR は左にずらし、下位 8 ビットに最近の 8 ビットの履歴、bit8-24 に 17 ビットの状態が入る
+// ノイズを 1 サンプル進める。ymfm の opm_registers::clock_noise_and_lfo() の前半をもとにした
+// (noiseLfsr_、noiseCount_、noiseBit_ は m_noise_lfsr、m_noise_counter、m_noise_state に当たる)
 void Opm::clockNoise() {
-    uint32_t freq = (reg_[0x0f] & 31) ^ 31;
-    for (int rep = 0; rep < 2; rep++) {
-        noiseLfsr_ <<= 1;
-        noiseLfsr_ |= ((noiseLfsr_ >> 17) ^ (noiseLfsr_ >> 14) ^ 1) & 1;
-        if (noiseCount_++ >= freq) {
+    const uint32_t period = (reg_[0x0f] & 0x1f) ^ 0x1f; // noise_frequency()
+    for (int i = 0; i < 2; i++) {
+        noiseLfsr_ = (noiseLfsr_ << 1) | ((((noiseLfsr_ >> 16) ^ (noiseLfsr_ >> 13)) & 1) ^ 1);
+        if (noiseCount_++ >= period) {
             noiseCount_ = 0;
-            noiseBit_ = ((noiseLfsr_ >> 17) & 1) != 0;
+            noiseBit_ = (noiseLfsr_ >> 17) & 1;
         }
     }
 }
@@ -515,8 +531,8 @@ int32_t Opm::channelOutput(Channel& ch, int chIndex) {
     bool noise = chIndex == 7 && (reg_[0x0f] & 0x80);
     auto outC2 = [&](int32_t mod) -> int32_t {
         if (!noise) return opOutput(c2.phase, mod, att[3]);
-        // ノイズの音量は対数から戻さず、減衰量 (10 ビット) を反転して 1 ビット上げたもの (ymfm と同じ)
-        int32_t v = (att[3] ^ 0x3ff) << 1;
+        // ymfm の fm_operator::compute_noise_volume() をもとにした: 正弦波の表も指数の表も通さず、減衰量を裏返して 2 倍する
+        const int32_t v = (att[3] ^ ENV_MAX) << 1;
         return noiseBit_ ? -v : v;
     };
     int32_t o2, o3, o4; // C1, M2, C2

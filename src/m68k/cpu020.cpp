@@ -8,7 +8,6 @@
 #endif
 
 #include "m68k/fpu.h"
-#include "m68k/m68k_internal.h"
 
 #include "m68k/cpu060_cycles.inc"
 
@@ -23,6 +22,24 @@ uint8_t Cpu020::openBusRead_[4096];
 uint8_t Cpu020::openBusWrite_[4096];
 
 namespace {
+// オペランドの大きさ (S は 1、2、4 バイト) のマスクと最上位ビット、符号拡張、命令の種類 (テンプレートの引数)。
+// 68000 のコア (yac68k) にも同じ名前のものがあるが、内部のもので公開の API ではないので使わず、ここに持つ
+template <int S> struct Mask;
+template <> struct Mask<1> { static constexpr uint32_t v = 0xff; };
+template <> struct Mask<2> { static constexpr uint32_t v = 0xffff; };
+template <> struct Mask<4> { static constexpr uint32_t v = 0xffffffff; };
+template <int S> struct Msb;
+template <> struct Msb<1> { static constexpr uint32_t v = 0x80; };
+template <> struct Msb<2> { static constexpr uint32_t v = 0x8000; };
+template <> struct Msb<4> { static constexpr uint32_t v = 0x80000000; };
+inline uint32_t sext8(uint32_t v) { return (uint32_t)(int32_t)(int8_t)v; }
+inline uint32_t sext16(uint32_t v) { return (uint32_t)(int32_t)(int16_t)v; }
+enum { OP_ADD, OP_SUB, OP_AND, OP_OR, OP_EOR, OP_CMP };
+enum { IMM_ORI, IMM_ANDI, IMM_SUBI, IMM_ADDI, IMM_EORI, IMM_CMPI };
+enum { UN_NEGX, UN_CLR, UN_NEG, UN_NOT };
+enum { BIT_TST, BIT_CHG, BIT_CLR, BIT_SET };
+enum { SH_AS, SH_LS, SH_ROX, SH_RO };
+
 C020_HOT uint16_t ld16(uintptr_t p) {
     const uint8_t* b = (const uint8_t*)p;
     return (uint16_t)((b[0] << 8) | b[1]);
@@ -636,7 +653,7 @@ uint32_t Cpu020::xfetch32() { return is060() ? fetch32<true>() : fetch32<false>(
 
 // ---------------------------------------------------------------- 例外
 
-void Cpu020::abortInstr() { M68K_LONGJMP(abort_, 1); }
+void Cpu020::abortInstr() { YAC68K_LONGJMP(abort_, 1); }
 
 CPU020_INLINE void Cpu020::jumpTo(uint32_t addr) {
     if (__builtin_expect(addr & 1, 0)) addressErrorFetch(addr);
@@ -734,7 +751,7 @@ void Cpu020::interrupt(int level) {
     pairLead_ = 0;
     foldOk060_ = false;
     int vec;
-    if (M68K_SETJMP(iackAbort_)) {
+    if (YAC68K_SETJMP(iackAbort_)) {
         vec = 24;
     } else {
         inIack_ = true;
@@ -859,8 +876,8 @@ static void pushBusFault(Cpu020* c, int vector, uint32_t addr, uint16_t ssw, uin
 }
 
 void Cpu020::busError(uint32_t addr, bool write, int fc) {
-    if (inTableWalk_ && !is060()) M68K_LONGJMP(walkAbort030_, 1);
-    if (inIack_) M68K_LONGJMP(iackAbort_, 1);
+    if (inTableWalk_ && !is060()) YAC68K_LONGJMP(walkAbort030_, 1);
+    if (inIack_) YAC68K_LONGJMP(iackAbort_, 1);
     // TAS、CAS、CAS2 がオペランドを読んで書いている途中か (SSW の RM)。メモリ間接のポインタの読み出しや命令の
     // 読み込みは、これらの命令の中でも RM を立てない (立てると、処理ルーチンがポインタを補って DF を 0 にした
     // RTE で、命令全体を済ませたものとして飛ばしてしまう)。命令を打ち切るので false に戻す
@@ -868,7 +885,7 @@ void Cpu020::busError(uint32_t addr, bool write, int fc) {
     rmw030_ = false;
     if (inException_) {
         halted_ = true;
-        M68K_LONGJMP(abort_, 1);
+        YAC68K_LONGJMP(abort_, 1);
     }
     // フレームを積む書き込みは、やり直しの記録と比べない。消すと、まだ済ませていないやり直しのアクセス (アドレス、
     // FC、大きさ、読み書き、何回目か) とフレームの書き込みの 1 つが一致したときに、その書き込みが捨てられる。
@@ -911,7 +928,7 @@ void Cpu020::busError(uint32_t addr, bool write, int fc) {
         // 2 回目でも、分ける前のアドレスにする
         pushBusFault(this, 2, logical_, ssw, stageB, (int)ordinal);
     }
-    M68K_LONGJMP(abort_, 1);
+    YAC68K_LONGJMP(abort_, 1);
 }
 
 // DF が 0 のフォーマット $B のフレームからの RTE (opRte() が SR、PC、SP を戻したあと)。PC の命令を 1 つ実行する。
@@ -943,7 +960,7 @@ void Cpu020::resumeFaulted(uint32_t addr, uint16_t ssw, uint32_t dib, unsigned o
 void Cpu020::addressErrorFetch(uint32_t addr) {
     if (inException_) {
         halted_ = true;
-        M68K_LONGJMP(abort_, 1);
+        YAC68K_LONGJMP(abort_, 1);
     }
     if (is060()) {
         // 68060: フォーマット $2。PC はこの命令、アドレスは飛び先の A0 を 0 にしたもの (MC68060UM 8.2.2)。
@@ -951,14 +968,14 @@ void Cpu020::addressErrorFetch(uint32_t addr) {
         if (inAddrErr_) {
             inAddrErr_ = false;
             halted_ = true;
-            M68K_LONGJMP(abort_, 1);
+            YAC68K_LONGJMP(abort_, 1);
         }
         undoAddressRegs();
         noTrace_ = true;
         inAddrErr_ = true;
         exception(3, 2, pc0_, addr & ~1u);
         inAddrErr_ = false;
-        M68K_LONGJMP(abort_, 1);
+        YAC68K_LONGJMP(abort_, 1);
     }
     // 68030: バスエラーと同じく、命令の始めのアドレスレジスタと CCR に戻し、RTE は命令をはじめからやり直す
     replayN_ = 0;
@@ -966,7 +983,7 @@ void Cpu020::addressErrorFetch(uint32_t addr) {
     inException_ = true;
     // 命令の読み込みのアドレスエラー: RB と RC だけを立てる (MC68030UM 8.2.1)
     pushBusFault(this, 3, addr, 0x3000, pc0_ + 4, -1);
-    M68K_LONGJMP(abort_, 1);
+    YAC68K_LONGJMP(abort_, 1);
 }
 
 // ---------------------------------------------------------------- 実行
@@ -1002,7 +1019,7 @@ void Cpu020::reset() {
     updateMmu();
     fpu_->reset();
     flushTlb();
-    if (M68K_SETJMP(abort_)) {
+    if (YAC68K_SETJMP(abort_)) {
         inException_ = false;
         halted_ = true;
         return;
@@ -1206,7 +1223,7 @@ void Cpu020::setSpeed(int percent) {
 int Cpu020::step() {
     uint64_t start = sub_;
     attn_ = 1;
-    if (M68K_SETJMP(abort_)) {
+    if (YAC68K_SETJMP(abort_)) {
         inException_ = false;
         resetSplit();
         return (int)((sub_ - start) / SUB);
@@ -1225,7 +1242,7 @@ int64_t Cpu020::run(int64_t cycles) {
     // endRun_ は setjmp の前に消す。命令が endRun() を呼んだあとに打ち切られて (バスエラーなど) longjmp で戻ったときは
     // 残し、例外のフレームを積んだところで戻る
     endRun_ = 0;
-    if (M68K_SETJMP(abort_)) {
+    if (YAC68K_SETJMP(abort_)) {
         inException_ = false;
         attn_ = 1;
     }
@@ -1237,7 +1254,7 @@ int64_t Cpu020::run(int64_t cycles) {
 // STOP で止まっていて、割り込みを受け付けないと分かっているとき (runLoop() が調べる) に、execOne() を 4 サイクルずつ
 // 繰り返すのと同じ所まで 1 回で進める: 4 サイクル分を足して初めて endSub 以上になる値にする (足す回数は切り上げ)。
 // 止まっている間は命令を実行しないので、区間の途中で ipl_ や imask_ が変わることはない (setIPL() は区間の切れ目の
-// 周辺機器の同期から、または run() の外から呼ばれる)。endSub は区間の終わりで、Machine::runCpu() が nextEvent()、
+// 周辺機器の同期から、または run() の外から呼ばれる)。endSub は区間の終わりで、Machine::run() が nextEvent()、
 // nextTimerIrq()、区間の上限で区切ってある。4 サイクル単位で丸めるので、区間の終わりを 4 サイクル未満だけ越える
 // ことがある (4 サイクルずつ進めていたときと同じ)。
 // 68060: execOne() が毎回呼ぶ saveUndo() は、止まっている間はレジスタが変わらないので、1 回呼べば同じ状態になる

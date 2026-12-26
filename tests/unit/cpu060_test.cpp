@@ -158,15 +158,6 @@ void testFpuUnimplemented(bool fast) {
         CHECK_EQ(e.fv(), fv(2, 11));
         CHECK_EQ(e.pcAt(), 0x1004);
     }
-    { // 060FPSP を肩代わりするときは 68882 と同じ値 (マニュアルにない $08 は bit62 が 0 のシグナリング NaN。実機では確かめていない)
-        Env060 e(fast);
-        e.cpu.setUnimplementedAssist(m68k::Cpu020::ASSIST_ALWAYS);
-        e.bus.put(0x1000, {0xf200, 0x5c08, 0x4e71});
-        e.steps(1);
-        CHECK_EQ(e.cpu.pc_, 0x1004);
-        CHECK_EQ(same(e.cpu.fpu()->fp_[0], fp::X{0x7fff, 0x001e000000000000ull}), true);
-        CHECK_EQ(e.cpu.fpu()->fpsr_ >> 24, (uint32_t)Fpu::CC_NAN >> 24);
-    }
     {
         Env060 e(fast);
         e.bus.put(0x1000, {0xf23c, 0x4800, 0x3fff, 0x0000, 0x8000, 0x0000, 0x0000, 0x0000}); // FMOVE.X #1,FP0
@@ -249,7 +240,8 @@ void testPendingExceptions(bool fast) {
         e.steps(3);
         CHECK_EQ(e.cpu.pc_, 0x1008); // FSAVE は例外を起こさない
         CHECK_EQ(e.cpu.a_[0], 0x3000 - 12);
-        CHECK_EQ(e.bus.r32(0x2ff4), 0x7ffe0000u | 0xe000 | 5); // 例外のオペランドの指数、EXCP、OVFL
+        // 例外のオペランドは、例外を最初に報告したときは決まっていない (060UM 6.7)。フレームの形と種類だけを見る
+        CHECK_EQ(e.bus.r32(0x2ff4) & 0xffff, 0xe000u | 5); // EXCP、OVFL
         CHECK_EQ(e.bus.r32(0x2ff8), 0x80000000u);
         CHECK_EQ(e.bus.r32(0x2ffc), 0);
         CHECK_EQ(f->excp060_, 0);
@@ -261,7 +253,7 @@ void testPendingExceptions(bool fast) {
         CHECK_EQ(e.fv(), fv(0, 53));
         CHECK_EQ(e.pcAt(), 0x100a);
     }
-    { // 丸めてはじめてあふれるオーバーフローは例外にしない
+    { // 丸めてはじめてあふれるオーバーフローも例外になる (060UM 6.6.4: 丸めてからオーバーフローを調べる)
         Env060 e(fast);
         Fpu* f = e.cpu.fpu();
         e.bus.put(0x1000, {0xf200, 0x0422, 0x4e71}); // FADD.X FP1,FP0
@@ -269,7 +261,7 @@ void testPendingExceptions(bool fast) {
         f->fp_[1] = {0x7fbe, 0x8000000000000000ull}; // 最大値の最下位ビットの半分
         e.steps(1);
         CHECK_EQ(e.cpu.pc_, 0x1004);
-        CHECK_EQ(f->excp060_, 0);
+        CHECK_EQ(f->excp060_, 0x80 | 5);
     }
 }
 
@@ -320,7 +312,7 @@ void testEnabledExceptions(bool fast) {
         CHECK_EQ(e.fv(), fv(0, 52));
         CHECK_EQ(e.pcAt(), 0x1004);
     }
-    { // INEX: 結果は書く
+    { // INEX: 060SP がなければ FPn に書かない (060UM C.3.2.3.3、fpu_insn_test.cpp の testInexact060)
         Env060 e(fast);
         Fpu* f = e.cpu.fpu();
         e.bus.put(0x1000, {0xf200, 0x0420, 0x4e71}); // FDIV.X FP1,FP0 (1 / 3)
@@ -329,7 +321,7 @@ void testEnabledExceptions(bool fast) {
         f->fpcr_ = fp::EXC_INEX2;
         e.steps(1);
         CHECK_EQ(e.cpu.pc_, 0x1004);
-        CHECK_EQ(f->fp_[0].se, 0x3ffd);
+        CHECK_EQ(same(f->fp_[0], kOne), true);
         CHECK_EQ(f->excp060_, 0x80 | 1);
     }
     for (int pre = 0; pre < 2; pre++) { // SNAN: FMOVE.X FP0,-(A0) / (A0)+
@@ -345,7 +337,8 @@ void testEnabledExceptions(bool fast) {
         CHECK_EQ(e.pcAt(), 0x1004);
         CHECK_EQ(e.cpu.a_[0], 0x3010);
         CHECK_EQ(e.ea(), pre ? 0x300c : 0x3010);
-        CHECK_EQ(e.bus.r16(pre ? 0x3004 : 0x3010), 0x7fff); // 書いてある
+        // 060SP がなければ既定の結果は書かない (060FPSP の _fpsp_snan の説明: opclass 3 では 060 は書かず、060SP が書く)
+        CHECK_EQ(e.bus.r16(pre ? 0x3004 : 0x3010), 0);
     }
     { // 060SP を肩代わりするとき (ASSIST_ALWAYS) は、060FPSP が直したあとと同じく An を動かし、書いたアドレスを積む
         Env060 e(fast);
@@ -371,7 +364,22 @@ void testEnabledExceptions(bool fast) {
         CHECK_EQ(e.fv(), fv(3, 52));
         CHECK_EQ(e.cpu.a_[0], 0x3004);
         CHECK_EQ(e.ea(), 0x3000);
-        CHECK_EQ(e.bus.r32(0x3000), 0x7fffffff);
+        // 060SP がなければ既定の結果は書かない (060FPSP の _fpsp_operr の説明)
+        CHECK_EQ(e.bus.r32(0x3000), 0u);
+    }
+    { // 060SP を肩代わりするとき、-(An) の拡張精度でも 060FPSP が直したあとと同じく An を戻し、書いたアドレスを積む
+        Env060 e(fast);
+        Fpu* f = e.cpu.fpu();
+        e.cpu.setUnimplementedAssist(m68k::Cpu020::ASSIST_ALWAYS);
+        e.bus.put(0x1000, {0xf220, 0x6800, 0x4e71}); // FMOVE.X FP0,-(A0)
+        f->fp_[0] = kSnan;
+        f->fpcr_ = fp::EXC_SNAN;
+        e.cpu.a_[0] = 0x3010;
+        e.steps(1);
+        CHECK_EQ(e.fv(), fv(3, 54));
+        CHECK_EQ(e.cpu.a_[0], 0x3004);
+        CHECK_EQ(e.ea(), 0x3004);
+        CHECK_EQ(e.bus.r16(0x3004), 0x7fff); // 060SP が書く
     }
 }
 

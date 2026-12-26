@@ -465,6 +465,11 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(argv[i], "--clock") && i + 1 < argc) clockMHz = atoi(argv[++i]); // --cpu のあとで選ぶ
         else if (!strcmp(argv[i], "--cpu") && i + 1 < argc && config.setCpu(atoi(argv[i + 1]))) i++;
+        else if (!x68k::Config::has020() && !strcmp(argv[i], "--cpu") && i + 1 < argc &&
+                 (!strcmp(argv[i + 1], "68030") || !strcmp(argv[i + 1], "68060"))) {
+            printf("no %s in this build; skipped\n", argv[i + 1]);
+            return 77;
+        }
         else if (!strcmp(argv[i], "--ipl") && i + 1 < argc) iplPath = argv[++i];
         else if (!strcmp(argv[i], "--no-fpu")) config.fpu030 = false;
         else if (!strcmp(argv[i], "--fpu-board")) fpuBoard = true;
@@ -708,7 +713,15 @@ int main(int argc, char** argv) {
         hdsData = data;
         hdsSize = bytes;
     }
-    if (fpuBoard) m.setFpuBoard(true);
+    if (fpuBoard && !m.setFpuBoard(true)) {
+#ifdef PIX68K_NO_FPU_BOARD
+        printf("no FPU board in this build; skipped\n");
+        return 77;
+#else
+        fprintf(stderr, "cannot allocate the FPU board\n");
+        return 1;
+#endif
+    }
     if (mercury) m.setMercury(true);
     if (ts6bga && !m.setTs6bga(true)) { fprintf(stderr, "cannot allocate TS-6BGA\n"); return 1; }
     static platform::EchoPeer echoPeer;

@@ -14,16 +14,22 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND CMAKE_CXX_COMPILER_VERSION VE
     message(FATAL_ERROR ${_pix68k_clang15_msg})
   endif()
 endif()
-add_library(m68k STATIC ${PIX68K_CORE_ROOT}/src/m68k/m68k.cpp)
+# 68000 のコアは submodule の external/yac68k (MIT)。add_subdirectory() は使わず、ソースの一覧 (yac68k.cmake) を
+# この m68k ライブラリに入れる。68030 / 68060 と同じライブラリ・同じフラグのままにし、Vita の IPO や -mcpu、
+# libretro の PIC、Vita の静的ライブラリをまとめる処理 (libretro/vita/combine.cmake) を今のまま使うため
+if(NOT EXISTS "${PIX68K_CORE_ROOT}/external/yac68k/yac68k.cmake")
+  message(FATAL_ERROR "external/yac68k is empty. Run: git submodule update --init external/yac68k")
+endif()
+include(${PIX68K_CORE_ROOT}/external/yac68k/yac68k.cmake)
+add_library(m68k STATIC ${YAC68K_SOURCES})
 if(PIX68K_BUILD_CPU020)
-  target_sources(m68k PRIVATE ${PIX68K_CORE_ROOT}/src/m68k/cpu020.cpp ${PIX68K_CORE_ROOT}/src/m68k/fpu.cpp)
+  target_sources(m68k PRIVATE ${PIX68K_CORE_ROOT}/src/m68k/cpu020.cpp ${PIX68K_CORE_ROOT}/src/m68k/fpu.cpp
+    ${PIX68K_CORE_ROOT}/src/m68k/fpu_core.cpp ${PIX68K_CORE_ROOT}/src/m68k/fpu_xfloat.cpp
+    ${PIX68K_CORE_ROOT}/src/m68k/fpu_trans.cpp ${PIX68K_CORE_ROOT}/src/m68k/fpu_decimal.cpp)
 else()
   target_compile_definitions(m68k PUBLIC PIX68K_NO_CPU020)
 endif()
-if(PIX68K_BUILD_CPU020 OR PIX68K_BUILD_FPU_BOARD)
-  target_sources(m68k PRIVATE ${PIX68K_CORE_ROOT}/src/m68k/fpu_core.cpp ${PIX68K_CORE_ROOT}/src/m68k/fpu_math.cpp)
-endif()
-target_include_directories(m68k PUBLIC "${PIX68K_CORE_ROOT}/src")
+target_include_directories(m68k PUBLIC "${PIX68K_CORE_ROOT}/src" ${YAC68K_INCLUDE_DIRS})
 target_compile_options(m68k PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 
 add_library(x68k STATIC ${PIX68K_CORE_ROOT}/src/x68k/machine.cpp ${PIX68K_CORE_ROOT}/src/x68k/mfp.cpp ${PIX68K_CORE_ROOT}/src/x68k/rtc.cpp ${PIX68K_CORE_ROOT}/src/x68k/video.cpp ${PIX68K_CORE_ROOT}/src/x68k/devices.cpp
@@ -32,8 +38,10 @@ add_library(x68k STATIC ${PIX68K_CORE_ROOT}/src/x68k/machine.cpp ${PIX68K_CORE_R
   ${PIX68K_CORE_ROOT}/src/x68k/scc.cpp ${PIX68K_CORE_ROOT}/src/x68k/mouse.cpp ${PIX68K_CORE_ROOT}/src/x68k/ppi.cpp ${PIX68K_CORE_ROOT}/src/x68k/sasi.cpp ${PIX68K_CORE_ROOT}/src/x68k/spc.cpp ${PIX68K_CORE_ROOT}/src/x68k/scsi_disk.cpp ${PIX68K_CORE_ROOT}/src/x68k/cd_drive.cpp
   ${PIX68K_CORE_ROOT}/src/x68k/opm.cpp ${PIX68K_CORE_ROOT}/src/x68k/adpcm.cpp ${PIX68K_CORE_ROOT}/src/x68k/sound.cpp ${PIX68K_CORE_ROOT}/src/x68k/video_replay.cpp ${PIX68K_CORE_ROOT}/src/x68k/sound_replay.cpp
   ${PIX68K_CORE_ROOT}/src/x68k/ts6bga.cpp ${PIX68K_CORE_ROOT}/src/x68k/state.cpp ${PIX68K_CORE_ROOT}/src/x68k/mercury.cpp ${PIX68K_CORE_ROOT}/src/x68k/opn3.cpp ${PIX68K_CORE_ROOT}/src/x68k/neptune.cpp ${PIX68K_CORE_ROOT}/src/x68k/ym3802.cpp)
+# 数値演算プロセッサボードの MC68881 は yac68k のもの (yac68k/mc68881.h)。m68k ライブラリには同じ名前の fpu.cpp があるので、
+# ボードと同じライブラリに入れる
 if(PIX68K_BUILD_FPU_BOARD)
-  target_sources(x68k PRIVATE ${PIX68K_CORE_ROOT}/src/x68k/fpu_board.cpp)
+  target_sources(x68k PRIVATE ${PIX68K_CORE_ROOT}/src/x68k/fpu_board.cpp ${YAC68K_MC68881_SOURCES})
 else()
   target_compile_definitions(x68k PUBLIC PIX68K_NO_FPU_BOARD)
 endif()

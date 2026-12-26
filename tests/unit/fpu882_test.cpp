@@ -156,13 +156,14 @@ void testPendingTiming(bool fast) {
             CHECK_EQ(e.count(53), 1u);
             continue;
         }
-        e.steps(1); // FSAVE: IDLE のフレームに保留が移る (BIU の bit27 が 0)。例外のオペランドは +$28、コマンドの語は +$04
+        // FSAVE: IDLE のフレームに保留が移る (BIU の bit27 が 0)。例外のオペランドは +$28 (881UM 5.2.3)。
+        // FPn に書くオーバーフローなので、中間結果 2^16384 の指数をバイアス $3FFF - $6000 で表した $1FFF。
+        // コマンドの語 (+$04) と内部のレジスタ (+$08〜+$27) の中身は資料が決めていないので見ない
+        e.steps(1);
         sp = c.a_[7];
         CHECK_EQ(e.bus.r32(sp), 0x1f380000u);
         CHECK_EQ(e.bus.r32(sp + 0x38) & 0x08000000u, 0u);
-        CHECK_EQ(e.bus.r16(sp + 0x04), 0x0422);
-        CHECK_EQ(e.bus.r32(sp + 0x24), 0u);
-        CHECK_EQ(e.bus.r16(sp + 0x28), kHuge.se);
+        CHECK_EQ(e.bus.r16(sp + 0x28), 0x3fff + 16384 - 0x6000);
         CHECK_EQ(f->excPending_, false);
         e.steps(4); // BSET、FRESTORE、ADDQ、RTE
         CHECK_EQ(c.pc_, 0x100eu);
@@ -322,271 +323,6 @@ void testFmovecr(bool fast) {
     CHECK_EQ((f->fpsr_ & fp::EXC_INEX2) != 0, true);
 }
 
-// FMOVECR のマニュアルにないオフセット ($01-$0A、$10-$2F) を、FPCR の精度 (X / S / D / 3) と丸めの方向 (RN / RZ / RM / RP)
-// のすべての組で読む。期待値は、次の規則を別に書いたモデルで作ったもの: 表の値を正規化せずに、仮数の bit63 から数えて
-// 単精度 / 倍精度に丸める。$01、$02、$07 は単精度で 25 ビットに丸める。$03 と $07 は条件コードを変える (fpu_core.cpp の
-// fmovecr())。fputest.x の FMOVECR の期待値 (実機の値) が見ている組はこれと合う。fputest.x が見ていない組は実機では確かめていない。
-// $09、$0A、$10-$2F は、fputest.x の期待値 (実機の値) と同じく正規化した形にしてある
-struct FmovecrCase {
-    uint8_t off, prec, mode;
-    uint16_t se;
-    uint64_t m;
-    uint32_t cc; // FPSR の条件コード (N Z I NAN)
-    bool inex;
-};
-const FmovecrCase kFmovecrCases[] = {
-    {0x01, 0, 0, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 0, 1, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 0, 2, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 0, 3, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 1, 0, 0x4001, 0xfe00068000000000ull, 0x0, true},
-    {0x01, 1, 1, 0x4001, 0xfe00068000000000ull, 0x0, true},
-    {0x01, 1, 2, 0x4001, 0xfe00068000000000ull, 0x0, true},
-    {0x01, 1, 3, 0x4001, 0xfe00070000000000ull, 0x0, true},
-    {0x01, 2, 0, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 2, 1, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 2, 2, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 2, 3, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 3, 0, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 3, 1, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 3, 2, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x01, 3, 3, 0x4001, 0xfe00068200000000ull, 0x0, false},
-    {0x02, 0, 0, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 0, 1, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 0, 2, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 0, 3, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 1, 0, 0x4001, 0xffc0050000000000ull, 0x0, true},
-    {0x02, 1, 1, 0x4001, 0xffc0050000000000ull, 0x0, true},
-    {0x02, 1, 2, 0x4001, 0xffc0050000000000ull, 0x0, true},
-    {0x02, 1, 3, 0x4001, 0xffc0058000000000ull, 0x0, true},
-    {0x02, 2, 0, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 2, 1, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 2, 2, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 2, 3, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 3, 0, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 3, 1, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 3, 2, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x02, 3, 3, 0x4001, 0xffc0050380000000ull, 0x0, false},
-    {0x03, 0, 0, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 0, 1, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 0, 2, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 0, 3, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 1, 0, 0x2000, 0x8000000000000000ull, 0x2, true},
-    {0x03, 1, 1, 0x2000, 0x7fffff0000000000ull, 0x1, true},
-    {0x03, 1, 2, 0x2000, 0x7fffff0000000000ull, 0x1, true},
-    {0x03, 1, 3, 0x2000, 0x8000000000000000ull, 0x2, true},
-    {0x03, 2, 0, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 2, 1, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 2, 2, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 2, 3, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 3, 0, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 3, 1, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 3, 2, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x03, 3, 3, 0x2000, 0x7fffffff00000000ull, 0x1, false},
-    {0x04, 0, 0, 0x0000, 0xffffffffffffffffull, 0x0, false},
-    {0x04, 0, 1, 0x0000, 0xffffffffffffffffull, 0x0, false},
-    {0x04, 0, 2, 0x0000, 0xffffffffffffffffull, 0x0, false},
-    {0x04, 0, 3, 0x0000, 0xffffffffffffffffull, 0x0, false},
-    {0x04, 1, 0, 0x0001, 0x8000000000000000ull, 0x0, true},
-    {0x04, 1, 1, 0x0000, 0xffffff0000000000ull, 0x0, true},
-    {0x04, 1, 2, 0x0000, 0xffffff0000000000ull, 0x0, true},
-    {0x04, 1, 3, 0x0001, 0x8000000000000000ull, 0x0, true},
-    {0x04, 2, 0, 0x0001, 0x8000000000000000ull, 0x0, true},
-    {0x04, 2, 1, 0x0000, 0xfffffffffffff800ull, 0x0, true},
-    {0x04, 2, 2, 0x0000, 0xfffffffffffff800ull, 0x0, true},
-    {0x04, 2, 3, 0x0001, 0x8000000000000000ull, 0x0, true},
-    {0x04, 3, 0, 0x0001, 0x8000000000000000ull, 0x0, true},
-    {0x04, 3, 1, 0x0000, 0xfffffffffffff800ull, 0x0, true},
-    {0x04, 3, 2, 0x0000, 0xfffffffffffff800ull, 0x0, true},
-    {0x04, 3, 3, 0x0001, 0x8000000000000000ull, 0x0, true},
-    {0x05, 0, 0, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 0, 1, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 0, 2, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 0, 3, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 1, 0, 0x3c01, 0x8000000000000000ull, 0x0, true},
-    {0x05, 1, 1, 0x3c00, 0xffffff0000000000ull, 0x0, true},
-    {0x05, 1, 2, 0x3c00, 0xffffff0000000000ull, 0x0, true},
-    {0x05, 1, 3, 0x3c01, 0x8000000000000000ull, 0x0, true},
-    {0x05, 2, 0, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 2, 1, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 2, 2, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 2, 3, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 3, 0, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 3, 1, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 3, 2, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x05, 3, 3, 0x3c00, 0xfffffffffffff800ull, 0x0, false},
-    {0x06, 0, 0, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 0, 1, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 0, 2, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 0, 3, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 1, 0, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 1, 1, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 1, 2, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 1, 3, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 2, 0, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 2, 1, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 2, 2, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 2, 3, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 3, 0, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 3, 1, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 3, 2, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x06, 3, 3, 0x3f80, 0xffffff0000000000ull, 0x0, false},
-    {0x07, 0, 0, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 0, 1, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 0, 2, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 0, 3, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 1, 0, 0x0001, 0xf65d8d8000000000ull, 0x1, true},
-    {0x07, 1, 1, 0x0001, 0xf65d8d8000000000ull, 0x1, true},
-    {0x07, 1, 2, 0x0001, 0xf65d8d8000000000ull, 0x1, true},
-    {0x07, 1, 3, 0x0001, 0xf65d8e0000000000ull, 0x1, true},
-    {0x07, 2, 0, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 2, 1, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 2, 2, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 2, 3, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 3, 0, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 3, 1, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 3, 2, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x07, 3, 3, 0x0001, 0xf65d8d9c00000000ull, 0x1, false},
-    {0x08, 0, 0, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 0, 1, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 0, 2, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 0, 3, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 1, 0, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 1, 1, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 1, 2, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 1, 3, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 2, 0, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 2, 1, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 2, 2, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 2, 3, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 3, 0, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 3, 1, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 3, 2, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x08, 3, 3, 0x7fff, 0x001e000000000000ull, 0x1, false},
-    {0x09, 0, 0, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 0, 1, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 0, 2, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 0, 3, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 1, 0, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 1, 1, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 1, 2, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 1, 3, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 2, 0, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 2, 1, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 2, 2, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 2, 3, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 3, 0, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 3, 1, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 3, 2, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x09, 3, 3, 0x43f3, 0xe000000000000000ull, 0x0, false},
-    {0x0a, 0, 0, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 0, 1, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 0, 2, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 0, 3, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 1, 0, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 1, 1, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 1, 2, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 1, 3, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 2, 0, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 2, 1, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 2, 2, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 2, 3, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 3, 0, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 3, 1, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 3, 2, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x0a, 3, 3, 0x4072, 0xc000000000000000ull, 0x0, false},
-    {0x10, 0, 0, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 0, 1, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 0, 2, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 0, 3, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 1, 0, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 1, 1, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 1, 2, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 1, 3, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 2, 0, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 2, 1, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 2, 2, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 2, 3, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 3, 0, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 3, 1, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 3, 2, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x10, 3, 3, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 0, 0, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 0, 1, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 0, 2, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 0, 3, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 1, 0, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 1, 1, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 1, 2, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 1, 3, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 2, 0, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 2, 1, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 2, 2, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 2, 3, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 3, 0, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 3, 1, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 3, 2, 0x0000, 0x0000000000000000ull, 0x4, false},
-    {0x2f, 3, 3, 0x0000, 0x0000000000000000ull, 0x4, false},
-};
-
-void testFmovecrUndefined(bool fast) {
-    for (const FmovecrCase& t : kFmovecrCases) {
-        Env e(fast);
-        Fpu* f = e.cpu.fpu();
-        e.bus.put(0x1000, {0xf200, (uint16_t)(0x5c00 | t.off), 0x4e71}); // FMOVECR.X #off,FP0
-        f->fpcr_ = (uint32_t)(t.prec << 6 | t.mode << 4);
-        e.steps(1);
-        CHECK_EQ(e.cpu.pc_, 0x1004);
-        CHECK_EQ(f->fp_[0].se, t.se);
-        CHECK_EQ(f->fp_[0].m, t.m);
-        CHECK_EQ(f->fpsr_ >> 24, t.cc);
-        CHECK_EQ(f->fpsr_ & 0xff00u, t.inex ? (uint32_t)fp::EXC_INEX2 : 0u);
-    }
-    // FMOVE.X FP0,(A0) で書き出した値は、fputest.x の FMOVECR の期待値 (実機の 68882 の値) と同じ。
-    // FMOVEM.X FP0,(A1) はレジスタの値をそのまま書く ($08 の bit62 が 0 なのは実機では確かめていない。fpu_math.cpp の romEntry())
-    struct OutCase {
-        uint8_t off;
-        uint32_t fpcr;
-        uint16_t se;
-        uint64_t m, movem;
-    };
-    const OutCase outs[] = {
-        {0x03, 0x00, 0x2000, 0x7fffffff00000000ull, 0x7fffffff00000000ull}, // 正規化しない
-        {0x03, 0x50, 0x2000, 0x7fffff0000000000ull, 0x7fffff0000000000ull}, // 単精度、RZ
-        {0x09, 0x00, 0x43f3, 0xe000000000000000ull, 0xe000000000000000ull},
-        {0x0a, 0x00, 0x4072, 0xc000000000000000ull, 0xc000000000000000ull},
-        {0x10, 0x00, 0x0000, 0, 0},
-        {0x08, 0x00, 0x7fff, 0x401e000000000000ull, 0x001e000000000000ull}, // FMOVE.X は bit62 を立てて書く
-    };
-    for (const OutCase& t : outs) {
-        Env e(fast);
-        Fpu* f = e.cpu.fpu();
-        // FMOVECR.X #off,FP0、FMOVE.X FP0,(A0)、FMOVEM.X FP0,(A1)
-        e.bus.put(0x1000, {0xf200, (uint16_t)(0x5c00 | t.off), 0xf210, 0x6800, 0xf211, 0xf080, 0x4e71});
-        e.cpu.a_[0] = 0x3000;
-        e.cpu.a_[1] = 0x3100;
-        f->fpcr_ = t.fpcr;
-        e.steps(3);
-        CHECK_EQ(e.cpu.pc_, 0x100c);
-        CHECK_EQ(e.bus.r16(0x3000), t.se);
-        CHECK_EQ(((uint64_t)e.bus.r32(0x3004) << 32) | e.bus.r32(0x3008), t.m);
-        CHECK_EQ(e.bus.r16(0x3100), t.se);
-        CHECK_EQ(((uint64_t)e.bus.r32(0x3104) << 32) | e.bus.r32(0x3108), t.movem);
-        // $08 はシグナリング NaN なので、FMOVE.X で書き出すと SNAN と AIOP が立つ
-        const uint32_t snan = t.off == 0x08 ? (uint32_t)(fp::EXC_SNAN | 0x80) : 0u;
-        CHECK_EQ(f->fpsr_ & (uint32_t)(fp::EXC_SNAN | 0x80), snan);
-    }
-    { // $08 のあと SNAN の例外を許可して FMOVE.X で書き出すと、ベクタ 54 (MC68881UM 6.1.2)
-        Env e(fast);
-        Fpu* f = e.cpu.fpu();
-        e.bus.put(0x1000, {0xf200, 0x5c08, 0xf210, 0x6800, 0x4e71});
-        e.cpu.a_[0] = 0x3000;
-        f->fpcr_ = fp::EXC_SNAN;
-        e.steps(2);
-        CHECK_EQ(e.cpu.pc_, handler(54));
-    }
-}
-
 // FSCALE: 行き先 × 2^int(元の値) (MC68881UM の FSCALE)
 void testFscale(bool fast) {
     const fp::X kThree = {0x4000, 0xc000000000000000ull};
@@ -625,8 +361,9 @@ void testFscale(bool fast) {
                 CHECK_EQ((f->fpsr_ & fp::EXC_OVFL) != 0, true);
                 CHECK_EQ(f->fpsr_ & 0xff000000u, (uint32_t)Fpu::CC_I);
             } else {
+                // 2^-16384 は拡張精度の非正規化数で表せるが、実機では 0 になる (X68030 Compact の MC68882 の実測、2026-12-25)
                 CHECK_EQ(same(f->fp_[0], kZero), true);
-                CHECK_EQ((f->fpsr_ & fp::EXC_UNFL) != 0, true);
+                CHECK_EQ(f->fpsr_ & 0xff00u, (uint32_t)(fp::EXC_UNFL | fp::EXC_INEX2));
                 CHECK_EQ(f->fpsr_ & 0xff000000u, (uint32_t)Fpu::CC_Z);
             }
         }
@@ -775,7 +512,6 @@ int main() {
         testSignalingNan(fast);
         testSaveRestore(fast);
         testFmovecr(fast);
-        testFmovecrUndefined(fast);
         testFscale(fast);
         testFcmp(fast);
         testReview2(fast);

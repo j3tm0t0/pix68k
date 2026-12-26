@@ -28,7 +28,7 @@ jobs:
         run: tools/fetch_sst.sh
       - name: Musashi を取得 (差分テスト用)
         run: tools/fetch_musashi.sh
-      - name: submodule を取得 (fatfs_names_test が Circle の FatFs を使う)
+      - name: submodule を取得 (68000 のコアの external/yac68k と、fatfs_names_test が使う Circle)
         run: git submodule update --init --depth 1
       - name: ビルド
         run: |
@@ -57,7 +57,7 @@ jobs:
         run: tools/fetch_sst.sh
       - name: Musashi を取得 (差分テスト用)
         run: tools/fetch_musashi.sh
-      - name: submodule を取得 (fatfs_names_test が Circle の FatFs を使う)
+      - name: submodule を取得 (68000 のコアの external/yac68k と、fatfs_names_test が使う Circle)
         run: git submodule update --init --depth 1
       - name: ビルド
         run: |
@@ -107,7 +107,7 @@ jobs:
           persist-credentials: false
       - name: パッケージを入れる
         run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-system-arm mtools python3
-      - name: submodule (Circle) を取得
+      - name: submodule (Circle と、68000 のコアの external/yac68k) を取得
         run: git submodule update --init --depth 1
       - name: ビルド (QEMU 用 Pi 3)
         run: tools/build_baremetal.sh 3 --qemu
@@ -150,7 +150,7 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-SDL2
             mingw-w64-ucrt-x86_64-python
-      - name: submodule を取得 (circle_*_patch_test が Circle を使う)
+      - name: submodule を取得 (68000 のコアの external/yac68k と、circle_*_patch_test が使う Circle)
         run: git submodule update --init --depth 1
       - name: ビルド
         run: |

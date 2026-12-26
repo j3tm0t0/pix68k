@@ -4,7 +4,7 @@
 
 #include <stdint.h>
 
-#include "m68k/m68k.h"
+#include "yac68k/m68k.h"
 
 namespace bench {
 

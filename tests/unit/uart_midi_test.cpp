@@ -143,27 +143,85 @@ void testSteady() {
     CHECK_EQ(w.sent(), 80 + (uint32_t)fed);
 }
 
-// リングがあふれたら捨てて数える。捨てたあとは次のステータスのバイトまでデータを捨てる。待たない
+// リングをちょうど満杯にする (ノートオンを並べ、最後は途中のバイト)
+void fill(Wire& w) {
+    for (uint32_t i = w.backlog(); i < UartMidi::RING_SIZE; i++) w.midiByte(i % 3 == 0 ? 0x90 : 0x40);
+}
+
+// リングがあふれたら、溜まったバイトを捨てて、すぐに音を止める。設定の送り直しが届くまでは捨てて数え、届いたらそこから送る。待たない
 void testOverflow() {
     Wire w;
     w.setPumper(UartMidi::OTHER);
     boot(w);
-    const uint32_t n = UartMidi::RING_SIZE;
-    for (uint32_t i = 0; i < n / 3; i++) feed(w, {0x90, 0x40, 0x7f});
-    const uint32_t queued = w.backlog();
-    CHECK_EQ(queued, n / 3 * 3);
-    // 残りを埋めて、さらに 2 つのメッセージを送る (1 つ目の途中であふれる)
-    for (uint32_t i = queued; i < n; i++) w.midiByte(0x22);
-    feed(w, {0x91, 0x41, 0x7f, 0x42, 0x7f});
-    CHECK_EQ(w.dropped(), 5);
-    // 空いたあとも、データのバイトはステータスまで捨てる
-    w.pumpAt(w.now + 100000);
-    feed(w, {0x43, 0x7f, 0x80, 0x40, 0x00});
+    w.now = 1000000;
+    fill(w);
+    w.pumpAt(w.now); // 12 バイト送る (メッセージの切れ目)
+    CHECK_EQ(w.bytes.size(), 12u);
+    fill(w);
+    CHECK_EQ(w.dropped(), 0);
+    CHECK_EQ(w.takeRestoreRequest(), 0u);
+    const std::vector<uint8_t> first = w.bytes;
+    feed(w, {0x80, 0x40, 0x00, 0x90, 0x41, 0x7f, 0xf8});
     CHECK_EQ(w.dropped(), 7);
-    std::vector<uint8_t> got = drain(w);
-    CHECK_EQ(got.size(), n + 3);
-    CHECK_EQ(got[n], 0x80);
+    CHECK_EQ(w.UartMidi::overflows(), 1);
+    // 満杯のままでは、送り直しが入らないので、まだ頼まない
+    CHECK_EQ(w.takeRestoreRequest(), 0u);
+    // 次の pump() で溜まった分を捨て、線が空き次第、止めるバイトを送る (80 バイト = 26ms)
+    const uint64_t t0 = w.now;
+    while (w.now < t0 + 40000) w.pumpAt(w.now + 1000);
+    CHECK_EQ(w.flushed(), UartMidi::RING_SIZE);
+    CHECK_EQ(sameAs(w.bytes, {first, silenceBlock(false)}), true);
+    CHECK_EQ(w.done.back() < t0 + 35000, true);
+    // 送り直しが届くまでは、ステータスから始まるものも、普通のリセットも捨てる
+    feed(w, {0x90, 0x42, 0x7f});
+    w.midiReset();
+    CHECK_EQ(w.dropped(), 10);
+    CHECK_EQ(w.idle(), true);
+    CHECK_EQ(w.takeRestoreRequest() != 0, true);
+    CHECK_EQ(w.takeRestoreRequest(), 0u);
+    w.bytes.clear();
+    w.midiRestore(0);
+    feed(w, {0xc0, 0x05, 0xf7, 0x91, 0x3c, 0x3d, 0x3e, 0x3f}); // 設定、読みかけの状態、続き
+    CHECK_EQ(sameAs(drain(w), {{0xc0, 0x05, 0xf7, 0x91, 0x3c, 0x3d, 0x3e, 0x3f}}), true);
+    CHECK_EQ(w.dropped(), 10);
     CHECK_EQ(w.overflows, 0);
+}
+
+// あふれたあと、読み手がまだリングを空けないうちに送り直しが届いたら、もう一度頼む
+void testOverflowEarlyRestore() {
+    Wire w;
+    w.setPumper(UartMidi::OTHER);
+    boot(w);
+    fill(w);
+    w.midiReset(); // 印が入らないのも、あふれたうちに入る
+    w.midiRestore(0);
+    feed(w, {0xc0, 0x05});
+    CHECK_EQ(w.dropped(), 4);
+    w.pumpAt(w.now + 100000);
+    CHECK_EQ(w.takeRestoreRequest() != 0, true);
+    drain(w);
+    w.bytes.clear();
+    w.midiRestore(0);
+    feed(w, {0xc0, 0x06});
+    CHECK_EQ(sameAs(drain(w), {{0xc0, 0x06}}), true);
+}
+
+// 自分で送るコアが、まとめて受けてあふれさせたとき (本物の時間は進まない)
+void testOverflowSelf() {
+    Wire w;
+    w.setPumper(UartMidi::SELF);
+    w.clock = w.now = 1000000;
+    w.midiReset();
+    for (uint32_t i = 0; i < UartMidi::RING_SIZE + 100; i++) w.midiByte(i % 3 == 0 ? 0x90 : 0x40);
+    CHECK_EQ(w.UartMidi::overflows(), 1);
+    CHECK_EQ(w.takeRestoreRequest() != 0, true); // もう空けてある
+    w.midiRestore(0);
+    feed(w, {0xc0, 0x05});
+    while (!w.idle()) {
+        w.clock = w.now += 1000;
+        w.idleWork();
+    }
+    CHECK_EQ(w.bytes.size() >= 82 && w.bytes[w.bytes.size() - 2] == 0xc0, true);
 }
 
 // リセット: メッセージの途中なら、止めるバイトのあとにステータスと受けたデータを送り直す
@@ -528,32 +586,127 @@ void testSilenceDeadlineMidMessage() {
     }
 }
 
-// リングがあふれてシステムエクスクルーシブの途中を捨てたら、その $F7 も捨てる (中身の欠けたものを閉じて送らない)
+// システムエクスクルーシブの途中であふれたら、送った分を $F7 で閉じてから止める。残りと、その $F7 は送らない
 void testOverflowInSysex() {
     Wire w;
     w.setPumper(UartMidi::OTHER);
     boot(w);
-    w.midiByte(0xf0);
-    for (uint32_t i = 1; i < UartMidi::RING_SIZE; i++) w.midiByte(0x11);
-    feed(w, {0x22, 0x33});
-    w.pumpAt(w.now + 1000); // 空きを作る
+    w.now = 1000000;
+    feed(w, {0x90, 0x3c, 0x7f, 0xf0});
+    w.pumpAt(w.now);
+    while (w.backlog() < UartMidi::RING_SIZE) w.midiByte(0x11);
+    feed(w, {0x22, 0x33, 0xf7, 0x90, 0x3c, 0x7f}); // データとステータスを捨てる
+    CHECK_EQ(w.dropped(), 6);
+    w.pumpAt(w.now += 100000);
     feed(w, {0x44, 0xf7, 0x55, 0x90, 0x3c, 0x7f});
-    CHECK_EQ(w.dropped(), 5); // 22 33 44 f7 55
-    std::vector<uint8_t> got = drain(w);
-    CHECK_EQ(got.size(), UartMidi::RING_SIZE + 3);
-    CHECK_EQ(got[UartMidi::RING_SIZE - 1], 0x11);
-    CHECK_EQ(got[UartMidi::RING_SIZE], 0x90);
-    // システムエクスクルーシブの外で捨てたときの $F7 (単独) は捨てない
-    Wire v;
-    v.setPumper(UartMidi::OTHER);
-    boot(v);
-    for (uint32_t i = 0; i < UartMidi::RING_SIZE / 3; i++) feed(v, {0x90, 0x3c, 0x7f});
-    v.midiByte(0x90);
-    v.midiByte(0x3c); // 満杯
-    v.pumpAt(v.now + 1000);
-    feed(v, {0x7f, 0xf7});
-    CHECK_EQ(v.dropped(), 2); // 3c 7f
-    CHECK_EQ(drain(v).back(), 0xf7);
+    CHECK_EQ(w.dropped(), 12);
+    CHECK_EQ(sameAs(drain(w), {{0x90, 0x3c, 0x7f, 0xf0, 0xf7}, silenceBlock(false)}), true);
+}
+
+// 普通の止める頼みを読み手が処理している間 (番号と区切りを読んだあと) に、書き手があふれさせる、または期限つきの頼みを入れる。
+// どちらも失われず、溜まったバイトを捨てて、すぐに止める。fifo が 0 (ホスト版) でも
+void testRequestDuringSilence() {
+    struct Hook : Wire {
+        explicit Hook(int fifo) : Wire(GENERAL, fifo) {}
+        int arm = 0;
+        uint64_t deadline = 0;
+        void betweenReads() override {
+            const int a = arm;
+            arm = 0;
+            if (a == 1)
+                while (UartMidi::overflows() == 0) midiByte(backlog() % 3 == 0 ? 0x90 : 0x40);
+            if (a == 2) {
+                for (int i = 0; i < 6000; i++) midiByte(i % 3 == 0 ? 0x90 : 0x40);
+                (void)requestSilence(deadline);
+            }
+        }
+    };
+    for (int fifo : {(int)UartMidi::DEFAULT_FIFO, 0}) {
+        for (int kind : {1, 2}) {
+            Hook w(fifo);
+            w.setPumper(UartMidi::OTHER);
+            boot(w);
+            w.now = 1000000;
+            feed(w, {0x91, 0x3c, 0x7f}); // 鳴っている音 (なければ、止めるバイトは送らない)
+            w.pumpAt(w.now);
+            w.now += 100000;
+            feed(w, {0x91, 0x3d, 0x7f});
+            (void)w.requestSilence();
+            w.bytes.clear();
+            w.arm = kind;
+            w.deadline = w.now + 200000;
+            for (int i = 0; i < 200; i++) w.pumpAt(w.now + 1000);
+            CHECK_EQ(w.idle(), true);
+            CHECK_EQ(w.UartMidi::overflows(), kind == 1 ? 1u : 0u);
+            // 頼んだあとのノートは 1 つも届かない (速さを配分しなければ、期限までに送り終えられるので届いてよい)
+            const bool leaked = std::count(w.bytes.begin(), w.bytes.end(), 0x90) != 0;
+            if (kind == 1 || fifo > 0) CHECK_EQ(leaked, false);
+            const std::vector<uint8_t> block = silenceBlock(false);
+            CHECK_EQ(std::search(w.bytes.begin(), w.bytes.end(), block.begin(), block.end()) != w.bytes.end(), true);
+        }
+    }
+}
+
+// 期限つきの頼みを読み手が済ませている間に、それより遅い期限の頼みが来ても、あとの頼みの期限は失われない (書き手は、もっと近い
+// 期限があると自分の期限を書かないので、読み手がその期限を消すと、期限のない頼みになってしまう)。
+// 頼みが来るのは、読み手が番号と区切りを読んだあと、期限を消す直前、消した直後
+void testDeadlineWhileClearing() {
+    enum Point { BETWEEN_READS, BEFORE_CLEAR, AFTER_CLEAR, POINTS };
+    struct Hook : Wire {
+        int arm = POINTS;
+        uint64_t deadline = 0;
+        void hit(int point) {
+            if (arm != point) return;
+            arm = POINTS;
+            for (int i = 0; i < 6000; i++) midiByte(i % 3 == 0 ? 0x90 : 0x40); // 送り切るには 1.9 秒かかる
+            (void)requestSilence(deadline);
+        }
+        void betweenReads() override { hit(BETWEEN_READS); }
+        void clearingDeadline(bool cleared) override { hit(cleared ? AFTER_CLEAR : BEFORE_CLEAR); }
+    };
+    for (int point = BETWEEN_READS; point < POINTS; point++) {
+        Hook w;
+        w.setPumper(UartMidi::OTHER);
+        boot(w);
+        w.now = 1000000;
+        feed(w, {0x91, 0x3c, 0x7f});
+        (void)w.requestSilence(w.now + 100000);
+        w.bytes.clear();
+        w.arm = point;
+        w.deadline = w.now + 200000;
+        for (int i = 0; i < 200; i++) w.pumpAt(w.now + 1000);
+        CHECK_EQ(w.arm, (int)POINTS);
+        CHECK_EQ(w.idle(), true);
+        CHECK_EQ(w.flushed() >= 5000, true);
+    }
+}
+
+// 期限つきの頼みが 3 つ重なっても、いちばん近い期限が残る (astra の指摘): A (100ms) の期限を消す直前に B (200ms)、直後に C (300ms)
+void testThreeDeadlines() {
+    struct Hook : Wire {
+        bool arm = false;
+        uint64_t t0 = 0;
+        void clearingDeadline(bool cleared) override {
+            if (!arm) return;
+            if (!cleared) {
+                // 300ms には間に合うが、200ms には間に合わない量 (600 バイトで 192ms + 止めるバイト)
+                for (int i = 0; i < 600; i++) midiByte(i % 3 == 0 ? 0x90 : 0x40);
+                (void)requestSilence(t0 + 200000);
+            } else {
+                arm = false;
+                (void)requestSilence(t0 + 300000);
+            }
+        }
+    } w;
+    w.setPumper(UartMidi::OTHER);
+    boot(w);
+    w.now = w.t0 = 1000000;
+    feed(w, {0x91, 0x3c, 0x7f});
+    (void)w.requestSilence(w.t0 + 100000);
+    w.arm = true;
+    while (w.now < w.t0 + 200000) w.pumpAt(w.now + 1000);
+    CHECK_EQ(w.arm, false);
+    CHECK_EQ(w.idle() && w.drainedAt() <= w.t0 + 200000, true);
 }
 
 // 長く動かしたあと (リングの位置が 2^31、2^32 を過ぎたあと) に、前の頼みから間をおいて頼んでも、止めるバイトは
@@ -582,23 +735,27 @@ void testSilenceAfterLongRun() {
     }
 }
 
-// システムエクスクルーシブのデータを捨てたあと、満杯のままステータス ($90) も捨てたら、そのステータスは音源に届いて
-// いないので、あとの $F7 も捨てる (音源の側で開いたままの欠けたシステムエクスクルーシブを閉じない)
-void testOverflowSysexThenStatus() {
-    Wire w;
+// メニューの止める頼みと、あふれたときの頼みが重なっても、溜まったバイトを捨てて止める (期限を消し合わない)
+void testOverflowWithSilence() {
+    struct Hook : Wire {
+        bool armed = false;
+        void put(uint8_t b) override {
+            Wire::put(b);
+            if (!armed || b != 0xb0) return;
+            armed = false; // 前の頼みの止めるバイトを差し込み始めたところで、書き手があふれさせる
+            while (UartMidi::overflows() == 0) midiByte(0x40);
+        }
+    } w;
     w.setPumper(UartMidi::OTHER);
     boot(w);
-    w.midiByte(0xf0);
-    for (uint32_t i = 1; i < UartMidi::RING_SIZE; i++) w.midiByte(0x11);
-    feed(w, {0x22, 0x90}); // データとステータスを捨てる
-    w.pumpAt(w.now + 1000); // 空きを作る
-    feed(w, {0x3c, 0xf7, 0xf7, 0x90, 0x3c, 0x7f});
-    CHECK_EQ(w.dropped(), 5); // 22 90 3c f7 f7
-    std::vector<uint8_t> got = drain(w);
-    CHECK_EQ(got.size(), UartMidi::RING_SIZE + 3);
-    CHECK_EQ(got[UartMidi::RING_SIZE - 1], 0x11);
-    CHECK_EQ(got[UartMidi::RING_SIZE], 0x90);
-    CHECK_EQ(std::count(got.begin(), got.end(), 0xf7), 0);
+    w.now = 1000000;
+    feed(w, {0x90, 0x3c, 0x7f});
+    const uint32_t gen = w.requestSilence();
+    w.armed = true;
+    for (int i = 0; i < 100; i++) w.pumpAt(w.now + 1000);
+    CHECK_EQ(w.silenced(gen) && w.idle(), true);
+    CHECK_EQ(w.flushed(), UartMidi::RING_SIZE - 3);
+    CHECK_EQ(w.takeRestoreRequest() != 0, true);
 }
 
 // 期限つきで頼んだあとに入ったバイトは捨てない (捨てるのは区切りまで)。区切りのあとのステータスのないデータは送らず、
@@ -628,6 +785,8 @@ int main() {
     testBurstPacing();
     testSteady();
     testOverflow();
+    testOverflowEarlyRestore();
+    testOverflowSelf();
     testResetMidMessage();
     testResetInSysex();
     testResetSkipAndFamily();
@@ -643,7 +802,10 @@ int main() {
     testSilenceDeadlineMidMessage();
     testOverflowInSysex();
     testSilenceAfterLongRun();
-    testOverflowSysexThenStatus();
+    testOverflowWithSilence();
+    testRequestDuringSilence();
+    testDeadlineWhileClearing();
+    testThreeDeadlines();
     testSilenceDeadlineAfterMark();
     return finish();
 }

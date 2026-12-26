@@ -54,6 +54,13 @@ void AudioRing::clearStopped() {
     lastL_ = lastR_ = 0;
 }
 
+unsigned AudioRing::trim(unsigned keep) {
+    const unsigned n = fill();
+    if (n <= keep) return 0;
+    __atomic_store_n(&tail_, tail_ + (n - keep), __ATOMIC_RELEASE);
+    return n - keep;
+}
+
 void AudioRing::readAudio(int16_t* out, int frames) {
     int n = 0;
     if (!primed_ && fill() >= prebuffer()) {
@@ -311,7 +318,8 @@ void Sound::replay(uint32_t e, Mercury*& mercury, MidiOut* midi, CdMixer* cd) {
         break;
     case J_MIDI:
         if (midi) {
-            if (e & 0x100) midi->midiReset();
+            if (e & 0x200) midi->midiRestore((e >> 10) & MidiOut::RESTORE_REQUEST_MASK);
+            else if (e & 0x100) midi->midiReset();
             else midi->midiByte((uint8_t)e);
         }
         break;

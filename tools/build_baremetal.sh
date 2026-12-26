@@ -8,8 +8,8 @@
 # Pi 2 (BCM2836、Cortex-A7) も 32 ビット (AArch32) で、どちらもコンパイラは arm-none-eabi-gcc (PREFIX32 で接頭辞を変えられる)。
 # Homebrew の 16.2.0 と Arm GNU Toolchain 15.2.Rel1 で確かめてある。Ubuntu のパッケージの 14.2.1 は使えない (Cortex-A7 で
 # 未定義命令になる ldrd を出す。ビルドの最後の tools/baremetal_arm32_check.sh が見つけて失敗にする)。
-# Pi 2 版は 68000 だけで、68030 / 68060 のコアと数値演算プロセッサボードは入らない (FPU の計算が 128 ビットの整数
-# (unsigned __int128) を使い、32 ビットの ARM の GCC にはないため)
+# Pi 2 版は 68000 だけで、68030 / 68060 のコアは入らない (FPU の計算が 128 ビットの整数 (unsigned __int128) を使い、
+# 32 ビットの ARM の GCC にはないため)。数値演算プロセッサボードも入れていない
 # Circle はビルド先ごとに設定が違うので、external/circle をビルドディレクトリに写してからビルドする。
 set -eu
 usage() { echo "usage: $0 <1|2|3|4|5> [--qemu]" >&2; exit 2; }
@@ -28,6 +28,9 @@ else
   PREFIX=${PREFIX64:-aarch64-elf-}
 fi
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+# 68000 のコアは submodule の external/yac68k にある
+[ -f "$ROOT/external/yac68k/yac68k.mk" ] ||
+  { echo "external/yac68k がない (git submodule update --init external/yac68k)" >&2; exit 2; }
 # USB-FDD の実物のディスクに書く関数 (#386) は Pi 4 / Pi 5 だけに入れる (使うには pix68k.cfg の experimental_usb_fdd_write= が要る)
 case $N in 4|5) UFD_WRITE=1 ;; *) UFD_WRITE= ;; esac
 # Pi だけで更新する機能 (#438。GitHub の Releases に HTTPS でつなぐ。BearSSL を使い、カーネルが約 160KB 大きくなる) は、
@@ -77,12 +80,15 @@ rsync -a --delete --exclude .git \
   --exclude '*.lst' --exclude Config.mk --exclude .pix68k-config --exclude /addon/fatfs/ffconf.h \
   --exclude /include/circle/timer.h --exclude /lib/usb/dwhcidevice.cpp --exclude /lib/net/udpconnection.cpp \
   --exclude /lib/usb/usbfloppydevice.cpp --exclude /include/circle/usb/usbfloppydevice.h --exclude /lib/usb/xhciendpoint.cpp \
+  --exclude /lib/usb/usbdevicefactory.cpp --exclude /include/circle/usb/usbrequest.h --exclude /lib/usb/xhcieventmanager.cpp \
+  --exclude /include/circle/usb/xhciendpoint.h \
   --exclude /lib/usb/usbserialhost.cpp --exclude /include/circle/usb/usbserialhost.h \
   --exclude /lib/dmachannel.cpp --exclude /lib/dma4channel.cpp --exclude /lib/sound/dmasoundbuffers.cpp \
   --exclude /lib/usb/xhcirootport.cpp --exclude /lib/usb/usbstandardhub.cpp --exclude /lib/usb/xhcicommandmanager.cpp \
   --exclude /include/circle/usb/xhcicommandmanager.h --exclude /lib/usb/xhciusbdevice.cpp --exclude /lib/usb/usbdevice.cpp \
   --exclude /lib/bcm54213.cpp --exclude /lib/usb/usbkeyboard.cpp --exclude /include/circle/usb/pix68k_ufi_gate.h \
   --exclude /lib/timer.cpp --exclude /include/circle/pix68k_counter_ticks.h \
+  --exclude /lib/usb/usbmidihost.cpp --exclude /include/circle/usb/usbmidihost.h --exclude /include/circle/usb/usbdevice.h \
   "$ROOT/external/circle/" "$OUT/circle/"
 cd "$OUT/circle"
 if [ -n "$WIFI" ]; then sh "$ROOT/tools/circle_wlan_patch.sh" "$ROOT/external/circle" .; fi
@@ -149,16 +155,17 @@ if cmp -s "$UDPCONN.tmp" "$UDPCONN"; then rm "$UDPCONN.tmp"; else mv "$UDPCONN.t
 # USB-FDD のドライバ (CUSBFloppyDiskDevice、ufd1): 1024 バイト/セクタのディスク (X68000 の 2HD) を受け付け、書き込みは
 # 送らないようにする。xHCI の転送の時間切れ (3 秒) も、USB-FDD を読む間だけ延ばせるようにする (#286。理由は
 # tools/circle_ufd_patch.sh に書いた)。ffconf.h と同じく、写した先だけを書き換える
+# xhciendpoint.cpp は下の USB の音の書き換えも重ねるので、ここでは中間のファイル ($XHCIEP.286) に書き出す
 UFDCPP=lib/usb/usbfloppydevice.cpp
 UFDH=include/circle/usb/usbfloppydevice.h
 XHCIEP=lib/usb/xhciendpoint.cpp
 sh "$ROOT/tools/circle_ufd_patch.sh" "$ROOT/external/circle/$UFDCPP" "$UFDCPP.tmp" "$ROOT/external/circle/$UFDH" "$UFDH.tmp" \
-  "$ROOT/external/circle/$XHCIEP" "$XHCIEP.tmp" ${UFD_WRITE:+"$ROOT/baremetal/ufd_write.inc"}
+  "$ROOT/external/circle/$XHCIEP" "$XHCIEP.286" ${UFD_WRITE:+"$ROOT/baremetal/ufd_write.inc"}
 UFDGATE=include/circle/usb/pix68k_ufi_gate.h
 if [ -n "$UFD_WRITE" ]; then
   cmp -s "$ROOT/src/platform/ufi_gate.h" "$UFDGATE" || cp "$ROOT/src/platform/ufi_gate.h" "$UFDGATE"
 fi
-for f in "$UFDCPP" "$UFDH" "$XHCIEP"; do
+for f in "$UFDCPP" "$UFDH"; do
   if cmp -s "$f.tmp" "$f"; then rm "$f.tmp"; else mv "$f.tmp" "$f"; fi
 done
 # DMA のチャネルと、PWM / I2S の音のバッファ: 繰り返し送る転送 (HDMI、PWM、I2S の音) で、送り終えたバッファを割り込みの回数ではなく DMA のレジスタから決める
@@ -178,8 +185,8 @@ XHCIRP=lib/usb/xhcirootport.cpp
 USBHUB=lib/usb/usbstandardhub.cpp
 USBDEV=lib/usb/usbdevice.cpp
 sh "$ROOT/tools/circle_hotplug_patch.sh" "$ROOT/external/circle/$XHCIRP" "$XHCIRP.tmp" "$ROOT/external/circle/$USBHUB" "$USBHUB.tmp" \
-  "$ROOT/external/circle/$USBDEV" "$USBDEV.tmp"
-for f in "$XHCIRP" "$USBHUB" "$USBDEV"; do
+  "$ROOT/external/circle/$USBDEV" "$USBDEV.308" # usbdevice.cpp は、下の USB MIDI の書き換えも重ねる
+for f in "$XHCIRP" "$USBHUB"; do
   if cmp -s "$f.tmp" "$f"; then rm "$f.tmp"; else mv "$f.tmp" "$f"; fi
 done
 # xHCI の命令が時間切れになったら命令の列を止め、装置を消すときの失敗で止まらない (#308。理由は
@@ -187,10 +194,20 @@ done
 XHCICMD=lib/usb/xhcicommandmanager.cpp
 XHCICMDH=include/circle/usb/xhcicommandmanager.h
 XHCIDEV=lib/usb/xhciusbdevice.cpp
-# xhciusbdevice.cpp は下の FUK の書き換えも重ねるので、ここでは中間のファイル ($XHCIDEV.308) に書き出す
-sh "$ROOT/tools/circle_xhci_cmd_patch.sh" "$ROOT/external/circle/$XHCICMD" "$XHCICMD.tmp" "$ROOT/external/circle/$XHCICMDH" "$XHCICMDH.tmp" \
+# xhciusbdevice.cpp は下の FUK の書き換えも、xhcicommandmanager は USB の音の書き換えも重ねるので、ここでは中間のファイル (.308) に書き出す
+sh "$ROOT/tools/circle_xhci_cmd_patch.sh" "$ROOT/external/circle/$XHCICMD" "$XHCICMD.308" "$ROOT/external/circle/$XHCICMDH" "$XHCICMDH.308" \
   "$ROOT/external/circle/$XHCIDEV" "$XHCIDEV.308"
-for f in "$XHCICMD" "$XHCICMDH"; do
+# USB の音の出力 (#650。理由は tools/circle_iso_patch.sh に書いた): 音の機器のドライバを baremetal/usb_audio.cpp のものにし、
+# xHCI のアイソクロナス転送を直す
+USBFAC=lib/usb/usbdevicefactory.cpp
+USBREQ=include/circle/usb/usbrequest.h
+XHCIEV=lib/usb/xhcieventmanager.cpp
+XHCIEPH=include/circle/usb/xhciendpoint.h
+sh "$ROOT/tools/circle_iso_patch.sh" "$ROOT/external/circle/$USBFAC" "$USBFAC.tmp" "$ROOT/external/circle/$USBREQ" "$USBREQ.tmp" \
+  "$ROOT/external/circle/$XHCIEV" "$XHCIEV.tmp" "$ROOT/external/circle/$XHCIEPH" "$XHCIEPH.tmp" "$XHCIEP.286" "$XHCIEP.tmp" \
+  "$XHCICMDH.308" "$XHCICMDH.tmp" "$XHCICMD.308" "$XHCICMD.tmp"
+rm "$XHCIEP.286" "$XHCICMD.308" "$XHCICMDH.308"
+for f in "$USBFAC" "$USBREQ" "$XHCIEV" "$XHCIEPH" "$XHCIEP" "$XHCICMD" "$XHCICMDH"; do
   if cmp -s "$f.tmp" "$f"; then rm "$f.tmp"; else mv "$f.tmp" "$f"; fi
 done
 # USB シリアルのドライバ (CUSBSerialHostDevice。CDC もこれを継ぐ) に、待たずに送る関数と、受信の転送を出したままにする
@@ -204,6 +221,18 @@ sh "$ROOT/tools/circle_fuk_patch.sh" "$ROOT/external/circle/$USHCPP" "$USHCPP.tm
   "$XHCIDEV.308" "$XHCIDEV.tmp"
 rm "$XHCIDEV.308"
 for f in "$USHCPP" "$USHH" "$XHCIDEV"; do
+  if cmp -s "$f.tmp" "$f"; then rm "$f.tmp"; else mv "$f.tmp" "$f"; fi
+done
+# USB MIDI のドライバ (CUSBMIDIHostDevice) に、待たずに送る関数を、CUSBDevice に、つないだときに読んだ製品名を覚える所を足す。
+# MIDI を USB MIDI の機器に送る midi_out=usb に使う
+# (#649。理由は tools/circle_usbmidi_patch.sh に書いた)
+UMIDICPP=lib/usb/usbmidihost.cpp
+UMIDIH=include/circle/usb/usbmidihost.h
+USBDEVH=include/circle/usb/usbdevice.h
+sh "$ROOT/tools/circle_usbmidi_patch.sh" "$ROOT/external/circle/$UMIDICPP" "$UMIDICPP.tmp" "$ROOT/external/circle/$UMIDIH" "$UMIDIH.tmp" \
+  "$USBDEV.308" "$USBDEV.tmp" "$ROOT/external/circle/$USBDEVH" "$USBDEVH.tmp"
+rm "$USBDEV.308"
+for f in "$UMIDICPP" "$UMIDIH" "$USBDEV" "$USBDEVH"; do
   if cmp -s "$f.tmp" "$f"; then rm "$f.tmp"; else mv "$f.tmp" "$f"; fi
 done
 # Pi 4 / Pi 400 の Ethernet: 送信クロックを MAC で遅らせる (#356。Pi 400 で送信の 2〜6 割が失われた。理由は
@@ -257,7 +286,7 @@ fi
 # 自動で有効にする (include/circle/sysconfig.h)。GCC は整数の 64 ビットの読み書きにも VFP のレジスタを使うことがあり、
 # 退避しないと、割り込みの処理が X68000 の計算の途中の値を壊す
 if [ "$N" = 1 ]; then SAVE_VFP=1; else SAVE_VFP=; fi
-CONFIG="$OPTS shim=$SHIM depth=32 fastseek=1 nocalibrate=1 msdelayhook=1 qemudwc2nak=1 qemuudpclosed=1 ufd1024=1 dmaresync=3 hotplug308=2 fuk295=1${UFD_WRITE:+ ufdwrite=1}${WIFI:+ wifi=1}${SAVE_VFP:+ savevfp=1}${LINUX_GCC:+ nooutlineatomics=1 nounwind=1 nopie=1}"
+CONFIG="$OPTS shim=$SHIM depth=32 fastseek=1 nocalibrate=1 msdelayhook=1 qemudwc2nak=1 qemuudpclosed=1 ufd1024=1 dmaresync=3 hotplug308=2 fuk295=1 iso650=4 umidi649=2${UFD_WRITE:+ ufdwrite=1}${WIFI:+ wifi=1}${SAVE_VFP:+ savevfp=1}${LINUX_GCC:+ nooutlineatomics=1 nounwind=1 nopie=1}"
 if [ ! -f .pix68k-config ] || [ "$(cat .pix68k-config)" != "$CONFIG" ]; then
   # 設定をやり直している間は .pix68k-config を置かない。途中で失敗したとき、次のビルドが前の設定のまま
   # configure を飛ばさないようにする (書くのは、この if の最後まで成功したとき)

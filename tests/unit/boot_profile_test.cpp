@@ -297,11 +297,12 @@ void testOsdBarsProfile() {
     auto warn = [](bool, const char*, const char*, SettingResult) {};
     auto bad = [](bool, const char*) {};
     ConfigText base, prof;
-    load(base, "osd = on\nosd_bars = on\n");
+    load(base, "osd = on\nosd_bars = on\ncursor_numpad = on\n");
     load(prof, "cpu = 68060\nsc0 = CBXNEW.HDS\n");
     Settings s;
     readProfileSettings(base, &prof, s, false, warn, bad);
     CHECK_EQ(s.osdBars, 1); // 受け継ぐ
+    CHECK_EQ(s.cursorNumpad, 1); // cursor_numpad= も共通の項目 (#676)
     ConfigText prof2;
     load(prof2, "osd_bars = off\n");
     Settings s2;

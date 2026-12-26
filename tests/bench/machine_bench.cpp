@@ -47,9 +47,9 @@
 //
 // 時刻は aarch64 では仮想カウンタ (cntvct_el0) を直接読む (Pi 3 では 19.2MHz、1 回数ナノ秒)。
 // Pi (Linux) では次のようにビルドする (ベアメタルと同じ -O2):
-//   g++ -O2 -mcpu=cortex-a53 -std=c++17 -fno-exceptions -fno-rtti -Isrc tests/bench/machine_bench.cpp
-//       src/m68k/*.cpp src/x68k/*.cpp -o machine_bench -lpthread
-//   (68000 だけにするなら -DPIX68K_NO_CPU020 を付け、src/m68k/m68k.cpp だけを渡す)
+//   g++ -O2 -mcpu=cortex-a53 -std=c++17 -fno-exceptions -fno-rtti -Isrc -Iexternal/yac68k/include tests/bench/machine_bench.cpp
+//       external/yac68k/src/{m68k,m68k_state,fpu,fpu_arith,fpu_clocks,fpu_decimal,fpu_functions,fpu_registers,mc68881}.cpp src/m68k/*.cpp src/x68k/*.cpp -o machine_bench -lpthread
+//   (68000 だけにするなら -DPIX68K_NO_CPU020 -DPIX68K_NO_FPU_BOARD を付け、src/m68k/*.cpp と src/x68k/fpu_board.cpp を渡さない)
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

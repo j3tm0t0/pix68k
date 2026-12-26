@@ -229,6 +229,10 @@ void testOpmRestart(int cpu) {
 } // namespace
 
 int main() {
+    if (!x68k::Config::has020()) { // 68030 / 68060 だけの試験
+        printf("no 68030 / 68060 in this build; skipped\n");
+        return 77;
+    }
     for (int cpu : {68030, 68060}) {
         testPeriodic(cpu);
         testRestart(cpu);

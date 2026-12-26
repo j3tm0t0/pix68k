@@ -72,7 +72,7 @@ void Cpu020::accessFault(uint32_t addr, uint32_t cause, bool write, int fc, bool
     inTableWalk_ = false;
     if (inException_) { // 例外のスタックを積んでいる途中 (ダブルフォルト)
         halted_ = true;
-        M68K_LONGJMP(abort_, 1);
+        YAC68K_LONGJMP(abort_, 1);
     }
     if (splitDepth_ && !fetch) {
         // 分けて行っているアクセスの途中: 元のアクセスのアドレスと大きさを積む。MA を立てるのは 2 回目以降の転送で
@@ -98,7 +98,7 @@ void Cpu020::accessFault(uint32_t addr, uint32_t cause, bool write, int fc, bool
     inAddrErr_ = true;
     exception(2, 4, pc0_, faultAddr, fslw);
     inAddrErr_ = false;
-    M68K_LONGJMP(abort_, 1);
+    YAC68K_LONGJMP(abort_, 1);
 }
 
 // 表のデスクリプタを読み書きする。busCycle_ は表を引くもとになったアクセスの大きさのまま変えない (アクセスエラーの FSLW に積む)

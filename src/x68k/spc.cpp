@@ -256,7 +256,7 @@ void Spc::releaseAck() {
     ack_ = ackValid_ = false;
     if (!answered) return;
     if (tphase_ & PSNS_IO) took();
-    else if (tphase_ == PH_DATA_OUT) stored(); // バイトは Set ACK のときに入れてある
+    else if (tphase_ == PH_DATA_OUT) stored(ackByte_); // バイトは Set ACK のときに入れてある
     else gave(ackByte_);
 }
 
@@ -455,6 +455,7 @@ void Spc::dropBus() {
     src_ = SRC_NONE;
     writing_ = false;
     pos_ = len_ = 0;
+    if (cd_) cd_->modeSelectForget();
 }
 
 // ターゲットがバスを放す (コマンドの終わり)。PCTL の bit7 が 1 なら Disconnected の割り込み
@@ -536,7 +537,7 @@ void Spc::gave(uint8_t v) {
         break;
     case PH_DATA_OUT: // マニュアル転送のデータアウト
         store(v);
-        stored();
+        stored(v);
         break;
     default: break;
     }
@@ -548,18 +549,37 @@ void Spc::store(uint8_t v) {
         cursor_.at(pos_) = v;
         disk_[target_]->markDirty(cursor_.base() + pos_);
     } else if (pos_ < sizeof buf_) {
-        buf_[pos_] = v; // MODE SELECT のパラメータ (使わない。256 バイトを超えた分は捨てる)
+        buf_[pos_] = v; // MODE SELECT のパラメータ (256 バイトを超えた分は捨てる。CD-ROM 装置は stored() で全部を読む)
     }
 }
 
 // データアウトのバイトを入れ終えた: 次のバイトか、ステータスへ
-void Spc::stored() {
-    if (++pos_ >= len_) good();
+void Spc::stored(uint8_t v) {
+    const bool cdParameter = src_ == SRC_BUF && isCdrom(target_); // CD-ROM 装置のデータアウトは MODE SELECT だけ
+    if (cdParameter) cd_->modeSelectByte(v);
+    if (++pos_ < len_) return;
+    if (cdParameter) cdModeSelect();
+    else good();
+}
+
+// CD-ROM 装置の MODE SELECT(6) / (10) のパラメータを受け取り終えた (SCSI-2 の 8.2.8、8.2.9)。ページ 0Eh (オーディオの制御) だけを
+// 反映し、ヘッダ、ブロックディスクリプタ、ほかのページの値は見ずに捨てる。断るときは何も変わらない:
+//   ヘッダ、ブロックディスクリプタ、ページの途中で終わっている: PARAMETER LIST LENGTH ERROR
+//   ページ 0Eh の長さが MODE SENSE で返す長さと違う: INVALID FIELD IN PARAMETER LIST
+// PF (ページ形式) が 0 のときの中身を、規格は装置ごとの形としている。Sony CDU-541 と Texel DM-xx28 は PF を見ないので、
+// ページの並びとして読めれば PF = 1 と同じに反映する。読めなければ、エラーにせず何もしない。
+// 次の送り方は、規格 (8.2.8) ではエラーだが、受け取って捨てていたときは GOOD だったので、互換性のために受け入れる:
+//   SP = 1 (保存はしない)、予約のビットと PS が 1、変えられない項目 (Immed など) や扱えないブロックディスクリプタ (値は変わらない)、
+//   ページの並びのあとに余った 1 バイトの 0
+void Spc::cdModeSelect() {
+    const uint8_t asc = cd_->modeSelectEnd();
+    if (asc && (cdb_[1] & 0x10)) check(KEY_ILLEGAL, asc);
+    else good();
 }
 
 // メッセージアウト (SCSI-2 の 6.1.9.2、6.6)。ATN が出ている間はメッセージを受け取り続け、戻ったらコマンドフェーズへ。
 //   IDENTIFY ($80-$FF): 論理ユニット番号を覚える (ディスコネクトの許可は使わない)
-//   ABORT ($06)、BUS DEVICE RESET ($0C): バスフリーにする
+//   ABORT ($06)、BUS DEVICE RESET ($0C): バスフリーにする。BUS DEVICE RESET では装置もリセットする
 //   拡張メッセージ ($01、長さ、中身。同期転送の相談など): 受け取ってから MESSAGE REJECT ($07) を返す
 //   ほか (NO OPERATION など) は何もしない
 void Spc::message(uint8_t v) {
@@ -582,7 +602,10 @@ void Spc::message(uint8_t v) {
         msgExt_ = 1;
         return;
     } else if (v == 0x06 || v == 0x0c) {
-        if (v == 0x0c) memset(sense_[target_], 0, sizeof sense_[target_]);
+        if (v == 0x0c) {
+            memset(sense_[target_], 0, sizeof sense_[target_]);
+            if (isCdrom(target_)) cd_->deviceReset();
+        }
         busFree();
         return;
     }
@@ -670,10 +693,10 @@ void Spc::requestSense() {
         asc = ASC_NO_LUN;
         ascq = 0;
     } else if (!code && cd) {
-        if (cd_->takeAttention()) {
-            // 媒体を入れ替えたあとの最初のコマンドが REQUEST SENSE なら、ここで UNIT ATTENTION を知らせる
+        if (const uint8_t attention = cd_->takeAttention()) {
+            // 媒体の入れ替えか BUS DEVICE RESET のあとの最初のコマンドが REQUEST SENSE なら、ここで UNIT ATTENTION を知らせる
             key = KEY_ATTENTION;
-            asc = ASC_MEDIUM_CHANGED;
+            asc = attention;
         } else if (cd_->audioStatus() == CdDrive::AUDIO_PLAY || cd_->audioStatus() == CdDrive::AUDIO_PAUSED) {
             // 再生の状態: NO SENSE で、クオリファイアがオーディオステータス (SCSI-2 の表 71 の 00h 11h、00h 12h)
             ascq = cd_->audioStatus();
@@ -692,17 +715,28 @@ void Spc::inquiry() {
 }
 
 // CD-ROM 装置の MODE SENSE(6) / (10) (x68k/scsi_disk.h の modeSenseData())。ページ 01h (読み出しのエラー回復)、
-// 0Dh (CD-ROM のパラメータ)、0Eh (オーディオの制御) を持つ (SCSI-2 の 14.3.3、表 268、271、273)
+// 0Dh (CD-ROM のパラメータ)、0Eh (オーディオの制御) を持つ (SCSI-2 の 14.3.3)。
+// ページ 0Eh は PC = 0 で今の値、PC = 1 で変えられるビット、PC = 2 で既定の値を返す
 void Spc::cdModeSense() {
     static const uint8_t kCdPages[][MODE_PAGE_BYTES] = {
         {0x01, 0x06, 0, 0, 0, 0, 0, 0},
-        {0x0d, 0x06, 0, 0x0d, 0, 60, 0, 75},                               // 1 分 = 60 秒、1 秒 = 75 フレーム
-        {0x0e, 0x0e, 0x04, 0, 0, 0, 0, 0, 0x01, 0xff, 0x02, 0xff, 0, 0, 0, 0}, // Immed、出力 0 / 1 はチャネル 0 / 1、音量は最大
+        {0x0d, 0x06, 0, 0x0d, 0, 60, 0, 75}, // 1 分 = 60 秒、1 秒 = 75 フレーム
+        {0x0e, 0x0e, 0x04, 0, 0, 0, 0, 0, 0x01, 0xff, 0x02, 0xff, 0, 0, 0, 0}, // 既定の値 (PC = 2)
     };
+    uint8_t pages[3][MODE_PAGE_BYTES];
+    memcpy(pages, kCdPages, sizeof pages);
+    const uint8_t pc = cdb_[2] >> 6;
+    if (pc == 0) {
+        cd_->audioPage(pages[2]);
+    } else if (pc == 1) {
+        for (int i = 0; i < 2; i++) // ページ 01h と 0Dh に、変えられるビットはない
+            for (uint32_t k = 2; k < 8; k++) pages[i][k] = 0;
+        CdDrive::audioPageChangeable(pages[2]);
+    }
     const BlockDescriptor desc = {0x01, cd_->blocks(), 2048};
     uint32_t len = 0;
     uint8_t asc = 0;
-    if (!modeSenseData(buf_, cdb_, kCdPages, 3, desc, false, len, asc)) check(KEY_ILLEGAL, asc);
+    if (!modeSenseData(buf_, cdb_, pages, 3, desc, false, len, asc, pc == 1)) check(KEY_ILLEGAL, asc);
     else dataIn(SRC_BUF, len);
 }
 
@@ -857,8 +891,8 @@ void Spc::executeCd() {
     const uint8_t op = cdb_[0];
     // 媒体を入れ替えたあとの最初のコマンドは UNIT ATTENTION (SCSI-2 の 7.9)。再生がエラーで止まっていたら、
     // 次のコマンドに遅れて知らせる (エラーコード 71h。SCSI-2 の 14.1.3)
-    if (cd_->takeAttention()) {
-        check(KEY_ATTENTION, ASC_MEDIUM_CHANGED);
+    if (const uint8_t attention = cd_->takeAttention()) {
+        check(KEY_ATTENTION, attention);
         return;
     }
     uint8_t key = 0, asc = 0;
@@ -870,21 +904,32 @@ void Spc::executeCd() {
     switch (op) {
     case OP_MODE_SENSE6:
     case OP_MODE_SENSE10: cdModeSense(); return;
-    case OP_MODE_SELECT6: dataOut(SRC_BUF, cdb_[4]); return;        // MODE SELECT(6): パラメータは受け取るだけ
-    case OP_MODE_SELECT10: dataOut(SRC_BUF, be16(cdb_ + 7)); return; // MODE SELECT(10)
+    case OP_MODE_SELECT6: // 受け取り終えたら cdModeSelect()
+        if (cdb_[4]) cd_->modeSelectBegin(false);
+        dataOut(SRC_BUF, cdb_[4]);
+        return;
+    case OP_MODE_SELECT10:
+        if (be16(cdb_ + 7)) cd_->modeSelectBegin(true);
+        dataOut(SRC_BUF, be16(cdb_ + 7));
+        return;
     case OP_SEND_DIAGNOSTIC: good(); return;                           // SEND DIAGNOSTIC
     case OP_PREVENT_ALLOW: // Prevent (bit0) で取り出しを禁止する
         cd_->setPrevent((cdb_[4] & 1) != 0);
         good();
         return;
-    case OP_START_STOP_UNIT: { // START STOP UNIT: LoEj (bit1) があればトレイを動かす。なければ、Start = 0 で再生を止める
+    case OP_START_STOP_UNIT: {
+        // START STOP UNIT: LoEj (bit1) があればトレイを動かす。なければ、Start の値によらず再生を止める (一時停止中も)。
+        // Start = 1 は「使える状態にする」で、SCSI-2 は再生がどうなるかを書いていない。東芝の CD-ROM 装置 (SCSI-2 の仕様書
+        // Ver. 5.0 の 5-3.12) は、回転させてからトラックの上で待つ状態になる。Sony CDU-541 (5.2.33) は最後の番地へシークし、
+        // 再生を止めないコマンドの一覧 (4-12 ページ) にもない。CDDRV.SYS と SUSIE.x は、演奏の停止をこの Start = 1 で送る。
+        // トレイが閉じているときの LoEj = 1、Start = 1 は何もしない (再生も続く)
         const bool loej = (cdb_[4] & 2) != 0, start = (cdb_[4] & 1) != 0;
         if (loej && !start && cd_->prevented()) {
             check(KEY_ILLEGAL, ASC_REMOVAL_PREVENTED, 0x02);
             return;
         }
         if (loej) cd_->setTray(!start);
-        else if (!start) cd_->stop();
+        else cd_->stop();
         good();
         return;
     }
@@ -988,7 +1033,7 @@ void Spc::executeCd() {
         //   始まりのインデックス 0: プリギャップの始まりから (規格は 0 のときを決めていない)
         //   始まりのインデックス 1: プリギャップのあとの最初のブロックから
         //   始まりのインデックス 2 以上: トラックにないインデックス。SOTC = 0 なので、次のトラックの始まりから
-        //     (エラーではない)。終わりが同じトラックか、次のトラックがなければ、鳴らすところがないので、
+        //     (エラーではない。SOTC = 1 なら、再生せずにエラーにする)。終わりが同じトラックか、次のトラックがなければ、鳴らすところがないので、
         //     何もせずに正常に終わる (PLAY AUDIO MSF の、始まりと終わりが同じときと同じ)
         //   終わりのインデックス: 0 でも 1 以上でも、終わりのトラックの終わりまで (0 は正しい値ではないが、
         //     0 のまま送るドライバでも鳴るように、受け付ける)
@@ -999,6 +1044,10 @@ void Spc::executeCd() {
             if (toc.tracks[i].number <= cdb_[7]) last = i;
         }
         if (first < 0 || last < first) {
+            check(KEY_ILLEGAL, ASC_BAD_CDB_FIELD);
+            break;
+        }
+        if (cdb_[5] > 1 && cd_->stopOnTrackCrossing()) {
             check(KEY_ILLEGAL, ASC_BAD_CDB_FIELD);
             break;
         }

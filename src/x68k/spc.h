@@ -186,7 +186,7 @@ private:
     void took();
     void gave(uint8_t v);
     void store(uint8_t v);
-    void stored();
+    void stored(uint8_t v);
     void message(uint8_t v);
     void execute(); // そろったコマンドを実行する
     bool lunZero() const { return (identified_ ? lun_ : cdb_[1] >> 5) == 0; }
@@ -195,6 +195,7 @@ private:
     void requestSense();
     void inquiry();
     void cdModeSense();
+    void cdModeSelect(); // CD-ROM 装置の MODE SELECT のパラメータを受け取り終えた
     void cdRead(uint32_t lba, uint32_t count);
     void cdReadToc();
     void cdSubChannel();

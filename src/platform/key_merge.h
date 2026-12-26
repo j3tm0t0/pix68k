@@ -44,6 +44,11 @@ public:
         slots_[slot].mods = 0;
         memset(slots_[slot].down, 0, sizeof slots_[slot].down);
     }
+    static constexpr int SLOTS = N;
+    // キーボード slot がキー u を押しているか
+    bool holds(int slot, uint8_t u) const {
+        return slot >= 0 && slot < N && ((slots_[slot].down[u >> 3] >> (u & 7)) & 1) != 0;
+    }
     // すべてのキーボードを合わせた修飾キーと、押しているキー (修飾キーを除く usage ごとの 1 ビット)
     void merged(uint8_t& mods, uint8_t down[32]) const {
         mods = 0;

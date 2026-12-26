@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="pix68k">
+<!-- pix68k のロゴ。(c) pix68k project、CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)。tools/gen_logo.py が作った (手で直さない) -->
+  <rect x="0" y="0" width="64" height="64" rx="10" fill="#b8234f"/>
+  <rect x="8" y="4" width="48" height="20" fill="#2a0a14"/>
+  <rect x="12" y="8" width="8" height="4" fill="#f2c14e"/>
+  <rect x="12" y="16" width="8" height="4" fill="#f2c14e"/>
+  <rect x="28" y="8" width="8" height="4" fill="#f2c14e"/>
+  <rect x="28" y="16" width="8" height="4" fill="#f2c14e"/>
+  <rect x="44" y="8" width="8" height="4" fill="#f2c14e"/>
+  <rect x="44" y="16" width="8" height="4" fill="#f2c14e"/>
+  <rect x="12" y="32" width="20" height="20" fill="#dfe3ea"/>
+  <rect x="48" y="28" width="16" height="8" fill="#dfe3ea"/>
+  <rect x="48" y="44" width="16" height="8" fill="#dfe3ea"/>
+</svg>

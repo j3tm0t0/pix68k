@@ -132,17 +132,27 @@ void testClickAndOverflow() {
     CHECK_EQ(s.read(3), 0x00);
 }
 
-// 溜めた移動量に足すとき、int の範囲を超える値が来てもあふれない (切り詰めてから足す)
+// 溜めた量は int の範囲で飽和する (pix68k の決めごと)。向きは変わらず、送るデータは端の値になる
 void testHugeMove() {
     printf("huge move does not overflow\n");
+    Scc s;
     Mouse m;
+    setupScc(s, m);
     m.onMouse(1000, -1000, 0);
-    m.onMouse(INT_MAX, INT_MIN, 0);
-    CHECK_EQ(m.pendingDx(), 1 << 20);
-    CHECK_EQ(m.pendingDy(), -(1 << 20));
-    m.onMouse(INT_MAX, INT_MIN, 0);
-    CHECK_EQ(m.pendingDx(), 1 << 20);
-    CHECK_EQ(m.pendingDy(), -(1 << 20));
+    for (int i = 0; i < 5; i++) {
+        m.onMouse(INT_MAX, INT_MIN, 0);
+        CHECK_EQ(m.pendingDx() == INT_MAX, true);
+        CHECK_EQ(m.pendingDy() == INT_MIN, true);
+    }
+    // 飽和したあとも、逆向きの動きはそのまま足す
+    m.onMouse(-5, 7, 0);
+    CHECK_EQ(m.pendingDx() == INT_MAX - 5, true);
+    CHECK_EQ(m.pendingDy() == INT_MIN + 7, true);
+    request(s);
+    m.update(1u << 20, s);
+    CHECK_EQ(s.read(3), Mouse::ST_X_OVER | Mouse::ST_Y_UNDER);
+    CHECK_EQ(s.read(3), 0x7f);
+    CHECK_EQ(s.read(3), 0x80);
 }
 
 } // namespace

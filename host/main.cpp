@@ -12,6 +12,8 @@
 //   --no-sram        SRAM のファイルを読み書きしない
 //   --no-boot-warn   SRAM からの起動と、FD のブートセクタの書き換えを知らせない (設定ファイルの boot_warn=off)
 //   --screenshot F   終了時の画面を PPM で書き出す
+//   --ts6bga 0|1|2   TS-6BGA 互換の VRAM 窓を $EE0000 (1) か $EF0000 (2) に置く (0 はつながない)
+//   --ts6bga-screenshot F  終了時の TS-6BGA の VRAM を元の解像度の PPM で書き出す (--ts6bga 1|2 が要る)
 //   --type TEXT      起動して --type-after フレーム (既定 900) たったら、TEXT をキーボードから打つ (\n は改行)
 //   --no-audio       音を出さない (--no-wait のときも出さない)
 //   --wav FILE       音を出す代わりに、48kHz の WAV に書く (--no-wait でも書ける)
@@ -54,6 +56,8 @@
 //   --cyber-swap     サイバースティックにしたポートで、左スティックをスティック、右スティックの上下をスロットルにする
 //                    (設定ファイルの cyber_swap=on。既定は右スティックがスティック)
 //   --cyber-invert-y サイバースティックにしたポートで、スティックの上下を反転する (設定ファイルの cyber_invert_y=on)
+//   --cursor-numpad  カーソルキーをテンキーの 8 / 2 / 4 / 6 として X68000 に送る (設定ファイルの cursor_numpad=on。
+//                    --no-cursor-numpad で打ち消す)
 //   --hold-key U:N   試験用。N 回めから、usage が U (16 進) のキーを押したままにする (押し続けないと読まれないキーのため。e3 は OPT.1)
 //   --cyber-debug    サイバースティックにしたポートについて、ゲームコントローラから読んだ軸、覚えた中央、X68000 に渡す値を
 //                    標準エラーに出す (1 秒に 4 回まで。環境変数 PIX68K_CYBER_DEBUG でも同じ)
@@ -75,7 +79,7 @@
 //   --scale-down F   画面を縮小して出すときの補間 (設定ファイルの scale_down=)。nearest、linear、area (CPU の面積平均。既定)
 //   --stereo-swap    左右の目を入れ替える (設定ファイルの stereo_swap=on。--no-stereo-swap で打ち消す)
 //   --neptune        ネットワークボード Neptune-X (NE2000 互換、$ECE000) をつなぐ (--no-neptune で外す)
-//   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME。host_ether.h)。--neptune も付けたことになる
+//   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME、nat (Windows 版を除く)。host_ether.h)。--neptune も付けたことになる
 //   --neptune-mac M  ボードの MAC アドレス (既定 02:68:6b:00:00:01)
 //   --rs232c SPEC    RS-232C (SCC のチャネル A) の相手 (設定ファイルの rs232c=)。tcp:PORT で 127.0.0.1 の PORT に待ち受け、
 //                    tcp:ADDR:PORT で ADDR に待ち受ける。off (既定) はつながない (host_serial.h)
@@ -212,13 +216,17 @@ static inline char* realpath(const char* p, char* out) {
 #include "host_serial.h"
 #include "real_floppy_dev.h"
 #include "alsa_midi.h"
+#include "window_icon.h"
 
 #include "platform/crt_effect.h"
 #include "platform/cyber_usb.h"
 #include "platform/input_map.h"
 #include "platform/boot_profile.h"
 #include "platform/cue_sheet.h"
+#include "platform/key_remap.h"
 #include "platform/menu.h"
+#include "platform/menu_glyphs.h"
+#include "platform/menu_paint.h"
 #include "platform/mixer.h"
 #include "platform/osd.h"
 #include "platform/boot_warn.h"
@@ -298,6 +306,12 @@ public:
         // 選ばれている間だけ効き、Alt + Tab は使える (SDL_HINT_ALLOW_ALT_TAB_WHILE_GRABBED の既定)
         SDL_SetWindowKeyboardGrab(window_, SDL_TRUE);
 #endif
+        // ウィンドウのアイコン (host/window_icon.h。macOS では Dock のアイコンも変わる)。作れなければ既定のまま
+        if (SDL_Surface* icon = SDL_CreateRGBSurfaceFrom(const_cast<uint32_t*>(kWindowIcon), kWindowIconSize, kWindowIconSize, 32,
+                                                         kWindowIconSize * 4, 0xff000000u, 0x00ff0000u, 0x0000ff00u, 0x000000ffu)) {
+            SDL_SetWindowIcon(window_, icon);
+            SDL_FreeSurface(icon);
+        }
         // 速さは X68000 の時間に合わせるので、ホストの垂直同期 (60Hz) は待たない
         renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_ACCELERATED);
         if (!renderer_) renderer_ = SDL_CreateRenderer(window_, -1, SDL_RENDERER_SOFTWARE);
@@ -885,7 +899,16 @@ public:
             case SDL_MOUSEBUTTONDOWN:
             case SDL_MOUSEBUTTONUP: mouseButton(e.button); break;
             case SDL_WINDOWEVENT:
-                if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) setCapture(false);
+                if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                    setCapture(false);
+                    // SDL は、フォーカスを失うときに、押しているキーの SDL_KEYUP をこのイベントの前に出すので、ふつうは残っていない。
+                    // 残っていれば、ここで離す (cursorNumpad_ が覚えている押したキーも、これで空になる)
+                    releaseSentKeys();
+                    if (keyJoy_) {
+                        keyJoy_ = 0;
+                        updateJoysticks();
+                    }
+                }
                 break;
             case SDL_CONTROLLERDEVICEADDED: openPad(e.cdevice.which); break;
             // SDL の表にないジョイスティックは SDL_CONTROLLERDEVICEADDED が来ないので、USB の CYBER STICK はこちらで開く
@@ -987,6 +1010,7 @@ public:
         if (menuOpen()) {
             // メニューには押したときと、上下左右の OS のキーリピートを渡す (↑↓ を押し続けて動かせるように)。ほかのキーの
             // 繰り返しは渡さない (F12 や Enter を押し続けて、閉じる前の確かめをそのまま通り抜けないように。#536)
+            if (down) guide_ = platform::MENU_GUIDE_KEYBOARD;
             if (down && (!repeat || platform::MenuKeyRepeat::repeats(sc))) menu_->key(sc);
             return;
         }
@@ -1006,6 +1030,7 @@ public:
             return;
         }
         if (down && menu_ && platform::isMenuKey(sc, true)) {
+            guide_ = platform::MENU_GUIDE_KEYBOARD;
             openMenu();
             return;
         }
@@ -1030,11 +1055,13 @@ public:
                 return;
             }
         }
-        sink_.onKey(sc, down);
+        sendKey(sc, down);
         setSent(sc, down);
         if (down) releaseMouseByKeys();
     }
 
+    // 最後にメニューを操作した機器 (操作の案内に使う)
+    platform::MenuGuide guide() const { return guide_; }
     // メニューかミキサーを閉じたあとに呼ぶ (ゲームコントローラの今の状態を X68000 に送り直す)
     void refresh() { updateJoysticks(); }
     // サイバースティックにしたポート (joy1= / joy2= が cyber)
@@ -1076,6 +1103,8 @@ public:
         cyberLearn_ = false;
     }
     void setCyberFlags(unsigned flags) { cyberFlags_ = flags; } // platform::CyberFlag (cyber_swap= / cyber_invert_y=)
+    // cursor_numpad= の値。設定メニューが書き換えたら次のキーから反映するよう、キーを送るたびに読む
+    void setCursorNumpad(const bool* on) { cursorNumpadOn_ = on; }
     void setCyberUsbDeadzone(int percent) { cyberUsbDeadzone_ = percent; } // cyber_usb_deadzone=
     // ゲームコントローラの Start + Select (Back) を押したときに呼ぶもの (X68000 のリセット)
     void setPadReset(std::function<void()> onReset) { onPadReset_ = onReset; }
@@ -1123,13 +1152,21 @@ private:
         updateJoysticks();
     }
     void releaseKeys() {
+        releaseSentKeys();
+        keyJoy_ = 0;
+        padLastKey_ = 0;
+    }
+    // X68000 に押したと送ったキーを、すべて離す
+    void releaseSentKeys() {
         for (int u = 0; u < 256; u++)
             if (sent((uint8_t)u)) {
                 setSent((uint8_t)u, false);
-                if (!(joyKeys_ && joyKeyBit((uint8_t)u))) sink_.onKey((uint8_t)u, false);
+                if (!(joyKeys_ && joyKeyBit((uint8_t)u))) sendKey((uint8_t)u, false);
             }
-        keyJoy_ = 0;
-        padLastKey_ = 0;
+    }
+    // X68000 にキーを送る (cursor_numpad=on なら、カーソルキーをテンキーにする)
+    void sendKey(uint8_t sc, bool down) {
+        if (const uint8_t u = cursorNumpad_.event(sc, down, cursorNumpadOn_ && *cursorNumpadOn_)) sink_.onKey(u, down);
     }
     static bool joyKeyBit(uint8_t sc) {
         return sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT ||
@@ -1224,7 +1261,7 @@ private:
         updateJoysticks();
     }
 
-    // Guide、Back、Start を TGamePadButton の Home、Select、Start のビットにする (platform::PadPairInput)
+    // Guide、Back、Start、L1、R1 を TGamePadButton の Home、Select、Start、L1、R1 のビットにする (platform::PadPairInput)
     // ボタンを押しているか。tap は、前のフレームのあとに押したボタン (padTap_。もう離していても、押したことにする)
     // 任天堂の並びのゲームコントローラ (Switch の Pro コントローラなど) か。SDL は刻印のとおり、上のボタンを X、左のボタンを
     // Y で返す。連射とサイバースティックの C / D はボタンの位置で決めるので、X と Y を入れ替えて読む
@@ -1258,7 +1295,22 @@ private:
         // 入れると、Back を離してから Start を押しても、同じ poll() に収まれば同時に押したことになってしまう)
         if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_BACK)) v |= platform::PadMenuInput::SELECT_BITS;
         if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_START)) v |= platform::PadResetCombo::START_BITS;
+        if (padPressed(p, tap, SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) v |= platform::PadMenuInput::PAGE_UP_BITS;
+        if (padPressed(p, tap, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) v |= platform::PadMenuInput::PAGE_DOWN_BITS;
         return v;
+    }
+
+    static bool padSony(SDL_GameController* p) {
+        bool sony = false;
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+        const SDL_GameControllerType type = SDL_GameControllerGetType(p);
+        sony = type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4;
+#endif
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        sony = sony || SDL_GameControllerGetType(p) == SDL_CONTROLLER_TYPE_PS5;
+#endif
+        (void)p;
+        return sony;
     }
 
     static uint8_t padBits(SDL_GameController* p, uint32_t tap, uint8_t* turbo = nullptr) {
@@ -1275,14 +1327,7 @@ private:
         if (btn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT) || ax > dead) v |= Sink::JOY_RIGHT;
         // ソニーのゲームパッド (DualShock など) は、○ をトリガ A (メニューでは決定)、× をトリガ B (戻る) にする
         // (ベアメタル版の platform::GamePadInput::sony と同じ)。SDL の A は下のボタン (×)、B は右のボタン (○)
-        bool sony = false;
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-        const SDL_GameControllerType type = SDL_GameControllerGetType(p);
-        sony = type == SDL_CONTROLLER_TYPE_PS3 || type == SDL_CONTROLLER_TYPE_PS4;
-#endif
-#if SDL_VERSION_ATLEAST(2, 0, 14)
-        sony = sony || SDL_GameControllerGetType(p) == SDL_CONTROLLER_TYPE_PS5;
-#endif
+        const bool sony = padSony(p);
         const SDL_GameControllerButton a = sony ? SDL_CONTROLLER_BUTTON_B : SDL_CONTROLLER_BUTTON_A;
         const SDL_GameControllerButton b = sony ? SDL_CONTROLLER_BUTTON_A : SDL_CONTROLLER_BUTTON_B;
         // SDL の Y (上のボタン、△) はトリガ A の連射、X (左のボタン、□) はトリガ B の連射 (ベアメタル版と同じ。
@@ -1401,6 +1446,11 @@ private:
             }
         }
         const platform::PadPairInput::Result r = padInput_.update(in, wasOpen);
+        if (r.open || r.nEvents > 0) {
+            // 操作の案内は、メニューを操作したパッドに合わせる
+            const int from = r.from;
+            guide_ = pads_[from] && !cyberUsb_[from] && padSony(pads_[from]) ? platform::MENU_GUIDE_PAD_SONY : platform::MENU_GUIDE_PAD;
+        }
         // 1 台目でメニューを閉じたら、2 台目のキーは渡さない
         for (int e = 0; e < r.nEvents && inputToMenu(); e++) {
             menuKey(r.events[e]);
@@ -1538,6 +1588,8 @@ private:
 
     Sink& sink_;
     bool joyKeys_;
+    const bool* cursorNumpadOn_ = nullptr;
+    platform::CursorNumpadKeys cursorNumpad_; // カーソルキーをテンキーとして送る (cursor_numpad=)
     platform::Menu* menu_;
     platform::Mixer* mixer_;
     platform::MouseButtonMask mouseMask_;
@@ -1549,6 +1601,7 @@ private:
     std::function<void()> onPadReset_;
     std::function<void()> onFullscreen_;
     platform::PadPairInput padInput_;
+    platform::MenuGuide guide_ = platform::MENU_GUIDE_KEYBOARD; // 最後にメニューを操作した機器
     platform::MenuKeyRepeat padRepeat_;
     uint8_t padLastKey_ = 0; // メニューに最後に渡した、ゲームコントローラのキー
     bool canCapture_ = true;
@@ -1803,6 +1856,8 @@ struct Options {
     char sram[1024];
     bool useSram = true;
     const char* screenshot = nullptr;
+    int ts6bga = 0;                         // --ts6bga (0 は無効、1 は $EE0000、2 は $EF0000)
+    const char* ts6bgaScreenshot = nullptr; // --ts6bga-screenshot
     char typeText[1024] = {0};
     char messageText[1024] = {0}; // --message
     long messageSec = platform::MSG_SEC_DEFAULT;
@@ -1862,6 +1917,7 @@ struct Options {
     int holdKey = 0;         // --hold-key (試験用。usage)
     long holdAfter = 0;
     bool cyberDebug = false; // --cyber-debug
+    bool cursorNumpad = false; // --cursor-numpad (設定ファイルの cursor_numpad=)
     bool cyberSwap = false;    // --cyber-swap (設定ファイルの cyber_swap=)
     bool cyberInvertY = false; // --cyber-invert-y (設定ファイルの cyber_invert_y=)
     int cyberUsbDeadzone = 12; // 設定ファイルの cyber_usb_deadzone= (USB の CYBER STICK のスティックの遊び、%)
@@ -1878,7 +1934,7 @@ struct Options {
     char midiSf2[1024] = {0};     // その音源の SoundFont (空なら鳴らさない)
     int midiVoices = 48;
     int volume[platform::Settings::VOLUMES] = {}; // --vol / vol_*= (音源ごとの音量と全体の音量。dB。x68k::Sound::Volume の順)
-    int midiOut = 0;              // MIDI の音源 (platform::Settings::midiOut と同じ値。0 sf2、1 uart、2 none、3 mt32、4 sc55、5 host)
+    int midiOut = 0;              // MIDI の音源 (platform::Settings::midiOut と同じ値。0 sf2、1 uart、2 none、3 mt32、4 sc55、5 host、6 usb)
     char midiMt32Ctrl[1024] = {0}; // MT-32 の音源の ROM
     char midiMt32Pcm[1024] = {0};
     char midiSc55[1024] = {0};     // SC-55mkII の ROM のディレクトリ
@@ -2148,6 +2204,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     opt.stereoSwap = s.stereoSwap != 0;
     for (int i = 0; i < 2; i++) opt.joyCyber[i] = s.joy[i] != 0;
     opt.cyberSwap = s.cyberSwap != 0;
+    opt.cursorNumpad = s.cursorNumpad != 0;
     opt.cyberInvertY = s.cyberInvertY != 0;
     opt.cyberUsbDeadzone = s.cyberUsbDeadzone;
     platform::copyString(opt.neptuneMac, sizeof opt.neptuneMac, s.neptuneMac);
@@ -2330,6 +2387,7 @@ platform::Settings runningSettings(const Options& opt) {
     s.stereoSwap = opt.stereoSwap;
     for (int i = 0; i < 2; i++) s.joy[i] = opt.joyCyber[i];
     s.cyberSwap = opt.cyberSwap;
+    s.cursorNumpad = opt.cursorNumpad;
     s.cyberInvertY = opt.cyberInvertY;
     s.cyberUsbDeadzone = opt.cyberUsbDeadzone;
     platform::copyString(s.neptuneMac, sizeof s.neptuneMac, opt.neptuneMac);
@@ -2432,6 +2490,10 @@ bool readConfigFile(Options& opt) {
 // cgrom は日本語のファイル名の字に使う (なければ nullptr)
 void composeMenu(const uint32_t* screen, int w, int h, uint32_t* out, const platform::Menu& menu, const uint8_t* cgrom,
                  size_t cgromSize) {
+    static platform::MenuGlyphCache glyphs;
+    static platform::MenuPainter painter;
+    static platform::Menu::View view;
+    if (!glyphs.ready()) glyphs.init(malloc(platform::MenuGlyphCache::BYTES));
     for (int y = 0; y < kMenuHeight; y++) {
         uint32_t* row = out + (size_t)y * kMenuWidth;
         if (w <= 0 || h <= 0) {
@@ -2441,7 +2503,10 @@ void composeMenu(const uint32_t* screen, int w, int h, uint32_t* out, const plat
         const uint32_t* src = screen + (size_t)(y * h / kMenuHeight) * x68k::Renderer::MAX_WIDTH;
         for (int x = 0; x < kMenuWidth; x++) row[x] = src[x * w / kMenuWidth];
     }
-    menu.draw(out, kMenuWidth, kMenuWidth, kMenuHeight, 0, cgrom, cgromSize);
+    glyphs.setCgrom(cgrom, cgromSize);
+    menu.buildView(view);
+    painter.setLook(platform::menuLookFor(kMenuWidth, kMenuHeight, glyphs.ready()));
+    painter.draw(out, kMenuWidth, kMenuWidth, kMenuHeight, view, &glyphs, 0, cgrom, cgromSize);
 }
 
 // --press: 決めた回から、キーを 2 回に 1 つずつ押して離す (試験用)
@@ -2597,6 +2662,10 @@ class HostMenu : public platform::MenuHost, public platform::MixerControl {
 public:
     HostMenu(Options& opt, x68k::Machine& m, Disk* disks, ScsiUnit* units) : opt_(opt), m_(m), disks_(disks), units_(units) {}
 
+    platform::MenuLayout menuLayout() const override { return platform::MENU_LAYOUT_PAGES; }
+    platform::MenuGuide menuGuide() const override { return input ? input->guide() : platform::MENU_GUIDE_KEYBOARD; }
+    const HostInput* input = nullptr; // 操作の案内に使う
+
     // --image-dir の下のフォルダ dir にあるイメージとフォルダ (メニューの一覧を開いたときと、フォルダを出入りしたときだけ)
     bool listFiles(platform::MenuFileKind kind, const char* dir, platform::MenuFileList& list) override {
         char path[1100];
@@ -2722,6 +2791,7 @@ public:
     bool machineChanged = false;
     void resetMachine() override {
         m_.powerOn();
+        if (m_.neptune()) hostEtherDropConnections(m_.neptune()->link()); // NAT の古い接続を捨てる
         machineChanged = true;
         printf("menu: reset\n");
     }
@@ -2755,6 +2825,7 @@ public:
         machineChanged = true; // 読めなかったときも、途中まで書き換えていることがある
         bool ok = x68k::loadState(m_, data, size, err);
         free(data);
+        if (m_.neptune()) hostEtherDropConnections(m_.neptune()->link()); // NAT の古い接続を捨てる (読めなかったときも)
         if (!ok) {
             msg.add("state ").add((long)slot).add(": ").add(err ? err : "error");
             printf("menu: cannot load %s: %s\n", path, err ? err : "error");
@@ -2830,6 +2901,7 @@ public:
     }
     const platform::Settings& restartSettings() const { return restart_; }
     void osdChanged(int osd) override { opt_.osd = osd; }
+    void cursorNumpadChanged(int on) override { opt_.cursorNumpad = on != 0; } // HostInput がキーを送るたびに読む
     void cyberOptionsChanged(int swap, int invertY) override { // 主ループが HostInput に渡す
         opt_.cyberSwap = swap != 0;
         opt_.cyberInvertY = invertY != 0;
@@ -2906,6 +2978,7 @@ public:
     // host (ホスト OS の MIDI デバイス) は、その API を使えるビルドだけ
     bool hasMidiOut(int out) const override {
         if (out == 5) return hostMidiSupported();
+        if (out == 6) return false; // USB MIDI の機器には、host で OS を通して送る
         return out != 1 || opt_.midiDump[0] != 0;
     }
 
@@ -2947,6 +3020,10 @@ public:
     void midiReset() override {
         if (inner_) inner_->midiReset();
     }
+    void midiRestore(uint32_t request) override {
+        if (inner_) inner_->midiRestore(request);
+    }
+    uint32_t takeRestoreRequest() override { return inner_ ? inner_->takeRestoreRequest() : 0; }
     Family midiFamily() const override { return inner_ ? inner_->midiFamily() : GENERAL; }
     void mixFrame(int32_t& l, int32_t& r) override {
         if (inner_) inner_->mixFrame(l, r);
@@ -3142,7 +3219,10 @@ int runMachine(Options& opt) {
     }
     if (!loadFile(path, ipl, sizeof ipl)) {
         fprintf(stderr, "cannot read %s (128KB); showing the test pattern instead (see -r)\n", path);
-        return runTestPattern(opt.maxFrames, opt.windowW, opt.windowH, opt.fullscreen, opt.scaleUp, opt.scaleDown);
+        // X68000 を動かさないので、TS-6BGA もつながない (試験の画面を閉じる前に知らせる)
+        if (opt.ts6bgaScreenshot) fprintf(stderr, "--ts6bga-screenshot: not written (no X68000 without the IPL ROM)\n");
+        const int rc = runTestPattern(opt.maxFrames, opt.windowW, opt.windowH, opt.fullscreen, opt.scaleUp, opt.scaleDown);
+        return opt.ts6bgaScreenshot ? 1 : rc;
     }
     snprintf(path, sizeof path, "%s/CGROM.DAT", opt.romDir);
     bool haveCg = loadFile(path, cg, sizeof cg);
@@ -3190,6 +3270,12 @@ int runMachine(Options& opt) {
         delete m;
         return 1;
     }
+    if (opt.ts6bga && !m->setTs6bga(true, opt.ts6bga == 2 ? 0xef0000 : 0xee0000)) {
+        fprintf(stderr, "--ts6bga: cannot attach the board\n");
+        delete m;
+        return 1;
+    }
+    if (opt.ts6bga) printf("TS-6BGA at $%06X\n", opt.ts6bga == 2 ? 0xef0000u : 0xee0000u);
     m->setIplRom(ipl, sizeof ipl);
     if (haveCg) m->setCgRom(cg, sizeof cg);
     if (x68030) { // X68030 の内蔵 SCSI の ROM は IPL ROM から作る (IPLROM060.DAT を使い、ROM30_060.DAT があればそれ)
@@ -3488,6 +3574,10 @@ int runMachine(Options& opt) {
                 fprintf(stderr, "midi: --midi-out uart needs --midi-dump FILE on the host; MIDI is not played\n");
                 midiFault = platform::OSD_MIDI_FAILED;
             }
+        } else if (opt.midiOut == 6) { // usb: ベアメタル版だけ
+            fprintf(stderr, "midi: midi_out=usb is for the bare-metal build only (use midi_out=host here); MIDI is not played\n");
+            midiFault = platform::OSD_MIDI_FAILED;
+            if (dump) midiTee.reset(new MidiDumpTee(dump, nullptr));
         } else if (opt.midiOut == 5) { // host: ホスト OS の MIDI 出力デバイス
             char err[256];
 #ifdef PIX68K_HAVE_ALSA
@@ -3582,10 +3672,12 @@ int runMachine(Options& opt) {
         menu.open(runningSettings(opt), opt.fileSettings);
         printf("menu: opened\n");
     }, &mixer);
+    menuHost.input = &input;
     // --cyber-test で値を固定したポートには、ゲームコントローラの値を渡さない
     for (int i = 0; i < 2; i++) input.setCyber(i, opt.joyCyber[i] && opt.cyberTest[i][0] < 0);
     input.setCyberFlags(cyberFlagsOf(opt));
     input.setCyberUsbDeadzone(opt.cyberUsbDeadzone);
+    input.setCursorNumpad(&opt.cursorNumpad);
     input.setCyberDebug(opt.cyberDebug || getenv("PIX68K_CYBER_DEBUG") != nullptr);
     input.openConnectedPads();
     input.setFullscreenToggle([&]() {
@@ -3594,6 +3686,7 @@ int runMachine(Options& opt) {
     });
     input.setPadReset([&]() {
         m->powerOn();
+        if (m->neptune()) hostEtherDropConnections(m->neptune()->link()); // NAT の古い接続を捨てる
         printf("gamepad Start+Select: reset\n");
     });
     PressScript press(opt.press, opt.pressAfter);
@@ -3874,6 +3967,27 @@ int runMachine(Options& opt) {
         x68k::readTextScreen(m->video(), cg, text);
         for (int row = 0; row < x68k::TEXT_ROWS; row++) printf("|%s\n", text[row]);
     }
+    bool ts6bgaShotFailed = false; // 書けなければ終了コードを 1 にする
+    if (opt.ts6bgaScreenshot && m->ts6bga() && !restart) { // メニューの Restart では書かない (本当に終わるときに書く)
+        // 幅は CR1 から最大 2048、高さは最大 1024 ドット (バッファは 2048x2048 で足りる)
+        std::vector<uint8_t> rgb(2048u * 2048u * 3u);
+        int w = 0, h = 0;
+        ts6bgaShotFailed = true;
+        if (!m->ts6bga()->snapshotRgb(rgb.data(), (unsigned)rgb.size(), w, h) || w <= 0 || h <= 0) {
+            fprintf(stderr, "--ts6bga-screenshot: cannot take the TS-6BGA screen\n");
+        } else if (FILE* f = fopen(opt.ts6bgaScreenshot, "wb")) {
+            bool ok = fprintf(f, "P6\n%d %d\n255\n", w, h) > 0;
+            ok = fwrite(rgb.data(), 3, (size_t)w * h, f) == (size_t)w * h && ok;
+            ok = fclose(f) == 0 && ok;
+            if (ok)
+                printf("ts6bga screenshot %dx%d: %s\n", w, h, opt.ts6bgaScreenshot);
+            else
+                fprintf(stderr, "--ts6bga-screenshot: cannot write %s\n", opt.ts6bgaScreenshot);
+            ts6bgaShotFailed = !ok;
+        } else {
+            fprintf(stderr, "--ts6bga-screenshot: cannot open %s: %s\n", opt.ts6bgaScreenshot, strerror(errno));
+        }
+    }
     if (opt.screenshot && menu.isOpen() && !(menuStereo && stereoWidth != 0)) {
         // メニューを開いたまま終わったときは、メニューを重ねた画面を書き出す
         writePpm(overlay, kMenuWidth, kMenuWidth, kMenuHeight, opt.screenshot);
@@ -3937,7 +4051,7 @@ int runMachine(Options& opt) {
         printf("restarting with the new settings\n");
         return kRestart;
     }
-    return 0;
+    return ts6bgaShotFailed ? 1 : 0;
 }
 
 void usage(const char* argv0) {
@@ -3947,9 +4061,9 @@ void usage(const char* argv0) {
             "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|25..196]\n"
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
-            "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--window-size WxH] [--fullscreen] [--video-scale off|integer|aspect|full] [--video-filter none|scanline,curve,mask] [--osd on|fps|off] [--boot-warn | --no-boot-warn] [--fpu | --no-fpu] [--cyber-usb-deadzone percent] [--fuk-lead us] [--scale-up nearest|linear|sharp] [--scale-down nearest|linear|area] [--config file] [--profile name] [--image-dir dir]\n"
-            "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME] [--neptune-mac MAC]\n"
+            "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut] [--ts6bga 0|1|2] [--ts6bga-screenshot out.ppm]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--window-size WxH] [--fullscreen] [--video-scale off|integer|aspect|full] [--video-filter none|scanline,curve,mask] [--osd on|fps|off] [--boot-warn | --no-boot-warn] [--fpu | --no-fpu] [--cursor-numpad | --no-cursor-numpad] [--cyber-usb-deadzone percent] [--fuk-lead us] [--scale-up nearest|linear|sharp] [--scale-down nearest|linear|area] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME|nat] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|host|none] [--vol name=dB]...\n"
             "          [--midi-mt32-ctrl control.rom] [--midi-mt32-pcm pcm.rom] [--midi-sc55 dir] [--midi-host-port list|N|name]\n"
@@ -3999,7 +4113,8 @@ int main(int argc, char** argv) {
         "--sram-memsize", "--sram-boot", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
-        "--max-speed-limit", "--scale-up", "--scale-down", "--video-filter", "--video-scale", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram"};
+        "--max-speed-limit", "--scale-up", "--scale-down", "--video-filter", "--video-scale", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram", "--ts6bga",
+        "--ts6bga-screenshot"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
             i += 2;
@@ -4061,6 +4176,8 @@ int main(int argc, char** argv) {
             opt.fpuBoard = 0;
         } else if (!strcmp(a, "--mercury") || !strcmp(a, "--no-mercury")) {
             opt.mercury = a[2] == 'm';
+        } else if (!strcmp(a, "--cursor-numpad") || !strcmp(a, "--no-cursor-numpad")) {
+            opt.cursorNumpad = a[2] == 'c';
         } else if (!strcmp(a, "--cyber-swap")) {
             opt.cyberSwap = true;
         } else if (!strcmp(a, "--cyber-invert-y")) {
@@ -4291,6 +4408,13 @@ int main(int argc, char** argv) {
             opt.useSram = false;
         } else if (!strcmp(a, "--screenshot") && hasArg) {
             opt.screenshot = argv[++i];
+        } else if (!strcmp(a, "--ts6bga") && hasArg) {
+            if (!parseRange(argv[++i], 0, 2, opt.ts6bga)) {
+                fprintf(stderr, "--ts6bga: must be 0, 1 or 2: %s\n", argv[i]);
+                return 2;
+            }
+        } else if (!strcmp(a, "--ts6bga-screenshot") && hasArg) {
+            opt.ts6bgaScreenshot = argv[++i];
         } else if (!strcmp(a, "--type") && hasArg) {
             unescape(argv[++i], opt.typeText, sizeof opt.typeText);
         } else if (!strcmp(a, "--message") && hasArg) {
@@ -4419,6 +4543,15 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--cd: SCSI ID %d is already used by --sc\n", opt.cdId);
         return 2;
     }
+    // --ts6bga-screenshot はボードがなければ書けない (ROM がなく試験の画面を出すときも誤りにする)
+    if (opt.ts6bgaScreenshot && !opt.ts6bga) {
+        fprintf(stderr, "--ts6bga-screenshot: needs --ts6bga 1 or 2\n");
+        return 2;
+    }
+    if (opt.ts6bgaScreenshot && (opt.testPattern || opt.fukReadPath)) { // どちらも X68000 を動かさない
+        fprintf(stderr, "--ts6bga-screenshot: cannot be used with %s\n", opt.testPattern ? "--test-pattern" : "--fuk-read");
+        return 2;
+    }
     // Neptune-X の MAC アドレスと送受信の先は、ROM を読む前に確かめる (ROM がなく試験の画面を出すときも誤りにする)
     if (opt.neptune) {
         uint8_t mac[6];
@@ -4427,9 +4560,17 @@ int main(int argc, char** argv) {
             fprintf(stderr, "neptune: bad MAC address %s (like 02:68:6b:00:00:01)\n", opt.neptuneMac);
             return 2;
         }
-        const platform::NeptuneLink kind = platform::parseNeptuneLink(opt.neptuneLink, arg);
+        // nat はホスト版だけの値 (host_ether.h)。Windows 版には入れていない
+#ifdef _WIN32
+        if (isHostNatLink(opt.neptuneLink)) {
+            fprintf(stderr, "neptune: nat: not available on Windows\n");
+            return 2;
+        }
+#endif
+        const platform::NeptuneLink kind =
+            isHostNatLink(opt.neptuneLink) ? platform::NeptuneLink::ECHO : platform::parseNeptuneLink(opt.neptuneLink, arg);
         if (kind == platform::NeptuneLink::BAD) { // eth はベアメタル版の値なので、ホスト版は echo にする (host_ether.cpp)
-            fprintf(stderr, "neptune: bad link '%s' (echo, loopback, pcap:IF, tap:NAME)\n", opt.neptuneLink);
+            fprintf(stderr, "neptune: bad link '%s' (echo, loopback, pcap:IF, tap:NAME, nat)\n", opt.neptuneLink);
             return 2;
         }
         if (kind == platform::NeptuneLink::ETH)

@@ -5,6 +5,8 @@
 #include <string.h>
 
 #include <initializer_list>
+#include <memory>
+#include <vector>
 
 #include "x68k/dmac.h"
 #include "x68k/fdc.h"
@@ -203,7 +205,7 @@ void testD88Image() {
 
 void testDimImage() {
     printf("dim image\n");
-    // 2HD で、トラック 0 と 2 だけがある (overtrack = 1 でフラグを使う)
+    // 2HD で、トラック 0 と 2 だけがある (0xFF は 1。値は並びに関係しない)
     static uint8_t dim[256 + 2 * 8192];
     memset(dim, 0, sizeof dim);
     dim[0] = 0;
@@ -736,8 +738,8 @@ void testD88Header2a0() {
 }
 
 void testDimFlags() {
-    printf("dim with missing tracks and overtrack = 0\n");
-    // トラック 0、1、3 だけがある (2 はない)。overtrack (0xFF) は 0
+    printf("dim with missing tracks, 0xff = 0\n");
+    // トラック 0、1、3 だけがある (2 はない)。0xFF は 0
     static uint8_t dim[256 + 3 * 8192];
     memset(dim, 0, sizeof dim);
     dim[0] = 0;
@@ -751,6 +753,180 @@ void testDimFlags() {
     const x68k::FloppyImage::Sector* s = img.find(3, 1, 1, 1, 3);
     CHECK_EQ(s != nullptr, true);
     if (s) CHECK_EQ(img.data(s)[0], 0xa3);
+}
+
+// DIM の種別ごとの並び。期待する値は、書き直す前の実行ファイルに自作のイメージを読ませて観察した表による
+struct DimCase {
+    const char* name;
+    uint8_t media;
+    int sectors;
+    uint32_t bytes;
+    uint8_t n;
+    uint8_t rs[18];     // トラック 1 から後ろの、回転の順の R
+    uint8_t h0, h1;     // ヘッド 0 と 1 の ID の H
+};
+const DimCase DIM_CASES[] = {
+    {"2HD", 0, 8, 1024, 3, {1, 2, 3, 4, 5, 6, 7, 8}, 0, 1},
+    {"2HS", 1, 9, 1024, 3, {10, 11, 12, 13, 14, 15, 16, 17, 18}, 0, 1},
+    {"2HC", 2, 15, 512, 2, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 0, 1},
+    {"2HDE", 3, 9, 1024, 3, {1, 2, 3, 4, 5, 6, 7, 8, 9}, 0x80, 0x81},
+    {"2HQ", 9, 18, 512, 2, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18}, 0, 1},
+};
+
+// 読めたトラックを全部調べる。present は有無のバイト、limit は読めるはずのトラックの数
+void checkDimSectors(x68k::FloppyImage& img, const DimCase& k, const uint8_t* present, int limit, size_t size) {
+    int bad = 0, seen = 0;
+    size_t at = 256;
+    for (int t = 0; t < x68k::FloppyImage::MAX_TRACKS; t++) {
+        const bool want = present[t] && seen < limit;
+        if (img.sectorCount(t) != (want ? k.sectors : 0)) {
+            bad++;
+            continue;
+        }
+        if (!want) continue;
+        seen++;
+        for (int i = 0; i < k.sectors; i++, at += k.bytes) {
+            const bool first = t == 0 && i == 0; // ディスクの先頭のセクタだけは、どの種別も H = 0、R = 1
+            const uint8_t h = first ? 0 : (t & 1) ? k.h1 : k.h0;
+            const uint8_t r = first ? 1 : k.rs[i];
+            const x68k::FloppyImage::Sector* s = img.sector(t, i);
+            if (!s || s->c != t / 2 || s->h != h || s->r != r || s->n != k.n || s->status != 0 || s->deleted ||
+                s->offset != at || s->size != k.bytes || (size_t)s->offset + s->size > size ||
+                img.find(t, (uint8_t)(t / 2), h, r, k.n) != s) {
+                bad++;
+                continue;
+            }
+            // データの先頭と末尾 (トラックとセクタの番号を入れてある)
+            const uint8_t* d = img.data(s);
+            if (d[0] != t || d[1] != i || d[k.bytes - 2] != t || d[k.bytes - 1] != i) bad++;
+        }
+    }
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(seen, limit);
+}
+
+// present のトラックだけを詰めた DIM を作る
+std::vector<uint8_t> makeDim(const DimCase& k, const uint8_t* present) {
+    std::vector<uint8_t> d(256, 0);
+    d[0] = k.media;
+    for (int t = 0; t < x68k::FloppyImage::MAX_TRACKS; t++) {
+        d[1 + t] = present[t];
+        if (!present[t]) continue;
+        for (int i = 0; i < k.sectors; i++) {
+            std::vector<uint8_t> s(k.bytes, 0xe5);
+            s[0] = s[k.bytes - 2] = (uint8_t)t;
+            s[1] = s[k.bytes - 1] = (uint8_t)i;
+            d.insert(d.end(), s.begin(), s.end());
+        }
+    }
+    return d;
+}
+
+void testDimFormats() {
+    printf("dim formats\n");
+    for (const DimCase& k : DIM_CASES) {
+        printf("  %s\n", k.name);
+        x68k::FloppyImage img;
+        // 全部のトラック (80 シリンダ)。"DIFC HEADER" があってもなくても同じ
+        uint8_t present[x68k::FloppyImage::MAX_TRACKS] = {};
+        memset(present, 1, 160);
+        std::vector<uint8_t> d = makeDim(k, present);
+        CHECK_EQ(img.load(d.data(), d.size(), false, "a.dim"), true);
+        CHECK_EQ(img.format(), x68k::FloppyImage::DIM);
+        checkDimSectors(img, k, present, 160, d.size());
+        memcpy(&d[0xab], "DIFC HEADER  ", 13);
+        d[0xfe] = 0x01;
+        d[0xff] = 0x16;
+        CHECK_EQ(img.load(d.data(), d.size(), false, "a.dim"), true);
+        checkDimSectors(img, k, present, 160, d.size());
+        // 拡張子が分からなくても、ヘッダで読める
+        CHECK_EQ(img.load(d.data(), d.size(), false), true);
+        checkDimSectors(img, k, present, 160, d.size());
+
+        // トラックの抜け (先頭も抜ける)。有無のバイトは 0 でなければよい
+        const uint8_t marks[] = {1, 0x02, 0x80, 0xff};
+        for (int t = 0; t < 160; t++) present[t] = t % 3 == 0 ? 0 : marks[t % 4];
+        d = makeDim(k, present);
+        CHECK_EQ(img.load(d.data(), d.size(), false, "a.dim"), true);
+        checkDimSectors(img, k, present, 106, d.size());
+
+        // 説明の 160 個より後ろのバイトも、表に入る 168 個までは読む。その後ろは見ない
+        memset(present, 1, sizeof present);
+        d = makeDim(k, present);
+        d[1 + x68k::FloppyImage::MAX_TRACKS] = 1;
+        d.resize(d.size() + 0x4000);
+        CHECK_EQ(img.load(d.data(), d.size(), false, "a.dim"), true);
+        checkDimSectors(img, k, present, 168, d.size());
+    }
+}
+
+// ちょうど size バイトの領域に写す。ASan を付けると、範囲外の読み出しが見つかる
+std::unique_ptr<uint8_t[]> exactCopy(const std::vector<uint8_t>& d, size_t size) {
+    std::unique_ptr<uint8_t[]> p(new uint8_t[size]);
+    for (size_t i = 0; i < size; i++) p[i] = d[i];
+    return p;
+}
+
+// 正しいイメージを読んだあとに、壊れたイメージ (broken の先頭の size バイト) を読ませる。前のイメージのセクタの表が残らないこと
+void checkDimRejected(const std::vector<uint8_t>& broken, size_t size) {
+    const std::unique_ptr<uint8_t[]> p = exactCopy(broken, size);
+    uint8_t present[x68k::FloppyImage::MAX_TRACKS] = {};
+    memset(present, 1, 160);
+    std::vector<uint8_t> good = makeDim(DIM_CASES[0], present);
+    x68k::FloppyImage img;
+    CHECK_EQ(img.load(good.data(), good.size(), false, "a.dim"), true);
+    CHECK_EQ(img.load(p.get(), size, false, "a.dim"), false);
+    CHECK_EQ(img.loaded(), false);
+    CHECK_EQ(img.format(), x68k::FloppyImage::NONE);
+    CHECK_EQ(img.size(), 0);
+    CHECK_EQ(img.sectorAt(0) == nullptr, true);
+    int left = 0;
+    for (int t = 0; t < x68k::FloppyImage::MAX_TRACKS; t++) left += img.sectorCount(t);
+    CHECK_EQ(left, 0);
+}
+
+void testBrokenDim() {
+    printf("broken dim\n");
+    x68k::FloppyImage img;
+    uint8_t present[x68k::FloppyImage::MAX_TRACKS] = {};
+    present[0] = present[1] = present[5] = 1;
+    for (const DimCase& k : DIM_CASES) {
+        const std::vector<uint8_t> whole = makeDim(k, present);
+        const size_t track = k.sectors * k.bytes;
+        // 途中で切れたイメージ。入りきっていないトラックから後ろはない。
+        const size_t cuts[] = {0,           1,           255,         256,         257,         256 + track - 1,
+                               256 + track, 256 + track + 1, 256 + 2 * track - 1, 256 + 2 * track, 256 + 3 * track - 1, 256 + 3 * track};
+        for (size_t size : cuts) {
+            const int tracks = size < 256 ? 0 : (int)((size - 256) / track);
+            if (tracks == 0) {
+                checkDimRejected(whole, size);
+                continue;
+            }
+            const std::unique_ptr<uint8_t[]> d = exactCopy(whole, size);
+            CHECK_EQ(img.load(d.get(), size, false, "a.dim"), true);
+            checkDimSectors(img, k, present, tracks, size);
+        }
+        // 有無のバイトが全部 0
+        std::vector<uint8_t> d = whole;
+        memset(&d[1], 0, 255);
+        checkDimRejected(d, d.size());
+        // 169 個目以降だけが 0 でない (トラックの有無としては見ない)
+        memset(&d[1 + x68k::FloppyImage::MAX_TRACKS], 1, 256 - 1 - x68k::FloppyImage::MAX_TRACKS);
+        checkDimRejected(d, d.size());
+    }
+    // 知らない種別は読まない
+    std::vector<uint8_t> d = makeDim(DIM_CASES[0], present);
+    for (int media = 0; media < 256; media++) {
+        bool known = false;
+        for (const DimCase& k : DIM_CASES) known = known || k.media == media;
+        d.resize(256 + 3 * 9216);
+        d[0] = (uint8_t)media;
+        if (known) {
+            CHECK_EQ(img.load(d.data(), d.size(), false, "a.dim"), true);
+        } else {
+            checkDimRejected(d, d.size());
+        }
+    }
 }
 
 // DMA の転送が MFP に書くと syncDevices() → DMA に戻る。再入せずに最後まで転送できること
@@ -1621,6 +1797,7 @@ void testAutoRequestMaxRateLongChain() {
     const int fc = m68k::FC_SUPER_DATA;
     const uint32_t src = 0x100000, dst = 0x200000, len = 40000;
     for (int cpu : {68000, 68030, 68060}) {
+        if (cpu != 68000 && !x68k::Config::has020()) continue; // 68030 / 68060 のコアが入っていないビルド
         const int before = failures;
         x68k::Machine* m = runChainStart(cpu, 0x09, 0x05, src + 2 * len - 1);
         for (uint32_t i = 0; i < 2 * len; i++) m->write8(src + i, (uint8_t)(i * 7 + (i >> 8) + 1), fc);
@@ -1649,6 +1826,7 @@ void testAutoRequestMaxRateRing() {
     printf("dmac auto request at maximum rate returns from a link chain ring\n");
     const int fc = m68k::FC_SUPER_DATA;
     for (int cpu : {68000, 68030}) {
+        if (cpu != 68000 && !x68k::Config::has020()) continue; // 68030 / 68060 のコアが入っていないビルド
         const int before = failures;
         x68k::Machine* m = runChainStart(cpu, 0x0d, 0x04, 0x6000);
         // 表 A ($3000): $100000 から 3 バイト、次は B。表 B ($3010): $100100 から 2 バイト、次は A
@@ -1748,6 +1926,7 @@ void testAutoRequestMaxRateSelfWrite() {
     printf("dmac auto request at maximum rate returns when the transfer writes the dmac itself\n");
     const int fc = m68k::FC_SUPER_DATA;
     for (int cpu : {68000, 68030, 68060}) {
+        if (cpu != 68000 && !x68k::Config::has020()) continue; // 68030 / 68060 のコアが入っていないビルド
         for (int kind = 0; kind < 2; kind++) {
             const int before = failures;
             x68k::Machine* m = runChainStart(cpu, 0x01, 0x00, 0x6000, kind == 0 ? 0xe8408b : 0xe84087);
@@ -2889,6 +3068,8 @@ int main() {
     testBrokenD88();
     testD88Header2a0();
     testDimFlags();
+    testDimFormats();
+    testBrokenDim();
     testDmaReentry();
     testAutoRequestMaxRateHoldsBus();
     testWordTransfer();

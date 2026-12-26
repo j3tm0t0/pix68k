@@ -45,8 +45,9 @@ curl -T BCM4345C5.hcd -H "X-Pix68k-Token: ..." http://<アドレス>/files/pix68
 ## 気をつけること
 
 - **シリアルのログが止まる**: Pi 3 / Zero 2 W、Pi 4 / Pi 400 では、Bluetooth のチップが、GPIO 14 / 15 にログを出しているのと同じ UART (UART0) につながっている。`bluetooth = on` の間、GPIO 14 のログは出ない (画面、ネットワークの `/log`、syslog には出る)。Pi 5 では、チップが別の UART につながっているので、ログ (3 ピンの UART の端子) は止まらない。
-- **`midi_out = uart` と同時に使えないことがある**: `midi_uart = 0` (GPIO 14) で MIDI を出しているときは、Bluetooth を始めない。Pi 3 / Zero 2 W では `midi_uart` は 0 しか選べないので、`midi_out = uart` と Bluetooth のどちらかになる。Pi 4 / Pi 400 では `midi_uart` を 2〜5 にすれば両方使える。Pi 5 では、どの `midi_uart` でも両方使える (`midi_uart = 10` は 3 ピンの UART の端子で、Bluetooth とは関係なく、その端子のログが止まる)。
+- **`midi_out = uart` と同時に使えないことがある**: `midi_uart = 0` (GPIO 14) で MIDI を出しているときは、Bluetooth を始めない。Pi 3 / Zero 2 W では `midi_uart` は 0 しか選べないので、`midi_out = uart` と Bluetooth のどちらかになる。Pi 4 / Pi 400 では `midi_uart` を 2〜5 にすれば両方使える。Pi 5 では、どの `midi_uart` でも両方使える (`midi_uart = 10` は 3 ピンの UART の端子で、Bluetooth とは関係なく、その端子のログが止まる)。`midi_out = usb` は UART を使わないので、Bluetooth と同時に使える。
 - **電池**: 電池が空に近い DualShock 4 は、つながって 1 秒ほどで自分から切れて電源が落ちる。充電してから使う。
+  DualSense でも、電池の不足と見られる切断があった (Pi 400)。つながって 3〜32 秒で切れるのを繰り返し、ログには `closed (13)` (ゲームパッドのほうから切った) と出た。充電しながら使うと安定した。
 - **USB のケーブル**: DualShock 4 や DualSense を、動いている Raspberry Pi や PC に USB のケーブルでつないだままにすると、Bluetooth でなく USB でつながろうとする。充電は充電器で。
 - **PS4 / PS5 本体**: 本体に登録し直したゲームパッドは、pix68k の登録を忘れる。もう一度 `Find a pad` で登録する。
 - Wi-Fi (`wifi = on`) と同時に使える。Pi 400 で、両方を入れて起動し、ゲームパッドが使えることを確かめた。
