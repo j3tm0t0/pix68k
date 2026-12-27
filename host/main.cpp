@@ -130,6 +130,8 @@
 //                    CPU のアクセスにスーパーバイザ保護が働かなくなる (DMAC の転送には働く。既定はカットしていない。
 //                    設定ファイルの cut_fc2_pin=on)。
 //                    NetBSD/x68k の X サーバを動かすときの改造 (機種や CPU を問わない) で、ユーザプロセスがスーパーバイザ専用の I/O を mmap して直接使う OS では要る
+//   --internal-scsi auto|on|off  内蔵 SCSI のある機種か (既定 auto は IPL ROM のファイルで見分ける)。内蔵 SCSI の ROM が
+//                    ないときの $FC0000-$FDFFFF を、on はバスエラー、off は IPL ROM と同じものにする (設定ファイルの internal_scsi=)
 //   --sram-memsize fix|keep  fix (既定) なら起動のたびに、SRAM に書かれたメインメモリの容量をエミュレータの容量
 //                    (--ram、既定 4MB) に書き換える。keep なら SRAM の値をそのまま使う (設定ファイルの sram_memsize=)
 //   --sram-boot DEV  起動のたびに SRAM の起動装置を書き換える (SWITCH.X の BOOT= の書き方。std、hd0-hd15、scsi0-scsi6、
@@ -1882,6 +1884,7 @@ struct Options {
     int maxSpeedLimit = 0; // --max-speed-limit (060turbo の最高速モードの上限。0 は上限なし)
     bool busSyncSprite = false; // --bus-sync-sprite (スプライトの読み書きも 1.6 マイクロ秒ごとにそろえる)
     bool cutFc2Pin = false;     // --fc2-cut (FC2 ピンをカットした本体にする)
+    int internalScsi = 0;       // --internal-scsi (x68k::Config::InternalScsi)
     int osd = 2;                // osd= (画面の隅の数字。メニューで変えるとすぐに反映する)
     int windowW = 768, windowH = 512; // --window-size (起動時のウィンドウの大きさ)
     bool fullscreen = false;    // --fullscreen (枠なしのフルスクリーンで起動する。Alt + Enter で切り替える)
@@ -2181,6 +2184,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     opt.maxSpeedLimit = s.maxSpeedLimit;
     opt.busSyncSprite = s.busSyncSprite != 0;
     opt.cutFc2Pin = s.cutFc2Pin != 0;
+    opt.internalScsi = s.internalScsi;
     opt.osd = s.osd;
     opt.videoScale = s.videoScale;
     opt.scaleUp = s.scaleUp;
@@ -2364,6 +2368,7 @@ platform::Settings runningSettings(const Options& opt) {
     s.maxSpeedLimit = opt.maxSpeedLimit;
     s.busSyncSprite = opt.busSyncSprite ? 1 : 0;
     s.cutFc2Pin = opt.cutFc2Pin ? 1 : 0;
+    s.internalScsi = opt.internalScsi;
     s.osd = opt.osd;
     s.videoScale = opt.videoScale;
     s.scaleUp = opt.scaleUp;
@@ -2824,6 +2829,7 @@ public:
         const char* err = nullptr;
         machineChanged = true; // 読めなかったときも、途中まで書き換えていることがある
         bool ok = x68k::loadState(m_, data, size, err);
+        const bool scsiViewUnknown = ok && x68k::stateScsiViewUnknown(m_, data);
         free(data);
         if (m_.neptune()) hostEtherDropConnections(m_.neptune()->link()); // NAT の古い接続を捨てる (読めなかったときも)
         if (!ok) {
@@ -2832,6 +2838,7 @@ public:
             return false;
         }
         printf("menu: state loaded from %s\n", path);
+        if (scsiViewUnknown) printf("menu: %s%s\n", x68k::STATE_SCSI_VIEW_NOTE, x68k::STATE_SCSI_VIEW_HINT);
         msg.add("state ").add((long)slot).add(" loaded");
         return true;
     }
@@ -3252,6 +3259,7 @@ int runMachine(Options& opt) {
     }
     config.setBusSyncSprite(opt.busSyncSprite);
     config.setCutFc2Pin(opt.cutFc2Pin);
+    config.internalScsi = (x68k::Config::InternalScsi)opt.internalScsi;
     config.highMemSize = (uint32_t)opt.highMemMB << 20;
     config.localMemSize = (uint32_t)opt.localMemMB << 20;
     config.ramSize = (uint32_t)opt.ramMB << 20;
@@ -4061,7 +4069,7 @@ void usage(const char* argv0) {
             "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|25..196]\n"
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
-            "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut] [--ts6bga 0|1|2] [--ts6bga-screenshot out.ppm]\n"
+            "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut] [--internal-scsi auto|on|off] [--ts6bga 0|1|2] [--ts6bga-screenshot out.ppm]\n"
             "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--window-size WxH] [--fullscreen] [--video-scale off|integer|aspect|full] [--video-filter none|scanline,curve,mask] [--osd on|fps|off] [--boot-warn | --no-boot-warn] [--fpu | --no-fpu] [--cursor-numpad | --no-cursor-numpad] [--cyber-usb-deadzone percent] [--fuk-lead us] [--scale-up nearest|linear|sharp] [--scale-down nearest|linear|area] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME|nat] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
@@ -4114,7 +4122,7 @@ int main(int argc, char** argv) {
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
         "--max-speed-limit", "--scale-up", "--scale-down", "--video-filter", "--video-scale", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram", "--ts6bga",
-        "--ts6bga-screenshot"};
+        "--ts6bga-screenshot", "--internal-scsi"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
             i += 2;
@@ -4483,6 +4491,13 @@ int main(int argc, char** argv) {
             opt.busSyncSprite = true;
         } else if (!strcmp(a, "--fc2-cut")) {
             opt.cutFc2Pin = true;
+        } else if (!strcmp(a, "--internal-scsi") && hasArg) {
+            platform::Settings t;
+            if (platform::applySetting(t, "internal_scsi", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "--internal-scsi: must be auto, on or off: %s\n", argv[i]);
+                return 2;
+            }
+            opt.internalScsi = t.internalScsi;
         } else if (!strcmp(a, "--speed060") && hasArg) {
             opt.speed060 = atoi(argv[++i]);
             if (opt.speed060 < 5 || opt.speed060 > x68k::Machine::SPEED_MAX) {

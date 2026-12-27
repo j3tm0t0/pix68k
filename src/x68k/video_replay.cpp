@@ -121,7 +121,10 @@ void VideoReplayer::apply(uint32_t e) {
     case VideoJournal::OP_PALETTE: shadow_.paletteWrite(off, v); break;
     case VideoJournal::OP_SPRITE: shadow_.spriteWrite(off, v); break;
     case VideoJournal::OP_CRTC: shadow_.crtcWrite(off, v); break;
-    case VideoJournal::OP_HBLANK: shadow_.horizontalBlank(); break;
+    case VideoJournal::OP_HBLANK:
+        if (v == VideoJournal::HBLANK_BEGIN) shadow_.beginRaster((int32_t)(off << 11) >> 11); // 負のこともある (次の OP_RASTER と同じ)
+        else shadow_.horizontalBlank();
+        break;
     case VideoJournal::OP_RASTER:
         // ラスタの番号は負のこともある (垂直表示期間より前)。21 ビットに入れたので符号を戻す
         out_.onRaster((int32_t)(off << 11) >> 11);

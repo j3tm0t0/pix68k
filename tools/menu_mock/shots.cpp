@@ -78,7 +78,7 @@ Image background(int w, int h) {
     return im;
 }
 
-enum Shot { FIRST, SYSTEM, FILES, CHANGED, PROMPT, DISKS, STATE, SOUND, DISPLAY, MIXER, WIFI, BOARDS, CLOCK, WRITE, WIFI_DELETE };
+enum Shot { FIRST, SYSTEM, FILES, CHANGED, PROMPT, DISKS, STATE, SOUND, DISPLAY, MIXER, WIFI, BOARDS, CLOCK, WRITE, WIFI_DELETE, PROFILES, PROFILE_ASK, SAVE_TO, SAVE_NAME, SAVE_NAME_PAD, SAVE_NAME_JA, SAVE_ASK, SAVED, SWITCH_CHANGED };
 void go(Menu& m, Shot shot, bool classic) {
     m.open(settings(), settings());
     switch (shot) {
@@ -105,6 +105,23 @@ void go(Menu& m, Shot shot, bool classic) {
     case MIXER: enter(m, "Sound"), enter(m, "Sound mixer"); break;
     case WIFI: enter(m, "System"), enter(m, "Wi-Fi"); break;
     case WIFI_DELETE: enter(m, "System"), enter(m, "Wi-Fi"), enter(m, "Saved networks"), m.key(mk::ENTER), enter(m, "Delete"); break;
+    case PROFILES: enter(m, "System"), enter(m, "Boot profile"); break;
+    case PROFILE_ASK: enter(m, "System"), enter(m, "Boot profile"), enter(m, "human"); break;
+    case SAVE_TO: enter(m, "Save settings"); break;
+    case SAVE_NAME_JA:
+    case SAVE_NAME: enter(m, "Save settings"), enter(m, "Save as new"); break;
+    case SAVE_NAME_PAD: // パッドで 1 字消して、字の一覧から選んでいるところ
+        enter(m, "Save settings"), enter(m, "Save as new");
+        m.key(mk::LEFT), m.key(mk::ENTER), m.key(mk::UP), m.key(mk::UP), m.key(mk::RIGHT);
+        break;
+    case SAVE_ASK:
+        enter(m, "Save settings"), enter(m, "Save as new");
+        while (m.newProfileName()[0]) m.key(mk::BACKSPACE);
+        for (const uint8_t u : {0x0b, 0x18, 0x10, 0x04, 0x11}) m.key(u); // human
+        m.key(mk::ENTER);
+        break;
+    case SWITCH_CHANGED: enter(m, "System"), moveTo(m, "RAM"), m.key(mk::RIGHT), enter(m, "Boot profile"), enter(m, "human"); break;
+    case SAVED: enter(m, "Save settings"), enter(m, "Save as new"), m.key(mk::ENTER); break;
     case BOARDS: enter(m, "System"), enter(m, "Boards"); break;
     case CLOCK: enter(m, "System"), moveTo(m, "Clock"); break;
     case WRITE: enter(m, "Disks / SCSI"), enter(m, "Write XDF"), moveTo(m, "HUMAN302.XDF"), m.key(mk::DOWN), m.key(mk::DOWN), m.key(mk::DOWN), m.key(mk::DOWN), m.key(mk::DOWN), m.key(mk::ENTER); break;
@@ -129,7 +146,11 @@ Image shoot(bool paged, Shot shot, int w, int h, MenuGlyphCache& glyphs, MenuGui
     Host host;
     host.all = shot == WRITE;
     host.layout = paged ? MENU_LAYOUT_PAGES : MENU_LAYOUT_CLASSIC;
-    host.guide = guide;
+    host.guide = shot == SAVE_NAME_PAD ? MENU_GUIDE_PAD : guide;
+    if (shot >= SAVE_TO) {
+        copyString(host.fd[0], sizeof host.fd[0], shot == SAVE_NAME_JA ? "games/冒険の旅 ディスク1.xdf" : "games/Action RPG 冒険の旅 (Disk 1).xdf");
+        copyString(host.fd[1], sizeof host.fd[1], shot == SAVE_NAME_JA ? "games/冒険の旅 ディスク2.xdf" : "games/Action RPG 冒険の旅 (Disk 2).xdf");
+    }
     Menu m(host);
     go(m, shot, !paged);
     Image im = background(w, h);
@@ -201,7 +222,12 @@ int shots(const char* cgrom, const std::string& out) {
                   {CHANGED, "4-changed", "変更あり"},   {PROMPT, "5-prompt", "閉じる前の確かめ"}, {DISKS, "6-disks", "Disks / SCSI"},
                   {STATE, "7-state", "State"},           {SOUND, "8-sound", "Sound"},         {DISPLAY, "9-display", "Display"},
                   {MIXER, "10-mixer", "Sound mixer"},    {WIFI, "11-wifi", "Wi-Fi"},          {BOARDS, "12-boards", "Boards"},    {WRITE, "13-write", "Write XDF"},
-                  {WIFI_DELETE, "14-wifi-delete", "Wi-Fi の設定を消す確かめ"}};
+                  {WIFI_DELETE, "14-wifi-delete", "Wi-Fi の設定を消す確かめ"},
+                  {PROFILES, "15-profiles", "起動の組み合わせ"}, {PROFILE_ASK, "16-profile-ask", "組み合わせを替える確かめ"},
+                  {SAVE_TO, "17-save-to", "設定の保存先"}, {SAVE_NAME, "18-save-name", "新しい組み合わせの名前"},
+                  {SAVE_NAME_PAD, "19-save-name-pad", "名前をパッドで直す"}, {SAVE_NAME_JA, "20-save-name-ja", "ファイル名が日本語だけのとき"},
+                  {SAVE_ASK, "21-save-ask", "同じ名前があるとき"}, {SAVED, "22-saved", "保存したあと"},
+                  {SWITCH_CHANGED, "23-profile-ask-changed", "保存していない変更があるときに組み合わせを替える確かめ"}};
     static const struct {
         int w, h;
     } kSizes[] = {{1920, 1080}, {1280, 720}, {960, 540}, {1920, 540}, {768, 512}, {640, 480}, {640, 240}, {320, 240}};
@@ -386,8 +412,9 @@ int keys() {
              }
              d.pick("Save state"), d.shut(); }},
         {"X68000 をリセット", [](Drive& d, bool, int) { d.pick("Reset"), d.shut(); }},
-        {"設定ファイルを替えて再起動", [](Drive& d, bool, int) {
-             d.pick("Restart"), d.n += 2, d.log += " (起動の選択画面で) ↓ Enter"; }},
+        {"設定ファイルを替えて再起動", [](Drive& d, bool p, int) {
+             if (p) d.pick("System"), d.pick("Boot profile"), d.press(mk::DOWN, "↓"), d.press(mk::ENTER, "Enter"), d.pick("Yes, restart");
+             else d.pick("Restart"), d.n += 2, d.log += " (起動の選択画面で) ↓ Enter"; }},
         {"クロックを 1 段変えて保存、再起動", [](Drive& d, bool p, int) { if (p) d.pick("System"); d.to("Clock"), d.press(mk::RIGHT, "→"), d.shut(), d.press(mk::ENTER, "Enter"); }},
         {"スキャンラインの on / off (保存しない)", [](Drive& d, bool, int) { d.pick("Display"), d.to("Scanlines"), d.press(mk::RIGHT, "→"), d.shut(), d.press(mk::DOWN, "↓"), d.press(mk::ENTER, "Enter"); }},
     };

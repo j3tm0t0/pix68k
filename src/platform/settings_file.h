@@ -47,13 +47,17 @@ inline int migrateLegacySettings(ConfigText& text, const Settings& values) {
 // s のうち base と違う項目を text に書く (行があれば値を書き換え、なければ足す)。
 // base は text を読んだときの Settings (読んだあとに変えていない項目は、行に触らない)。前の書き方の行は
 // いまの書き方にする (migrateLegacySettings())。
+// force のキーは、base と同じ値でも書く。書く形のない値 (書いていないことを表す値) なら、行を消す。
 // 書けなければ (値に # がある、メモリが足りない) false
-inline bool writeSettings(ConfigText& text, const Settings& s, const Settings& base) {
+inline bool writeSettings(ConfigText& text, const Settings& s, const Settings& base, const SettingKeySet* force = nullptr) {
     bool ok = migrateLegacySettings(text, base) >= 0;
     for (const SettingKey& k : kSettingKeys) {
-        if (sameSetting(s, base, k)) continue;
+        if (sameSetting(s, base, k) && !(force != nullptr && force->has[&k - kSettingKeys])) continue;
         char v[Settings::PATH_SIZE];
-        if (!formatSetting(s, k, v, sizeof v)) continue;
+        if (!formatSetting(s, k, v, sizeof v)) {
+            text.removeLines(k.key); // 「書いていない」という値 (local_mem の -1) は、行を消して表す
+            continue;
+        }
         ok = text.set(k.key, v) && ok;
     }
     return ok;

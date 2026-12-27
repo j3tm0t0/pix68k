@@ -1,4 +1,4 @@
-// マウス (src/x68k/mouse.cpp) のテスト: 3 バイトの形、±127 を超えたときの切り詰めとオーバーフローのビット、
+// マウス (src/x68k/mouse.cpp) のテスト: 3 バイトの形、-128〜+127 に入らないときの切り詰めとオーバーフローのビット、
 // RTS (MSCTRL) で送り始めること、4800bps の間隔、溜めた移動量、短いクリックを落とさないこと
 #include <limits.h>
 
@@ -38,6 +38,10 @@ void testPacket() {
     CHECK_EQ(p[0], 0x02);
     CHECK_EQ(p[1], 0x7f);
     CHECK_EQ(p[2], 0x80);
+    Mouse::makePacket(-128, 127, 0, p);
+    CHECK_EQ(p[0], 0x00);
+    CHECK_EQ(p[1], 0x80);
+    CHECK_EQ(p[2], 0x7f);
     Mouse::makePacket(200, 0, 0, p);
     CHECK_EQ(p[0], 0x10);
     CHECK_EQ(p[1], 0x7f);
@@ -46,6 +50,15 @@ void testPacket() {
     CHECK_EQ(p[1], 0x80);
     Mouse::makePacket(0, 300, 0, p);
     CHECK_EQ(p[0], 0x40);
+    CHECK_EQ(p[2], 0x7f);
+    // あふれる境目 (Inside X68000 の PDF 371 ページと 372 ページの図 22: +128 以上、-129 以下)
+    Mouse::makePacket(128, -129, 3, p);
+    CHECK_EQ(p[0], 0x93);
+    CHECK_EQ(p[1], 0x7f);
+    CHECK_EQ(p[2], 0x80);
+    Mouse::makePacket(-129, 128, 0, p);
+    CHECK_EQ(p[0], 0x60);
+    CHECK_EQ(p[1], 0x80);
     CHECK_EQ(p[2], 0x7f);
     Mouse::makePacket(0, -129, 3, p);
     CHECK_EQ(p[0], 0x83);

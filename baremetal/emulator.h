@@ -95,6 +95,9 @@ public:
     x68k::Machine& machine() { return *machine_; }
     // フレームの 1 行の画素数 (ふだんは PITCH、enableStereo() のあとは STEREO_PITCH)
     int framePitch() const { return framePitch_; }
+    // フレームのバッファの番地 (platform/buffer_spread.h で、読み比べるバッファをここから離すため。#713)
+    static constexpr int FRAME_COUNT = 3;
+    const uint32_t* framePixels(int i) const { return frames_[i].pixels; }
     // stereo=sbs: 立体視端子を使うソフトの左右の目の絵を、1 枚のフレームに左右に並べて渡す (platform/stereo_sbs.h、#541)。
     // init() の前に呼ぶ (フレームのバッファを広く取る)。メモリが足りなければ false (並べない)
     // swap なら左右の目を入れ替える (stereo_swap=on)
@@ -280,10 +283,8 @@ public:
     // 合成するコアが自分で写してコア 0 に渡らなかったものでも)。止まっていなければ、まだ 1 つも合成していなければ nullptr。
     // コア 1 は合成するコアが記録を処理し終えるのを待ってから止まったことを知らせるので (pauseHere())、止まっている間は
     // 合成するコアはこのバッファに描かない。再開すると書き換わるので、再開を頼む前に読み終えること。
-    // 合成するコアが自分で写したフレームのバッファには、止まる前に次のフレームの頭の数ラスタを描いていることがある
-    // (コア 1 は次のフレームの表示期間に入ったところで止まる)。その場合、頭の数ラスタだけが次のフレームのものになる。
-    // 止めている間に VRAM などを書き換えなければ止める前と同じ画面になることが多いが、同じとは限らない (ラスタごとに
-    // 画面を変えるプログラムなど)。直し方がないので、そのまま返す
+    // コア 1 は次のフレームの表示期間に入ったところで止まるので、合成するコアは次のフレームの頭の数ラスタを描いて
+    // いることがある。描く先は別のバッファなので、返すフレームには混ざらない (platform/frame_handoff.h)
     // 再開を頼んだあと、コア 1 が動き出して paused() が false になるまでの間も nullptr (止めるよう頼んでいることも見る)
     const Frame* latestFrameWhilePaused() const {
         if (!__atomic_load_n(&pauseReq_, __ATOMIC_ACQUIRE) || !paused()) return nullptr;
@@ -590,7 +591,7 @@ private:
     uint32_t stereoDisplay_ = 0;            // setStereoDisplay() (幅 << 16 | 高さ << 1 | fill)
     uint32_t stereoReset_ = 0;              // ステートを読んだ (resyncAfterLoad())。次のフレームで、持っている目の絵を捨てる
     // 3 枚のバッファ: 書き手 (合成するコア) の 1 枚、読み手 (コア 0) の 1 枚、受け渡し中の 1 枚。番号は handoff_ が持つ
-    Frame frames_[3];
+    Frame frames_[FRAME_COUNT];
     platform::FrameHandoff handoff_;
     void (*presentFn_)(void* ctx, const Frame& frame) = nullptr;
     void* presentCtx_ = nullptr;

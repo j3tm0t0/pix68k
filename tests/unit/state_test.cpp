@@ -27,6 +27,7 @@
 #include <functional>
 #include <initializer_list>
 #include <new>
+#include <string>
 #include <vector>
 
 #include "../bench/scene.h"
@@ -542,6 +543,109 @@ void threeWay(const char* name, const x68k::Config& config, int before, int afte
 void poke32(x68k::Machine& m, uint32_t a, uint32_t v) {
     scene::poke16(m, a, (uint16_t)(v >> 16));
     scene::poke16(m, a + 2, (uint16_t)v);
+}
+
+// グラフィックの高速クリア (Video::advanceGraphicClear()) の要求だけの時と、途中のラスタで保存する
+const uint32_t kClearFill = 0x5a5aa5a5;
+int clearRows(x68k::Machine& m) { // 列 0 の、0 になった行の数
+    int n = 0;
+    for (uint32_t y = 0; y < 512; y++) n += m.video().gvramWord(y * 512) == 0;
+    return n;
+}
+bool clearBit(x68k::Machine& m) { return (m.video().crtcRead(0x481) & 2) != 0; }
+void startGraphicClear(x68k::Machine& m) {
+    x68k::Video& v = m.video();
+    auto crtc = [&](uint32_t n, uint16_t val) {
+        v.crtcWrite(n * 2, (uint8_t)(val >> 8));
+        v.crtcWrite(n * 2 + 1, (uint8_t)val);
+    };
+    crtc(20, 0x0316); // 31kHz、768x512、65536 色
+    crtc(21, 0x000f);
+    crtc(12, 0);
+    crtc(13, 0);
+    for (uint32_t o = 0; o < x68k::Video::GVRAM_SIZE; o++) v.gvramWrite(o, (uint8_t)(kClearFill >> 8 * (o & 3)));
+    v.crtcWrite(0x481, 0x02);
+}
+// 垂直表示期間の始まりから数えて rasters ラスタが済むまで進める
+void runClearTo(x68k::Machine& m, int rasters) {
+    for (int i = 0; i < 1000000 && !clearBit(m); i++) m.run(16);
+    for (int i = 0; i < 1000000 && clearRows(m) < rasters; i++) m.run(64);
+    CHECK_EQ(clearBit(m), true);
+    CHECK_EQ(clearRows(m), rasters);
+}
+
+void graphicClear() {
+    for (int cpu : {68000, 68030, 68060}) {
+        x68k::Config c;
+        if (!c.setCpu(cpu)) continue;
+        auto finished = [](x68k::Machine& m) {
+            CHECK_EQ(clearRows(m), 512);
+            CHECK_EQ(clearBit(m), false);
+        };
+        threeWay("graphic clear requested", c, 0, 3, startGraphicClear, [](x68k::Machine&) {}, finished);
+        threeWay("graphic clear on the way", c, 0, 3,
+                 [](x68k::Machine& m) {
+                     startGraphicClear(m);
+                     runClearTo(m, 200);
+                 },
+                 [](x68k::Machine&) {}, finished);
+    }
+    // 版 34 までのステート。要求だけなら、次の垂直表示期間から消す。実行中なら、前の版は始まりで全部を消していたので、もう何も
+    // 消さず (消えたあとに書いた値が残る)、次の垂直表示期間の始まりで終わる
+    printf("graphic clear in an old state\n");
+    static Rom rom;
+    for (uint32_t version : {31u, 32u, 33u, 34u})
+        for (bool running : {false, true}) {
+            x68k::Machine a, b;
+            for (x68k::Machine* m : {&a, &b}) {
+                m->setIplRom(rom.b, sizeof rom.b);
+                m->powerOn();
+                m->run(100000);
+            }
+            startGraphicClear(a);
+            if (running) runClearTo(a, 100);
+            std::vector<uint8_t> buf(x68k::stateSizeBound(a));
+            size_t n = 0;
+            const char* err = nullptr;
+            CHECK_EQ(x68k::saveState(a, buf.data(), buf.size(), n, version), true);
+            startGraphicClear(b); // 読む側が違う途中でも、読んだものになる
+            runClearTo(b, 300);
+            CHECK_EQ(x68k::loadState(b, buf.data(), n, err), true);
+            CHECK_EQ(clearBit(b), running);
+            CHECK_EQ(clearRows(b), running ? 100 : 0);
+            const uint64_t frames = b.frameCount();
+            while (b.frameCount() == frames) {
+                CHECK_EQ(clearBit(b), running);
+                b.run(200);
+            }
+            CHECK_EQ(clearBit(b), !running);
+            CHECK_EQ(clearRows(b), running ? 100 : 0);
+            b.runFrame();
+            b.runFrame();
+            CHECK_EQ(clearBit(b), false);
+            CHECK_EQ(clearRows(b), running ? 100 : 512);
+        }
+    // インタレースの 1 回目の途中なら、2 回目の垂直表示期間でも消さない
+    {
+        x68k::Machine m;
+        m.setIplRom(rom.b, sizeof rom.b);
+        m.powerOn();
+        m.run(100000);
+        startGraphicClear(m);
+        m.video().crtcWrite(41, 0x1a); // R20: 1024 ライン
+        while (!clearBit(m)) m.run(16);
+        const int rows = clearRows(m);
+        std::vector<uint8_t> buf(x68k::stateSizeBound(m));
+        size_t n = 0;
+        const char* err = nullptr;
+        CHECK_EQ(x68k::saveState(m, buf.data(), buf.size(), n, 33), true);
+        CHECK_EQ(x68k::loadState(m, buf.data(), n, err), true);
+        m.runFrame();
+        CHECK_EQ(clearBit(m), true); // 2 回目
+        m.runFrame();
+        CHECK_EQ(clearBit(m), false);
+        CHECK_EQ(clearRows(m), rows);
+    }
 }
 
 #ifndef PIX68K_NO_CPU020
@@ -3055,7 +3159,7 @@ void craftedStates() {
     }
 #endif
     // 値の範囲の端: 範囲の外は断り、端の値は読める (OPM のタイマと BUSY の残り、ADPCM の波形の値と量子化幅の段、音のフィルタ、
-    // 高速クリアの残りフレーム数、まーきゅりーゆにっとの出力)
+    // 高速クリアの残りの垂直表示期間の数とラスタ、まーきゅりーゆにっとの出力)
     {
         Env e(config, false, false, false, true);
         // OPM のタイマ A を動かす (残りは 1024 - 962 = 62 から減っていく)
@@ -3092,7 +3196,8 @@ void craftedStates() {
         const size_t prev = scc - 1 - sizeof(x68k::Dmac) - 2 * 4 * x68k::Sound::RESAMPLE_TAPS - 8;
         const size_t hpIn = prev - 8, hpOut = hpIn - 16, lp2 = hpOut - 8, lp1 = lp2 - 8, adpcm = lp1 - 4 - 32;
         CHECK_EQ(adpcm, opm + sizeof(x68k::Opm));
-        // 画面: 区切りのあとに CRTC 48、動作ポート 1、高速クリアの予約 1、+50 残りフレーム数
+        // 画面: 区切りのあとに CRTC 48、動作ポート 1、高速クリアの要求 1、+50 残りの垂直表示期間の数、
+        // +54 全部を消してあるか、+55 今のラスタで消す範囲 (X、Y、語の数、ビットの 2 バイトずつ。どれも版 35 から)
         const size_t clear = vid + 4 + 50;
         // まーきゅりーゆにっと: 区切りのあとの +32 と +36 が左右の出力
         // その後ろ (+40) に YMF288 が 2 個 (1768 バイトずつ): レジスタ 512、+514 フラグ、+517 SCH (bool)、+520 タイマー A、
@@ -3128,6 +3233,10 @@ void craftedStates() {
                  Case{"high-pass input", hpIn, 4, (1u << 20) + 1, false}, Case{"high-pass input", hpIn + 4, 4, 1u << 20, true},
                  Case{"clear frames", clear, 4, 3, false}, Case{"clear frames", clear, 4, m1, false},
                  Case{"clear frames", clear, 4, 2, true},
+                 Case{"clear erased", clear + 4, 1, 2, false}, Case{"clear erased", clear + 4, 1, 1, true},
+                 Case{"clear X", clear + 5, 2, 511, false}, Case{"clear X", clear + 5, 2, 510, true},
+                 Case{"clear Y", clear + 7, 2, 512, false}, Case{"clear Y", clear + 7, 2, 511, true},
+                 Case{"clear dots", clear + 9, 2, 513, false}, Case{"clear dots", clear + 9, 2, 512, true},
                  Case{"Mercury output", outL, 4, 32768, false}, Case{"Mercury output", outR, 4, m1 - 32768, false},
                  Case{"Mercury output", outL, 4, 32767, true}, Case{"Mercury output", outR, 4, m1 - 32767, true},
                  Case{"OPN timer A", opn0 + 520, 4, 72 * 1024 + 1, false}, Case{"OPN timer A", opn0 + 520, 4, 72 * 1024, true},
@@ -3144,6 +3253,62 @@ void craftedStates() {
             std::vector<uint8_t> bad(good.data, good.data + good.size);
             for (int i = 0; i < c.width; i++) bad[c.at + (size_t)i] = (uint8_t)(c.value >> (8 * i));
             if (tryLoad(c.what, e, bad, c.loads ? nullptr : kLayout)) e.box.frames(1);
+        }
+        // 高速クリアの実行中でないのに「消してある」や消す範囲が入っていても、次の高速クリアは全部を消し、ほかの行も消さない
+        CHECK_EQ(get32(good.data + clear), 0);
+        std::vector<uint8_t> idle(good.data, good.data + good.size);
+        for (int i = 0; i < 9; i++) idle[clear + 4 + (size_t)i] = "\1\0\0\5\0\0\1\xff\xff"[i]; // Y = 5、256 語、全部のビット
+        CHECK_EQ(tryLoad("clear erased, not running", e, idle, nullptr), true);
+        x68k::Machine& m = *e.box.m;
+        startGraphicClear(m);
+        const uint64_t frames = m.frameCount();
+        while (m.frameCount() == frames) m.run(16);
+        CHECK_EQ(clearBit(m), true);
+        CHECK_EQ(clearRows(m), 0);
+        runClearTo(m, 1);
+        CHECK_EQ(m.video().gvramWord(0), 0);
+        runClearTo(m, 512);
+        // 実行中の、この作りが書かない組み合わせ。「消してある」のに消す範囲がある、実行中なのに次の要求がある、描いていない
+        // ところ (水平表示期間の終わりのあとか、帰線期間) に消す範囲がある
+        struct Drawn : x68k::LineListener {
+            void onRaster(int raster) override { last = raster; }
+            void onFrameEnd() override {}
+            int last = -1;
+        } drawn;
+        for (int k = 0; k < 4; k++) {
+            while (clearBit(m)) m.run(16); // 前のものが終わるまで
+            startGraphicClear(m);
+            runClearTo(m, 100);
+            // k == 0 と 1 は、ラスタ 150 を描いて、まだ消していないところ。k == 2 は最後のラスタを消したところ (次のラスタは描かない)
+            const int stop = k == 2 ? 511 : 150;
+            m.setLineListener(&drawn);
+            while (drawn.last != stop) m.run(1);
+            m.setLineListener(nullptr);
+            drawn.last = -1;
+            const uint32_t row = (uint32_t)stop * 512;
+            CHECK_EQ(m.video().gvramWord(row) != 0, true);
+            if (k == 2) while (m.video().gvramWord(row) != 0) m.run(1);
+            if (k == 3) { // 帰線期間のラスタの、水平表示期間の中 (10MHz の 200 サイクルは 20us)
+                while (m.mfp().gpip(x68k::Mfp::GPIP_VDISP)) m.run(1);
+                m.run(200);
+            }
+            CHECK_EQ(clearBit(m), true);
+            for (uint32_t x = 0; x < 1024; x++) m.video().gvramWrite(5 * 1024 + x, 0xa5); // 消えたあとの行に書く
+            Blob on;
+            save(m, on);
+            std::vector<uint8_t> odd(on.data, on.data + on.size);
+            if (k == 0) odd[clear + 4] = 1;
+            if (k == 1) odd[clear - 1] = 1; // 次の要求
+            if (k != 1)
+                for (int i = 1; i < 9; i++) odd[clear + 4 + (size_t)i] = "\1\0\0\5\0\0\1\xff\xff"[i];
+            CHECK_EQ(tryLoad("clear: odd combination", e, odd, nullptr), true);
+            const uint64_t at = m.frameCount();
+            while (m.frameCount() == at) m.run(16);
+            CHECK_EQ(clearBit(m), false);
+            CHECK_EQ(m.video().gvramWord(5 * 512) != 0, true);
+            m.runFrame();
+            m.runFrame();
+            CHECK_EQ(m.video().gvramWord(5 * 512) != 0, true); // もう一度は始まらない
         }
     }
 #ifndef PIX68K_NO_CPU020
@@ -4053,6 +4218,160 @@ void sasiIrqAfterLoad() {
     CHECK_EQ(e.in(0xe9c001) & 0x10, 0x10);
 }
 
+// $FC0000-$FDFFFF の見え方が違う設定 (internal_scsi=) のステートは読まない。同じ見え方なら、設定の書き方が違っても読む。
+// 版 31 までのステート (v0.2.13 までに保存したもの) は、auto と同じ見え方のときだけ読む
+static void testInternalScsiSetting() {
+    using C = x68k::Config;
+    static uint8_t ipl[x68k::Machine::IPL_SIZE] = {0x00, 0x00, 0x20, 0x00, 0x00, 0xfe, 0x01, 0x00}; // 見分けられない IPL ROM
+    const C::InternalScsi modes[] = {C::INTERNAL_SCSI_AUTO, C::INTERNAL_SCSI_ON, C::INTERNAL_SCSI_OFF};
+    for (int cpu : {68000, 68030}) {
+        for (auto from : modes)
+            for (auto to : modes) {
+                for (uint32_t version : {31u, 32u, 33u, x68k::STATE_VERSION}) {
+                    C ca, cb;
+                    if (!ca.setCpu(cpu) || !cb.setCpu(cpu)) continue; // 68030 のないビルド
+                    ca.internalScsi = from;
+                    cb.internalScsi = to;
+                    x68k::Machine a(ca), b(cb);
+                    CHECK_EQ(a.setIplRom(ipl, sizeof ipl) && b.setIplRom(ipl, sizeof ipl), true);
+                    a.powerOn();
+                    b.powerOn();
+                    std::vector<uint8_t> buf(x68k::stateSizeBound(a));
+                    size_t n = 0;
+                    CHECK_EQ(x68k::saveState(a, buf.data(), buf.size(), n, version), true);
+                    const char* err = nullptr;
+                    // 見分けられない IPL ROM では、68000 は 3 つとも違う見え方で、68030 は auto と on が同じ
+                    const auto view = [cpu](C::InternalScsi v) { return cpu != 68000 && v == C::INTERNAL_SCSI_ON ? C::INTERNAL_SCSI_AUTO : v; };
+                    const bool same = view(from) == view(to);
+                    // 版 31 までには見え方を入れる所がない (off で保存しても 0)
+                    const bool old = view(to) == C::INTERNAL_SCSI_AUTO;
+                    if (version <= 31) CHECK_EQ(buf[61] & 6, 0);
+                    CHECK_EQ(x68k::loadState(b, buf.data(), n, err), version <= 31 ? old : same);
+                    if (version <= 31) { // あるはずのないビットが立っていれば、どの設定でも読まない
+                        for (int bit : {2, 4}) {
+                            buf[61] ^= (uint8_t)bit;
+                            CHECK_EQ(x68k::loadState(b, buf.data(), n, err), false);
+                            buf[61] ^= (uint8_t)bit;
+                        }
+                    }
+                    // ほかのボードの違いは、古いステートでも見逃さない
+                    buf[60] ^= 2; // まーきゅりーゆにっと
+                    CHECK_EQ(x68k::loadState(b, buf.data(), n, err), false);
+                }
+            }
+    }
+    // 見え方が保存したときと同じか分からない組み合わせは 1 つだけ
+    using M = x68k::Machine;
+    using Cpu = m68k::CpuModel;
+    CHECK_EQ(M::stateScsiViewUnknown(31, Cpu::M68000, false, M::IPL_UNKNOWN, false), true);
+    CHECK_EQ(M::stateScsiViewUnknown(2, Cpu::M68000, false, M::IPL_UNKNOWN, false), true);
+    CHECK_EQ(M::stateScsiViewUnknown(32, Cpu::M68000, false, M::IPL_UNKNOWN, false), true);
+    CHECK_EQ(M::stateScsiViewUnknown(33, Cpu::M68000, false, M::IPL_UNKNOWN, false), false);
+    CHECK_EQ(M::stateScsiViewUnknown(31, Cpu::M68030, false, M::IPL_UNKNOWN, false), false);
+    CHECK_EQ(M::stateScsiViewUnknown(31, Cpu::M68060, false, M::IPL_UNKNOWN, false), false);
+    CHECK_EQ(M::stateScsiViewUnknown(31, Cpu::M68000, true, M::IPL_UNKNOWN, false), false);
+    CHECK_EQ(M::stateScsiViewUnknown(31, Cpu::M68000, false, M::IPL_WITHOUT_SCSI, false), false); // EXPERT
+    CHECK_EQ(M::stateScsiViewUnknown(31, Cpu::M68000, false, M::IPL_WITH_SCSI, false), false);    // XVI、Compact
+    CHECK_EQ(M::stateScsiViewUnknown(31, Cpu::M68000, false, M::IPL_UNKNOWN, true), false);
+    // 読んだ Machine で調べるほう。SRAM の番地は、読む前ではなく、ステートに入っていたもので決まる
+    for (uint32_t version : {31u, 32u, 33u, x68k::STATE_VERSION})
+        for (bool inFc : {false, true}) {
+            M a, b;
+            CHECK_EQ(a.setIplRom(ipl, sizeof ipl) && b.setIplRom(ipl, sizeof ipl), true);
+            a.sram()[0x0d] = inFc ? 0xfc : 0xbf;
+            b.sram()[0x0d] = inFc ? 0xbf : 0xfc;
+            a.sram()[0x0c] = b.sram()[0x0c] = 0;
+            std::vector<uint8_t> st(x68k::stateSizeBound(a));
+            size_t len = 0;
+            const char* why = nullptr;
+            CHECK_EQ(x68k::saveState(a, st.data(), st.size(), len, version), true);
+            CHECK_EQ(x68k::loadState(b, st.data(), len, why), true);
+            CHECK_EQ(x68k::stateScsiViewUnknown(b, st.data()), version <= 32 && !inFc);
+        }
+    // 版 32 には internal_scsi= を入れる所があるので、on か off で保存したものは、見え方が分かる
+    for (auto mode : {C::INTERNAL_SCSI_ON, C::INTERNAL_SCSI_OFF}) {
+        C c;
+        c.internalScsi = mode;
+        M a(c), b(c);
+        CHECK_EQ(a.setIplRom(ipl, sizeof ipl) && b.setIplRom(ipl, sizeof ipl), true);
+        std::vector<uint8_t> st(x68k::stateSizeBound(a));
+        size_t len = 0;
+        const char* why = nullptr;
+        CHECK_EQ(x68k::saveState(a, st.data(), st.size(), len, 32), true);
+        CHECK_EQ(x68k::loadState(b, st.data(), len, why), true);
+        CHECK_EQ(x68k::stateScsiViewUnknown(b, st.data()), false);
+    }
+}
+
+// 版 32 を書いた別のビルドの、実物のステート (tests/data/state-v32-sram-init-N.state)。N は空の SRAM の初期化の進み具合:
+// 0 済んだ、1 識別子を待っている、2 識別子はそろい、書き込みの許可が閉じるのを待っている。
+// ROM もディスクも入れていない Machine (68000、4MB、sram_boot= は $9070) で、SRAM、RAM、テキスト VRAM にはバスから書いた
+static void testVersion32Files() {
+    const auto fnv = [](const uint8_t* p, size_t n) { // FNV-1a (64 ビット)
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
+        return h;
+    };
+    static const uint8_t kMagic[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+    static const uint64_t kSram[3] = {0x7949abad99dfb1edull, 0xb2548284a86e6325ull, 0xca199f8d1357995dull};
+    static const uint64_t kCycles[3] = {5502183, 5502239, 5502143};
+    for (int n = 0; n < 3; n++) {
+        const std::string path = std::string(PIX68K_SOURCE_DIR "/tests/data/state-v32-sram-init-") + (char)('0' + n) + ".state";
+        std::vector<uint8_t> file;
+        FILE* f = fopen(path.c_str(), "rb");
+        CHECK_EQ(f != nullptr, true);
+        if (!f) continue;
+        for (int c; (c = fgetc(f)) != EOF;) file.push_back((uint8_t)c);
+        fclose(f);
+        x68k::Config c;
+        c.ramSize = 4 << 20;
+        c.sramBootDevice = 0x9070;
+        x68k::Machine m(c);
+        CHECK_EQ(m.ok(), true);
+        m.powerOn();
+        const char* err = nullptr;
+        const bool loaded = x68k::loadState(m, file.data(), file.size(), err);
+        CHECK_EQ(loaded, true);
+        if (!loaded) {
+            printf("  %s: %s\n", path.c_str(), err ? err : "?");
+            continue;
+        }
+        CHECK_EQ(x68k::stateScsiViewUnknown(m, file.data()), true); // internal_scsi=auto で、見分けられない IPL ROM
+        CHECK_EQ(fnv(m.sram(), x68k::Machine::SRAM_SIZE), kSram[n]);
+        CHECK_EQ(fnv(m.mainRam(), c.ramSize), 0x4158b939e25c5c9dull);
+        CHECK_EQ(fnv(m.video().tvram(), 0x80000), 0xfda8b1066fad3f25ull);
+        CHECK_EQ(m.cycles(), kCycles[n]);
+        CHECK_EQ(m.frameCount(), 20u);
+        // 版 32 で保存し直すと、同じファイルになる
+        std::vector<uint8_t> again(x68k::stateSizeBound(m));
+        size_t len = 0;
+        CHECK_EQ(x68k::saveState(m, again.data(), again.size(), len, 32), true);
+        again.resize(len);
+        CHECK_EQ(again == file, true);
+        // 初期化の進み具合は、続きを書いたときの動作で分かる
+        const auto wr = [&](uint32_t addr, uint8_t v) { m.write8(addr, v, m68k::FC_SUPER_DATA); };
+        const auto initial = [&] { // 識別子、容量 1MB、起動装置 0
+            for (uint32_t i = 0; i < 8; i++) wr(0xed0000 + i, kMagic[i]);
+            for (uint32_t i = 0; i < 4; i++) wr(0xed0008 + i, i == 1 ? 0x10 : 0);
+            wr(0xed0018, 0);
+            wr(0xed0019, 0);
+        };
+        const auto head = [&](uint32_t size, uint32_t device) {
+            const uint8_t* s = m.sram();
+            return memcmp(s, kMagic, sizeof kMagic) == 0 && (uint32_t)(s[8] << 24 | s[9] << 16 | s[10] << 8 | s[11]) == size &&
+                   (uint32_t)(s[0x18] << 8 | s[0x19]) == device;
+        };
+        if (n != 2) {
+            CHECK_EQ(head(4 << 20, 0x9070), n == 0);
+            wr(0xe8e00d, 0x31);
+            initial();
+        }
+        CHECK_EQ(head(1 << 20, 0), true);
+        wr(0xe8e00d, 0);
+        CHECK_EQ(n == 0 ? head(1 << 20, 0) : head(4 << 20, 0x9070), true); // 0 なら、書いた値のまま
+    }
+}
+
 int main(int argc, char** argv) {
     const char* romDir = nullptr;
     const char* disk = nullptr;
@@ -4110,8 +4429,11 @@ int main(int argc, char** argv) {
     mmu030OldVersion();
     mmu060();
 #endif
+    graphicClear();
     rejects();
     rejectsMore();
+    testInternalScsiSetting();
+    testVersion32Files();
     scsiBoard();
     sasiScript();
     sasiIrqAfterLoad();

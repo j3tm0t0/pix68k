@@ -15,8 +15,11 @@ void Video::reset() {
     };
     for (int i = 0; i < 24; i++) crtc_[i] = kDefault[i];
     operation_ = 0;
-    fastClearRequested_ = false;
-    fastClearFields_ = 0;
+    clearWanted_ = false;
+    clearFieldsLeft_ = 0;
+    clearErased_ = false;
+    clearDots_ = 0;
+    updateRasterJobs();
     memset(tvram_, 0, sizeof tvram_);
     memset(gvram_, 0, sizeof gvram_);
     memset(palette_, 0, sizeof palette_);
@@ -104,13 +107,17 @@ uint8_t Video::crtcRead(uint32_t offset) {
     offset &= 0x7ff;
     if (offset < 0x400) {
         offset &= 0x3f;
-        // 読めるのは R20、R21 だけ。ほかは 0 が読める
+        // 読めるのは R20 と R21 だけで、ほかは 0 が読める。実機 (X68000 Compact XVI、68000 24MHz、2026-12-27) で、画面モードを
+        // IOCS _CRTMOD で 16 と 10 にして読んだ (測定を 2 回し、各回で語を 2 回、上下のバイトを 1 回ずつ):
+        //   - R10〜R19、R22、R23 は、0 でない値を書いても 0。R00〜R09 (測定では値を書いていない) も 0
+        //   - R20 は $0B16 (モード 16) と $0B10 (モード 10)。測定のプログラムが直接書いた値ではない
+        //   - R21 は 0 を書いて 0。0 でない値は書いていないので、書いた値が読めるかは実機では未確認 (X68k:IOMAP による)
         int n = (int)(offset >> 1);
         if (n != 20 && n != 21) return 0;
         return (offset & 1) ? (uint8_t)crtc_[n] : (uint8_t)(crtc_[n] >> 8);
     }
-    // 動作ポート。bit1 (高速クリア) は、要求してから終わるまで 1 が読める
-    if (offset == 0x481) return (uint8_t)(operation_ | (fastClearBusy() ? 0x02 : 0x00));
+    // 動作ポート。bit1 は高速クリアの実行中だけ 1 (要求しただけでは 0。advanceGraphicClear())
+    if (offset == 0x481) return (uint8_t)(operation_ | (graphicClearing() ? OP_CLEAR : 0));
     return 0;
 }
 
@@ -127,17 +134,13 @@ void Video::crtcWrite(uint32_t offset, uint8_t v) {
         return;
     }
     if (offset == 0x481) {
-        // bit3: テキストのラスタコピー。立っている間、水平帰線期間ごとに R22 の転送をする (horizontalBlank)
-        // bit1: グラフィックの高速クリア。1 で始め、0 で止める。終わると自動で 0 に戻る (X68k:IOMAP の動作ポート)。
-        //       消すのは次の垂直表示期間から (beginVerticalDisplay)
+        // bit3: テキストのラスタコピー。立っている間、水平表示期間の終わりごとに R22 の転送をする (horizontalBlank)
+        // bit1: グラフィックの高速クリア。1 を書くと要求になる。0 を書いても、要求も実行中のクリアも取り消されない。
+        //       実行中に書いた 1 は要求にならない (advanceGraphicClear())
         // bit0: 画像入力 (未実装)
-        if (v & 0x02) {
-            if (!fastClearBusy()) fastClearRequested_ = true;
-        } else {
-            fastClearRequested_ = false;
-            fastClearFields_ = 0;
-        }
-        operation_ = (uint8_t)(v & ~0x02);
+        if ((v & OP_CLEAR) && !graphicClearing()) clearWanted_ = true;
+        operation_ = (uint8_t)(v & ~OP_CLEAR);
+        updateRasterJobs();
     }
 }
 
@@ -163,24 +166,93 @@ void Video::tvramWrite(uint32_t offset, uint8_t v) {
 }
 
 void Video::horizontalBlank() {
-    if (journal_ && (operation_ & 0x08)) journal_->push(VideoJournal::make(VideoJournal::OP_HBLANK, 0, 0));
-    if (operation_ & 0x08) rasterCopy();
+    if (!rasterJobs_) return; // ラスタコピーも高速クリアもしていない (ふつう)
+    if (journal_) journal_->push(VideoJournal::make(VideoJournal::OP_HBLANK, 0, VideoJournal::HBLANK_END));
+    if (rasterJobs_ & OP_RASTER_COPY) rasterCopy();
+    if (rasterJobs_ & OP_CLEAR) clearGraphicLine();
 }
 
-// 垂直表示期間の始まり。高速クリアを進める。
-// CRTC は画面を表示するための走査に合わせてグラフィック VRAM を消していくので、要求のあとの最初の垂直表示期間の
-// 始まりから 1 画面分の走査 (インタレースは 2 フィールド) がかかる、として作った。動作ポートの bit1 は、その走査が
-// 終わった次の垂直表示期間の始まりで 0 に戻す (X68k:IOMAP: 「高速クリア動作が終了すると自動的に 0 になる」)。
-// 途中の様子 (上のラスタから順に消えていく) は作らず、始まりで全部を消す。消す範囲は fastClear() の説明
 void Video::beginVerticalDisplay() {
     if (journal_) journal_->push(VideoJournal::make(VideoJournal::OP_CONTROL, VideoJournal::CTL_VDISP, 0));
-    if (fastClearFields_ > 0) {
-        fastClearFields_--;
-    } else if (fastClearRequested_) {
-        fastClearRequested_ = false;
-        fastClear();
-        fastClearFields_ = interlaced() ? 2 : 1;
+    if (clearWanted_ || clearFieldsLeft_) advanceGraphicClear();
+}
+
+// グラフィックの高速クリア (動作ポートの bit1)
+//
+// 根拠は、実機 (X68000 Compact XVI、68000 24MHz、2026-12-26 と 27、issue #665) の測定と、Inside X68000 の PDF 207 ページ:
+//   - 1 を書くと、次の V-DISP の立ち上がりで始まり、その次の立ち上がりで終わる。bit1 はその間だけ 1 が読める
+//     (書いた直後は 0)。インタレースでは垂直表示期間 2 回分かかる (本による。実機では測っていない)
+//   - 始まる前に 0 を書いても始まる。途中で 0 を書いても最後まで消え、bit1 も最後まで 1。途中で 1 を書いても、やり直しも
+//     延長もしない。終わった直後に 1 を書けば、次の V-DISP の立ち上がりからもう一度消す
+//   - 表示に合わせて、上から 1 ラスタずつ消える。31kHz の 256 ラインでは 2 ラスタで 1 ライン。先頭のラインが 0 になるのは、
+//     V-DISP の立ち上がりの約 30us あと (水平 15kHz、_CRTMOD 7 では 52us と 54us) で、水平表示期間の終わりのころ。
+//     horizontalBlank() で消す
+//   - 消えるのは表示の大きさの分で、位置はページ 0 のスクロール (R12、R13) で決まる。ほかのページのスクロールは関係ない
+//   - 実画面 512x512 では、R21 の CP (bit3-0) の 1 のビットが、語の 4 ビットずつを選ぶ。0 なら何も消えないが、bit1 は 1 になる。
+//     実画面 1024x1024 では、CP に関係なく消える
+//   - 実行中は、消さないページも含めて、グラフィックが色コード 0 として表示される。テキストはそのまま (Renderer::buildGraphicLine())。
+//     動画で見たのは 16 色と 256 色 (実画面 512x512) だけ
+// 実機で未確認:
+//   - 実行中の表示: スプライトと BG、65536 色、実画面 1024x1024、半透明と特殊プライオリティ
+//   - 実行中に画面モードや垂直表示期間 (R06、R07) を変えたとき。ここでは安全な側にして、描いたラスタだけで、描いたのと同じ
+//     ラインを消す。終わるまでの垂直表示期間の数は、始まりに決めたまま
+//   - CP、スクロール、表示の幅をいつの値で使うか (ここではラスタごとに、描く時の値。消す前に変えても、次のラスタから)
+//   - 2 ラスタで 1 ラインのときに、2 回目のラスタでも消すか (ここでは 1 回目だけ)
+//   - スクロール X が奇数のとき (ここでは偶数に切り下げる)
+//   - インタレース、水平 15kHz の消える範囲 (15kHz で測ったのは、時刻と、1 ラスタに 1 行ずつ消えることだけ)、ほかの機種
+
+// 垂直表示期間の始まり: 実行中なら 1 回分終わり、要求があれば始める
+void Video::advanceGraphicClear() {
+    if (clearFieldsLeft_ > 0) {
+        clearFieldsLeft_--;
+        if (!clearFieldsLeft_) clearErased_ = false;
+    } else {
+        clearWanted_ = false;
+        clearFieldsLeft_ = interlaced() ? 2 : 1;
     }
+    updateRasterJobs();
+}
+
+// 描くラスタの、消す範囲を決める。負 (R06 を後ろに変えたときなど) なら Renderer も描かないので、消さない
+void Video::latchGraphicClear(int raster) {
+    if (journal_) journal_->push(VideoJournal::make(VideoJournal::OP_HBLANK, (uint32_t)raster, VideoJournal::HBLANK_BEGIN));
+    clearDots_ = 0;
+    if (raster < 0 || clearErased_) return;
+    int line = raster;
+    if (interlaced()) {
+        // 1 回目の垂直表示期間で偶数のライン、2 回目で奇数のライン (どちらが先かは分からない)
+        line = raster * 2 + (clearFieldsLeft_ == 1);
+    } else if ((crtc_[20] & 0x1c) == 0x10) { // 31kHz の 256 ライン
+        if (raster & 1) return;
+        line = raster / 2;
+    }
+    const int dots = (horizontalDisplayEnd() - horizontalDisplayStart()) * 8;
+    if (dots <= 0) return;
+    const uint32_t y = (uint32_t)crtc_[13] + (uint32_t)line;
+    uint16_t bits = 0;
+    if (crtc_[20] & 0x0400) {
+        // 実画面 1024x1024: 同じ語に、上半分の左右 (bit7-0) と下半分の左右 (bit15-8) が入っている。ラインのある半分の、左右とも消す
+        bits = (y & 512) ? 0xff00 : 0x00ff;
+    } else {
+        for (int page = 0; page < 4; page++)
+            if (crtc_[21] >> page & 1) bits |= (uint16_t)(0x000f << page * 4);
+    }
+    clearX_ = crtc_[12] & 510u;
+    clearY_ = y & 511u;
+    clearDots_ = (uint16_t)(dots < 512 ? dots : 512); // 横は 512 語で 1 周する
+    clearBits_ = bits;
+}
+
+// 描いたときに決めた範囲を消す。描かなかったラスタでは何も消さない (帰線期間に CPU が書いたものを消さない)
+void Video::clearGraphicLine() {
+    const int dots = clearDots_;
+    clearDots_ = 0;
+    if (!dots || !clearBits_) return;
+    uint16_t* const row = &gvram_[clearY_ * 512u];
+    const int first = dots < 512 - clearX_ ? dots : 512 - clearX_; // 右端までの語。残りは左端から
+    const uint16_t kept = (uint16_t)~clearBits_;
+    for (int i = 0; i < first; i++) row[clearX_ + i] &= kept;
+    for (int i = 0; i < dots - first; i++) row[i] &= kept;
 }
 
 // インタレースの画面か (R20 の HF と VD。31kHz の 1024 ライン、15kHz の 512 ライン。screenSize() と同じ分け方)
@@ -205,59 +277,13 @@ uint32_t Video::dotClock(bool hrl) const {
 
 void Video::rasterCopy() {
     // R22 の上位 8 ビットが転送元、下位 8 ビットが転送先のラスタ番号。1 ラスタ = 4 ライン = 512 バイト
-    // R21 の bit0..3 で選んだプレーンをコピーする
+    // R21 の bit0..3 が 1 のプレーンをコピーする。実機 (X68000 Compact XVI、68000 24MHz、2026-12-27) で測り、1 = 選択だった
+    // ($0001、$0002、$0004、$0008 はそれぞれプレーン 0、1、2、3 だけにコピーし、$0000 はどこにもコピーしない)
     uint32_t src = (uint32_t)(crtc_[22] >> 8) * 512;
     uint32_t dst = (uint32_t)(crtc_[22] & 0xff) * 512;
     for (int p = 0; p < 4; p++) {
         if (!(crtc_[21] & (1 << p))) continue;
         memmove(tvram_ + p * 0x20000 + dst, tvram_ + p * 0x20000 + src, 512);
-    }
-}
-
-// 高速クリア: R21 の bit3-0 (CP3-CP0) で選んだグラフィックのページを 0 にする。
-// CP は、テキストのラスタコピーのプレーンの選択 (rasterCopy()) と同じビットで、1 のビットが選んだページ。
-// X68k:IOMAP の R21 の説明は「%0 : 選択」と読めるが、同じビットを使うラスタコピーは、1 で選ぶとして Human68k の
-// 画面のスクロールが正しく動いているので、高速クリアも 1 で選ぶとした。
-// グラフィック VRAM の 1 ワードは 4 ビットずつ 4 ページ分なので、CPn はワードの bit 4n..4n+3 を消す。
-// 256 色 (ページ 0 = bit0-7) や 65536 色でページ全体を消すには、ソフトウェアが対応する CP をすべて 1 にする。
-//
-// 消す範囲は、資料 (X68k:IOMAP) に書いていない。CRTC は表示のための走査に合わせて消す (beginVerticalDisplay() の
-// 説明) ので、1 画面の走査で読む所だけが消える、として作った。細かい所は、前の版と同じ結果になるように決めた
-// (前の版のソースは読まず、同じ設定で消えるワードを比べた。実機では確かめていない):
-//   - 大きさは今の表示の大きさ (screenSize())。実画面より大きい分は、折り返して同じ所を読むので実画面の全体になる
-//     (実画面の大きさで打ち切る)
-//   - 位置は、選んだどのページも、ページ 0 のスクロール (X は R12、Y は R13) から。X の bit0 は見ない
-//   - 実画面 1024x1024 (R20 の bit10) は CP を見ない。Y は R13 の下位 10 ビットで、走査のラインが上半分 (0-511) なら
-//     ページ 0 と 1、下半分ならページ 2 と 3 の、同じ位置 (X は下位 9 ビット) を消す
-void Video::fastClear() {
-    int w = 0, h = 0;
-    screenSize(w, h);
-    if (w <= 0 || h <= 0) return;
-    // X と Y は折り返すので、実画面の幅 (512) と高さ (512、1024x1024 なら 1024) を超えて回しても同じ所を消すだけ。そこで打ち切る
-    const int lines = crtc_[20] & 0x0400 ? 1024 : 512;
-    if (w > 512) w = 512;
-    if (h > lines) h = lines;
-    const uint32_t left = crtc_[12] & ~1u; // ページ 0 のスクロール X (bit0 は見ない)
-    const uint32_t top = crtc_[13];
-    if (crtc_[20] & 0x0400) {
-        // 実画面 1024x1024: 上半分のラインはページ 0 と 1、下半分はページ 2 と 3 (同じ 512x512 の語の別のビット)
-        for (int line = 0; line < h; line++) {
-            const uint32_t y = (top + (uint32_t)line) & 0x3ffu;
-            const uint16_t keep = y < 512 ? 0xff00 : 0x00ff;
-            uint16_t* row = gvram_ + (y & 0x1ffu) * 512u;
-            for (int dot = 0; dot < w; dot++) row[(left + (uint32_t)dot) & 0x1ffu] &= keep;
-        }
-        return;
-    }
-    // 512x512: CP3-CP0 の 1 のビットのページ (語の 4 ビットずつ) を消す
-    uint16_t erase = 0;
-    for (int page = 0; page < 4; page++)
-        if (crtc_[21] & (1u << page)) erase |= (uint16_t)(0xfu << (4 * page));
-    if (!erase) return;
-    const uint16_t keep = (uint16_t)~erase;
-    for (int line = 0; line < h; line++) {
-        uint16_t* row = gvram_ + ((top + (uint32_t)line) & 0x1ffu) * 512u;
-        for (int dot = 0; dot < w; dot++) row[(left + (uint32_t)dot) & 0x1ffu] &= keep;
     }
 }
 
@@ -271,6 +297,11 @@ void Video::horizontalDisplay(uint32_t& start, uint32_t& end) const {
     start = (uint32_t)horizontalDisplayStart() * 65536 / total;
     end = (uint32_t)horizontalDisplayEnd() * 65536 / total;
     if (end > 65536) end = 65536;
+}
+
+uint32_t Video::horizontalSyncEnd() const {
+    const uint32_t end = (uint32_t)horizontalSyncWidth() * 65536 / ((uint32_t)horizontalTotal() + 1);
+    return end > 65536 ? 65536 : end;
 }
 
 } // namespace x68k

@@ -1,4 +1,6 @@
 #include "x68k/machine.h"
+
+#include "platform/sha256.h"
 #include "x68k/state.h"
 
 #include <string.h>
@@ -65,6 +67,7 @@ Machine::Machine(const Config& config)
         if (highMem_) memset(highMem_, 0, config_.highMemSize);
     }
     memset(sram_, 0, sizeof sram_);
+    memset(sramByCpu_, 0, sizeof sramByCpu_);
     sysPort_.cpuInfo = config_.cpuInfo;
     uint32_t a = 4000000, b = config_.cpuHz; // 最大公約数で約分する
     while (b) {
@@ -219,8 +222,7 @@ void Machine::updateFastPages() {
         for (uint32_t a = 0; a < Video::TVRAM_SIZE; a += 0x10000)
             setFastPage(s, (int)((0xe00000 + a) >> 16), video_->tvram() + a, nullptr);
         for (uint32_t a = 0; a < CG_SIZE; a += 0x10000) setFastPage(s, (int)((0xf00000 + a) >> 16), cg_ + a, nullptr);
-        // $FC0000-$FDFFFF: 内蔵 SCSI の ROM。内蔵 SCSI のない機種で IPL ROM と同じものが見えるとき (fcRom()) は、SRAM の
-        // 中身で変わるので表に入れず、readByte() で読む
+        // $FC0000-$FDFFFF: 内蔵 SCSI の ROM。ないときは SRAM の中身でも変わる (fcRom()) ので、表に入れず readByte() で読む
         if (scsiRom_)
             for (uint32_t a = 0; a < SCSI_ROM_SIZE; a += 0x10000)
                 setFastPage(s, (int)((0xfc0000 + a) >> 16), scsiRom_ + a, nullptr);
@@ -254,21 +256,31 @@ bool Machine::setIplRom(const uint8_t* data, size_t size) {
     if (size != IPL_SIZE || !ipl_) return false;
     memcpy(ipl_, data, size);
     if (config_.cpuModel == m68k::CpuModel::M68060) patchIplFor060();
-    iplMirrorsAtFc_ = !iplExpectsScsiRom(ipl_);
+    char hex[65];
+    platform::Sha256 sha;
+    sha.update(data, size);
+    sha.finishHex(hex);
+    iplModel_ = iplModelOf(hex);
     return true;
 }
 
-// IPL ROM が内蔵 SCSI のある機種のものか。SRAM の初期値の表 (先頭が SRAM の識別子 "\x82\x77" "68000W") で、ROM 起動の
-// 番地 ($ED000C) の初期値が内蔵 SCSI の ROM ($FC0000-$FDFFFF) を指していればそう見る。XVI、Compact、X68030 の IPL ROM は
-// $FC0000、内蔵 SCSI のない機種の IPL ROM 1.0 は $BFFFFC。表が見つからなければ false
-bool Machine::iplExpectsScsiRom(const uint8_t* ipl) {
-    static const uint8_t kMagic[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
-    for (uint32_t i = 0; i + 0x10 <= IPL_SIZE; i += 2) {
-        if (memcmp(ipl + i, kMagic, sizeof kMagic) != 0) continue;
-        const uint32_t a = (uint32_t)ipl[i + 0x0c] << 24 | (uint32_t)ipl[i + 0x0d] << 16 | (uint32_t)ipl[i + 0x0e] << 8 | ipl[i + 0x0f];
-        return a >= 0xfc0000 && a < 0xfe0000;
-    }
-    return false;
+// シャープが無償で公開した IPL ROM (retropc.net の X68000 LIBRARY の X68BIOSE / X68BIOSX / X68BIOSC.LZH) と比べる。
+// どの機種のものかは、書庫のファイル名による。
+// XVI に内蔵 SCSI があることは Inside X68000 の PDF 8、433 ページ。Compact を「あり」とするのは、動かした結果による
+// (内蔵 SCSI の ROM がないとき、XVI と同じくバスエラーでないとディスクなしで止まる)。
+// SUPER の IPL ROM は手元の書庫にないので、見分けられない
+Machine::IplModel Machine::iplModelOf(const char* sha256Hex) {
+    static const struct {
+        const char* sha256;
+        IplModel model;
+    } kIpl[] = {
+        {"8ead1d0f4ebb9c59a7fa118596f819e191c310442a00c56ab5ec5e9e7a189677", IPL_WITHOUT_SCSI}, // EXPERT (IPL ROM 1.0)
+        {"743436ba571b73ba7d9e12cde2767d05f2885e1ec275fbc3cd0904994675b79a", IPL_WITH_SCSI},    // XVI (1.1)
+        {"02ee212ef089924e760056dd5a481dc634da614a5c377899f1e379cec87b2e22", IPL_WITH_SCSI},    // Compact (1.2)
+    };
+    for (const auto& k : kIpl)
+        if (strcmp(k.sha256, sha256Hex) == 0) return k.model;
+    return IPL_UNKNOWN;
 }
 
 // 060turbo では 68060 で動く IPL ROM (XEiJ の IPLROM 1.6 など、バージョン 1.4 以降) を使う。X68030 の IPL ROM (1.3) を
@@ -285,8 +297,8 @@ bool Machine::iplExpectsScsiRom(const uint8_t* ipl) {
 //   バッファが本体の 16MB の外 (ローカルメモリ) にかかるときはソフト転送 (_S_DATAINI / _S_DATAOUTI と同じ処理) にする。
 //   DMAC は本体のバスの 24 ビットのアドレスしか出せないので、IPL ROM 1.3 のまま DMA で転送すると、ローカルメモリの
 //   $1xxxxxxx の代わりに本体の $00xxxxxx を読み書きする (060turbo.sys の拡張モードは Human68k のメモリをローカルメモリに
-//   広げるので、COMMAND.X を読み込む先がローカルメモリになり、例外ベクタの表が壊れて止まる)。060turbo.sys は、
-//   SCSI IOCS が IPL ROM の中 ($00FFxxxx) にあるときは -ss を付けても SCSI IOCS を差し替えないので、ROM の側で避ける
+//   広げるので、COMMAND.X を読み込む先がローカルメモリになり、例外ベクタの表が壊れて止まる)。IPL ROM 1.3 と
+//   060turbo.sys 0.61 の組では、-ss を付けても止まるので、ROM の側で避ける (下の 060turbo.sys のオプションの説明)
 // フロッピーディスクの読み書き (DMAC のチャネル 0) には、IPL ROM にソフト転送がない。こちらは ROM を書き換えず、
 // チャネル 0 のメモリ側のアドレスがローカルメモリの中なら、DMAC の転送をローカルメモリへ届ける (dmaMemAddr)。
 // 実機の DMAC は本体のバスにいて、ローカルメモリには届かない。これも 060turbo で使うための互換の処理で、
@@ -299,23 +311,17 @@ bool Machine::iplExpectsScsiRom(const uint8_t* ipl) {
 // ROM の中にある間にチャネル 1 が MAR = $100000EA で始まることを、動かして確かめた)。-xm で COMMAND.X をローカルメモリへ
 // 読み込むと、本体の $0000EA からの例外ベクタを書いて止まっていた。IPL ROM 1.3 のときは上の SCSI IOCS の書き換えでソフト転送に
 // なるので、チャネル 1 にローカルメモリのアドレスは来ない
-// 060turbo.sys には -dv (デバイスドライバの転送を、DMA の届く転送バッファ経由にする。大きさは -bs、既定 64KB) があり、
-// -xm -dv なら、この互換の処理がなくても IPL ROM 1.3 でも 1.6 でも起動する (060turbo.sys 0.56 の逆アセンブルで、
-// デバイスドライバの読み書きを包み、PLPAR / PLPAW で物理アドレスを求めてローカルメモリの範囲なら転送バッファを使うことを
-// 確かめた)。実機は -xm だけではフロッピーディスクから起動しない見込み (逆アセンブルからの推定で、実機では確かめていない)。
-// この互換の処理は -dv の代わりで、-dv を付けなくても起動できるようにするためのもの (#94)
-// SCSI も同じ: 060turbo.sys の SCSI IOCS を包む処理は、-ss (と -np) で立つフラグが 0 なら何もせずに元の SCSI IOCS を
-// 呼ぶ (0.56 を逆アセンブルして確かめた)。オプションを解釈する処理では、0.56 も 0.61 も、-xm はこのフラグも -dv の
-// フラグも立てない。IPL ROM 1.6 と SCSIINROM 16 では、-xm -ss でも -xm -dv でも、チャネル 1 の互換の処理なしで SCSI の
-// ディスクから起動した (フラグが立ったときの処理の中身は読んでいない)。-xm だけのときは、実機でも本体の $00xxxxxx を
-// 書いて止まる見込み (逆アセンブルからの推定で、実機では確かめていない)
+// 060turbo.sys のマニュアル (060turbo.man) は、-xm には -dv と -ss の指定が必要だと書いている。-dv は、デバイスドライバの
+// 転送先がローカルメモリのときにテンポラリバッファを使い、-ss は、IOCS _SCSIDRV の SCSI の転送を、同じときにソフト転送に
+// 切り替える。この互換の処理は、-xm だけでも起動できるようにするためのもの (#94)。
+// 互換の処理を外した pix68k で、060turbo.sys 0.56 と 0.61、IPL ROM 1.3 と 1.6 の組を試した (2026-12-27)。-xm だけでは、
+// フロッピーディスクからも SCSI のディスクからも起動しない。-xm -dv なら、どの組も起動する。0.61 と IPL ROM 1.3 の組では、起動した
+// あとも _SCSIDRV のベクタ ($7D4) が IPL ROM の中を指したままで、SCSI のディスクでは -ss を付けると起動しない。結果の表は
+// docs/060turbo.md。実機の 060turbo では確かめていない
 // SCSI の書き換えと、フロッピーディスクとチャネル 1 の扱いは、060turbo の ROM の動きを写したものではなく、エミュレータの
-// 側の互換の処理 (SCSI の書き換えは IPL ROM 1.3 のときだけ、フロッピーディスクとチャネル 1 は 68060 のときいつも)。060turbo の ROM や、IPL ROM 1.6 を使う
-// 実機・XEiJ がフロッピーディスクのデータをどうローカルメモリへ届けているかは確かめていない (060turbo.sys の readme には
-// 中継のバッファを使う話はない)。060turbo.sys が SCSI IOCS を
-// 差し替えないことは、060turbo.sys 0.61 (2025-10-31) の逆アセンブルで確かめた: IOCS のベクタを差し替える処理の中で、
-// _SCSIDRV のベクタ ($7D4) の上位ワードが $00FF (IPL ROM の中) か $F5FF (未使用) なら _SCSIDRV の差し替えを飛ばす。
-// -xm -ss で起動しても同じところで止まる。060turbo.sys 0.56 にはこの判定がない (0.56 の -ss の動きは確かめていない)
+// 側の互換の処理 (SCSI の書き換えは IPL ROM 1.3 のときだけ、フロッピーディスクとチャネル 1 は 68060 のときいつも)。
+// 060turbo の ROM や、IPL ROM 1.6 を使う実機・XEiJ が、フロッピーディスクのデータをどうローカルメモリへ届けているかは
+// 確かめていない
 // X68030 の IPL ROM の _ROMVER ($FF0030: move.l #$13921127,d0 / rts) でなければ、フロッピーディスクとチャネル 1 の扱い
 // (dmaMemAddr) のほかはどれもしない。
 // 命令を書き換えるところは、元の命令が思ったとおりのときだけ書き換える
@@ -632,6 +638,8 @@ bool Machine::setScsiExRom(const uint8_t* data, size_t size) {
 void Machine::resetDevices() {
     mfp_.reset();
     sysPort_.reset();
+    // SRAM の書き込みの許可は、リセットでも閉じる (pix68k の SysPort::reset() の動作に合わせた。実機では未確認)
+    finishSramInit();
     video_->setStereo(sysPort_.stereo()); // 立体視端子のシャッターのビットは、システムポートのリセットで 0 に戻る
     ioc_.reset();
     fdc_.reset();
@@ -671,12 +679,8 @@ static bool sramValid(const uint8_t* sram) {
     return memcmp(sram, kSramMagic, sizeof kSramMagic) == 0;
 }
 
-// SRAM のメインメモリの容量: $ED0008 からの 4 バイトに、バイト数がビッグエンディアンで入る (IPL ROM の初期値は 1MB)
+// SRAM のメインメモリの容量: $ED0008 からの 4 バイトに、バイト数がビッグエンディアンで入る (IPL ROM の初期値は版で違う。initRomMemory() (tests/unit/x68k_test.cpp) に記録の結果がある)
 static const uint32_t kSramMemorySize = 0x08;
-
-static bool isSramMemorySize(uint32_t offset) {
-    return offset >= kSramMemorySize && offset < kSramMemorySize + 4;
-}
 
 // メインメモリの容量が ramSize のときに、SRAM の offset 番地 (kSramMemorySize からの 4 バイトのどれか) に入るバイト
 static uint8_t memorySizeByte(uint32_t ramSize, uint32_t offset) {
@@ -707,20 +711,7 @@ static uint8_t sramBootByte(int32_t device, uint32_t address, int n) {
     return (uint8_t)(address >> (8 * (5 - n)));
 }
 
-// 差し替えを待っているバイト (Machine::sramBootPending_) のビット。SRAM の番地で決める: $ED000C-$ED0013 がビット 0-7、
-// $ED0018-$ED0019 がビット 8-9 (設定が変わっても、ビットの指す番地は変わらない)
-static uint16_t sramBootBit(uint32_t offset) {
-    if (offset >= 0x0c && offset <= 0x13) return (uint16_t)(1u << (offset - 0x0c));
-    if (offset == 0x18 || offset == 0x19) return (uint16_t)(1u << (offset - 0x18 + 8));
-    return 0;
-}
-
-// device の起動の設定で書く番地のビットをすべて立てたもの
-static uint16_t sramBootBits(int32_t device) {
-    uint16_t bits = 0;
-    for (int n = 0; n < sramBootBytes(device); n++) bits |= sramBootBit(sramBootOffset(device, n));
-    return bits;
-}
+bool Machine::sramInitialized() const { return sramValid(sram_); }
 
 void Machine::sramHeadWithBootOverride(uint8_t (&out)[SRAM_HEAD_SIZE]) const {
     memcpy(out, sram_, SRAM_HEAD_SIZE);
@@ -732,31 +723,6 @@ void Machine::sramHeadWithBootOverride(uint8_t (&out)[SRAM_HEAD_SIZE]) const {
     for (int n = 0; n < sramBootBytes(b.device); n++) out[sramBootOffset(b.device, n)] = sramBootByte(b.device, b.address, n);
 }
 
-// ステートを読んだあと、差し替えを待っている番地 (sramBootPending_) を今の設定に合わせる。差し替えるのは IPL ROM が
-// 空の SRAM を初期化している間だけなので:
-// - 読んだ SRAM が空 (識別子がない) なら、今の設定が書く番地をすべて差し替える
-// - 初期化済みで、版 28 のステートを、保存したときと同じ番地に同じ値を書く設定で読んだなら、保存した待ちの番地をそのまま使う
-// - そのほか (違う番地か違う値を書く設定で読んだ、版 27 まで) は、その起動では差し替えない。同じ番地でも値が違えば
-//   (rom$EA0020 で途中まで書いて rom$FC0000 で読むなど)、残りの番地だけを今の値にすると混ざった番地になるため。違う設定で読んだ初期化の途中の
-//   ステートでは、IPL ROM がどこまで書いたかと今の設定の番地が合わず、IPL ROM がもう通り過ぎた番地を待ちにすると、
-//   ゲスト (SWITCH.X など) があとで書いた値を差し替えてしまうため。sram_boot= なし (keep) や SCSI がなくて書かない
-//   設定で保存したステートも、書く番地が 0 なので同じく差し替えない (std などで保存したものと同じ扱い)。
-//   どの場合も、次に電源を入れたとき、powerOn() が今の設定で書く
-void Machine::sramBootAfterLoad(bool havePending) {
-    const SramBoot b = sramBootToWrite();
-    const bool same = sramBootWritten_.device == b.device && sramBootWritten_.address == b.address;
-    if (!sramValid(sram_)) sramBootPending_ = sramBootBits(b.device);
-    else if (!havePending || !same) sramBootPending_ = 0;
-    sramBootWritten_ = b;
-}
-
-// sramBoot() の番地を、番地を書かない起動装置 (std、hdN、2hdN) では 0 にしたもの (書く値をそのまま比べられるように)
-Machine::SramBoot Machine::sramBootToWrite() const {
-    SramBoot b = sramBoot();
-    if (sramBootBytes(b.device) != 6) b.address = 0;
-    return b;
-}
-
 // SRAM の 1 バイトを書く。値が変わったときだけ、ファイルに書き戻す対象にする (sramDirty_)
 void Machine::storeSram(uint32_t offset, uint8_t v) {
     if (sram_[offset] == v) return;
@@ -764,66 +730,69 @@ void Machine::storeSram(uint32_t offset, uint8_t v) {
     sramDirty_ = true;
 }
 
-// CPU から SRAM への書き込み (書き込みが許されているとき)。offset は $ED0000 からの位置
+// CPU から SRAM への書き込み (書き込みが許されているとき)。空の SRAM で電源を入れたあと、識別子がこの書き込みでそろったら、
+// IPL ROM が初期化しているとみなす。環境が sram() に写した識別子では、そうみなさない
 void Machine::writeSram(uint32_t offset, uint8_t v) {
-    if (sramInitPending_ && isSramMemorySize(offset)) {
-        // 空の SRAM を IPL ROM が初期化している間は、メインメモリの容量の 4 バイトに、書かれた値ではなく
-        // つないだ容量を入れる。X68030 の IPL ROM は全体を 0 にしてから初期値を写すので、同じ番地に 2 回書く。
-        // 先頭の識別子 ("\x82\x77" "68000W") がそろってからの書き込みだけを数え、4 バイトとも済んだら差し替えをやめる
-        v = memorySizeByte(config_.ramSize, offset);
-        if (sramValid(sram_)) {
-            sramInitWritten_ |= (uint8_t)(1u << (offset - kSramMemorySize));
-            sramInitPending_ = sramInitWritten_ != 0x0f;
-        }
-    }
-    // 起動装置と起動の番地も同じように差し替える
-    if (sramBootPending_) {
-        const SramBoot b = sramBoot();
-        for (int n = 0; n < sramBootBytes(b.device); n++) {
-            const uint16_t bit = sramBootBit(sramBootOffset(b.device, n));
-            if (offset != sramBootOffset(b.device, n) || !(sramBootPending_ & bit)) continue;
-            v = sramBootByte(b.device, b.address, n);
-            if (sramValid(sram_)) sramBootPending_ &= (uint16_t)~bit;
-        }
-    }
-    // 060turbo で空の SRAM を IPL ROM が初期化している間 (先頭の識別子がまだない間) は、キャッシュの設定 ($ED0090) を
-    // 命令・データとも有効 (3) のままにする (X68030 の IPL ROM は全体を 0 にする。powerOn() の説明を参照)
-    if (offset == 0x90 && config_.cpuModel == m68k::CpuModel::M68060 && !sramValid(sram_)) v = 0x03;
+    // 外から写されたバイトは、上書きすると分からなくなるので、その前に調べる
+    if (sramInit_ == SRAM_INIT_WRITING && sram_[offset] != sramByCpu_[offset]) sramInit_ = sramInitByContents();
+    const bool waiting = sramInit_ != SRAM_INIT_NONE && !sramInitialized();
     storeSram(offset, v);
+    if (sramInit_ == SRAM_INIT_WRITING) sramByCpu_[offset] = v;
+    if (waiting && sramInitialized()) {
+        sramInit_ = SRAM_INIT_WRITING;
+        memcpy(sramByCpu_, sram_, sizeof sramByCpu_);
+    }
+}
+
+// 今の中身だけから決める進み具合。識別子があれば中身のある SRAM とみなす
+uint8_t Machine::sramInitByContents() const { return sramInitialized() ? SRAM_INIT_NONE : SRAM_INIT_WAITING; }
+
+// 初期化の進み具合。許可が閉じるのを待っている間に、環境が sram() を書き換えていたら (CPU が書いた結果の sramByCpu_ と違う)、
+// IPL ROM の初期化の途中ではなく、写された中身で決める
+uint8_t Machine::sramInitState() const {
+    if (sramInit_ != SRAM_INIT_WRITING || memcmp(sram_, sramByCpu_, sizeof sram_) == 0) return sramInit_;
+    return sramInitByContents();
+}
+
+// 設定で決まる値 (メインメモリの容量と、sram_boot= の起動装置と番地) を SRAM に入れる
+void Machine::storeSramSettings() {
+    if (config_.fixSramMemorySize)
+        for (uint32_t n = 0; n < 4; n++)
+            storeSram(kSramMemorySize + n, memorySizeByte(config_.ramSize, kSramMemorySize + n));
+    const SramBoot boot = sramBoot();
+    for (int n = 0; n < sramBootBytes(boot.device); n++)
+        storeSram(sramBootOffset(boot.device, n), sramBootByte(boot.device, boot.address, n));
+}
+
+// 060turbo のキャッシュの設定。3 で命令、データとも有効
+static const uint32_t kSramCache060 = 0x90;
+
+// 空の SRAM で起動したあと、書き込みの許可 ($E8E00D。Inside X68000 の PDF 524 ページ) が閉じたときに呼ぶ。
+// CPU が識別子を書いていれば IPL ROM の初期化は終わったとみなし、設定の値を 1 回だけ入れる。そのあとの書き込みには触らない。
+// 動かして記録した結果 (2026-12-27。IPL ROM 1.0、XVI、Compact、X68030、1.6): どれも、許可を 1 回開けて閉じるまでの間に、
+// 識別子と初期値を全部書いた。1.6 はその間に $ED0008 を 2 回書くので、書かれるたびに直すより、閉じるのを待つほうが確か。
+// 閉じたあとにここの番地を書くのは 1.6 だけで、今の値をそのまま書き直す。
+// 容量 ($ED0008) を読むのは、IPL ROM も Human68k 3.02 も閉じたあとだけなので、最初の起動から設定の値が見える
+void Machine::finishSramInit() {
+    sramInit_ = sramInitState();
+    if (sramInit_ != SRAM_INIT_WRITING || !sramInitialized()) return;
+    sramInit_ = SRAM_INIT_NONE;
+    storeSramSettings();
+    if (config_.cpuModel == m68k::CpuModel::M68060) storeSram(kSramCache060, 3);
 }
 
 void Machine::powerOn() {
     // Human68k は、SRAM にあるメインメモリの容量 ($ED0008 からの 4 バイト) までをメモリとして使う。IPL ROM が空の SRAM に
-    // 書く初期値は 1MB なので、そのままでは 4MB をつないだ機種でも 1MB として動き、大きなプログラム (市販のゲーム) が
-    // メモリ不足で実行できない。Config::fixSramMemorySize なら、この値をつないだ容量 (Config::ramSize) にそろえる
-    // 060turbo で SRAM が空 (新しく作るところ) なら、キャッシュの設定 ($ED0090) を命令・データとも有効 (3) にしておく。
-    // ビット 0 が命令キャッシュ、ビット 1 がデータキャッシュ (X68030 の IPL ROM と同じ割り当て。060turbo.sys は IOCS
-    // _SYS_STAT でこの 2 ビットを CACR の EIC と EDC に写す。060turbo.sys 0.61 の逆アセンブルで確かめた)。X68030 の IPL ROM は
-    // 空の SRAM を初期化するときに全体を 0 にし、このバイトには初期値を書かないので、そのままでは 0 (どちらも無効) で動く
-    // (初期化の間の $ED0090 への書き込みは ioWrite() で 3 にする)。実機の 060turbo はキャッシュを有効にして使う。
-    // 中身のある SRAM (先頭の識別子がある) は変えない
-    if (config_.cpuModel == m68k::CpuModel::M68060 && !sramValid(sram_)) sram_[0x90] = 0x03;
-    // 容量をそろえるのは、中身のある SRAM ならここで、空の SRAM なら IPL ROM が初期値を書くとき (ioWrite())。
-    // 前の起動で途中まで進んだ初期化の記録は、電源を入れるたびに捨てる
-    sramInitPending_ = false;
-    sramInitWritten_ = 0; // 差し替えたバイトは、まだない
-    if (config_.fixSramMemorySize) {
-        if (sramValid(sram_)) {
-            for (uint32_t n = 0; n < 4; n++)
-                storeSram(kSramMemorySize + n, memorySizeByte(config_.ramSize, kSramMemorySize + n));
-        } else {
-            sramInitPending_ = true;
-        }
-    }
-    sramBootPending_ = 0;
-    const SramBoot boot = sramBoot();
-    sramBootWritten_ = sramBootToWrite();
-    if (sramValid(sram_)) {
-        for (int n = 0; n < sramBootBytes(boot.device); n++)
-            storeSram(sramBootOffset(boot.device, n), sramBootByte(boot.device, boot.address, n));
-    } else {
-        sramBootPending_ = sramBootBits(boot.device);
-    }
+    // 書く初期値は、つないだ容量より小さいことがある (1.0 は 1MB)。そのままでは 4MB をつないでも 1MB として動き、
+    // 大きなプログラム (市販のゲーム) がメモリ不足で実行できない。Config::fixSramMemorySize なら、この値をつないだ容量 (Config::ramSize) にそろえる
+    // 中身のある SRAM の容量と起動装置は、ここで書き換える。空の SRAM は、IPL ROM の初期化が終わったときに書き換える
+    // (finishSramInit())。CPU が識別子を書いたあと、初期化が終わる前に電源を入れ直したときは、残りの値がそろっていないので、
+    // 識別子を消して、IPL ROM に最初から初期化させる。消すのは、SRAM が CPU の書いた結果のままのときだけ (sramInitState())。
+    // 空の SRAM で電源を入れたあとに、環境が中身のある SRAM を sram() に写して電源を入れ直したとき (libretro 版の起動) は、
+    // 初期化がどこまで進んでいても、そのまま中身のある SRAM として扱う
+    if (sramInitState() == SRAM_INIT_WRITING && sramInitialized()) storeSram(0, 0);
+    sramInit_ = sramInitByContents();
+    if (sramInit_ == SRAM_INIT_NONE) storeSramSettings();
     video_->reset();
     rtc_.reset();
     keyboard_.reset();
@@ -860,6 +829,7 @@ void Machine::powerOn() {
     lineStart_ = synced_;
     lineRem_ = 0;
     hphase_ = 0;
+    hsyncHold_ = false;
     hdLineStart_ = ~0ull; // horizontalDisplayTimes() を計算し直させる
     computeLine();
 }
@@ -917,6 +887,7 @@ void Machine::horizontalDisplayTimes(uint64_t& start, uint64_t& end) const {
         video_->horizontalDisplay(s, e);
         hdStart_ = lineStart_ + (uint64_t)lineCycles_ * s / 65536;
         hdEnd_ = lineStart_ + (uint64_t)lineCycles_ * e / 65536;
+        hdSyncEnd_ = lineStart_ + (uint64_t)lineCycles_ * video_->horizontalSyncEnd() / 65536;
         hdGen_ = video_->crtcGeneration();
         hdLineStart_ = lineStart_;
         hdLineCycles_ = lineCycles_;
@@ -925,16 +896,16 @@ void Machine::horizontalDisplayTimes(uint64_t& start, uint64_t& end) const {
     end = hdEnd_;
 }
 
-// 今のラスタで次に起きるイベントとその時刻。
-// GPIP7 (H-SYNC) は水平表示期間の外で 1 になる: ラスタの始まり (1) → 表示の始まり (0) → 表示の終わり (1)
-Machine::LineEvent Machine::pendingEvent(uint64_t& when) const {
+// 今のラスタで次に起きるイベントとその時刻。水平同期パルスの終わりは除く
+Machine::LineEvent Machine::displayEvent(uint64_t& when) const {
     uint64_t start, end;
     horizontalDisplayTimes(start, end);
     if (hphase_ == 0 && start < end && start < nextLine_) {
         when = start;
         return EV_DISPLAY_START;
     }
-    if (hphase_ == 1 && end < nextLine_) {
+    // 表示が始まらない設定 (R02 >= R03 か、R02 がラスタの長さ以上) でも、R03 の位置を表示の終わりとする
+    if (hphase_ != 2 && end < nextLine_) {
         when = end;
         return EV_DISPLAY_END;
     }
@@ -942,9 +913,30 @@ Machine::LineEvent Machine::pendingEvent(uint64_t& when) const {
     return EV_LINE;
 }
 
+// 今のラスタで次に起きるイベントとその時刻。
+// GPIP7 (H-SYNC) は、水平同期パルスの間だけ 1 になる: ラスタの始まり (1) → パルスの終わり (0) → 次のラスタの始まり (1)。
+// Inside X68000 の PDF 84、85 ページには「水平同期期間」に 1 とある。PDF 235 ページの表は「同期期間」を 1 ライン全体の意味で使い、
+// 「同期パルス幅」と分けているので、本の言葉だけでは、1 の間がパルスだとは決まらない。パルスの間だけとしたのは、
+// 実機 (X68000 Compact XVI、68000 24MHz、2026-12-27) で、水平 31.5kHz で 1 の時間が約 3.0us だったため (資料のパルス幅は
+// 3.45us。水平帰線期間は 9.66us)。水平 15kHz は測っていない
+Machine::LineEvent Machine::pendingEvent(uint64_t& when) const {
+    const LineEvent ev = displayEvent(when); // hdSyncEnd_ もここで計算し直す
+    // パルスがまだ終わっていない (R01 によっては、表示の始まりや終わりのあとになる)
+    if (hdSyncEnd_ <= when && hdSyncEnd_ < nextLine_ && mfp_.gpip(Mfp::GPIP_HSYNC) && !hsyncHold_) {
+        when = hdSyncEnd_;
+        return EV_SYNC_END;
+    }
+    return ev;
+}
+
+// CPU を止めて周辺機器を進める、次のイベントの時刻。H-SYNC のパルスの終わりは、立ち下がりで割り込みになる設定のときだけ
+// 数える。ほかのときは、MFP を読み書きする時に周辺機器を今の時刻まで進めるので、止めなくても GPIP7 の読み値と
+// H-SYNC の割り込みの要求 (IPRA) は変わらない。CPU が区切りの途中で設定を変えたら、そこで区切りを終える (ioWrite())
+// (毎ラスタ止めると、全体の命令数が 3〜6% 増えた)
 uint64_t Machine::nextEvent() const {
     uint64_t when;
-    pendingEvent(when);
+    if (mfp_.hsyncFallIrq()) pendingEvent(when);
+    else displayEvent(when);
     return when;
 }
 
@@ -972,17 +964,12 @@ uint64_t Machine::nextTimerIrq() const {
     return synced_ + (need - mfpAcc_ + mfpMul_ - 1) / mfpMul_;
 }
 
-// 今のラスタが垂直表示期間の中なら、画面を合成する相手に、このラスタを合成するよう知らせる。1 ラスタに 1 回だけ呼ぶこと
+// 今のラスタが垂直表示期間の中なら、Video と、画面を合成する相手に、このラスタを描くことを知らせる。1 ラスタに 1 回だけ呼ぶこと
 void Machine::notifyRaster() {
-    if (!lineListener_ || !mfp_.gpip(Mfp::GPIP_VDISP)) return;
+    if (!mfp_.gpip(Mfp::GPIP_VDISP)) return;
     const int raster = line_ - video_->verticalDisplayStart(); // 垂直表示期間の最初のラスタが 0
-    lineListener_->onRaster(raster);
-}
-
-// 水平帰線期間が始まった: H-SYNC を 1 にし (MFP の割り込み要因 15)、ラスタコピーをする
-void Machine::beginHorizontalBlank() {
-    mfp_.setGpip(Mfp::GPIP_HSYNC, true);
-    video_->horizontalBlank();
+    video_->beginRaster(raster);
+    if (lineListener_) lineListener_->onRaster(raster);
 }
 
 void Machine::syncDevices(uint64_t now) {
@@ -1054,28 +1041,31 @@ void Machine::advanceDevices(uint64_t now) {
         rtc_.tickSecond();
     }
     // 前に同期してから今までに過ぎたイベントを、時刻の順にすべて処理する
-    // (長い命令が水平帰線期間をまたいでも、H-SYNC の変化とラスタコピーを落とさない)
+    // (長い命令が水平同期パルスや表示の終わりをまたいでも、H-SYNC の変化とラスタコピーを落とさない)
     for (;;) {
         uint64_t when;
         LineEvent ev = pendingEvent(when);
         if (when > now) break;
-        if (ev == EV_DISPLAY_START) {
+        if (ev == EV_SYNC_END) {
+            mfp_.setGpip(Mfp::GPIP_HSYNC, false);
+        } else if (ev == EV_DISPLAY_START) {
             // 水平表示期間に入る。このラスタを今の Video の状態で合成させる
             // (CPU がここまでに書いたレジスタとパレットが、このラスタから反映される)
             notifyRaster();
-            mfp_.setGpip(Mfp::GPIP_HSYNC, false);
             hphase_ = 1;
         } else if (ev == EV_DISPLAY_END) {
-            beginHorizontalBlank();
+            // 水平表示期間が始まらなかったラスタも、合成する相手には知らせる (幅 0 の画面として扱える)
+            if (hphase_ == 0) notifyRaster();
+            if (video_->rasterJobs()) video_->horizontalBlank(); // ラスタコピーと高速クリア
             hphase_ = 2;
         } else {
-            // 水平表示期間が始まらなかったラスタ (R02 >= R03 か、R02 がラスタの長さ以上の設定) も、合成する相手には
-            // 知らせる (幅 0 の画面として扱える)。ラスタの終わりで、次のラスタへ進む前に知らせる
+            // R03 の位置がラスタの長さ以上の設定では、ここが表示の終わりになる
             if (hphase_ == 0) notifyRaster();
-            // 表示期間がラスタの終わりまで続く設定では、ここで帰線期間が始まる
-            if (!mfp_.gpip(Mfp::GPIP_HSYNC)) beginHorizontalBlank();
+            if (hphase_ != 2 && video_->rasterJobs()) video_->horizontalBlank();
+            mfp_.setGpip(Mfp::GPIP_HSYNC, true); // 水平同期パルスの始まり (MFP の割り込み要因 15)
             startLine();
             hphase_ = 0;
+            hsyncHold_ = false;
         }
     }
     runDma();
@@ -1288,6 +1278,7 @@ void Machine::run(int64_t cycles) {
             const uint64_t timer = nextTimerIrq();
             if (timer < stop) stop = timer;
         }
+        sliceStop_ = stop;
         const int64_t slice = stop > now ? (int64_t)(stop - now) : 1; // もう過ぎた時刻でも、必ず進める
         if (profile_) profile_->slices++;
 #ifndef PIX68K_NO_CPU020
@@ -1703,14 +1694,26 @@ bool Machine::ioWrite(uint32_t addr, uint8_t v) {
     case 0: {
         syncDevices(); // H-SYNC を今の時刻にそろえる
         video_->crtcWrite(off, v);
-        // ラスタコピー: 水平帰線期間の途中で動作ポートの bit3 を立てたとき、または bit3 が立ったまま
-        // R22 の下位バイト (転送先) を書いたときは、次の帰線期間を待たずにすぐ転送する。すぐ転送することは資料でも
-        // 実機でも確かめていない。IPL ROM の IOCS のラスタコピーと同じループは、これで 1 ラスタずつ写る
-        // (tests/unit/x68k_test.cpp の rasterCopyLoop())
-        uint32_t o = off & 0x7ff;
-        bool trigger = (o == 0x481 && (v & 0x08)) ||
-                       (o < 0x400 && (o & 0x3f) == 0x2d && (video_->crtcRead(0x481) & 0x08));
-        if (trigger && mfp_.gpip(Mfp::GPIP_HSYNC)) video_->horizontalBlank();
+        // 水平のタイミング (R00-R03) を書いて、次のイベントが今の区切りの終わりより前になったら、そこで止め直す
+        // (早まらなければ区切りは増えない)
+        if ((off & 0x7ff) < 0x400 && (off & 0x3f) < 8 && nextEvent() < sliceStop_) {
+            cpu_.endRun();
+            timersChanged(); // 68030 / 68060
+        }
+        // テキスト画面のラスタコピーは、CRTC に書いた時には行わない。動作ポート ($E80481) の bit3 が 1 なら、ラスタごとに 1 回、
+        // 水平表示期間の終わりに、その時の R21 と R22 で転送する (advanceDevices() から Video::horizontalBlank())。
+        // Inside X68000 の PDF 211 ページは、転送を「指示された次の水平同期期間中」とする。
+        // 実機 (X68000 Compact XVI、68000 24MHz、水平 31.5kHz の 768x512 と 256x256、2026-12-27) で測れたこと:
+        //   - 転送するかどうかと R22 の転送先は、表示期間の終わり近くの 1 つの時点で決まる。H-SYNC の立ち上がりを見つけてから
+        //     約 27us (768x512) と約 25us (256x256)、誤差は 2us ほど。資料の表示期間の終わり (29.68us) と同じか数 us 前で、
+        //     同時かどうかは決められない。ここでは R03 x 8 ドットの位置とする (768x512 で約 28.5us、256x256 で約 26.2us)。
+        //     本の式 (R03 + 5) x 8 ドット (PDF 237 ページの図 53 と正誤表) より 5 文字分早い。測定の約 27us と約 25us とは、
+        //     誤差の範囲で合う。水平表示期間がない設定 (R02 >= R03 など) は測っていないが、同じ位置で転送する
+        //   - 帰線期間の途中で bit3 を 1 にしても、その帰線期間では転送しない。決まる時点より前に 0 に戻すと転送せず、
+        //     過ぎてから 0 に戻せば転送する
+        //   - 決まる時点までに 2 回指示すると、2 回目だけを転送する。bit3 が 1 のままなら、垂直帰線期間も含めて毎ラスタ繰り返す
+        // 実機で未確認: 転送元の番号と R21 を、どの時点の値で使うか (ここでは転送の時の値)。水平 15kHz、ほかのクロックと機種。
+        // 実機と違う所: $E80481 の bit3 を読むと、実機では H-SYNC の立ち上がりの頃まで前の値が読めるが、ここでは書いた値がすぐ読める
         return true;
     }
     case 1: video_->paletteWrite(off, v); return true;
@@ -1751,8 +1754,11 @@ bool Machine::ioWrite(uint32_t addr, uint8_t v) {
         if (!odd) return true;
         int reg = (int)((off & 0x3f) >> 1);
         syncDevices(); // 書く前の時間の分だけ、前の設定でタイマを進める
+        const bool fallIrq = mfp_.hsyncFallIrq();
         if (reg < 24) mfp_.write(reg, v);
         updateIrq();
+        // H-SYNC の立ち下がりの割り込みを使い始めた: 次に止める時刻を決め直させる (68030 / 68060 は timersChanged())
+        if (!fallIrq && mfp_.hsyncFallIrq()) cpu_.endRun();
         if (reg <= 18) timersChanged(); // GPIP から TDDR まで: 割り込みの設定とタイマ (USART のレジスタは除く)
         return true;
     }
@@ -1774,6 +1780,7 @@ bool Machine::ioWrite(uint32_t addr, uint8_t v) {
         sysPort_.write(off, v);
         if ((off & 0x0f) == 0x1) video_->setContrast(sysPort_.contrast());
         else if ((off & 0x0f) == 0x3) video_->setStereo(sysPort_.stereo());
+        else if ((off & 0x0f) == 0xd && !sysPort_.sramWritable()) finishSramInit();
         return true;
     case 8:
         syncDevices(); // 書く前の時間の分だけ、前の設定で音を作る

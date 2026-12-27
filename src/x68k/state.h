@@ -17,7 +17,9 @@
 //   +48  中身の大きさ (64 ビット)、+56 中身の CRC-32、
 //   +60  つないでいる拡張ボード (bit0 数値演算プロセッサボード、bit1 まーきゅりーゆにっと、bit2 Neptune-X、bit3 MIDI ボード、
 //        bit4 2 枚目の数値演算プロセッサボード (版 16 から)、bit5 TS-6BGA、bit6 TS-6BGA が $EF0000 (版 17 から)、
-//        bit7 スプライトのメモリの増設 (版 23 から)、bit8 68882 のない X68030 (版 24 から))
+//        bit7 スプライトのメモリの増設 (版 23 から)、bit8 68882 のない X68030 (版 24 から)、
+//        bit9 と bit10 internal_scsi= で $FC0000-$FDFFFF の見え方を変えている (Machine::fcRuleDiffers()。既定の auto では 0。
+//        版 31 まではこのビットがなく、auto と同じ見え方のときだけ読む)
 //   +64  中身 (各部の状態を決まった順に並べたもの。メモリは 4KB ごとに、全部 0 なら省く)
 // 機種、メモリの大きさ、クロック、ROM (IPL、内蔵 SCSI、外付け SCSI ボード)、拡張ボードのどれかが違えば読まない (Machine を作り直してから読むこと)。
 //
@@ -43,7 +45,7 @@ class Machine;
 class Sound;
 class Video;
 
-static constexpr uint32_t STATE_VERSION = 31; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
+static constexpr uint32_t STATE_VERSION = 35; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
                                              // 4: SPC の、TEMP に入れるバイトの読み込みを待っているか (Spc::tempPending_)
                                              // 5: 68000 の速さを変えて動かしたときの時間の端数 (Machine::speedFrac_)
                                              // 6: 68000 のバスのウェイトと DRAM リフレッシュの端数 (Machine の TIME の最後)
@@ -65,6 +67,14 @@ static constexpr uint32_t STATE_VERSION = 31; // 3: 拡張ボード (+60 と、�
                                              //     1/12800 サイクル (Cpu020::SUB) になった。14 までは読むときに 16 倍する
                                              // 16: 2 枚目の数値演算プロセッサボード ($E9E080)。+60 の bit4 と、中身の "FPU2"
                                              //     (1 枚目の "FPUB" の次。2 枚目があるときだけ)。0 枚か 1 枚なら並びは 15 と同じ
+// 35: グラフィックの高速クリアで、全部を消してあるか (1 バイト) と、今のラスタで消す範囲 (8 バイト) を、"VID" の残りの垂直表示期間の数の
+//     次に足した (Video::state())。34 までは始まりで全部を消していたので、実行中のものを読んだら「消してある」にし、もう消さずに
+//     終わりを待つ
+// 34: 33 に、32 で足した空の SRAM の初期化の進み具合を合わせたもの (stateHasSramInit())
+// 33: 並びは 31 と同じ。+60 の bit9 と bit10 (internal_scsi=) を書くようになったので、書いていない 31 までと見分けるために上げた
+// 32: 空の SRAM の初期化の進み具合 (1 バイト。0 から 2。Machine::SramInit)。SRAM の次の 12 バイトの先頭に入れ、残りは 0 (Machine::state())。
+//     これのない版 (31 までと 33) を読むときは SRAM の識別子から決める。31 と別に作った版で、30 にこれだけを足したもの。
+//     31 の CD-ROM 装置の分は入っていない (stateHasCdAudioPage())
 // 31: CD-ROM 装置のオーディオ制御ページ (SOTC、チャネル選択、音量)、PLAY AUDIO で指定された終わり、BUS DEVICE RESET を
 //     まだ知らせていないこと、MODE SELECT のパラメータをどこまで読んだか ("CD  " の最後の 35 バイト。CdDrive::state())。30 までを読んだら、ページは既定の値 (出力 0 はチャネル 0、出力 1 はチャネル 1、音量は最大、SOTC = 0)
 //     にする。CD-ROM 装置がなければ並びは 30 と同じ。公開リポジトリの PR #23 のビルドは、別の並びを版 29 として書いていた
@@ -76,11 +86,7 @@ static constexpr uint32_t STATE_VERSION = 31; // 3: 拡張ボード (+60 と、�
 //     上位バイトだけを受け渡した所 (その語の最初に戻る)。29 までの版で書くときは、手順の途中でも待機の形で書く
 // 29: 並びは 28 と同じ。68000 が STOP で止まっているときの、命令の先読みの 2 語 (IRD と IRC) が、STOP の次の 2 語から STOP の
 //     命令の 2 語になった (yac68k 1.0.0)。28 までを読むときは STOP の命令に直す (state.cpp の stateCpu68000())
-// 28: sram_boot= で空の SRAM の初期化の書き込みを差し替えている間、まだ差し替えていない SRAM の番地のビット (2 バイト) と、
-//     電源を入れたときに書いた起動装置 (4 バイト) と番地 (4 バイト)。"MEM " の sramInitWritten_ の次 (Machine::sramBootPending_
-//     と sramBootWritten_)。読んだあとは版によらず Machine::sramBootAfterLoad() で今の設定に合わせる (読んだ SRAM が空なら今の
-//     設定の番地をすべて差し替える。初期化済みなら、版 28 を同じ番地に同じ値を書く設定で読んだときだけ保存した待ちの番地を
-//     使い、ほかは差し替えない)
+// 28: 空の SRAM で起動したときに使う状態が 10 バイト増えた ("MEM " の sram_ のあとの 2 バイトの次)
 // 27: SASI ポートにつないだ SCSI のハードディスク ("SASI" の stage の次に、選ばれた ID が SCSI か (1 バイト)。
 //     コマンドは 12 バイト、SASI の 4 バイトのセンスデータの次に SCSI の ID ごとのセンスデータ、バッファは scsi::MODE_SENSE_MAX
 //     バイトになった。Sasi::state())。26 までは 6 バイトと 16 バイトを
@@ -108,10 +114,18 @@ static constexpr uint32_t STATE_REWRITTEN_SCSI = 12;
 static constexpr uint32_t STATE_CONTRAST = 22;
 static constexpr uint32_t STATE_SPRITE_RAM = 23;
 static constexpr uint32_t STATE_SASI_SCSI = 27; // Sasi: SASI ポートの SCSI のハードディスク
-static constexpr uint32_t STATE_SRAM_BOOT = 28; // Machine: sram_boot= の差し替えを待っている番地と、書いた起動装置と番地
-static constexpr size_t STATE_SRAM_BOOT_BYTES = 2 + 4 + 4; // 版 28 で増えた大きさ (Machine::sramBootPending_ と sramBootWritten_)
+static constexpr uint32_t STATE_INTERNAL_SCSI = 32; // この版から、+60 の bit9 と bit10 があり、いつも合わなければ読まない
+static constexpr uint32_t STATE_GRAPHIC_CLEAR = 35; // Video: 高速クリアで、全部を消してあるかと、今のラスタで消す範囲
+static constexpr size_t STATE_GRAPHIC_CLEAR_BYTES = 9; // 版 35 で増えた大きさ
+static constexpr uint32_t STATE_SCSI_AUTO_RULE = 33; // この版から、internal_scsi=auto の見え方の決め方が今と同じ (stateScsiViewUnknown())
+static constexpr uint32_t STATE_SRAM_BOOT = 28; // Machine: 空の SRAM で起動したときに使う状態が増えた
+static constexpr size_t STATE_SRAM_BOOT_BYTES = 10; // 版 28 で増えた大きさ
+// 空の SRAM の初期化の進み具合 (Machine) があるか。版 33 は 32 と別に作ったので、ない
+static constexpr bool stateHasSramInit(uint32_t version) { return version == 32 || version >= 34; }
 static constexpr uint32_t STATE_CD_AUDIO_PAGE = 31; // CdDrive: オーディオ制御ページ、指定された終わり、リセットの通知、MODE SELECT の途中
 static constexpr size_t STATE_CD_AUDIO_PAGE_BYTES = 1 + 4 + 4 + 4 + 1 + 5 + 16; // 版 31 で増えた大きさ (CD-ROM 装置があるときだけ)
+// 版 32 は 31 と別に作ったので、CD-ROM 装置の分がない
+static constexpr bool stateHasCdAudioPage(uint32_t version) { return version == STATE_CD_AUDIO_PAGE || version >= 33; }
 static constexpr uint32_t STATE_FPU_CHIP = 30; // FpuBoard: yac68k の Mc68881State の並び
 static constexpr uint32_t STATE_CPU_STOP = 29; // 68000 が STOP で止まっているときの IRD と IRC の意味
 static constexpr uint32_t STATE_CYBER_STICK = 26; // Ppi: サイバースティックの転送の状態
@@ -182,6 +196,11 @@ bool saveState(Machine& m, uint8_t* out, size_t cap, size_t& written, uint32_t v
 // data から読んで m に戻す。ヘッダ、機種、CRC、中身の並びをすべて確かめてから戻す
 // (合わなければ m を変えずに false を返し、error に理由 (英語の短い文) を入れる)
 bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error);
+// loadState() が真を返した直後の m と、そのとき読んだ data で、Machine::stateScsiViewUnknown() を調べる。真なら、環境が
+// STATE_SCSI_VIEW_NOTE をログに出す (internal_scsi= のある環境は STATE_SCSI_VIEW_HINT も続ける)
+bool stateScsiViewUnknown(const Machine& m, const uint8_t* data);
+extern const char STATE_SCSI_VIEW_NOTE[];
+extern const char STATE_SCSI_VIEW_HINT[];
 // 音の合成の状態 (OPM、ADPCM、フィルタ) を写す。to の出力の周波数、リング、記録の設定は変えない。
 // ベアメタル版で音をコア 3 の Sound で作っているとき、読んだあとに Machine の Sound からコア 3 の Sound へ、
 // 保存の前にコア 3 の Sound から Machine の Sound へ写す (state.cpp の説明を参照)

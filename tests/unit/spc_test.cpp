@@ -182,6 +182,14 @@ void testRegisters() {
     CHECK_EQ(s.read(Spc::INTS), 0);
     s.write(Spc::SCMD, Spc::SCMD_RST);
     CHECK_EQ(s.read(Spc::INTS), 0);
+    CHECK_EQ(s.read(Spc::SSTS) & Spc::SSTS_RST, 0); // RST の操作は無効 (Inside X68000 の PDF 480 ページ)
+    // リセットを解いても RST は出ない。解いたあとに書いた RST は、バスをリセットする
+    s.write(Spc::SCTL, 0);
+    CHECK_EQ(s.read(Spc::SSTS) & Spc::SSTS_RST, 0);
+    CHECK_EQ(s.read(Spc::INTS), 0);
+    s.write(Spc::SCMD, Spc::SCMD_RST);
+    CHECK_EQ(s.read(Spc::SSTS) & Spc::SSTS_RST, Spc::SSTS_RST);
+    CHECK_EQ(s.read(Spc::INTS), Spc::INTS_RESET);
     s.write(Spc::SCMD, 0);
     // SCTL の bit7 に 1 を書くと、レジスタがリセットされる (BDID は残る)
     s.write(Spc::SCTL, 0x80);
@@ -210,7 +218,7 @@ void testSelect() {
     CHECK_EQ(r.s.read(Spc::PSNS), 0);
 
     // 相手がいない: Time Out。SEL を出したままになる。待つ間に転送カウンタは 0 まで減る。
-    // SEL を出している間は、SSTS の INIT が 1 (ディスクの SCSI のドライバは、これで Time Out のあとの手順に進むか、セレクションをやり直すかを決める)
+    // Time Out を消すまでは非結合状態にならない (Inside X68000 の PDF 492 ページ) ので、SSTS の INIT は 1
     r.s.write(Spc::PCTL, 0);
     r.s.write(Spc::TEMP, 0x80 | 1 << 5);
     r.tc(0x0f0003);
@@ -1253,6 +1261,34 @@ void testState() {
     }
 }
 
+// 入力のデータを FIFO に残したままバスが切り離されたら、転送中とは返さない (Spc::ssts() の注釈)
+void testFreeWithFifo() {
+    printf("bus free with a byte left in the fifo\n");
+    Rig r;
+    CHECK_EQ(r.select(2), Spc::INTS_COMPLETE);
+    const uint8_t tur[6] = {0};
+    CHECK_EQ(r.out(Spc::PH_COMMAND, tur, 6), Spc::INTS_COMPLETE);
+    r.s.write(Spc::PCTL, Spc::PH_STATUS);
+    r.tc(1);
+    r.s.write(Spc::SCMD, Spc::CMD_TRANSFER | Spc::SCMD_PT);
+    CHECK_EQ(r.s.read(Spc::SSTS) & 0xf0, kHard);
+    CHECK_EQ(r.manualIn(), 0x00); // メッセージを受け取ると、ターゲットがバスを放す
+    CHECK_EQ(r.s.read(Spc::PSNS), 0);
+    CHECK_EQ(r.s.read(Spc::SSTS) & (0xf0 | Spc::SSTS_EMPTY), 0);
+    // FIFO を読み切らずに次の Select が成功しても、前のハード転送の続きにはならない: SSTS は転送中にならず、残りを読んでも
+    // 前の転送の割り込みは出ない
+    CHECK_EQ(r.select(2), Spc::INTS_COMPLETE);
+    CHECK_EQ(r.s.read(Spc::SSTS) & 0xf0, Spc::SSTS_INIT | Spc::SSTS_TRIP); // コマンドの REQ が来ていて、転送はしていない
+    r.s.read(Spc::DREG);
+    CHECK_EQ(r.s.read(Spc::SSTS) & Spc::SSTS_EMPTY, Spc::SSTS_EMPTY);
+    CHECK_EQ(r.s.read(Spc::INTS), 0);
+    // 次のコマンドは普通に進む
+    CHECK_EQ(r.out(Spc::PH_COMMAND, tur, 6), Spc::INTS_COMPLETE);
+    CHECK_EQ(r.manualIn(), 0x00);
+    CHECK_EQ(r.manualIn(), 0x00);
+    CHECK_EQ(r.s.read(Spc::PSNS), 0);
+}
+
 // 転送の途中の装置を外す、媒体を替える: FIFO に残っているその装置のデータと、保留の割り込みも捨てる
 void testDetach() {
     printf("detach in the middle of a transfer: the fifo is emptied\n");
@@ -1292,6 +1328,8 @@ void testDetach() {
     r.tc(1);
     r.s.write(Spc::SCMD, Spc::CMD_TRANSFER | Spc::SCMD_PT);
     CHECK_EQ(r.s.read(Spc::SSTS) & Spc::SSTS_EMPTY, 0);
+    // FIFO のデータを引き取るまで転送は終わらない (Inside X68000 の PDF 483 ページ)
+    CHECK_EQ(r.s.read(Spc::SSTS) & 0xf0, kHard);
     r.s.attach(2, nullptr);
     CHECK_EQ(r.s.read(Spc::SSTS) & Spc::SSTS_EMPTY, Spc::SSTS_EMPTY);
     r.s.read(Spc::DREG);
@@ -1529,6 +1567,28 @@ void testOldStateData() {
             delete m;
         }
     }
+}
+
+// リセット中に RST が残ったステート (前の版で保存したもの) を読んでも、リセットを解けば RST は出ていない
+void testStateWithRstInReset() {
+    printf("state: RST left in SCMD while the chip is in reset\n");
+    static uint8_t buf[65536];
+    Spc a;
+    x68k::StateIO out(x68k::StateIO::SAVE, buf, sizeof buf);
+    a.state(out);
+    CHECK_EQ(out.ok(), true);
+    CHECK_EQ(buf[5], Spc::SCTL_RESET); // 並びは名前の 4 バイト、BDID、SCTL、SCMD (Spc::state())
+    buf[6] = Spc::SCMD_RST;
+    Spc b;
+    x68k::StateIO in(x68k::StateIO::LOAD, buf, out.pos());
+    b.state(in);
+    CHECK_EQ(in.ok(), true);
+    CHECK_EQ(b.read(Spc::SCMD), Spc::SCMD_RST);
+    CHECK_EQ(b.read(Spc::SSTS) & Spc::SSTS_RST, 0);
+    b.write(Spc::SCTL, 0);
+    CHECK_EQ(b.read(Spc::SSTS) & Spc::SSTS_RST, 0);
+    b.write(Spc::SCMD, Spc::SCMD_RST);
+    CHECK_EQ(b.read(Spc::INTS), Spc::INTS_RESET);
 }
 
 // Machine の番地で SPC を読み書きする (base は reg 0 の番地。レジスタは奇数番地に 2 バイトおき)
@@ -1841,9 +1901,11 @@ int main() { // 試験の並びは、レジスタ、セレクション、転送�
     testCached();
     testState();
     testStateAck();
+    testFreeWithFifo();
     testDetach();
     testBoard();
     testDmaLocal();
     testOldStateData();
+    testStateWithRstInReset();
     return finish();
 }

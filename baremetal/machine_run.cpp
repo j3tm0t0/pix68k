@@ -31,6 +31,8 @@
 //                                           1.6 マイクロ秒ごとの区切りにそろえる (測っていない仮定の値。x68k/machine.h の setBusSync())
 //                         cut_fc2_pin=off   on なら FC2 ピンをカットした本体にする。CPU のユーザモードのアクセスにも本体の
 //                                           スーパーバイザ保護が働かない (DMAC の転送には働く。x68k/machine.h の Machine::busFc())
+//                         internal_scsi=auto  内蔵 SCSI のある機種か (auto は IPL ROM のファイルで見分ける)。内蔵 SCSI の ROM がないときの
+//                                           $FC0000-$FDFFFF を、on はバスエラー、off は IPL ROM と同じものにする (Machine::fcRom())
 //                         vsync_lock=off    on なら、HDMI の周期が X68000 の画面モードとほぼ同じとき、X68000 のフレームを
 //                                           HDMI の vsync に合わせて写す (platform/vsync_lock.h、SetupVsyncLock()。#494)
 //                         hdmi_rate=off     auto なら、動いている最中に HDMI の周期を X68000 の画面モードの周期に切り替える
@@ -364,7 +366,10 @@ struct CFatOps {
     }
     platform::FsResult exists(const char* path) {
         FILINFO fi;
-        return conv(f_stat(path, &fi));
+        const platform::FsResult r = conv(f_stat(path, &fi));
+        if (r != platform::FsResult::OK || !(fi.fattrib & AM_DIR)) return r;
+        last = FR_DENIED; // 同じ名前のフォルダ
+        return platform::FsResult::ERROR;
     }
     // 新しいファイルを書く (ステート、pix68k.cfg、フロッピーディスクのイメージの .new)。boot ドライブが USB メモリの
     // ときは、/pix68k の下で、書いたあとも空きが残るときだけ書く (CKernel::CanWriteNewFile())。だめなら FR_DENIED
@@ -386,12 +391,17 @@ struct CFatOps {
         FRESULT rc = f_close(&f);
         if (r == FR_OK) r = rc;
         if (r != FR_OK) {
+            // 書きかけは残さない。いま作ったファイルなので、フォルダかどうかを見る f_stat() は要らない (それも失敗すると残る)
+            f_unlink(path);
             last = r;
             return platform::FsResult::ERROR;
         }
         return platform::FsResult::OK;
     }
-    platform::FsResult remove(const char* path) { return conv(f_unlink(path)); }
+    platform::FsResult remove(const char* path) {
+        const platform::FsResult r = exists(path); // f_unlink() は空のフォルダも消すので、先に見る
+        return r == platform::FsResult::OK ? conv(f_unlink(path)) : r;
+    }
     platform::FsResult rename(const char* from, const char* to) { return conv(f_rename(from, to)); }
     // 頭から cap バイトまで読む (platform::readProfileChoice())
     platform::FsResult read(const char* path, char* buf, unsigned cap, unsigned& n) {
@@ -572,13 +582,15 @@ static bool SamePath(const char* a, const char* b) {
     return *a == *b;
 }
 
-FRESULT CKernel::WriteFileReplacing(const char* path, const char* tmp, const void* data, unsigned size) {
+FRESULT CKernel::WriteFileReplacing(const char* path, const char* tmp, const void* data, unsigned size, bool* unknown) {
     CFatOps fs;
-    if (platform::replaceFile(fs, path, tmp, data, size) == platform::FsResult::OK) return FR_OK;
+    const platform::FsResult r = platform::replaceFile(fs, path, tmp, data, size);
+    if (unknown != nullptr) *unknown = r == platform::FsResult::UNKNOWN;
+    if (r == platform::FsResult::OK) return FR_OK;
     return fs.last != FR_OK ? fs.last : FR_DENIED;
 }
 
-// POST /reboot?profile= の要求を profile.sel に once 付きで書く / 取り消す (platform::ProfileChoiceStore)
+// POST /reboot?profile= と設定メニューの Boot profile の要求を profile.sel に once 付きで書く / 取り消す (platform::ProfileChoiceStore)
 bool CKernel::RequestProfileChoice(const char* name) {
     CFatOps fs;
     CString path, tmp;
@@ -845,7 +857,11 @@ bool CKernel::LoadSavedConfigText(const char* name, const char* tmpName, platfor
 // pix68k.new を読む)。
 // 起動の組み合わせで動いているときは、共通の項目は pix68k.cfg に、そのほかは組み合わせのファイル (pix68k-<名前>.cfg、
 // 一時ファイルは pix68k-<名前>.new) に書く (platform/boot_profile.h の writeProfileSettings())
-bool CKernel::SaveConfig(const platform::Settings& s) {
+// volumesOnly: s は音量のほかは m_FileSettings のまま (saveMixerVolumes())。前の保存で確かめられなかった項目も、音量だけを書く
+// (ほかの項目は、ファイルに入ったかもしれない新しい値を、古い値に戻さない)
+bool CKernel::SaveConfig(const platform::Settings& s, bool volumesOnly) {
+    const platform::SettingKeySet force = volumesOnly ? m_FileUncertain.volumes() : m_FileUncertain;
+    m_SaveUnknown = false;
     char name[64] = "pix68k.cfg", tmpName[64] = "pix68k.new";
     platform::ConfigText base, prof;
     if (!LoadSavedConfigText("pix68k.cfg", "pix68k.new", base)) return false;
@@ -854,7 +870,7 @@ bool CKernel::SaveConfig(const platform::Settings& s) {
         platform::profileFileName(m_Profile, name, sizeof name);
         platform::profileFileName(m_Profile, tmpName, sizeof tmpName, true);
         if (!LoadSavedConfigText(name, tmpName, prof)) return false;
-        ok = platform::writeProfileSettings(base, prof, s, m_FileSettings, changedBase, changedProfile);
+        ok = platform::writeProfileSettings(base, prof, s, m_FileSettings, changedBase, changedProfile, platform::Settings(), &force);
         // 保存の途中で止まって .new だけが残っていれば、変えた項目がなくても書いて .cfg に戻す
         CString cfgPath;
         cfgPath.Format("%s/pix68k/%s", m_BootDrive, name);
@@ -863,7 +879,7 @@ bool CKernel::SaveConfig(const platform::Settings& s) {
         tmpPath.Format("%s/pix68k/%s", m_BootDrive, tmpName);
         if (f_stat(cfgPath, &fi) == FR_NO_FILE && f_stat(tmpPath, &fi) == FR_OK) changedProfile = true;
     } else {
-        ok = platform::writeSettings(base, s, m_FileSettings);
+        ok = platform::writeSettings(base, s, m_FileSettings, &force);
     }
     if (!ok) {
         m_Logger.Write(FromMachine, LogWarning, "%s: cannot write a value (out of memory, or # in a name)",
@@ -878,21 +894,71 @@ bool CKernel::SaveConfig(const platform::Settings& s) {
         const char* tmp;
         const platform::ConfigText* text;
     } files[2] = {{changedProfile, name, tmpName, &prof}, {changedBase, "pix68k.cfg", "pix68k.new", &base}};
+    bool written = false;
     for (const auto& f : files) {
         if (!f.write) continue;
-        CString cfg, tmp;
-        cfg.Format("%s/pix68k/%s", m_BootDrive, f.name);
-        tmp.Format("%s/pix68k/%s", m_BootDrive, f.tmp);
-        const FRESULT r = WriteFileReplacing(cfg, tmp, f.text->data(), (unsigned)f.text->size());
-        if (r != FR_OK) {
-            m_Logger.Write(FromMachine, LogWarning, "%s: write failed (FRESULT %d)", (const char*)cfg, (int)r);
+        if (!WriteConfigText(f.name, f.tmp, *f.text)) {
+            // ファイルに新しい値が入ったかもしれない (先に書いた組み合わせのファイルには入った) ので、次の保存で必ず書く
+            if (m_SaveUnknown || written) m_FileUncertain.addDifferent(s, m_FileSettings);
             return false;
         }
-        m_Logger.Write(FromMachine, LogNotice, "settings saved to %s (%u bytes)", (const char*)cfg,
-                       (unsigned)f.text->size());
+        written = true;
     }
     m_FileSettings = s;
+    m_FileUncertain.remove(force);
     return true;
+}
+
+// /pix68k の name を text に置き換える (tmpName に書いてから)
+bool CKernel::WriteConfigText(const char* name, const char* tmpName, const platform::ConfigText& text) {
+    CString cfg, tmp;
+    cfg.Format("%s/pix68k/%s", m_BootDrive, name);
+    tmp.Format("%s/pix68k/%s", m_BootDrive, tmpName);
+    const FRESULT r = WriteFileReplacing(cfg, tmp, text.data(), (unsigned)text.size(), &m_SaveUnknown);
+    if (r != FR_OK) {
+        m_Logger.Write(FromMachine, LogWarning, "%s: %s (FRESULT %d)", (const char*)cfg, m_SaveUnknown ? platform::SAVE_UNKNOWN_TEXT : "write failed", (int)r);
+        return false;
+    }
+    m_Logger.Write(FromMachine, LogNotice, "settings saved to %s (%u bytes)", (const char*)cfg, (unsigned)text.size());
+    return true;
+}
+
+// 「新しく保存」の組み合わせのファイル (saveSettingsAs())。作業ファイルに書いておき、あとで名前を変える
+// (platform/file_replace.h の prepareFile() と commitFile())。作業ファイルの名前は、組み合わせの一覧にも起動にも使わない形にする
+static const char ProfileWorkFile[] = "pix68k-save.tmp";
+
+bool CKernel::PrepareProfileFile(const platform::ConfigText& text) {
+    MakeBootDir();
+    CFatOps fs;
+    CString work;
+    work.Format("%s/pix68k/%s", m_BootDrive, ProfileWorkFile);
+    if (platform::prepareFile(fs, work, text.data(), (unsigned)text.size()) == platform::FsResult::OK) return true;
+    m_Logger.Write(FromMachine, LogWarning, "%s: write failed (FRESULT %d)", (const char*)work, (int)fs.last);
+    return false;
+}
+
+platform::CommitResult CKernel::CommitProfileFile(const char* name, bool replace) {
+    char file[64], tmpName[64];
+    if (!platform::profileFileName(name, file, sizeof file) || !platform::profileFileName(name, tmpName, sizeof tmpName, true))
+        return platform::CommitResult::KEPT;
+    CFatOps fs;
+    CString path, tmp, work;
+    path.Format("%s/pix68k/%s", m_BootDrive, file);
+    tmp.Format("%s/pix68k/%s", m_BootDrive, tmpName);
+    work.Format("%s/pix68k/%s", m_BootDrive, ProfileWorkFile);
+    const platform::CommitResult r = platform::commitFile(fs, path, tmp, work, replace);
+    if (r == platform::CommitResult::DONE) m_Logger.Write(FromMachine, LogNotice, "settings saved to %s", (const char*)path);
+    else
+        m_Logger.Write(FromMachine, LogWarning, "%s: %s %s (FRESULT %d)", (const char*)path,
+                       r == platform::CommitResult::KEPT ? "cannot make it from" : "cannot check whether it was made from", ProfileWorkFile, (int)fs.last);
+    return r;
+}
+
+void CKernel::DiscardProfileFile() {
+    CString work;
+    work.Format("%s/pix68k/%s", m_BootDrive, ProfileWorkFile);
+    CFatOps fs;
+    fs.remove(work);
 }
 
 // ディスクを書き込み禁止にするか (ファイルの読み取り専用の属性、pix68k.cfg の write_protect=、boot ドライブが
@@ -2526,8 +2592,21 @@ bool CKernel::StartMachine() {
     // 変わった行だけをフレームバッファに写すための、前に写した画面の写し (platform/frame_scale.h の FrameRowCache)。
     // カーネルのオプション pix68k_fb_rows=0 なら使わず、毎回すべての行を写す (前と比べるため)
     if (m_Options.GetAppOptionDecimal("pix68k_fb_rows", 1) != 0) {
-        m_RowCache.pixels = new uint32_t[(size_t)emu->framePitch() * x68k::Renderer::MAX_HEIGHT];
-        if (m_RowCache.pixels != nullptr) {
+        // 合成したフレームと 1 行ずつ比べるので、どのフレームからも番地を離す (platform/buffer_spread.h、#713)
+        uint32_t* const block =
+            new uint32_t[(size_t)emu->framePitch() * x68k::Renderer::MAX_HEIGHT + platform::BUFFER_SPREAD / sizeof(uint32_t)];
+        if (block != nullptr) {
+            uintptr_t frames[Emulator::FRAME_COUNT];
+            for (int i = 0; i < Emulator::FRAME_COUNT; i++) frames[i] = (uintptr_t)emu->framePixels(i);
+            m_RowCache.pixels = block + platform::spreadShift((uintptr_t)block, frames, Emulator::FRAME_COUNT) / sizeof(uint32_t);
+            CString offsets;
+            for (int i = 0; i < Emulator::FRAME_COUNT; i++) {
+                CString one;
+                one.Format("%s0x%x", i ? ", " : "", (unsigned)platform::bufferOffset((uintptr_t)m_RowCache.pixels, frames[i]));
+                offsets.Append(one);
+            }
+            // 0 か 4KB の倍数に近いと、比べるのが遅くなる (0x3840, 0x3800, 0x37c0 になるはず)
+            m_Logger.Write(FromMachine, LogNotice, "screen: row cache is %s past the frame buffers (modulo 32 KB)", (const char*)offsets);
             m_RowCache.pitch = emu->framePitch();
             m_RowCache.rows = x68k::Renderer::MAX_HEIGHT;
         } else {
@@ -2613,8 +2692,8 @@ TShutdownMode CKernel::RunMachine() {
     for (;;) {
         ShowTsFrame();
         // 装置をつないだり外したりしたあとは、UpdatePlugAndPlay() が装置を登録するまで 0.1 秒ほど戻らない。
-        // メニューを開く途中と開いている間は任せない。コア 0 がメニューを重ねて描き、その下には最後にコア 0 が
-        // 受け取ったフレーム (m_pLastFrame) を写すので、止める直前のフレームもコア 0 が受け取るようにする
+        // メニューを開く途中と開いている間は任せない。コア 0 がメニューを重ねて描き、その下には最後に合成し終えた
+        // フレーム (PausedMainFrame()) を写す
         // USB DAC の設定 (ServiceUsbAudio()) も、機器の答えを待つ (ふつうは数 ms)
         const auto usb = [this] {
             UpdateUsbDevices();
@@ -2989,14 +3068,10 @@ uint32_t CKernel::MainFramesShown() const {
 // TS-6BGA から戻したあと、描き直したかを見る
 uint32_t CKernel::MainFramesPainted() const { return __atomic_load_n(&m_MainPainted, __ATOMIC_ACQUIRE); }
 
-// 止まっている間に X68000 の画面を描き直すときのフレーム。画面を共有するときは retainSelfFrames() を使わないので、
-// 合成するコアが写したフレームはコア 0 に渡らず、m_pLastFrame はそれより古いことがある。そのときは、止まっていれば
-// 最後に合成したもの (latestFrameWhilePaused()) を使う。共有していなければ m_pLastFrame (前と同じ)
-const Emulator::Frame* CKernel::PausedMainFrame() const {
-    if (m_TsShared)
-        if (const Emulator::Frame* f = m_pEmulator->latestFrameWhilePaused()) return f;
-    return m_pLastFrame;
-}
+// 止まっている間に X68000 の画面を描き直すときのフレーム。第2 HDMI に出しているとき (retainSelfFrames()) のほかは、
+// 合成するコアが写したフレームはコア 0 に渡らず、m_pLastFrame は何百フレームも古いことがある (#717)。止まっていれば
+// 最後に合成したもの (latestFrameWhilePaused())、動いていれば m_pLastFrame
+const Emulator::Frame* CKernel::PausedMainFrame() const { return platform::pausedFrame(*m_pEmulator, m_pLastFrame); }
 
 // 受け渡しを待っているフレームがあればそれを写し (ShowNextFrame())、描けなければ最後のフレームを写す
 void CKernel::RestoreMainScreen() {
@@ -3200,11 +3275,11 @@ bool CKernel::netSnapshotTs6bga(u8* rgb, unsigned capacity, int& width, int& hei
 // 待ち直す (主ループで任せてから読み書きするのと同じ)。
 // X68000 が止まっていてメニューを開いていないとき (再起動の前の書き戻しなど) は、最後に合成し終えたフレームを写す
 // (合成するコアが自分で写してコア 0 に渡らなかったものでも)。メニューを開いている間は、メニューの下に描くフレーム
-// (m_pLastFrame) を写す。写し終えるまでタスクを譲らないので、その間に m_pLastFrame が書き換わることも、主ループが
+// (PausedMainFrame()) を写す。写し終えるまでタスクを譲らないので、その間にフレームが書き換わることも、主ループが
 // X68000 を動かし直すこともない。
 // 再開を頼んだ直後、コア 1 がまだ止まったと知らせたまま (paused()) の短い間は、止まったように見えることがある。
 // その間にもう一度止めるよう頼むと、前の「止まった」が残っているので latestFrameWhilePaused() が止まったときの
-// フレームを返す (コア 1 が動き出す途中なら、そのバッファに合成するコアが描くこともある)。止め直す前に
+// フレームを返す (コア 1 が動き出していて 1 フレームを終えていれば、そのバッファに合成するコアが描くこともある)。止め直す前に
 // 頼まれたときは、フレームを待たずに最後に受け取ったフレームを写す。再開を頼む箇所 (メニューを閉じるとき、再起動をやめたとき) は paused() が false に
 // なるのを長くて 1 秒待ってから主ループに戻る (メニューを開き直すときに前の「止まった」を見ないためで、同じ間) ので、
 // ふつうはその間に HTTP のタスクは動かない。コア 1 が 1 秒たっても動き出さないときだけ起きる
@@ -3212,7 +3287,7 @@ bool CKernel::netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& hei
     if (m_pEmulator == nullptr) return false;
     const Emulator::Frame* f = nullptr;
     if (m_MenuActive) {
-        // メニューの下に描くフレーム (DrawMenu() と同じ PausedMainFrame()。共有していなければ m_pLastFrame) をそのまま写す
+        // メニューの下に描くフレーム (DrawMenu() と同じ PausedMainFrame()) をそのまま写す
         f = PausedMainFrame();
     } else if (const Emulator::Frame* latest = m_pEmulator->latestFrameWhilePaused()) {
         f = latest;

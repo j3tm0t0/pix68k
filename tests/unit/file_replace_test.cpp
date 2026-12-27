@@ -179,7 +179,7 @@ void testRemoveAndRenameFail() {
     FakeFs f2;
     f2.put(0, "old");
     f2.failRename = true;
-    CHECK_EQ((int)replace(f2, "new2"), (int)FsResult::ERROR);
+    CHECK_EQ((int)replace(f2, "new2"), (int)FsResult::UNKNOWN);
     CHECK_EQ(reads(f2, "new2"), true);
     // 次に書くときは、tmp を path に戻してから書く
     f2.failRename = false;
@@ -192,6 +192,86 @@ void testRemoveAndRenameFail() {
     CHECK_EQ((int)replace(f3, "new4"), (int)FsResult::OK);
     CHECK_EQ(reads(f3, "new4"), true);
     CHECK_EQ(f3.files[1].exists, false);
+}
+
+// SD カードへの操作を 1 つずつ失敗させる。write() と remove() は、ベアメタル版の CFatOps と同じ数の操作に分ける
+// (write: 作る、書く、失敗したら消す。remove: フォルダかを見る、消す)
+struct StepFs {
+    const char* names[2] = {"cfg", "new"};
+    bool there[2] = {};
+    char data[2][16] = {};
+    int calls = 0, failAt = 0, last = 0; // failAt 回目から last 回目まで失敗
+    bool done = false;                   // 消すのと名前を変えるのは、失敗を返すが済んでいる
+    bool fails() { return calls++, failAt != 0 && calls >= failAt && calls <= last; }
+    int at(const char* n) const { return strcmp(n, names[1]) == 0; }
+    void put(int i, const char* s, unsigned size) {
+        there[i] = true;
+        memset(data[i], 0, sizeof data[i]);
+        memcpy(data[i], s, size);
+    }
+    FsResult exists(const char* n) { return fails() ? FsResult::ERROR : there[at(n)] ? FsResult::OK : FsResult::NO_FILE; }
+    FsResult unlink(int i) {
+        const bool bad = fails();
+        if (!bad || done) there[i] = false;
+        return bad ? FsResult::ERROR : FsResult::OK;
+    }
+    FsResult write(const char* n, const void* d, unsigned size) {
+        if (fails()) return FsResult::ERROR; // 作れない
+        const bool bad = fails();
+        put(at(n), (const char*)d, bad ? size / 2 : size);
+        if (bad) unlink(at(n));
+        return bad ? FsResult::ERROR : FsResult::OK;
+    }
+    FsResult remove(const char* n) {
+        const FsResult r = exists(n);
+        return r == FsResult::OK ? unlink(at(n)) : r;
+    }
+    FsResult rename(const char* a, const char* b) {
+        const bool bad = fails();
+        if ((bad && !done) || !there[at(a)] || there[at(b)]) return FsResult::ERROR;
+        put(at(b), data[at(a)], sizeof data[0]);
+        there[at(a)] = false;
+        return bad ? FsResult::ERROR : FsResult::OK;
+    }
+    const char* read() const { return there[0] ? data[0] : there[1] ? data[1] : ""; }
+};
+
+// 失敗する所と続く回数を全部回す。OK なら新しい中身、ERROR なら前のまま、UNKNOWN ならそのどちらか
+void testEveryFailure() {
+    printf("every failure\n");
+    int unknownOld = 0, unknownNew = 0, partial = 0;
+    // before: 0 どちらもない (初めて書く)、1 path だけ、2 tmp だけが正しい中身、3 path と古い tmp
+    for (int before = 0; before < 4; before++)
+        for (int done = 0; done < 2; done++)
+            for (int failAt = 0; failAt <= 12; failAt++)
+                for (int n = 1; n <= 20; n++) {
+                    StepFs fs;
+                    if (before == 1 || before == 3) fs.put(0, "old", 3);
+                    if (before == 2) fs.put(1, "old", 3);
+                    if (before == 3) fs.put(1, "stale", 5);
+                    fs.failAt = failAt;
+                    fs.last = failAt + n - 1;
+                    fs.done = done != 0;
+                    const FsResult r = platform::replaceFile(fs, "cfg", "new", "newvalue", 8);
+                    const char* old = before ? "old" : "";
+                    const bool isOld = strcmp(fs.read(), old) == 0, isNew = strcmp(fs.read(), "newvalue") == 0;
+                    if (r == FsResult::OK) CHECK_EQ(isNew, true);
+                    else if (r == FsResult::ERROR) CHECK_EQ(isOld, true);
+                    else {
+                        CHECK_EQ((int)r, (int)FsResult::UNKNOWN);
+                        if (isOld) unknownOld++;
+                        else if (isNew) unknownNew++;
+                        else {
+                            // 半端な中身が残るのは、初めて書くときに、書くのと 4 回の消すのが全部失敗したときだけ
+                            partial++;
+                            CHECK_EQ(before == 0 && n >= 5, true);
+                        }
+                    }
+                    if (failAt == 0) CHECK_EQ((int)r, (int)FsResult::OK);
+                    // 1 回だけの失敗で分からなくなるのは、最後に名前を変えるときだけ (新しい中身が読まれる)
+                    if (n == 1 && r == FsResult::UNKNOWN) CHECK_EQ(isNew, true);
+                }
+    CHECK_EQ(unknownOld > 0 && unknownNew > 0 && partial > 0, true);
 }
 
 } // namespace
@@ -269,6 +349,7 @@ int main() {
     testWriteFails();
     testRecovery();
     testRemoveAndRenameFail();
+    testEveryFailure();
     testReadWithFallback();
     return finish();
 }

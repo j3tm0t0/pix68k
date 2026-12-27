@@ -74,9 +74,11 @@ inline MenuIcon menuIconFor(int item) {
     case M::I_LOAD_STATE: return MenuIcon::LOAD;
     case M::I_RESET: case M::I_ROLLBACK: return MenuIcon::RESET;
     case M::I_SAVE_SETTINGS: return MenuIcon::CHECK;
+    case M::I_PROFILE: case M::I_SAVE_NEW: return MenuIcon::FILE;
+    case M::I_SAVE_OVER: return MenuIcon::CHECK;
     case M::I_RESTART: return MenuIcon::POWER;
     case M::I_CLOSE: return MenuIcon::CLOSE;
-    case M::I_BACK: case M::I_PAGE_BACK: case M::I_JOY_BACK: case M::I_DISPLAY_BACK: case M::I_MIXER_BACK: return MenuIcon::BACK;
+    case M::I_BACK: case M::I_SAVE_BACK: case M::I_PAGE_BACK: case M::I_JOY_BACK: case M::I_DISPLAY_BACK: case M::I_MIXER_BACK: return MenuIcon::BACK;
     default: return item >= M::I_VOL_OPM && item < M::I_MIXER_BACK ? MenuIcon::SOUND : MenuIcon::NONE;
     }
 }
@@ -87,7 +89,7 @@ inline bool menuOpensPage(int item) {
     case M::I_FD0: case M::I_FD1: case M::I_HD0: case M::I_CD: case M::I_UFD_WRITE: case M::I_SC0: case M::I_SC1: case M::I_SC2:
     case M::I_SC3: case M::I_SC4: case M::I_SC5: case M::I_SC6: case M::I_JOYSTICK: case M::I_BOARDS: case M::I_DISPLAY:
     case M::I_MIXER: case M::I_WIFI: case M::I_BLUETOOTH: case M::I_DISKS: case M::I_STATE: case M::I_SOUND: case M::I_SYSTEM:
-    case M::I_UPDATE_APPLY: case M::I_ROLLBACK: return true;
+    case M::I_UPDATE_APPLY: case M::I_ROLLBACK: case M::I_PROFILE: case M::I_SAVE_NEW: return true;
     default: return false;
     }
 }
@@ -538,6 +540,7 @@ private:
 
     // ---- 部品 ----
     static MenuIcon titleIcon(const Menu::View& v) {
+        if (v.page == Menu::PROFILES && v.kind != Menu::View::PROMPT) return MenuIcon::POWER;
         if (v.kind == Menu::View::FILES)
             return v.fileKind == (int)MenuFileKind::FLOPPY ? MenuIcon::FLOPPY : v.fileKind == (int)MenuFileKind::CDROM ? MenuIcon::DISC : MenuIcon::DRIVE;
         if (v.kind == Menu::View::PROMPT) return MenuIcon::NONE;
@@ -553,12 +556,16 @@ private:
         case Menu::WIFI: return MenuIcon::WIFI;
         case Menu::BLUETOOTH: return MenuIcon::BLUETOOTH;
         case Menu::WRITE: return MenuIcon::FLOPPY;
+        case Menu::PROFILE_ASK: return MenuIcon::POWER;
+        case Menu::SAVE_TO: case Menu::SAVE_NAME: case Menu::SAVE_ASK: return MenuIcon::CHECK;
         default: return MenuIcon::NONE;
         }
     }
     // 1 行。行だけを描き直しても隣が欠けないよう、行の高さの外には描かない (ドットの字は行と同じ高さなので、すき間を空けない)
     void row(const R& r, int x, int y, int w) {
         const int xs = m_.xs, h = dots() ? m_.rowH : m_.rowH - maxi(1, m_.rowH / 14);
+        if (r.kind == R::INPUT) return input(r, x, y, w, h);
+        if (r.kind == R::KEYS || r.kind == R::BUTTONS) return keys(r, x, y, w, h);
         if (r.selected) box(x, y, w, h, dots() ? 0 : h / 4, dots() ? Color{0x2050b0, 256} : kSelected);
         const Color& fg = r.selected ? kWhite : kText;
         int lx = x + m_.pad * xs, right = x + w - m_.pad * xs;
@@ -604,7 +611,7 @@ private:
         char arrows[Menu::LINE_BYTES + 8];
         // 棒とスイッチは、値の字ではなく項目で決める (「[」で始まるファイル名や、「on」という SSID がある)
         const bool volume = r.kind == R::ITEM && Menu::isVolume(r.item);
-        const bool onOff = !dots() && (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) &&
+        const bool onOff = !dots() && r.kind != R::FILE && (strcmp(val, "on") == 0 || strcmp(val, "off") == 0) &&
                            (r.kind != R::NOTE || strcmp(name, "Wi-Fi") == 0 || strcmp(name, "*Wi-Fi") == 0 || strcmp(name, "Bluetooth") == 0 ||
                             strcmp(name, "*Bluetooth") == 0);
         if (r.adjustable && val[0] && !volume && !onOff) {
@@ -626,6 +633,43 @@ private:
             right -= vw + m_.px * xs / 2;
         }
         text(name, lx, y, h, m_.px, fg, right - lx, r.kind == R::FILE || r.kind == R::FOLDER ? CUT_MIDDLE : CUT_TAIL);
+    }
+    // 打っている字: 名前、枠、字、カーソルの縦の棒
+    void input(const R& r, int x, int y, int w, int h) {
+        const int xs = m_.xs, lx = x + m_.pad * xs + m_.px * xs / 2, fx = lx + m_.px * xs * 4, right = x + w - m_.pad * xs;
+        text(r.label, lx, y, h, m_.px, kText, fx - lx);
+        if (r.item == 0) {
+            text(r.value, fx + m_.px * xs / 2, y, h, m_.px, kDim, right - fx - m_.px * xs / 2);
+            return;
+        }
+        box(fx, y, right - fx, h, dots() ? 0 : h / 4, kKey);
+        const int tx = fx + m_.px * xs / 2, cw = maxi(1, m_.px / 10) * xs, room = right - m_.px * xs / 2 - tx - 2 * cw;
+        const int tw = text(r.value, tx, y, h, m_.px, kWhite, room, CUT_HEAD);
+        box(tx + tw + cw, y + (h - m_.px) / 2, cw, m_.px, 0, kOn);
+    }
+    // 字の一覧の 1 行 (KEYS は 13 列にそろえ、BUTTONS は言葉の数で分ける)。選んでいる所に枠を敷く
+    void keys(const R& r, int x, int y, int w, int h) {
+        const bool words = r.kind == R::BUTTONS;
+        int n = 13;
+        if (words) {
+            n = 1;
+            for (const char* p = r.label; *p; p++) n += *p == '|';
+        }
+        const char* p = r.label;
+        for (int i = 0; i < n && *p; i++) {
+            char one[Menu::LINE_BYTES];
+            size_t k = 0;
+            do one[k++] = *p++;
+            while (words && *p && *p != '|');
+            if (*p == '|') p++;
+            one[k] = 0;
+            const int x0 = x + w * i / n, x1 = x + w * (i + 1) / n, gap = words ? m_.pad * m_.xs / 2 : 0;
+            const bool sel = r.selected && r.item == i;
+            if (sel) box(x0 + gap, y, x1 - x0 - 2 * gap, h, dots() ? 0 : h / 4, dots() ? Color{0x2050b0, 256} : Color{0x3385ff, 200});
+            else if (words) box(x0 + gap, y, x1 - x0 - 2 * gap, h, dots() ? 0 : h / 4, kTrack);
+            const int tw = mini(measure(one, m_.px), x1 - x0);
+            text(one, x0 + (x1 - x0 - tw) / 2, y, h, m_.px, sel ? kWhite : kText, x1 - x0);
+        }
     }
     // on / off のスイッチ (SMOOTH だけ)。右端が right。幅を返す
     int toggle(int right, int y, int h, bool on) {
@@ -660,7 +704,7 @@ private:
     }
     // 操作の案内。キーの絵 (角丸の枠に字か矢印) と説明
     void hints(const Menu::View& v, int x, int y, int h, int right) {
-        const bool items = v.kind == Menu::View::ITEMS;
+        const bool items = v.kind == Menu::View::ITEMS, name = v.kind == Menu::View::NAME;
         // キーの名前は、最後に使った機器に合わせる
         const char* ok = v.guide == MENU_GUIDE_PAD ? "A" : v.guide == MENU_GUIDE_PAD_SONY ? "\xe2\x97\x8b" : "Enter"; // ○
         const char* back = v.guide == MENU_GUIDE_PAD ? "B" : v.guide == MENU_GUIDE_PAD_SONY ? "\xc3\x97" : "Esc";     // ×
@@ -670,7 +714,13 @@ private:
         int w = capW(nullptr, MenuIcon::UPDOWN, "Select") + capW(ok, MenuIcon::NONE, "OK") + capW(back, MenuIcon::NONE, esc);
         if (items) w += capW(nullptr, MenuIcon::LEFTRIGHT, "Change");
         if (letters) w += capW("A-Z", MenuIcon::NONE, "Jump");
-        if (x + w - capGap() <= right) x = keycap(nullptr, MenuIcon::UPDOWN, "Select", x, y, h);
+        if (name) w += capW(nullptr, MenuIcon::LEFTRIGHT, "Select") - capW(nullptr, MenuIcon::UPDOWN, "Select") + keyW(nullptr, MenuIcon::UPDOWN) + m_.small * m_.xs / 3;
+        if (name) {
+            // 上下左右で選ぶ
+            if (x + w - capGap() <= right) x = keycap(nullptr, MenuIcon::UPDOWN, "", x, y, h) - capGap(), x = keycap(nullptr, MenuIcon::LEFTRIGHT, "Select", x, y, h);
+        } else if (x + w - capGap() <= right) {
+            x = keycap(nullptr, MenuIcon::UPDOWN, "Select", x, y, h);
+        }
         if (items) x = keycap(nullptr, MenuIcon::LEFTRIGHT, "Change", x, y, h);
         if (letters) x = keycap("A-Z", MenuIcon::NONE, "Jump", x, y, h);
         x = keycap(ok, MenuIcon::NONE, "OK", x, y, h);

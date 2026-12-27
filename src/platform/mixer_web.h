@@ -53,14 +53,15 @@ public:
     void request() { state_ = WANT; }
     void cancel() { state_ = NONE; }
     bool wanted() const { return state_ == WANT; }
-    void finish(bool ok) { state_ = ok ? OK : FAILED; }
+    void finish(bool ok, bool unknown = false) { state_ = ok ? OK : unknown ? UNKNOWN : FAILED; }
     void refuse() { state_ = BUSY; } // 待つ間に設定メニューが開いたか、再起動のために X68000 を止めている
-    bool done() const { return state_ == OK || state_ == FAILED || state_ == BUSY; }
+    bool done() const { return state_ == OK || state_ == FAILED || state_ == UNKNOWN || state_ == BUSY; }
     bool busy() const { return state_ == BUSY; }
+    bool unknown() const { return state_ == UNKNOWN; } // 書けたかを確かめられない
     bool ok() const { return state_ == OK; }
 
 private:
-    enum { NONE, WANT, OK, FAILED, BUSY } state_ = NONE;
+    enum { NONE, WANT, OK, FAILED, UNKNOWN, BUSY } state_ = NONE;
 };
 
 inline const char* mixerChannelName(int group) {

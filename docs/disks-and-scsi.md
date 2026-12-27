@@ -148,7 +148,7 @@ PLAY AUDIO(10) / (12)、PLAY AUDIO MSF、PLAY AUDIO TRACK INDEX、PAUSE RESUME�
   PREVENT ALLOW MEDIUM REMOVAL で禁止している間は、START STOP UNIT では開かない (メニューからの入れ替えは禁止していてもできる。禁止されていたことをメニューの下の行に出す)
 - ステートに、トレイ、禁止、再生の状態と位置が入る (版 8 から。版 12 からは CD-ROM 装置をつないでいるときだけ)。版 31 からは、
   MODE SELECT で変えた音量、チャネルの選択、SOTC と、MODE SELECT のパラメータをどこまで受け取ったか、BUS DEVICE RESET をまだ知らせていないことも入る
-  (版 30 までのステートを読むと、音量などは既定の値になる)。イメージは入らないので、同じイメージをつないで読むこと
+  (版 30 までと 32 のステートを読むと、音量などは既定の値になる)。イメージは入らないので、同じイメージをつないで読むこと
 - ステートの版 12 で、SASI と SPC の状態の並びが変わった。版 11 までのステートも読める。SPC はレジスタ (BDID、SCTL、SCMD、PCTL、TEMP、転送カウンタ) だけを戻し、
   SASI と SPC のバスと転送の状態は読み飛ばして、バスフリーから始める。版 11 までのステートのうち、SCSI のコマンドの途中
   (SPC がターゲットと結合している間) で保存したものは読まない (`saved in the middle of a SCSI command by an older version`):

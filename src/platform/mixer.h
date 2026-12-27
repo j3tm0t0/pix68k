@@ -158,7 +158,8 @@ public:
         setStatus("not saved");
         refresh();
     }
-    void saved(bool ok) { setStatus(ok ? "saved" : "cannot write"); }
+    // unknown: 書けたかを確かめられない (platform/file_replace.h の FsResult::UNKNOWN)
+    void saved(bool ok, bool unknown = false) { setStatus(ok ? "saved" : unknown ? "cannot check (SD?)" : "cannot write"); }
     // 0.1 秒ごとに呼ぶ。上がるときはすぐ、下がるときは 1 回に 1 段ずつ
     void tick() {
         if (!isOpen()) return;

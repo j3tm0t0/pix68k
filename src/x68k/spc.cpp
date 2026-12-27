@@ -111,8 +111,8 @@ uint8_t Spc::readData() {
     return byte;
 }
 
-// マニュアル転送: ターゲットが出しているバスのデータ (ACK を返したあとも、戻すまでは同じバイト。
-// IPL ROM のドライバは Set ACK のあとに読む)。出していなければ、書いた値。
+// マニュアル転送: ターゲットが出しているバスのデータ (ACK を返したあとも、戻すまでは同じバイト)。
+// 出していなければ、書いた値。
 // ACK を出している間は、Set ACK のときに覚えたバイトを返す (ステートを戻した直後は、イメージが
 // まだ読み込まれていないことがある)
 uint8_t Spc::readTemp() {
@@ -140,7 +140,9 @@ void Spc::write(int index, uint8_t value) {
 }
 
 // SCTL。bit7 はレジスタと制御回路のリセット、bit6 は転送の制御回路だけのリセット (バスとの結合は変わらない)
+// リセットを解くときに SCMD の RST は残っていない (writeCommand() と同じ理由。前の版のステートを読むと、残っていることがある)
 void Spc::writeControl(uint8_t value) {
+    if (sctl_ & SCTL_RESET) scmd_ &= (uint8_t)~SCMD_RST;
     sctl_ = value;
     if (value & SCTL_RESET) {
         chipReset();
@@ -153,12 +155,16 @@ void Spc::writeControl(uint8_t value) {
     }
 }
 
-// SCMD。リセットの間 (SCTL の bit7) は、RST もコマンドも受け付けない。
+// SCMD。リセットの間 (SCTL の bit7) は、RST もコマンドも受け付けない。RST の操作は無効 (Inside X68000 の PDF 480 ページ) なので、
+// 書いた RST は残さない (残すと、リセットを解いたときに、バスをリセットしていないのに RST が出ていることになる)。
 // RST (bit4) を 0 から 1 にしたときにバスがリセットされる。RST が 1 の間はコマンドを実行しない
 void Spc::writeCommand(uint8_t value) {
     const bool rstWasOn = (scmd_ & SCMD_RST) != 0;
+    if (sctl_ & SCTL_RESET) {
+        scmd_ = value & (uint8_t)~SCMD_RST;
+        return;
+    }
     scmd_ = value;
-    if (sctl_ & SCTL_RESET) return;
     if (!(value & SCMD_RST)) command(value);
     else if (!rstWasOn) busReset();
 }
@@ -167,9 +173,7 @@ void Spc::writeCommand(uint8_t value) {
 // 答えのなかったセレクションのあと (SEL を出したまま): Time Out を消したとき、転送カウンタが 0 なら信号をすべて
 // 戻して、結合していない状態になる。新しい待ち時間を転送カウンタに入れてから消すと、その時間だけもう一度応答を
 // 待ち、また Time Out になる。Time Out が出たとき、転送カウンタは 0 になっている (MB89352 のデータシートの
-// Select コマンドの説明。富士通 1989 SCSI Product Guide)。
-// IPL ROM の SCSI のドライバは、Time Out のあと TEMP に $00、転送カウンタに短い時間を書いてから Time Out を消し、
-// 次の割り込みを待つ
+// Select コマンドの説明。富士通 1989 SCSI Product Guide)
 void Spc::clearInterrupts(uint8_t bits) {
     ints_ &= (uint8_t)~bits;
     if (!(bits & INTS_TIMEOUT) || !selWait_) return;
@@ -204,24 +208,27 @@ uint8_t Spc::psns() {
     return v;
 }
 
-// SSTS。bit7-4 は「SSTS の状態の表」(Inside X68000 の図 18): イニシエータとして結合していて、
-//   実行中の動作がなければ 1000、REQ が来ているが転送していなければ 1001、ハード転送の実行中は 1011。
-// FIFO に受け取ったデータが残っている間は、ハード転送は終わっていない (Service Required の説明)。
-// 答えのないセレクションで SEL を出したまま待っている間も、イニシエータとして動いているので bit7 (INIT) を 1 にする。
-// FORMAT.X が SCSI のディスクに書くドライバ (68000 の機種で使う) は、Time Out のあとに INIT が 1 なら
-// Time Out のあとの手順 (TEMP に $00、転送カウンタに短い時間を入れて待ち直す) に進み、最後に INIT が 0 なら
-// 「装置がない」として返る。最初の Time Out のあとに INIT が 0 だと、セレクションをやり直す
-// (0 だと、装置のない ID でやり直し続ける)
+// SSTS。ビットの意味と、上位 4 ビットの組み合わせの表は Inside X68000 の PDF 485〜487 ページ (図 18):
+//   1000 結合中で実行中の動作なし、1001 REQ は来ているが転送していない、1010 セレクションの実行中、1011 ハード転送の実行中
+// (図 18 の 1010 の説明は「リセレクション」だが、1000 番台はイニシエータの状態なので、セレクションと読んだ)。
+// データインのハード転送は、FIFO のデータがすべて引き取られるまで終わらない (PDF 483 ページの Service Required) ので、
+// バスの上の転送が終わっても、FIFO にデータがある間は 1011。バスから切り離されたあとは 0000 とする (0011 は表にない)。
+// 答えのなかったセレクション: Time Out を消したときに非結合状態になる (PDF 492 ページの Reset ATN) ので、それまでは
+// 結合中 (INIT = 1) とする。応答がなければ Time Out の割り込みが出る (PDF 491 ページ)。
+// ここからは推定 (Time Out のあとの SSTS の値は本に書かれていない): Time Out が出たら Select の実行は終わったとみて
+// SPC Busy は 0、待ち時間が無限大で Time Out が出ていない間は実行中とみて 1 にする。INIT を 1 にするのも、上の説明からの推定
+// RST は SCSI バスの上の RST の状態 (PDF 486、487 ページ)。ここのバスで RST を出すのは SPC だけなので、SCMD の RST で決まる。
+// SCTL の bit7 が 1 の間は SCMD の RST の操作が無効 (PDF 480 ページ) なので 0
 uint8_t Spc::ssts() {
     uint8_t v = 0;
     if (connected_ || selWait_) v |= SSTS_INIT;
-    if (xfer_ || fifoCount_) v |= SSTS_BUSY | SSTS_TRIP;
-    else if (connected_ && req()) v |= SSTS_TRIP;
-    if (selWait_ && !(ints_ & INTS_TIMEOUT)) v |= SSTS_BUSY; // 待つ時間が無限大のセレクション
-    if (scmd_ & SCMD_RST) v |= SSTS_RST;
+    if (connected_ && (xfer_ || endInts_)) v |= SSTS_BUSY | SSTS_TRIP;
+    else if (selWait_ && !(ints_ & INTS_TIMEOUT)) v |= SSTS_BUSY;
+    else if (req()) v |= SSTS_TRIP;
+    if ((scmd_ & SCMD_RST) && !(sctl_ & SCTL_RESET)) v |= SSTS_RST;
     if (transferCount_ == 0) v |= SSTS_TC0;
-    if (fifoCount_ == FIFO_SIZE) v |= SSTS_FULL;
     if (fifoCount_ == 0) v |= SSTS_EMPTY;
+    else if (fifoCount_ == FIFO_SIZE) v |= SSTS_FULL;
     return v;
 }
 
@@ -266,6 +273,7 @@ void Spc::releaseAck() {
 void Spc::select() {
     if (connected_) return;
     selWait_ = false;
+    endInts_ = 0; // 前の結合で FIFO を読み切っていなくても、その転送はもう続かない (割り込みも SSTS も次の結合に持ち込まない)
     int id = -1; // 選ぶ相手 (いなければ -1)
     if (!(pctl_ & PSNS_IO)) {
         const uint8_t others = temp_ & (uint8_t)~(1u << bdid_);

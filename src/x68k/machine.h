@@ -80,7 +80,7 @@ class LineListener {
 public:
     virtual ~LineListener() {}
     // 垂直表示期間のラスタごとに 1 回呼ばれる。呼ばれるのは、そのラスタの水平表示期間に入るところ。水平表示期間の
-    // ないラスタ (CRTC の R02 >= R03、または R02 が R00 + 1 以上) では、そのラスタの終わり (次のラスタへ進む直前)。
+    // ないラスタ (CRTC の R02 >= R03、または R02 が R00 + 1 以上) では、R03 の位置 (ラスタの長さ以上なら、次のラスタへ進む直前)。
     // このときの Video の状態で 1 ライン分を合成する。そこまでに CPU が変えたレジスタやパレットは、このラスタから反映される。
     // raster: 表示期間の最初のラスタ (CRTC R06) を 0 とした番号
     virtual void onRaster(int raster) = 0;
@@ -105,7 +105,7 @@ struct Config {
     uint8_t cpuInfo = 0xfe;             // システムポート $E8E00B の値 (XVI)
     // ジョイスティックのポート 1 / 2 につなぐもの (0 ふつうのジョイスティック、1 サイバースティックのアナログモード。Ppi::Device)
     uint8_t joyDevice[2] = {0, 0};
-    // SRAM のメインメモリの容量 ($ED0008) を、ramSize にそろえるかどうか。そろえないと、IPL ROM の初期値 (1MB) や
+    // SRAM のメインメモリの容量 ($ED0008) を、ramSize にそろえるかどうか。そろえないと、IPL ROM の初期値 (版で違い、1.0 は 1MB) や
     // SRAM のファイルに残っていた値のままになり、Human68k が使うメモリがつないだ容量と食い違う
     bool fixSramMemorySize = true;      // 既定ではそろえる
     // SRAM の起動装置 ($ED0018 のワード) を、電源を入れるたびにこの値にする。-1 なら変えない。$A000 (ROM からの起動) の
@@ -336,6 +336,10 @@ struct Config {
     // 060turbo で、Machine::setCpuSpeed() (最高速モード) が上げてよい速さの上限 (speed060 と同じ単位)。
     // 0 なら Machine::SPEED_MAX まで。100 にすると、実機の速さを超えない
     int maxSpeedLimit060 = 0;
+    // 内蔵 SCSI のある機種か (設定の internal_scsi=)。内蔵 SCSI の ROM がないときの $FC0000-$FDFFFF の見え方だけが変わる
+    // (Machine::fcRom())。内蔵 SCSI の ROM があれば使わない
+    enum InternalScsi : uint8_t { INTERNAL_SCSI_AUTO, INTERNAL_SCSI_ON, INTERNAL_SCSI_OFF };
+    InternalScsi internalScsi = INTERNAL_SCSI_AUTO;
     // 68000 の機種で、メインメモリ以外 (VRAM、I/O、SRAM、ROM) の読み書きのウェイトと、メインメモリの DRAM リフレッシュで
     // 遅れる分を入れる (Machine::setupBusWaits() の注釈)。false なら入れない (#71 より前の速さ)
     bool busWait68000 = true;
@@ -460,9 +464,10 @@ public:
     // out は SCSI_ROM_SIZE バイト。入り口が見つからなければ全部 $FF (内蔵 SCSI なし) にする
     static void makeScsiRom30(const uint8_t* ipl, uint8_t* out);
     // SRAM の中身。環境がファイルから読み、dirty() なら書き戻す。
-    // 電源を入れる (powerOn()) 前に、ファイルの中身をここへ写しておく。電源投入時の自動補正で書き換えるのは、
-    // 設定で有効にしたときのメモリの容量の 4 バイトと、060turbo のキャッシュの設定の 1 バイトだけで、
-    // メモリの容量を書き換えたときは sramDirty() が true になる (machine.cpp の powerOn() を参照)
+    // 電源を入れる (powerOn()) 前に、ファイルの中身をここへ写しておく。設定に合わせて書き換えるのは、メモリの容量
+    // (Config::fixSramMemorySize のとき) と、起動装置と起動の番地 (sram_boot= を指定したとき)。中身のある SRAM は powerOn() で、
+    // 空の SRAM は IPL ROM の初期化が終わったときに書き換え、空の SRAM では 060turbo のキャッシュの設定も入れる
+    // (machine.cpp の powerOn() と finishSramInit())。値が変われば sramDirty() が true になる
     uint8_t* sram() { return sram_; }
     // 起動の設定の警告 (platform/boot_warn.h) が見る SRAM の先頭。Config::sramBootDevice の上書きは powerOn() と
     // IPL ROM の初期化で入るので、その前に、上書きしたあとの内容を out に作る。SRAM は変えない
@@ -651,22 +656,54 @@ public:
     const uint8_t* iplRom() const { return ipl_; }
     const uint8_t* cgRom() const { return cg_; }
     const uint8_t* scsiRom() const { return scsiRom_; }     // 内蔵 SCSI の ROM (なければ nullptr)
-    // $FC0000-$FDFFFF に見えるもの。内蔵 SCSI の ROM があればそれ。なければ、内蔵 SCSI のない機種の IPL ROM (1.0 など) では
-    // IPL ROM と同じもの (実機と同じ。ch30_omake.sys はバスエラーの用意をせずに $FC0024 を読む。#560)。XVI、Compact、X68030 の
-    // IPL ROM では nullptr (バスエラー)。これらの IPL ROM は STD の起動でも $ED000C (初期値 $FC0000) のロングを読んで内蔵 SCSI
-    // から起動しようとし、バスエラーなら内蔵 SCSI がないとみる。IPL ROM と同じものが見えると、そこへ飛んでエラーで止まる。
-    // IPL ROM 1.0 も STD の起動で $ED000C を読むので、SRAM の $ED000C がいま $FC0000-$FDFFFF を指していれば (XVI などの
-    // IPL ROM で初期化した SRAM を使い回したとき) nullptr にする。SRAM は書き換わるので、読むたびに見る (表 (updateFastPages)
-    // には IPL ROM と同じものは入れない)
+    // $FC0000-$FDFFFF で読めるもの。nullptr ならバスエラー。内蔵 SCSI の ROM があれば、それ (残りは $FF)。
+    // Inside X68000 の PDF 470 ページ: 内蔵 SCSI のない機種では、IPL ROM ($FE0000-$FFFFFF) と同じものが見える。
+    // 内蔵 SCSI の ROM がないとき、どちらにするかは Config::internalScsi で決める:
+    //   OFF   IPL ROM と同じもの
+    //   ON    バスエラー (内蔵 SCSI のある機種から ROM を外した状態。実機にはない)
+    //   AUTO  68000 で、IPL ROM が XVI か Compact のもの (iplModel()) でなければ IPL ROM と同じもの。
+    //         ただし romBootInFcArea() ならバスエラー。XVI、Compact と、68000 でない機種はバスエラー
+    // AUTO でバスエラーを選ぶのは、IPL ROM を動かして画面を見た結果による: XVI と Compact の IPL ROM は、ディスクなしで
+    // 電源を入れると、ROM 起動の番地 (SRAM の初期値) がここを指しているので、バスエラーのときだけディスクを待つ画面になり、
+    // IPL ROM と同じものか $FF が見えると「エラーが発生しました」で止まる。番地をほかに変えると、IPL ROM と同じものが見えても
+    // ディスクを待つ画面になる。IPL ROM 1.0 も、ROM 起動の番地がここを指していると止まる。
+    // 見分けられない IPL ROM (初代、ACE、PRO など) を EXPERT と同じに扱う根拠は、上の 470 ページと、最後の 1 バイトを変えた
+    // EXPERT、XVI、Compact の IPL ROM を動かした結果 (tests/x68k/ipl_fc.sh)。内蔵 SCSI のある機種の IPL ROM でも、SRAM の
+    // 初期値が ROM 起動の番地をここに向けるもの (XVI、Compact) なら、バスエラーになって起動する
+    // (この扱いに決めたとき、レビューの指摘で、書き直す前の判定のあらましは知っていた)
     const uint8_t* fcRom() const {
         if (scsiRom_) return scsiRom_;
-        return iplMirrorsAtFc_ && !sramBootsFromFc() ? ipl_ : nullptr;
+        switch (config_.internalScsi) {
+        case Config::INTERNAL_SCSI_OFF: return ipl_;
+        case Config::INTERNAL_SCSI_ON: return nullptr;
+        default: break;
+        }
+        if (config_.cpuModel != m68k::CpuModel::M68000 || iplModel_ == IPL_WITH_SCSI) return nullptr;
+        return romBootInFcArea() ? nullptr : ipl_;
     }
-    static bool iplExpectsScsiRom(const uint8_t* ipl); // IPL ROM が内蔵 SCSI のある機種のものか (IPL_SIZE バイト)
-    // SRAM の ROM 起動の番地 ($ED000C) が $FC0000-$FDFFFF を指しているか (上の 24 ビットで見る)
-    bool sramBootsFromFc() const {
-        const uint32_t a = (uint32_t)sram_[0x0d] << 16 | (uint32_t)sram_[0x0e] << 8 | sram_[0x0f];
-        return a >= 0xfc0000 && a < 0xfe0000;
+    // どの機種の IPL ROM か。ファイル全体の SHA-256 が、シャープが公開した IPL ROM と同じかどうかだけで見分ける
+    enum IplModel : uint8_t { IPL_UNKNOWN, IPL_WITHOUT_SCSI, IPL_WITH_SCSI };
+    static IplModel iplModelOf(const char* sha256Hex);
+    IplModel iplModel() const { return iplModel_; }
+    // $FC0000-$FDFFFF の見え方が、同じ CPU と ROM で internal_scsi=auto のときと違うか (ステートの互換の確認。state.cpp)。
+    // 0 同じ、1 いつも IPL ROM と同じもの、2 いつもバスエラー
+    int fcRuleDiffers() const {
+        if (scsiRom_ || config_.internalScsi == Config::INTERNAL_SCSI_AUTO) return 0;
+        if (config_.internalScsi == Config::INTERNAL_SCSI_OFF) return 1;
+        return config_.cpuModel == m68k::CpuModel::M68000 && iplModel_ != IPL_WITH_SCSI ? 2 : 0;
+    }
+    // 版 version のステートを読んだあとの $FC0000-$FDFFFF の見え方 (IPL ROM と同じものか、バスエラーか) が、保存したときと同じか
+    // 分からない組み合わせか。版 31 までには見え方を入れる所がない。68000 で、内蔵 SCSI の ROM がなく、IPL ROM を見分けられず、
+    // SRAM の ROM 起動の番地がこの範囲の外 (romBootInFc が偽) のときだけ分からない。断ると、見え方が変わらない初代、ACE、PRO の
+    // ステートも読めなくなるので、断らずに読んで知らせる (state.h の stateScsiViewUnknown())
+    static bool stateScsiViewUnknown(uint32_t version, m68k::CpuModel cpu, bool scsiRom, IplModel ipl, bool romBootInFc);
+    // SRAM の ROM 起動の番地 ($ED000C の 4 バイト) が $FC0000-$FDFFFF か。別の機種で使った SRAM を持ち越したときに
+    // なる。番地の場所は、書き換えて IPL ROM 1.0 を動かし、画面が変わることで確かめた
+    bool romBootInFcArea() const {
+        uint32_t start = 0;
+        for (int i = 0; i < 4; i++) start = start << 8 | sram_[0x0c + i];
+        start &= 0xffffff; // 68000 のアドレスは 24 ビット
+        return start >= 0xfc0000 && start < 0xfe0000;
     }
     const uint8_t* scsiExRom() const { return scsiExRom_; } // 外付け SCSI ボードの ROM (なければ nullptr)
     uint64_t frameCount() const { return frames_; }
@@ -775,7 +812,8 @@ private:
     void startLine();   // ラスタの始まりの処理
     void computeLine(); // 今のラスタの長さと、次のラスタの始まりを決める
     void horizontalDisplayTimes(uint64_t& start, uint64_t& end) const;
-    enum LineEvent { EV_DISPLAY_START, EV_DISPLAY_END, EV_LINE };
+    enum LineEvent { EV_SYNC_END, EV_DISPLAY_START, EV_DISPLAY_END, EV_LINE };
+    LineEvent displayEvent(uint64_t& when) const;
     LineEvent pendingEvent(uint64_t& when) const;
     uint64_t nextEvent() const;
     // MFP のタイマ (ディレイモード) と OPM のタイマが、次に割り込みを要求する時刻 (CPU のサイクル数)。なければ UINT64_MAX。
@@ -787,7 +825,6 @@ private:
         if (cpu020_) cpu020_->endRun();
 #endif
     }
-    void beginHorizontalBlank();
     void syncMidi(uint64_t now); // MIDI ボードを now まで進め、送り終えたバイトを Sound に渡す
     // 音源の音を止め、覚えた音源の設定を送り直す (ステートを読んだとき、setMidiOut() の resync、行き先からの頼み。
     // request は頼みの番号。頼みによらなければ 0)
@@ -805,33 +842,31 @@ private:
     uint8_t* ipl_ = nullptr;
     uint8_t* cg_ = nullptr;
     uint8_t* scsiRom_ = nullptr; // なければ nullptr
-    bool iplMirrorsAtFc_ = false; // 内蔵 SCSI の ROM がないとき、$FC0000-$FDFFFF に IPL ROM と同じものが見えるか (fcRom())
+    IplModel iplModel_ = IPL_UNKNOWN;
     uint8_t sram_[SRAM_SIZE];
     bool sramDirty_ = false;
-    // 空の SRAM を IPL ROM が初期化する間、メインメモリの容量への書き込みを差し替えるための状態 (ステートに入る)。
-    // sramInitPending_ は差し替えている間だけ true。sramInitWritten_ は、先頭の識別子がそろってから差し替えた
-    // バイトの記録で、ビット n が $ED0008 + n に当たる
-    bool sramInitPending_ = false;
-    uint8_t sramInitWritten_ = 0;
+    // 空の SRAM で電源を入れたあとの、IPL ROM の初期化の進み具合 (machine.cpp の writeSram() と finishSramInit())
+    enum SramInit : uint8_t {
+        SRAM_INIT_NONE = 0,    // 中身のある SRAM で電源を入れたか、初期化が終わった
+        SRAM_INIT_WAITING = 1, // 空の SRAM で電源を入れた。CPU はまだ識別子を書き終えていない
+        SRAM_INIT_WRITING = 2, // CPU の書き込みで識別子がそろった。書き込みの許可が閉じるのを待っている
+    };
+    uint8_t sramInit_ = SRAM_INIT_NONE;
+    // SRAM_INIT_WRITING の間の、CPU が書いた結果の SRAM。sram_ と違えば、環境が sram() に写したと分かる。ステートには入れない
+    uint8_t sramByCpu_[SRAM_SIZE];
     void storeSram(uint32_t offset, uint8_t v);
-    // Config::sramBootDevice で空の SRAM を差し替える間、まだ差し替えていないバイト (ステートの版 28 から入れる。
-    // 読んだあとは sramBootAfterLoad() で今の設定に合わせる)。ビットは SRAM の番地で決まる ($ED000C-$ED0013 が
-    // ビット 0-7、$ED0018-$ED0019 がビット 8-9。machine.cpp の sramBootBit())。書く値は今の設定 (sram_boot= と
-    // つながっている SCSI) で決める
-    uint16_t sramBootPending_ = 0;
-    void sramBootAfterLoad(bool havePending);
     // Config::sramBootDevice と sramBootAddress に、scsiN の番地をつながっている SCSI で決めたもの (device < 0 なら変えない)
     struct SramBoot {
         int32_t device;
         uint32_t address;
     };
     SramBoot sramBoot() const;
-    SramBoot sramBootToWrite() const;
-    // 電源を入れたときに書いた (書こうとした) 起動装置と番地 (sramBoot() の値。番地を書かない起動装置では番地は 0。
-    // ステートの版 28 から入れる)。ステートを読んだとき、保存したときと同じ番地に同じ値を書く設定かを見るのに使う
-    // (違えば、その起動では差し替えない。sramBootAfterLoad())
-    SramBoot sramBootWritten_ = {-1, 0};
+    bool sramInitialized() const; // 初期化済みの識別子で始まるか
     void writeSram(uint32_t offset, uint8_t v);
+    void storeSramSettings();
+    uint8_t sramInitByContents() const;
+    uint8_t sramInitState() const;
+    void finishSramInit();
     void notifyRaster();
     uint8_t areaSet_ = 0;
 
@@ -897,10 +932,14 @@ private:
     uint32_t lineCycles_ = 0; // 1 ラスタの CPU サイクル数
     uint64_t lineRem_ = 0;    // ラスタの長さの端数 (CPU サイクル x ドットクロック)
     int hphase_ = 0;          // 今のラスタの位置: 0 表示の前、1 表示中、2 表示の後
+    // 前の作りのステートを読んだ: このラスタの終わりまで、H-SYNC (GPIP7) を 1 のままにする (state())。ステートには入れない
+    // (この間に保存しても、読んだときに同じ条件で決まる。例外は state() の注釈)
+    bool hsyncHold_ = false;
+    uint64_t sliceStop_ = 0; // run() が今の区切りを終える予定の時刻
     int line_ = 0;
     uint64_t frames_ = 0;
     // horizontalDisplayTimes() の結果と、それを計算したときの CRTC の世代とラスタ
-    mutable uint64_t hdStart_ = 0, hdEnd_ = 0, hdLineStart_ = ~0ull;
+    mutable uint64_t hdStart_ = 0, hdEnd_ = 0, hdSyncEnd_ = 0, hdLineStart_ = ~0ull;
     mutable uint32_t hdGen_ = 0, hdLineCycles_ = 0;
 
     // ここから下のメンバは、68000 の機種の基本の構成では使わないか、使っても回数が少ないものなので最後に置く。

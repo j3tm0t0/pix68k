@@ -896,7 +896,7 @@ inline uint8_t pointerButtons(uint8_t mask) {
 // IOCS のマウスの加速。IPL ROM の IOCS は、マウスの 1 パケットの移動量 c をカーソルの移動量に直すときに、
 // |c| が 4 以上なら 1.25 倍、16 以上なら 1.25 × (|c| / 8 の整数部) 倍にする (端数は 0 に向けて切り捨て。符号は保つ)。
 // SX-Window もこの値でカーソルを動かす。X68000 (IPLROM.DAT) と X68030 (IPLROM30.DAT) の ROM で、パケットごとに
-// 1〜52 を送って IOCS のカーソルの座標 ($0ACE) の変化を測って決めた (#501)
+// 1〜52 を送って IOCS のカーソルの座標 ($0ACE) の変化を測って決めた (#501。tests/x68k/mouse_iocs.cpp が、1〜48 で同じになることを確かめる)
 inline int iocsMouseAccel(int c) {
     const int a = c < 0 ? -c : c;
     const int v = a <= 3 ? a : a < 16 ? a * 5 / 4 : a * (a >> 3) * 5 / 4;

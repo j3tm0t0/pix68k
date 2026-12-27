@@ -19,7 +19,8 @@
 // 受け渡しで、同じフレームを 2 回写すことも、抜けることもない: SELF にする前に take() で取ったものまではコア 0 が写し、
 // 受け渡し中に残っていたものと、SELF の間に描いたものは書き手が写し、CORE0 に戻ったあとに描いたものは、ふだんどおり
 // shared_ でコア 0 に渡す。ふだんの受け渡しでコア 0 が取る前に置き換わるもの (dropped()) は、これとは別にある。
-// retainSelfFrames() を起動前に指定した場合は、直接表示した最新フレームも shared_ に残す。
+// 書き手が自分で写したフレームも shared_ と交換するが、新しいフレーム (NEW_FRAME) とはしないので take() には渡らない。
+// retainSelfFrames() を起動前に指定した場合は、直接表示した最新フレームも take() に渡す。
 // 読み手は end() のあと take() で受け取り、第2出力に使える。表示済みのフレームは dropped() に数えず、
 // 書き手も再表示しない。読み手がメインにも再表示した場合、その分は selfPresented() と重複する。
 // ベアメタルでも使えるよう、例外、RTTI、STL は使わない (ヘッダだけ)。
@@ -38,7 +39,7 @@ public:
     // いま描いているバッファの番号
     unsigned writer() const { return writer_; }
     // 描き終えたバッファ (writer()) を渡し、次に描くバッファの番号を返す。写す役を任されていれば、present(番号) を
-    // 呼んで自分で写す。既定では同じ番号を返すが、retainSelfFrames() 指定時は shared_ と交換する
+    // 呼んで自分で写す。どちらの場合も shared_ と交換するので、いま渡したバッファとは違う番号を返す
     template <class Present> unsigned publish(Present&& present) {
         unsigned mode = SELF;
         if (__atomic_load_n(&mode_, __ATOMIC_RELAXED) == SELF &&
@@ -58,10 +59,10 @@ public:
             count(presentSeq_); // 偶数に戻す
             // 写し終えたことを release で示す。コア 0 が戻すよう頼んでいたら (BUSY_HANDBACK) CORE0 にする
             __atomic_store_n(&latest_, (int)writer_, __ATOMIC_RELEASE);
-            if (retainSelf_) {
-                const unsigned old = __atomic_exchange_n(&shared_, writer_ | NEW_FRAME | SELF_SHOWN, __ATOMIC_ACQ_REL);
-                writer_ = old & 3;
-            }
+            // 次のフレームは別のバッファに描く。止まるまでに次のフレームの頭のラインを描いても、latest() のフレームは
+            // 描き終えたときのまま残る (#717)。画素は写さず、番号を交換するだけ
+            const unsigned flags = retainSelf_ ? NEW_FRAME | SELF_SHOWN : 0u;
+            writer_ = __atomic_exchange_n(&shared_, writer_ | flags, __ATOMIC_ACQ_REL) & 3;
             mode = BUSY;
             if (!__atomic_compare_exchange_n(&mode_, &mode, (unsigned)SELF, false, __ATOMIC_RELEASE,
                                              __ATOMIC_RELAXED))
@@ -127,8 +128,8 @@ public:
 
     // 最後に書き手が描き終えたフレーム (publish() に渡したもの) の番号 (まだなければ -1)。写す役をどちらが持っていても、
     // また、コア 0 が受け取ったかどうかにかかわらず返す。書き手が止まっている (publish() を呼んでおらず、次のフレームも
-    // 描いていない) と分かっているときだけ使う: 書き手が自分で写したフレームは、次に描くバッファ (writer()) のままなので、
-    // 書き手が動いていれば上書きされる。止まったことは、書き手が止まったあとに release で書いたものを acquire で読んで
+    // 描き終えない) と分かっているときだけ使う: writer() とはいつも別のバッファなので、次のフレームを描き始めていても
+    // 中身は変わらないが、書き手が次の publish() を終えると、このバッファにも描く。止まったことは、書き手が止まったあとに release で書いたものを acquire で読んで
     // 知ること (このクラスの外。ベアメタル版では Emulator::paused())。そうすれば、その番号のバッファの中身も読める
     int latest() const { return __atomic_load_n(&latest_, __ATOMIC_ACQUIRE); }
 
@@ -152,5 +153,13 @@ private:
     int latest_ = -1; // 最後に publish() で描き終えたバッファの番号 (latest())
     uint32_t published_ = 0, dropped_ = 0, selfPresented_ = 0, presentSeq_ = 0;
 };
+
+// X68000 が止まっている間に画面を描き直すとき (設定メニューの下など) のフレームを選ぶ (#717)。
+// 書き手が写したフレームは take() に渡らないので、コア 0 が最後に受け取った last は何百フレームも古いことがある。
+// 止まっていれば最後に合成し終えたもの (emulator.latestFrameWhilePaused())、動いていれば last を返す
+template <class Emu, class Frame> const Frame* pausedFrame(const Emu& emulator, const Frame* last) {
+    const Frame* const latest = emulator.latestFrameWhilePaused();
+    return latest != nullptr ? latest : last;
+}
 
 } // namespace platform

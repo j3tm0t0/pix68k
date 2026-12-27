@@ -1,8 +1,9 @@
 // CRTC の動作ポート ($E80481) の高速クリアと、65536 色モードのパレットの表のテスト。
-// 期待値は Data Crystal の X68k:IOMAP (CRTC の動作ポートと R21、グラフィックパレットの節) から作った。
-// 高速クリアで消す範囲は資料に書いていないので、video.cpp の fastClear() の説明の決め方 (1 画面の走査で読む所。
-// 細かい所は前の版と同じ結果) による
+// 高速クリアの期待値は、実機 (X68000 Compact XVI、24MHz、2026-12-26 と 27) の測定から作った (issue #665。T1〜T6 は FCLR.XDF の
+// 結果の行の名前)。測っていないものは、そう書いてある。パレットの期待値は Data Crystal の X68k:IOMAP のグラフィックパレットの節から
 #include <stdio.h>
+
+#include <initializer_list>
 
 #include "x68k/video.h"
 
@@ -50,115 +51,225 @@ bool all(const x68k::Video& v, uint16_t val) {
 
 uint8_t fc(x68k::Video& v) { return (uint8_t)(v.crtcRead(0x481) & 0x02); }
 
+int g_raster = 0; // 垂直表示期間の始まりから数えたラスタ
+void begin(x68k::Video& v) {
+    g_raster = 0;
+    v.beginVerticalDisplay();
+}
+// n ラスタ進める。Machine と同じく、beginRaster() は垂直表示期間の中だけで呼ぶ
+void rasters(x68k::Video& v, int n) {
+    for (int i = 0; i < n; i++, g_raster++) {
+        if (g_raster < v.verticalDisplayEnd() - v.verticalDisplayStart()) v.beginRaster(g_raster);
+        v.horizontalBlank();
+    }
+}
+
+// 垂直表示期間の始まりから次の始まりの手前まで (Machine が呼ぶのと同じ順)
+void field(x68k::Video& v) {
+    begin(v);
+    rasters(v, v.verticalTotal());
+}
+
+// 列 0 の、0 になった行の数と、0 の行が上から続いているか
+int zeroRows(const x68k::Video& v) {
+    int n = 0;
+    while (n < 512 && v.gvramWord((uint32_t)n * 512) == 0) n++;
+    for (int y = n; y < 512; y++)
+        if (v.gvramWord((uint32_t)y * 512) == 0) return -1;
+    return n;
+}
+
+// bit1 の変わり方と、途中の書き込み (T1、T3、T6)
 void testFastClear() {
     printf("fast clear\n");
     x68k::Video& v = g_video;
-    v.reset();
-    // 31kHz、512 ライン、65536 色。CP3-0 をすべて選ぶ
-    fill(v, 0x0315, 0xa5c3);
-    crtc(v, 21, 0x000f);
-    CHECK_EQ(fc(v), 0x00);
-    v.crtcWrite(0x481, 0x02);
-    CHECK_EQ(fc(v), 0x02);          // 要求してから終わるまで 1
-    CHECK_EQ(all(v, 0xa5c3), true); // 垂直表示期間が始まるまでは消えない
-    v.beginVerticalDisplay();
-    CHECK_EQ(all(v, 0x0000), true);
-    CHECK_EQ(fc(v), 0x02); // 1 画面分の走査の間は 1
-    v.beginVerticalDisplay();
-    CHECK_EQ(fc(v), 0x00); // 終わると自動で 0
-    v.beginVerticalDisplay();
-    CHECK_EQ(fc(v), 0x00);
-
-    // 要求していなければ消さない
-    fill(v, 0x0315, 0x1234);
-    v.beginVerticalDisplay();
-    v.beginVerticalDisplay();
-    CHECK_EQ(all(v, 0x1234), true);
-
-    // CP で選んだページ (ワードの 4 ビットずつ) だけを消す
-    static const struct {
-        uint16_t cp, left;
-    } kPages[] = {{0x1, 0xfff0}, {0x2, 0xff0f}, {0x4, 0xf0ff}, {0x8, 0x0fff}, {0x3, 0xff00}, {0xc, 0x00ff}, {0x0, 0xffff}};
-    for (const auto& k : kPages) {
-        fill(v, 0x0015, 0xffff); // 16 色
-        crtc(v, 21, k.cp);
+    v.reset(); // 31kHz、768x512
+    const uint16_t kFill = 0xa5c3;
+    auto start = [&] {
+        fill(v, 0x0315, kFill);
+        crtc(v, 21, 0x000f);
         v.crtcWrite(0x481, 0x02);
-        v.beginVerticalDisplay();
-        CHECK_EQ(all(v, k.left), true);
-        v.beginVerticalDisplay();
-        CHECK_EQ(fc(v), 0x00);
+    };
+    // T1: 書いた直後は 0 のまま。次の V-DISP の始まりで 1、その次で 0
+    start();
+    CHECK_EQ(fc(v), 0x00);
+    rasters(v, 300); // 始まるまでのラスタでは消えない
+    CHECK_EQ(all(v, kFill), true);
+    begin(v);
+    CHECK_EQ(fc(v), 0x02);
+    CHECK_EQ(all(v, kFill), true); // V-DISP の始まりでは、まだ 1 行も消えていない
+    // T2T: 1 ラスタに 1 行ずつ、上から
+    for (int n = 1; n <= 512; n++) {
+        rasters(v, 1);
+        if (n < 4 || n == 257 || n >= 511) CHECK_EQ(zeroRows(v), n);
     }
+    CHECK_EQ(all(v, 0), true);
+    rasters(v, 56);
+    CHECK_EQ(fc(v), 0x02); // 帰線期間が終わるまで 1
+    begin(v);
+    CHECK_EQ(fc(v), 0x00);
+    // 要求しなければ、もう消えない
+    fill(v, 0x0315, kFill);
+    field(v);
+    field(v);
+    CHECK_EQ(all(v, kFill), true);
 
-    // 0 を書くと止まる (消す前なら消えない)
-    fill(v, 0x0315, 0x1234);
-    crtc(v, 21, 0x000f);
-    v.crtcWrite(0x481, 0x02);
+    // T3 off_pending、on_dm_off_75%: 始まる前に 0 を書いても消える
+    start();
     v.crtcWrite(0x481, 0x00);
     CHECK_EQ(fc(v), 0x00);
-    v.beginVerticalDisplay();
-    CHECK_EQ(all(v, 0x1234), true);
-
-    // インタレース (31kHz の 1024 ライン) は 2 フィールドかかる
-    fill(v, 0x0319, 0x1234);
-    v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
-    CHECK_EQ(all(v, 0x0000), true);
+    begin(v);
     CHECK_EQ(fc(v), 0x02);
-    v.beginVerticalDisplay();
-    CHECK_EQ(fc(v), 0x02);
-    v.beginVerticalDisplay();
+    rasters(v, 568);
+    CHECK_EQ(all(v, 0), true);
+    begin(v);
     CHECK_EQ(fc(v), 0x00);
 
-    // 高速クリアの途中の要求は、今のクリアを延ばさない。ラスタコピーのビット (bit3) は書いた値が読める
-    fill(v, 0x0315, 0x1234);
+    // T3 off_25%、off_75%、off_25%_on: 途中で 0 を書いても (続けて 1 を書いても) 最後まで消え、延びない
+    for (int at : {128, 384})
+        for (bool on : {false, true}) {
+            start();
+            begin(v);
+            rasters(v, at);
+            v.crtcWrite(0x481, 0x00);
+            CHECK_EQ(fc(v), 0x02);
+            if (on) v.crtcWrite(0x481, 0x02);
+            CHECK_EQ(fc(v), 0x02);
+            rasters(v, 568 - at);
+            CHECK_EQ(all(v, 0), true);
+            begin(v);
+            CHECK_EQ(fc(v), 0x00);
+            fill(v, 0x0315, kFill);
+            field(v);
+            CHECK_EQ(all(v, kFill), true);
+        }
+
+    // T3 on_50%: 途中で上の 8 行を書き戻して 1 を書いても、やり直さない (rows=n0-7,z8-511)
+    start();
+    begin(v);
+    rasters(v, 256);
+    for (uint32_t y = 0; y < 8; y++) v.gvramWrite(y * 1024 + 1, 0xff);
     v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
-    v.crtcWrite(0x481, 0x0a);
+    rasters(v, 312);
+    for (uint32_t y = 0; y < 512; y++) CHECK_EQ(v.gvramWord(y * 512) != 0, y < 8);
+    begin(v);
+    CHECK_EQ(fc(v), 0x00);
+    field(v);
+    CHECK_EQ(fc(v), 0x00);
+    CHECK_EQ(v.gvramWord(0) != 0, true);
+
+    // T3 on_pending: 始まる前に 2 回書いても 1 回だけ
+    start();
+    v.crtcWrite(0x481, 0x02);
+    field(v);
+    begin(v);
+    CHECK_EQ(fc(v), 0x00);
+    field(v);
+    CHECK_EQ(fc(v), 0x00);
+
+    // T3 end_off、end_on: 終わった直後の 0 は何もしない。1 は次の V-DISP の始まりからもう一度消す
+    start();
+    field(v);
+    begin(v);
+    v.crtcWrite(0x481, 0x00);
+    CHECK_EQ(fc(v), 0x00);
+    field(v);
+    CHECK_EQ(fc(v), 0x00);
+    start();
+    field(v);
+    begin(v);
+    start();
+    CHECK_EQ(fc(v), 0x00);
+    rasters(v, 568);
+    CHECK_EQ(all(v, kFill), true);
+    field(v);
+    CHECK_EQ(fc(v), 0x02);
+    CHECK_EQ(all(v, 0), true);
+    begin(v);
+    CHECK_EQ(fc(v), 0x00);
+
+    // T6: 終わるたびに 1 を書き続けると、278 フレームで 139 回
+    int clears = 0;
+    for (int f = 0; f < 278; f++) {
+        if (!fc(v)) v.crtcWrite(0x481, 0x02);
+        begin(v);
+        if (fc(v)) clears++;
+    }
+    CHECK_EQ(clears, 139);
+    while (fc(v)) begin(v);
+
+    // ラスタコピーのビット (bit3) は書いた値が読め、高速クリアと同時に動く
+    start();
+    v.crtcWrite(0x481, 0x08);
+    CHECK_EQ(v.crtcRead(0x481), 0x08);
+    begin(v);
     CHECK_EQ(v.crtcRead(0x481), 0x0a);
-    v.beginVerticalDisplay();
+    crtc(v, 22, 0x0001);
+    v.tvramWrite(0, 0x5a);
+    rasters(v, 1);
+    CHECK_EQ(v.tvramRead(512), 0x5a);
+    CHECK_EQ(zeroRows(v), 1);
+    begin(v);
     CHECK_EQ(v.crtcRead(0x481), 0x08);
     v.crtcWrite(0x481, 0x00);
 
-    // 消している途中 (1 画面分の走査の間) に 0 を書くと、そこで終わる
-    fill(v, 0x0315, 0x1234);
+    // T4: CP の 1 のビットの 4 ビットずつが消える。色数によらない。0 なら何も消えないが、bit1 は 1 になる
+    for (uint16_t r20 : {0x0015, 0x0115, 0x0315})
+        for (uint16_t cp = 0; cp < 16; cp++) {
+            uint16_t left = 0xffff;
+            for (int n = 0; n < 4; n++)
+                if (cp >> n & 1) left = (uint16_t)(left & ~(0xf << 4 * n));
+            fill(v, r20, 0xffff);
+            crtc(v, 21, cp);
+            v.crtcWrite(0x481, 0x02);
+            field(v);
+            CHECK_EQ(fc(v), 0x02);
+            CHECK_EQ(all(v, left), true);
+            begin(v);
+            CHECK_EQ(fc(v), 0x00);
+        }
+
+    // T2U (m=6): 31kHz の 256 ラインは 2 ラスタで 1 行
     crtc(v, 21, 0x000f);
+    fill(v, 0x0310, kFill);
     v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
-    CHECK_EQ(fc(v), 0x02);
-    v.crtcWrite(0x481, 0x00);
-    CHECK_EQ(fc(v), 0x00);
-    v.beginVerticalDisplay();
-    CHECK_EQ(fc(v), 0x00);
-    // 止めたあとの要求は、次の垂直表示期間から新しく始まる
-    fill(v, 0x0315, 0x1234);
+    begin(v);
+    for (int n = 1; n <= 512; n++) {
+        rasters(v, 1);
+        if (n < 5 || n > 508) CHECK_EQ(zeroRows(v), (n + 1) / 2);
+    }
+    rasters(v, 56);
+    CHECK_EQ(zeroRows(v), 256);
+    begin(v);
+    // T2T (m=7): 15kHz の 256 ラインは 1 ラスタで 1 行
+    fill(v, 0x0300, kFill);
     v.crtcWrite(0x481, 0x02);
-    CHECK_EQ(fc(v), 0x02);
-    v.beginVerticalDisplay();
-    CHECK_EQ(all(v, 0x0000), true);
-    v.beginVerticalDisplay();
+    begin(v);
+    rasters(v, 100);
+    CHECK_EQ(zeroRows(v), 100);
+    begin(v);
     CHECK_EQ(fc(v), 0x00);
 
-    // 15kHz のインタレース (512 ライン) も 2 フィールドかかる。15kHz の 256 ラインは 1 フィールド
-    fill(v, 0x0305, 0x1234);
-    v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
-    CHECK_EQ(all(v, 0x0000), true);
-    CHECK_EQ(fc(v), 0x02);
-    v.beginVerticalDisplay();
-    CHECK_EQ(fc(v), 0x02);
-    v.beginVerticalDisplay();
-    CHECK_EQ(fc(v), 0x00);
-    fill(v, 0x0301, 0x1234);
-    v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
-    CHECK_EQ(fc(v), 0x02);
-    v.beginVerticalDisplay();
-    CHECK_EQ(fc(v), 0x00);
+    // インタレース (31kHz の 1024 ライン、15kHz の 512 ライン) は垂直表示期間 2 回分 (Inside X68000 の PDF 207 ページ。
+    // 実機では測っていない)
+    for (uint16_t r20 : {0x0319, 0x0305}) {
+        fill(v, r20, kFill);
+        crtc(v, 7, 0x0028 + 256);
+        v.crtcWrite(0x481, 0x02);
+        field(v);
+        CHECK_EQ(all(v, 0), false);
+        CHECK_EQ(fc(v), 0x02);
+        field(v);
+        CHECK_EQ(fc(v), 0x02);
+        CHECK_EQ(all(v, 0), true);
+        begin(v);
+        CHECK_EQ(fc(v), 0x00);
+    }
 }
 
 uint16_t word(const x68k::Video& v, int x, int y) { return v.gvramWord((uint32_t)(y * 512 + x)); }
 
-// 消す範囲: 表示の大きさ、スクロールの位置、実画面 1024x1024
+// 消す範囲 (T5。R12 = 400、R13 = 300 の値は測定と同じ): 表示の大きさ、スクロールの位置、実画面 1024x1024
 void testFastClearArea() {
     printf("fast clear area\n");
     x68k::Video& v = g_video;
@@ -171,13 +282,13 @@ void testFastClearArea() {
     fill(v, 0x0010, 0xffff);
     crtc(v, 21, 0x0001);
     v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
+    field(v);
     CHECK_EQ(word(v, 0, 0), 0xfff0);
     CHECK_EQ(word(v, 255, 255), 0xfff0);
     CHECK_EQ(word(v, 256, 0), 0xffff); // 表示の外は残る
     CHECK_EQ(word(v, 0, 256), 0xffff);
     CHECK_EQ(word(v, 300, 300), 0xffff);
-    v.beginVerticalDisplay();
+    begin(v);
     CHECK_EQ(fc(v), 0x00);
 
     // スクロール: 位置はページ 0 の R12 / R13 から。(400, 300) にすると、消えるのは x = 400..511 と 0..143、
@@ -189,7 +300,7 @@ void testFastClearArea() {
     crtc(v, 15, 0x0020);
     crtc(v, 21, 0x0002);
     v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
+    field(v);
     CHECK_EQ(word(v, 400, 300), 0xff0f);
     CHECK_EQ(word(v, 511, 511), 0xff0f);
     CHECK_EQ(word(v, 0, 0), 0xff0f);
@@ -198,19 +309,19 @@ void testFastClearArea() {
     CHECK_EQ(word(v, 143, 44), 0xffff);
     CHECK_EQ(word(v, 399, 300), 0xffff);
     CHECK_EQ(word(v, 400, 299), 0xffff);
-    v.beginVerticalDisplay();
-    // X のスクロールの bit0 は見ない: 7 は 6 から
+    begin(v);
+    // X のスクロールの bit0 は見ない: 7 は 6 から (実機で未確認)
     fill(v, 0x0010, 0xffff);
     crtc(v, 12, 7);
     crtc(v, 13, 0);
     crtc(v, 21, 0x0001);
     v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
+    field(v);
     CHECK_EQ(word(v, 5, 0), 0xffff);
     CHECK_EQ(word(v, 6, 0), 0xfff0);
     CHECK_EQ(word(v, 261, 0), 0xfff0);
     CHECK_EQ(word(v, 262, 0), 0xffff);
-    v.beginVerticalDisplay();
+    begin(v);
 
     // 実画面 1024x1024、768x512 の表示 (リセットのあとの CRTC の値)。走査のラインは上半分なので、ページ 0 と 1 の
     // 全体が消える。CP は 0 でも消える
@@ -218,10 +329,10 @@ void testFastClearArea() {
     fill(v, 0x0416, 0xffff);
     crtc(v, 21, 0x0000);
     v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
+    field(v);
     CHECK_EQ(word(v, 5, 5), 0xff00);
     CHECK_EQ(all(v, 0xff00), true); // 下の 2 ページ (2、3) は残る
-    v.beginVerticalDisplay();
+    begin(v);
     CHECK_EQ(fc(v), 0x00);
 
     // 実画面 1024x1024 の Y のスクロールは R13 の下位 10 ビット。256x256 の表示で (1000, 700) にすると、
@@ -233,20 +344,20 @@ void testFastClearArea() {
     crtc(v, 13, 700);
     crtc(v, 21, 0x0001);
     v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
+    field(v);
     CHECK_EQ(word(v, 488, 188), 0x00ff);
     CHECK_EQ(word(v, 231, 443), 0x00ff);
     CHECK_EQ(word(v, 232, 188), 0xffff);
     CHECK_EQ(word(v, 487, 188), 0xffff);
     CHECK_EQ(word(v, 488, 187), 0xffff);
     CHECK_EQ(word(v, 488, 444), 0xffff);
-    v.beginVerticalDisplay();
+    begin(v);
     // 上半分と下半分にまたがる: Y = 496 から 256 ライン。ページ 0 と 1 の y = 496..511、ページ 2 と 3 の y = 0..239
     fill(v, 0x0410, 0xffff);
     crtc(v, 12, 0);
     crtc(v, 13, 496);
     v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
+    field(v);
     CHECK_EQ(word(v, 0, 495), 0xffff);
     CHECK_EQ(word(v, 0, 496), 0xff00);
     CHECK_EQ(word(v, 255, 511), 0xff00);
@@ -254,7 +365,7 @@ void testFastClearArea() {
     CHECK_EQ(word(v, 255, 239), 0x00ff);
     CHECK_EQ(word(v, 0, 240), 0xffff);
     CHECK_EQ(word(v, 256, 0), 0xffff);
-    v.beginVerticalDisplay();
+    begin(v);
 
     // 実画面 1024x1024 で、表示の高さが 512 ラインを超える場合。31kHz の 1024 ラインのインタレース (R20 = $0519) で、
     // R06..R07 が 300 ラスタなので 600 ライン、幅は 64 文字で 512 ドット。Y は R13 = $0B54 の下位 10 ビットで 852。
@@ -269,14 +380,45 @@ void testFastClearArea() {
     crtc(v, 13, 0x0b54);
     crtc(v, 21, 0x000d);
     v.crtcWrite(0x481, 0x02);
-    v.beginVerticalDisplay();
+    field(v);
+    field(v); // インタレースなので 2 回分
     CHECK_EQ(word(v, 0, 0), 0xff00);
     CHECK_EQ(word(v, 511, 339), 0xff00);
     CHECK_EQ(word(v, 0, 340), 0x0000);
     CHECK_EQ(word(v, 511, 427), 0x0000);
     CHECK_EQ(word(v, 0, 428), 0x00ff);
     CHECK_EQ(word(v, 511, 511), 0x00ff);
-    v.beginVerticalDisplay();
+    begin(v);
+}
+
+// ラスタを描いてから消すまでの間にレジスタを変えても、描いたときの位置、幅、ビットを消す。変えた値は次のラスタから (実機で未確認)
+void testFastClearLatch() {
+    printf("fast clear: registers changed after the line was drawn\n");
+    x68k::Video& v = g_video;
+    const uint16_t writes[][2] = {{2, 0x0030}, {3, 0x0020}, {6, 0x0014}, {7, 0x0030}, {12, 0x0100}, {13, 0x0064},
+                                  {20, 0x0310}, {20, 0x0319}, {20, 0x0715}, {21, 0x0002}};
+    for (const auto& w : writes) {
+        v.reset();
+        crtc(v, 2, 0x000a);
+        crtc(v, 3, 0x002a); // 256 ドット
+        fill(v, 0x0315, 0xffff);
+        crtc(v, 21, 0x0005);
+        v.crtcWrite(0x481, 0x02);
+        begin(v);
+        rasters(v, 7);
+        v.beginRaster(7);
+        const uint16_t before = v.reg(w[0]);
+        crtc(v, w[0], w[1]);
+        v.horizontalBlank();
+        crtc(v, w[0], before);
+        v.horizontalBlank(); // 描いていないので、消さない
+        int wrong = 0;
+        for (int y = 0; y < 512; y++)
+            for (int x = 0; x < 512; x++) wrong += word(v, x, y) != (y < 8 && x < 256 ? 0xf0f0 : 0xffff);
+        if (wrong) printf("  R%02d = $%04x\n", w[0], w[1]);
+        CHECK_EQ(wrong, 0);
+        begin(v);
+    }
 }
 
 void testPalette65536() {
@@ -328,6 +470,7 @@ void testPalette65536() {
 int main() {
     testFastClear();
     testFastClearArea();
+    testFastClearLatch();
     testPalette65536();
     if (failures) {
         printf("%d failure(s)\n", failures);

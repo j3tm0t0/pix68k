@@ -342,6 +342,9 @@ void testWeb() {
     CHECK_EQ(s.wanted() || s.done(), false);
     s.request();
     CHECK_EQ(s.wanted(), true);
+    s.finish(false, true); // 書けたかを確かめられない
+    CHECK_EQ(s.done() && s.unknown() && !s.ok(), true);
+    s.request();
     s.finish(true);
     CHECK_EQ(s.done() && s.ok(), true);
     s.refuse();

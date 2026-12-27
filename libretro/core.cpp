@@ -721,6 +721,7 @@ bool retro_unserialize(const void* data, size_t size) {
     const bool restored = pix68k_retro::unserialize(session->stateContext(), data, size, message);
     if (session->audioWorker) session->audioWorker->resume();
     if (!restored) { error(message.c_str()); return false; }
+    if (logger && !message.empty()) logger(RETRO_LOG_WARN, "pix68k: %s\n", message.c_str());
     session->saveError = false;
     if (session->renderWorker) session->renderWorker->resync();
 #if defined(__vita__) && defined(PIX68K_VITA_GPU_LAYERS)

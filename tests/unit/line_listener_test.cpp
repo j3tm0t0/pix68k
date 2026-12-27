@@ -5,8 +5,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "platform/frame_handoff.h"
 #include "x68k/machine.h"
 #include "x68k/render.h"
+#include "x68k/video_replay.h"
 
 namespace {
 
@@ -50,17 +52,114 @@ void crtc(x68k::Machine& m, int n, uint16_t v) {
     m.write8(0xe80001 + 2 * (uint32_t)n, (uint8_t)v, m68k::FC_SUPER_DATA);
 }
 
-// 512x512 (31kHz) の画面にしてから、R02 と R03 を変え、そのあとのフレームでの呼ばれ方と幅を調べる
-void testNoHorizontalDisplay(const char* name, uint16_t r02, uint16_t r03, bool wantWidth0) {
-    printf("%s\n", name);
+// ベアメタル版の合成するコア (baremetal/emulator.cpp の FrameRenderer と publishFrame()) と同じ順に、描き終えたら
+// 自分で写したことにして渡し、次のフレームの描く先に替える。画素には、何番目のフレームかを書く
+class Composer : public x68k::Renderer {
+public:
+    struct Frame {
+        uint32_t pixels[1024 * 512];
+        int width = 0, height = 0;
+    };
+    Composer(const x68k::Video& v, Frame* frames) : Renderer(v), frames_(frames) {
+        handoff.begin();
+        target();
+    }
+    void onRaster(int raster) override {
+        Renderer::onRaster(raster);
+        begun++;
+        for (int x = 0; raster >= 0 && raster < 512 && x < width(); x++)
+            frames_[handoff.writer()].pixels[raster * 1024 + x] = number;
+    }
+    void onFrameEnd() override {
+        Renderer::onFrameEnd();
+        frames_[handoff.writer()].width = width();
+        frames_[handoff.writer()].height = height();
+        handoff.publish([](unsigned) {});
+        target();
+        number++;
+        begun = 0;
+    }
+    platform::FrameHandoff handoff;
+    uint32_t number = 1; // いま描いているフレーム
+    int begun = 0;       // いま描いているフレームで、もう描いたラスタの数
+
+private:
+    void target() { setTarget(frames_[handoff.writer()].pixels, 1024, 1024, 512); }
+    Frame* frames_;
+};
+
+void startCpuLoop(x68k::Machine& m) {
     memset(g_ipl, 0xff, sizeof g_ipl);
     const uint8_t vectors[8] = {0x00, 0x00, 0x20, 0x00, 0x00, 0xff, 0x00, 0x10}; // SSP = $2000、PC = $FF0010
     memcpy(g_ipl + 0x10000, vectors, sizeof vectors);
     g_ipl[0x10010] = 0x60; // bra.s * (CPU はここで回り続ける)
     g_ipl[0x10011] = 0xfe;
-    static x68k::Machine m;
     m.setIplRom(g_ipl, sizeof g_ipl);
     m.powerOn();
+}
+
+// ベアメタル版は runFrame() が戻ったところで止まる (Emulator::run() と pauseHere())。そこは次のフレームの表示期間に
+// 入ったあとで、記録を処理し終えると (journal の flush())、次のフレームの頭のラスタを描いている。最後に描き終えた
+// フレーム (latest()) に、そのラスタが混ざらないこと。帰線期間に画面の幅を変えたときも、画素と幅の組が崩れないこと (#717)
+void testStopAfterRunFrame() {
+    printf("stop after runFrame()\n");
+    static x68k::Machine m;
+    startCpuLoop(m);
+    const uint16_t kRegs[9] = {91, 9, 17, 81, 567, 5, 40, 552, 27};
+    for (int i = 0; i < 9; i++) crtc(m, i, kRegs[i]);
+    crtc(m, 20, 0x0115);
+    static Composer::Frame frames[3];
+    static x68k::Video shadow;
+    static uint32_t ring[1 << 16];
+    x68k::VideoJournal journal;
+    journal.init(ring, 16);
+    Composer c(shadow, frames);
+    x68k::VideoReplayer replayer(journal, shadow, c);
+    x68k::RenderLink link;
+    link.attach(m, journal, shadow, replayer);
+    const auto drain = [&] {
+        journal.publish();
+        while (replayer.step() != 0) {
+        }
+    };
+    for (int f = 0; f < 4; f++) {
+        m.runFrame();
+        drain();
+    }
+    int begun = 0, width = 512;
+    for (int f = 0; f < 8; f++) {
+        const int before = width;
+        if (f % 2 != 0) {
+            // 帰線期間に入るまで進めてから幅を変える。止まる前の最後のフレームは前の幅、次のフレームは新しい幅
+            const uint32_t n = c.number;
+            while (c.number == n) {
+                m.run(500);
+                drain();
+            }
+            width = width == 512 ? 256 : 512;
+            crtc(m, 3, width == 512 ? 81 : 49);
+        }
+        m.runFrame();
+        drain();
+        begun += c.begun;
+        const Composer::Frame& last = frames[c.handoff.latest()];
+        CHECK_EQ(last.width, before);
+        CHECK_EQ(last.height, 512);
+        int mixed = 0;
+        for (int y = 0; y < last.height; y++)
+            for (int x = 0; x < last.width; x++) mixed += last.pixels[y * 1024 + x] != c.number - 1;
+        CHECK_EQ(mixed, 0);
+    }
+    printf("  %d raster(s) of the next frame drawn in 8 stops\n", begun);
+    CHECK_EQ(begun > 0, true); // 止まるのは次のフレームを描き始めたあと
+    link.detach(m);
+}
+
+// 512x512 (31kHz) の画面にしてから、R02 と R03 を変え、そのあとのフレームでの呼ばれ方と幅を調べる
+void testNoHorizontalDisplay(const char* name, uint16_t r02, uint16_t r03, bool wantWidth0) {
+    printf("%s\n", name);
+    static x68k::Machine m;
+    startCpuLoop(m);
     const uint16_t kRegs[9] = {91, 9, 17, 81, 567, 5, 40, 552, 27}; // 垂直表示期間は 40 から 551 までの 512 ラスタ
     for (int i = 0; i < 9; i++) crtc(m, i, kRegs[i]);
     crtc(m, 20, 0x0115);
@@ -98,6 +197,7 @@ int main() {
     testNoHorizontalDisplay("R02 > R03", 81, 17, true);
     testNoHorizontalDisplay("R02 = R00 + 1", 92, 100, false); // 境界: 水平表示期間の始まりが、ちょうどラスタの終わり
     testNoHorizontalDisplay("R02 > R00 + 1", 93, 100, false);
+    testStopAfterRunFrame();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

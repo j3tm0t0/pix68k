@@ -571,6 +571,22 @@ bool Renderer::buildSpriteLine(int y, int w) {
     return true;
 }
 
+// 高速クリアの実行中の 1 ライン。どのページも、すべてのドットが色コード 0 になる (Video::advanceGraphicClear() の前の説明)。
+// 結果の入れ方と戻り値は buildGraphicLine() と同じ
+int Renderer::blankGraphicLine(int w, uint16_t r0, bool split) {
+    const size_t dots = (size_t)((w + 7) & ~7); // 重ねるときに 8 ドットずつ読む
+    const bool words = !(r0 & 4) && (r0 & 3) == 3;
+    if (words || split) memset(wordLine_ + MARGIN, 0, dots * sizeof wordLine_[0]);
+    if (split) {
+        memset(slotLine_[1] + MARGIN, 0, dots);
+        memset(restLine_ + MARGIN, 0, dots);
+        hasSecondPage_ = !(r0 & 4) && !words;
+    } else if (!words) {
+        memset(graphicLine_ + MARGIN, 0, dots);
+    }
+    return words ? GRAPHIC_WORD : GRAPHIC_CODE;
+}
+
 // グラフィック画面の 1 ライン。戻り値は GRAPHIC_NONE (表示していない)、GRAPHIC_CODE、GRAPHIC_WORD (65536 色)。
 //   split が false: ページを重ねた結果を graphicLine_ (色コード) か wordLine_ (65536 色のワード) に入れる
 //   split が true (半透明、特殊プライオリティ用): ベースページのデータを wordLine_、セカンドページの色コードを
@@ -585,8 +601,10 @@ int Renderer::buildGraphicLine(int y, int w, uint16_t r0, uint16_t r1, uint16_t 
     uint8_t* const g2 = slotLine_[2] + MARGIN;
     uint8_t* const g3 = slotLine_[3] + MARGIN;
 
+    if (!(r2 & (r0 & 4 ? 0x10 : 0x0f))) return GRAPHIC_NONE;
+    if (video_.graphicClearing()) return blankGraphicLine(w, r0, split);
+
     if (r0 & 4) { // 実画面 1024x1024
-        if (!(r2 & 0x10)) return GRAPHIC_NONE;
         if (!split) {
             fetchLine1024(video_, r1, y, w, out);
             return GRAPHIC_CODE;
@@ -597,7 +615,6 @@ int Renderer::buildGraphicLine(int y, int w, uint16_t r0, uint16_t r1, uint16_t 
         hasSecondPage_ = false;
         return GRAPHIC_CODE;
     }
-    if (!(r2 & 0x0f)) return GRAPHIC_NONE;
 
     Slot slot[4];
     for (int i = 0; i < 4; i++) {

@@ -22,5 +22,6 @@ struct StateContext {
 };
 size_t serializeCapacity(StateContext c);
 bool serialize(StateContext c, void* out, size_t size, std::string& error);
+// 読めたときも、知らせることがあれば error に入れる
 bool unserialize(StateContext c, const void* data, size_t size, std::string& error);
 } // namespace pix68k_retro

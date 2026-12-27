@@ -136,6 +136,7 @@ struct Settings {
     int maxSpeedLimit = 0;      // max_speed_limit= (060turbo の最高速モードの上限。クロックの実機の 68060 を 100 とした %。0 は上限なし)
     int busSyncSprite = 0;      // bus_sync_sprite= (X68030 と 060turbo で、スプライトの読み書きも 1.6 マイクロ秒ごとにそろえる)
     int cutFc2Pin = 0;          // cut_fc2_pin= (FC2 ピンをカットした本体にする。CPU のアクセスにスーパーバイザ保護が働かなくなる)
+    int internalScsi = 0;       // internal_scsi= (内蔵 SCSI のある機種か。auto 0、on 1、off 2。x68k::Config::InternalScsi)
     int renderCore = 1;         // render_core= (ベアメタル版だけ)
     int soundCore = 1;          // sound_core= (ベアメタル版だけ)
     int hat = -1;               // hat= (ベアメタル版だけ。-1 auto、0、1)
@@ -289,6 +290,7 @@ struct Settings {
         c.setClockMHz(effectiveClockMHz());
         c.setBusSyncSprite(busSyncSprite != 0);
         c.setCutFc2Pin(cutFc2Pin != 0);
+        c.internalScsi = (x68k::Config::InternalScsi)internalScsi;
         c.ramSize = (uint32_t)ramMB << 20;
         c.highMemSize = (uint32_t)highMemMB << 20;
         c.localMemSize = (uint32_t)(localMemMB >= 0 ? localMemMB : (cpu == 68060 ? 128 : 0)) << 20;
@@ -324,6 +326,8 @@ static const char* const kJoyChoices[] = {"digital", "cyber", nullptr};
 static const int kJoyValues[] = {0, 1};
 static const char* const kKeyboardChoices[] = {"auto", "usb", "pi400us", "pi400jp", "pi400", "zuiki", nullptr};
 static const int kKeyboardValues[] = {0, 1, 2, 3, 2, 4};
+static const char* const kInternalScsiChoices[] = {"auto", "on", "off", nullptr};
+static const int kInternalScsiValues[] = {x68k::Config::INTERNAL_SCSI_AUTO, x68k::Config::INTERNAL_SCSI_ON, x68k::Config::INTERNAL_SCSI_OFF};
 static const char* const kSramChoices[] = {"fix", "keep", nullptr};
 static const int kSramValues[] = {1, 0};
 static const char* const kVideoScaleChoices[] = {"off", "integer", "aspect", "full", nullptr};
@@ -370,6 +374,7 @@ static const SettingKey kSettingKeys[] = {
     {"max_speed_limit", SettingKey::INT, PIX68K_OFF(maxSpeedLimit),   0, x68k::Machine::SPEED_MAX, nullptr, nullptr, nullptr,                                                         true,  true},
     {"bus_sync_sprite", SettingKey::ONOFF, PIX68K_OFF(busSyncSprite), 0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"cut_fc2_pin",  SettingKey::ONOFF,  PIX68K_OFF(cutFc2Pin),     0, 1,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"internal_scsi", SettingKey::CHOICE, PIX68K_OFF(internalScsi),   0, 0,   nullptr, settings_detail::kInternalScsiChoices, settings_detail::kInternalScsiValues, true,  true},
     {"render_core",  SettingKey::ONOFF,  PIX68K_OFF(renderCore),      0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sound_core",   SettingKey::ONOFF,  PIX68K_OFF(soundCore),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sram_memsize", SettingKey::CHOICE, PIX68K_OFF(fixSramMemsize),  0, 0,   nullptr, settings_detail::kSramChoices, settings_detail::kSramValues,               true,  true},
@@ -826,5 +831,35 @@ inline bool sameSetting(const Settings& a, const Settings& b, const SettingKey& 
     if (k.kind == SettingKey::PATH) return strcmp(settingPath(a, k), settingPath(b, k)) == 0;
     return *settingInt(a, k) == *settingInt(b, k);
 }
+// 2 つの Settings で、どれかのキーの値が違うか
+inline bool anySettingDiffers(const Settings& a, const Settings& b) {
+    for (const SettingKey& k : kSettingKeys)
+        if (!sameSetting(a, b, k)) return true;
+    return false;
+}
+
+// キーの集まり。保存の結果を確かめられなかった (platform/file_replace.h の UNKNOWN) ときに、ファイルの値が分からないキーを
+// 覚えておき、次の保存で、前に読んだ値と同じでも必ず書く (writeSettings() と writeProfileSettings() の force)
+struct SettingKeySet {
+    bool has[kSettingKeyCount] = {};
+    bool any() const {
+        for (const bool h : has)
+            if (h) return true;
+        return false;
+    }
+    // a と b で値が違うキーを足す
+    void addDifferent(const Settings& a, const Settings& b) {
+        for (int i = 0; i < kSettingKeyCount; i++) has[i] = has[i] || !sameSetting(a, b, kSettingKeys[i]);
+    }
+    void remove(const SettingKeySet& o) {
+        for (int i = 0; i < kSettingKeyCount; i++) has[i] = has[i] && !o.has[i];
+    }
+    // 音量 (vol_*) だけ
+    SettingKeySet volumes() const {
+        SettingKeySet v;
+        for (int i = 0; i < kSettingKeyCount; i++) v.has[i] = has[i] && strncmp(kSettingKeys[i].key, "vol_", 4) == 0;
+        return v;
+    }
+};
 
 } // namespace platform

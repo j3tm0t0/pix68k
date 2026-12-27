@@ -11,7 +11,7 @@
 // 組み合わせのファイルに共通の項目を書けば、そちらが勝つ。
 //
 // 前回の選択: /pix68k/profile.sel (1 行目に名前。空なら pix68k.cfg だけ)。メニューで前と違うものを選んだときと、
-// HTTP の POST /reboot?profile= のときだけ書く。HTTP のときは 2 行目に once を書き、次の起動はメニューを出さずに
+// HTTP の POST /reboot?profile= か設定メニューの Boot profile で頼まれたときだけ書く。頼まれたときは 2 行目に once を書き、次の起動はメニューを出さずに
 // その組み合わせで起動して、once を消す。
 //
 // 起動時のメニュー (BootMenu): 一覧の先頭は pix68k.cfg (組み合わせなし)。↑↓ で選び、Enter で決める。profile_wait= 秒
@@ -30,47 +30,20 @@
 #include "platform/file_replace.h"
 #include "platform/menu.h"
 #include "platform/osd_message.h"
+#include "platform/profile_list.h"
 #include "platform/settings.h"
 #include "platform/settings_file.h"
 #include "platform/text_cells.h"
 
 namespace platform {
 
-static constexpr int PROFILE_NAME_MAX = 32;   // 名前の長さの上限 (字)
-static constexpr int PROFILE_TITLE_MAX = 120; // 題の長さの上限 (バイト。字の切れ目で切る)
-static constexpr int PROFILE_MAX = 30;        // 一覧に出す数の上限 (名前の順で先のもの)
 static constexpr const char* PROFILE_CHOICE_FILE = "profile.sel";
 static constexpr const char* PROFILE_CHOICE_TMP = "profile.new";
 
-// POST /reboot?profile= の名前を確かめた結果
+// POST /reboot?profile= と設定メニューの Boot profile の名前を確かめた結果
 // WRITE_FAILED: 次の起動の組み合わせを profile.sel に書けなかった (再起動しない)
-enum class ProfileRequest { OK, BAD_NAME, NOT_FOUND, NO_DRIVE, WRITE_FAILED };
-
-namespace profile_detail {
-inline char lower(char c) { return c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c; }
-inline bool equalNoCase(const char* a, const char* b) {
-    for (; *a && *b; a++, b++)
-        if (lower(*a) != lower(*b)) return false;
-    return *a == *b;
-}
-inline int compareNoCase(const char* a, const char* b) {
-    for (;; a++, b++) {
-        const char x = lower(*a), y = lower(*b);
-        if (x != y || x == 0) return (unsigned char)x - (unsigned char)y;
-    }
-}
-} // namespace profile_detail
-
-// 組み合わせの名前として使えるか (英数字、-、_ だけで、1 字から PROFILE_NAME_MAX 字)
-inline bool validProfileName(const char* s) {
-    int n = 0;
-    for (; s[n]; n++) {
-        const char c = s[n];
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
-        if (!ok || n >= PROFILE_NAME_MAX) return false;
-    }
-    return n > 0;
-}
+// UNKNOWN: 書けず、取り消せたかも確かめられない (次の起動で頼まれた組み合わせになるかもしれない)
+enum class ProfileRequest { OK, BAD_NAME, NOT_FOUND, NO_DRIVE, WRITE_FAILED, UNKNOWN };
 
 // ファイル名 pix68k-<名前>.cfg (大文字と小文字は区別しない) から名前を取り出す。違う形か、名前が使えなければ false。
 // tmp を渡すと、書き直しの一時ファイル pix68k-<名前>.new も受け付け、どちらだったかを *tmp に入れる
@@ -249,9 +222,11 @@ void readProfileSettings(const ConfigText& base, const ConfigText* profile, Sett
 // 組み合わせで動いているときの「Save settings」: s のうち saved (前に読んだか書いた値) と違う項目を、共通の項目は
 // base (pix68k.cfg) に、そのほかは profile に書く (行があれば値を書き換え、なければ足す)。共通の項目でも profile に
 // 行があれば profile に書く (次の起動では profile の行が勝つので)。書けなければ false。
-// changedBase / changedProfile に、それぞれのファイルを書き換えたかを入れる。defaults は readProfileSettings() と同じ
+// changedBase / changedProfile に、それぞれのファイルを書き換えたかを入れる。defaults は readProfileSettings() と同じ。
+// force のキーは、saved と同じ値でも書く
 inline bool writeProfileSettings(ConfigText& base, ConfigText& profile, const Settings& s, const Settings& saved,
-                                 bool& changedBase, bool& changedProfile, const Settings& defaults = Settings()) {
+                                 bool& changedBase, bool& changedProfile, const Settings& defaults = Settings(),
+                                 const SettingKeySet* force = nullptr) {
     bool ok = true;
     changedBase = changedProfile = false;
     // v0.1.0 の書き方の行 (scale=、scanline=) は、どちらのファイルでもいまの書き方にする (platform/settings_file.h)。
@@ -265,9 +240,14 @@ inline bool writeProfileSettings(ConfigText& base, ConfigText& profile, const Se
     if (migratedBase > 0) changedBase = true;
     if (migratedProfile > 0) changedProfile = true;
     for (const SettingKey& k : kSettingKeys) {
-        if (sameSetting(s, saved, k)) continue;
+        if (sameSetting(s, saved, k) && !(force != nullptr && force->has[&k - kSettingKeys])) continue;
         char v[Settings::PATH_SIZE];
-        if (!formatSetting(s, k, v, sizeof v)) continue;
+        if (!formatSetting(s, k, v, sizeof v)) {
+            // 「書いていない」という値 (local_mem の -1) は、行を消して表す
+            if (profile.removeLines(k.key) > 0) changedProfile = true;
+            if (isCommonSettingKey(k.key) && base.removeLines(k.key) > 0) changedBase = true;
+            continue;
+        }
         char cur[Settings::PATH_SIZE];
         const bool toBase = isCommonSettingKey(k.key) && !profile.get(k.key, cur, sizeof cur);
         ok = (toBase ? base : profile).set(k.key, v) && ok;
@@ -276,72 +256,97 @@ inline bool writeProfileSettings(ConfigText& base, ConfigText& profile, const Se
     return ok;
 }
 
-// ---------------------------------------------------------------- 一覧
-
-class ProfileList {
-public:
-    struct Entry {
-        char name[PROFILE_NAME_MAX + 1];
-        char title[PROFILE_TITLE_MAX + 1];
-        bool sjis; // title が Shift_JIS (profileTitle() の *sjis)
-    };
-    ProfileList() {}
-    ~ProfileList() { delete[] entries_; }
-    ProfileList(const ProfileList&) = delete;
-    ProfileList& operator=(const ProfileList&) = delete;
-
-    // 上限を超えても捨てない名前 (前回の選択)。add() の前に呼ぶ。空なら何もしない
-    void keep(const char* name) { copyString(keep_, sizeof keep_, name ? name : ""); }
-
-    // 名前の順 (大文字と小文字を区別しない) に入れる。同じ名前はあとから足したものを捨てる。
-    // PROFILE_MAX を超えたら、名前の順で後ろのものを捨てる (keep() の名前は捨てない)。メモリが足りなければ false。
-    // sjis は title が Shift_JIS か
-    bool add(const char* name, const char* title, bool sjis = false) {
-        if (!validProfileName(name)) return false;
-        if (entries_ == nullptr) {
-            entries_ = new Entry[PROFILE_MAX];
-            if (entries_ == nullptr) return false;
-        }
-        if (find(name) >= 0) return true;
-        int at = count_;
-        while (at > 0 && profile_detail::compareNoCase(entries_[at - 1].name, name) > 0) at--;
-        if (count_ == PROFILE_MAX) {
-            // 捨てるのは名前の順で最後のもの。ただし keep() の名前はその 1 つ前を捨てる
-            int victim = count_ - 1;
-            if (isKept(entries_[victim].name)) victim--;
-            dropped_++;
-            if (at > victim && !isKept(name)) return true; // 足すものが捨てる側
-            for (int i = victim; i < count_ - 1; i++) entries_[i] = entries_[i + 1];
-            count_--;
-            if (at > victim) at--;
-        }
-        for (int i = count_; i > at; i--) entries_[i] = entries_[i - 1];
-        copyString(entries_[at].name, sizeof entries_[at].name, name);
-        copyString(entries_[at].title, sizeof entries_[at].title, title ? title : "");
-        entries_[at].sjis = sjis && title != nullptr && title[0] != 0;
-        count_++;
-        return true;
+// 「Save settings」の「新しく保存」の、新しい組み合わせのファイルの中身を作る (#696)。profile には元のファイルの中身を
+// 入れておく。注釈と、メニューにない項目の行も残る。題は 1 行目に足す (元の題は、その下に注釈として残る)。
+// fromBase (元が pix68k.cfg だけ) なら、共通の項目の行は除く。写すと、あとで pix68k.cfg の値を変えても、この組み合わせ
+// だけ古い値のままになり、net_token もファイルごとに増えるため。
+// 元が組み合わせなら、共通の項目の行 (net_token も) も写す。組み合わせに書いた共通の項目は、その組み合わせで起動したときに
+// pix68k.cfg の行に勝つ (readProfileSettings())。写さないと、新しい組み合わせだけネットワークの設定やトークンが変わる
+// ファイルを SJIS で書いていても、題の行だけは UTF-8 になる (profileTitle() は 1 行目だけで見分ける)
+inline bool makeNewProfile(ConfigText& profile, bool fromBase, const char* title) {
+    while (fromBase) {
+        char key[sizeof(ConfigText::Entry::key)] = "";
+        profile.forEach(
+            [&](const ConfigText::Entry& e) {
+                if (key[0] == 0 && isCommonSettingKey(e.key)) copyString(key, sizeof key, e.key);
+            },
+            [](const char*) {});
+        if (key[0] == 0 || profile.removeLines(key) == 0) break;
     }
-    int count() const { return count_; }
-    int dropped() const { return dropped_; }
-    const Entry& at(int i) const { return entries_[i]; }
-    // 名前 (大文字と小文字を区別しない) の位置。なければ -1
-    int find(const char* name) const {
-        for (int i = 0; i < count_; i++)
-            if (profile_detail::equalNoCase(entries_[i].name, name)) return i;
-        return -1;
-    }
+    // 1 行目がもう同じ題なら足さない (同じ FD で保存し直したときに、題の行が増えないように)。題の前後の空白や先頭の # は
+    // 読むときに落ちるので、これから足す行も同じ読み方をしてから比べる
+    ConfigText line;
+    if (!line.prependComment(title)) return false;
+    char add[PROFILE_TITLE_MAX + 1], old[PROFILE_TITLE_MAX + 1];
+    profileTitle(line.data(), line.size(), add, sizeof add);
+    if (profileTitle(profile.data(), profile.size(), old, sizeof old) && strcmp(old, add) == 0) return true;
+    return profile.prependComment(title);
+}
 
-private:
-    bool isKept(const char* name) const { return keep_[0] != 0 && profile_detail::equalNoCase(keep_, name); }
-    Entry* entries_ = nullptr;
-    int count_ = 0, dropped_ = 0;
-    char keep_[PROFILE_NAME_MAX + 1] = {};
+// 設定を新しい組み合わせに保存する手順 (ベアメタル版の CKernel::saveSettingsAs())。s のうち saved と違う項目を、
+// 共通の項目は pix68k.cfg に、そのほかは新しいファイルに書く (writeProfileSettings() と同じ分け方)。元の組み合わせの
+// ファイルには書かない。
+// どこで失敗しても、pix68k.cfg と組み合わせのファイルが「両方とも前のまま」か「両方とも新しい」になるよう、次の順に書く:
+//   1. 新しい中身を作業ファイルに全部書く (空きが足りなければ、ここで失敗する)
+//   2. pix68k.cfg を書く (変わるときだけ)
+//   3. 作業ファイルの名前を変えて、組み合わせのファイルにする (platform/file_replace.h の commitFile())。できなければ、
+//      2 で書いた pix68k.cfg を前の中身に戻す
+//   4. profile.sel を書く
+// 例外は 2 つ。どちらも、それぞれのファイルは前の中身か新しい中身のどちらかで、半端にはならない。
+//   - 2 と 3 の間で電源が切れると、共通の項目の変更が pix68k.cfg に残る (組み合わせのファイルは前のまま)
+//   - SD カードの読み書きが続けて失敗すると、戻すことも確かめることもできない (BASE_LEFT、UNKNOWN)
+// ops: bool loadBase(ConfigText&)、bool loadCurrent(ConfigText&) (動いている組み合わせのファイル。fromBase なら呼ばない)、
+//      bool prepareProfile(const ConfigText&) (1)、bool writeBase(const ConfigText&)、CommitResult commitProfile() (3)、
+//      void discardProfile() (作業ファイルを消す)、bool choose() (4)
+enum class ProfileSave {
+    OK,
+    NOT_READ,       // 元のファイルを読めない (何も書いていない)
+    BAD_VALUE,      // メモリが足りないか、書けない字の入った値がある (何も書いていない)
+    PROFILE_FAILED, // 組み合わせのファイルを書けない (前のまま)
+    BASE_FAILED,    // pix68k.cfg を書けない (前のまま)
+    BASE_LEFT,      // 組み合わせのファイルは前のまま。pix68k.cfg を前の中身に戻せたかを確かめられない
+    UNKNOWN,        // 組み合わせのファイルが前の中身か新しい中身かを確かめられない。pix68k.cfg は新しい中身
+    CHOICE_FAILED,  // どちらも書けたが、次の起動で選ばれるようにできない
 };
+template <class Ops>
+ProfileSave saveAsProfile(Ops& ops, bool fromBase, const char* title, const Settings& s, const Settings& saved,
+                          const Settings& defaults = Settings(), const SettingKeySet* force = nullptr) {
+    ConfigText base, oldBase, profile;
+    if (!ops.loadBase(base)) return ProfileSave::NOT_READ;
+    if (!oldBase.load(base.data(), base.size())) return ProfileSave::BAD_VALUE;
+    if (fromBase) {
+        if (!profile.load(base.data(), base.size())) return ProfileSave::BAD_VALUE;
+    } else if (!ops.loadCurrent(profile)) {
+        return ProfileSave::NOT_READ;
+    }
+    bool changedBase, changedProfile;
+    if (!makeNewProfile(profile, fromBase, title) ||
+        !writeProfileSettings(base, profile, s, saved, changedBase, changedProfile, defaults, force))
+        return ProfileSave::BAD_VALUE;
+    if (!ops.prepareProfile(profile)) return ProfileSave::PROFILE_FAILED;
+    // pix68k.cfg が前の中身か (書き込みが失敗を返しても、新しい中身になっていることがある)
+    const auto baseIsOld = [&] {
+        ConfigText now;
+        return ops.loadBase(now) && now.size() == oldBase.size() && memcmp(now.data(), oldBase.data(), now.size()) == 0;
+    };
+    const auto giveUp = [&](ProfileSave why) {
+        ops.discardProfile();
+        if (!changedBase || baseIsOld()) return why;
+        ops.writeBase(oldBase);
+        return baseIsOld() ? why : ProfileSave::BASE_LEFT;
+    };
+    if (changedBase && !ops.writeBase(base)) return giveUp(ProfileSave::BASE_FAILED);
+    switch (ops.commitProfile()) {
+    case CommitResult::DONE: break;
+    case CommitResult::KEPT: return giveUp(ProfileSave::PROFILE_FAILED);
+    case CommitResult::UNKNOWN: return ProfileSave::UNKNOWN; // 新しい中身になっているかもしれないので、pix68k.cfg を戻さない
+    }
+    return ops.choose() ? ProfileSave::OK : ProfileSave::CHOICE_FAILED;
+}
 
 // ---------------------------------------------------------------- 前回の選択 (profile.sel)
 
-// profile.sel の中身を読む。1 行目が名前 (空なら pix68k.cfg だけ)、2 行目が once なら HTTP で頼まれた 1 回だけの起動。
+// profile.sel の中身を読む。1 行目が名前 (空なら pix68k.cfg だけ)、2 行目が once なら、HTTP か設定メニューで頼まれた、起動時のメニューを出さない起動。
 // 名前が使えない形なら false (name は空、once は false)
 inline bool parseProfileChoice(const char* data, size_t n, char* name, size_t size, bool& once) {
     once = false;
@@ -412,7 +417,7 @@ template <class Fs> ProfileChoiceRead readProfileChoice(Fs& fs, const char* path
     return c;
 }
 
-// POST /reboot?profile= の要求を profile.sel に once 付きで書くことと、その取り消し (ベアメタル版)。
+// POST /reboot?profile= と設定メニューの Boot profile の要求を profile.sel に once 付きで書くことと、その取り消し (ベアメタル版)。
 // 書き方は platform/file_replace.h の replaceFile() (path = profile.sel、tmp = profile.new)。
 // 書けたか、取り消せたかは、ファイルの操作の結果からは推し量らず、次の起動と同じ読み方で読み直して決める
 // (readProfileChoice())。読み直して once が入っていない (取り消しなら、once のない中身) と分かったときだけ
@@ -594,8 +599,14 @@ public:
             drawCells(pixels, pitch, x1, y1, x0 + 8 * scale, y0 + (8 + line * 16) * scale, cells, n, scale,
                       color | opaque, cgrom, cgromSize);
         };
-        text(0, "pix68k: choose a boot profile", 0xffe080u);
         char buf[PROFILE_NAME_MAX + PROFILE_TITLE_MAX + 8];
+        {
+            // 入りきらずに動かして出しているときは、何行目かを出す
+            MenuText t(buf, sizeof buf);
+            t.add("pix68k: choose a boot profile");
+            if (bodyFit < body) t.add("  (").add((long)cursor_ + 1).add("/").add((long)body).add(")");
+            text(0, buf, 0xffe080u);
+        }
         for (int i = 0; i < bodyFit && first + i < body; i++) {
             const int r = first + i, line = 2 + i;
             if (r == cursor_) {

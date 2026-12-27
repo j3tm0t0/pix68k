@@ -33,25 +33,29 @@ void Mouse::onMouse(int dx, int dy, uint8_t buttons) {
     buttons_ = now;
 }
 
+// 移動量 v を符号付き 8 ビット ($80 が -128、$7F が +127) にする。入らないときは、over か under のビットを status に
+// 加えて、近いほうの端の値にする。あふれたときのデータの値は資料になく、端の値にするのは pix68k の決めごと。
+// 実機では未確認
+static uint8_t moveByte(int v, uint8_t over, uint8_t under, uint8_t& status) {
+    if (v > 127) {
+        status |= over;
+        return 0x7f;
+    }
+    if (v < -128) {
+        status |= under;
+        return 0x80;
+    }
+    return (uint8_t)v;
+}
+
+// マウスが送る 3 バイト。送る順は、状態、X、Y (Inside X68000 の PDF 371 ページ)。
+// 状態のビットの並びは PDF 372 ページの図 22。左右のボタンだけは図が逆で、非公式の正誤表 (P.368 図22) の
+// bit0 = 左、bit1 = 右に従う。bit3-2 は図のとおり 0
 void Mouse::makePacket(int dx, int dy, uint8_t buttons, uint8_t out[3]) {
-    uint8_t st = (uint8_t)(buttons & (ST_LEFT | ST_RIGHT));
-    if (dx > 127) {
-        st |= ST_X_OVER;
-        dx = 127;
-    } else if (dx < -128) {
-        st |= ST_X_UNDER;
-        dx = -128;
-    }
-    if (dy > 127) {
-        st |= ST_Y_OVER;
-        dy = 127;
-    } else if (dy < -128) {
-        st |= ST_Y_UNDER;
-        dy = -128;
-    }
-    out[0] = st;
-    out[1] = (uint8_t)(int8_t)dx;
-    out[2] = (uint8_t)(int8_t)dy;
+    uint8_t status = (uint8_t)(buttons & (ST_LEFT | ST_RIGHT));
+    out[1] = moveByte(dx, ST_X_OVER, ST_X_UNDER, status);
+    out[2] = moveByte(dy, ST_Y_OVER, ST_Y_UNDER, status);
+    out[0] = status;
 }
 
 void Mouse::onRts(int ch, bool asserted) {

@@ -16,6 +16,8 @@
 // 切り替える。Sprite RAM (スプライトのメモリの増設。sprite_ram=) も、本体の改造だがこのページに置く。入力のページ (主のページの「Input」) には、Joystick 1 / 2 (ジョイスティックのポートにつなぐもの。joy1= / joy2=。digital か Cyber Stick)、Cyber Stick: swap sticks と Cyber Stick: invert Y (サイバースティックにしたポートの、スティックの入れ替えと上下の反転。cyber_swap= / cyber_invert_y=。すぐに反映する)、Cursor keys as numpad (カーソルキーをテンキーの 8 / 2 / 4 / 6 として送る。cursor_numpad=。すぐに反映する)、Gamepad setup を置く。MIDI の行き先 (MIDI out) は、MIDI ボードをつないだときだけ出し、この環境で選べないもの (MenuHost::hasMidiOut()) は飛ばす。USB MIDI の機器 (MIDI device。midi_usb_device=) は、MIDI out が USB MIDI のときだけ出す。
 // MenuHost::menuLayout() が MENU_LAYOUT_CLASSIC でない環境では、主のページによく使う項目だけを置き、残りを Disks / SCSI、
 // State、Sound、System などのページに分ける (#651。分け方は Menu::pageItems() の表)。項目と動作は変わらない。
+// 起動の組み合わせ (pix68k-<名前>.cfg。MenuHost::bootProfile()) は、System のページの「Boot profile」で一覧から選び、確かめてから
+// 再起動する (#696。設定の保存とディスクの書き戻しは「Restart」と同じ)。
 // 音源の ROM や SoundFont のファイル名はメニューでは変えない (pix68k.cfg に書く)。
 // ディスクの入れ替えと取り出し、リセット、ステートの保存と読み込みは、選んだときに MenuHost に頼む。
 // 画面の出し方は別のページにある (主のページの「Display」で Enter。値は「aspect + scanline,curve」のようにまとめて出す)。
@@ -38,6 +40,7 @@
 #include <string.h>
 
 #include "platform/menu_font.h"
+#include "platform/profile_list.h"
 #include "platform/settings.h"
 #include "platform/text_cells.h"
 
@@ -219,6 +222,7 @@ private:
 } // namespace platform
 
 #include "platform/menu_wifi.h"
+#include "platform/profile_name.h"
 #include "platform/menu_bt.h"
 
 namespace platform {
@@ -387,7 +391,10 @@ inline bool menuAddEntry(MenuFileList& list, MenuFileKind kind, const char* name
 // ---------------------------------------------------------------- 環境に頼むこと
 
 // メニューの操作の種類 (MenuHost::beginAction())。書き戻せずに断った操作を、続けてもう一度選んだかを見るため
-enum MenuAction { MENU_ACTION_OTHER = 0, MENU_ACTION_RESTART = 1, MENU_ACTION_EJECT = 2 /* + ドライブの番号 */, MENU_ACTION_ROLLBACK = 8 /* EJECT の後ろ */, MENU_ACTION_UPDATE = 9 };
+enum MenuAction { MENU_ACTION_OTHER = 0, MENU_ACTION_RESTART = 1, MENU_ACTION_EJECT = 2 /* + ドライブの番号 */, MENU_ACTION_ROLLBACK = 8 /* EJECT の後ろ */, MENU_ACTION_UPDATE = 9, MENU_ACTION_PROFILE = 10, MENU_ACTION_PROFILE_DISCARD = 11 };
+
+// 起動の組み合わせのファイルがあるか (MenuHost::findProfile())
+enum class ProfileFound { NO, YES, UNKNOWN };
 
 // 書き戻せずに断った操作を、ほかの操作をはさまずに続けてもう一度選んだら、書き戻さずに進める (データを捨てて抜ける)。
 // 環境 (MenuHost) が持ち、beginAction() で begin() を、断ったときに arm() を呼ぶ
@@ -396,22 +403,28 @@ public:
     // 操作を始める。断った操作と同じなら confirmed() が true。ほかの操作なら確かめたことを忘れる
     void begin(int action) {
         confirmed_ = action != MENU_ACTION_OTHER && action == armed_;
+        if (!confirmed_) told_ = 0;
         armed_ = MENU_ACTION_OTHER;
     }
-    bool confirmed() const { return confirmed_; }
-    // 書き戻せずに断った (次に同じ操作を選んだら confirmed())
-    void arm(int action) {
+    // what: 今回書けなかったもの (ビットの組。種類を分けない操作は 1)。前に断ったときに知らせていないものが
+    // 入っていれば false (知らせずに捨てないように、もう一度断る)
+    bool confirmed(unsigned what = 1) const { return confirmed_ && (what & ~told_) == 0; }
+    // 書き戻せずに断った (次に同じ操作を選んだら confirmed())。what は、断る文で知らせたもの
+    void arm(int action, unsigned what = 1) {
         armed_ = action;
         confirmed_ = false;
+        told_ |= what;
     }
     void clear() {
         armed_ = MENU_ACTION_OTHER;
         confirmed_ = false;
+        told_ = 0;
     }
 
 private:
     int armed_ = MENU_ACTION_OTHER;
     bool confirmed_ = false;
+    unsigned told_ = 0; // 続けて同じ操作を選んでいる間に、書けないと知らせたもの
 };
 
 // CD-ROM の媒体を入れ替えたあとに、メニューの状態の行に出す文 (ホスト版とベアメタル版で同じ文にする)。
@@ -481,6 +494,49 @@ public:
     // restart() が、設定を保存してから電源を入れ直すか (ベアメタル版は pix68k.cfg に書く。ホスト版は書かずに作り直す)。
     // メニューの「Restart」を「Save and restart」と出すかを決める
     virtual bool restartSaves() const { return false; }
+    // s を保存すると、保存してある設定から変わるか (実際に書くときと同じ比べ方。入れ替えた FD や、前に「Close without
+    // saving」で閉じたときの、すぐ反映された変更も入る)。再起動の項目に「save」と出すかを決める
+    virtual bool wouldSave(const Settings& s) const {
+        (void)s;
+        return false;
+    }
+    // 前の保存で書けたかを確かめられず、ファイルの値が分からない項目があるか。あれば、値を元に戻しても「変更なし」としない
+    virtual bool saveUncertain() const { return false; }
+    // 動いている起動の組み合わせ (pix68k-<名前>.cfg) の名前 (空なら pix68k.cfg だけ)。組み合わせを選べない環境と、
+    // 組み合わせが 1 つもないときは nullptr (「Boot profile」の項目を出さない)。描くたびに聞くので、ファイルは見ないこと
+    virtual const char* bootProfile() const { return nullptr; }
+    // 組み合わせの一覧 (名前と題) を list に足す (「Boot profile」を選んだときだけ呼ぶ)。読めなければ false
+    virtual bool listProfiles(ProfileList& list) {
+        (void)list;
+        return false;
+    }
+    // restart() と同じことをして、次の起動を組み合わせ name (空なら pix68k.cfg だけ) にする。次の起動の組み合わせを書けなければ
+    // false と msg (設定は保存してあることがある。再起動しない)。save が false なら、設定は保存せずに再起動する
+    virtual bool restartWithProfile(const Settings& s, const char* name, bool save, MenuText& msg) {
+        (void)s;
+        (void)save;
+        (void)name;
+        (void)msg;
+        return false;
+    }
+    // 設定を新しい組み合わせに保存できるか (「Save settings」で保存先を選ばせる)。できなければ、すぐ saveSettings() を呼ぶ
+    virtual bool canSaveProfile() const { return false; }
+    // 組み合わせ name のファイルがあるか。確かめられなければ (SD カードを読めないなど) UNKNOWN で、そのときは保存しない
+    virtual ProfileFound findProfile(const char* name) {
+        (void)name;
+        return ProfileFound::NO;
+    }
+    // 設定を組み合わせ name (題は title、UTF-8) に保存し、それを動いている組み合わせにする (bootProfile() も変わる)。
+    // 元のファイルは変えない。同じ名前のファイルがあれば、replace (置き換えてよいと確かめた) のときだけ置き換える。
+    // 保存できなければ false と msg
+    virtual bool saveSettingsAs(const Settings& s, const char* name, const char* title, bool replace, MenuText& msg) {
+        (void)replace;
+        (void)s;
+        (void)name;
+        (void)title;
+        (void)msg;
+        return false;
+    }
     // この環境の CPU (68030 / 68060 が使えるか)
     virtual bool has020() const { return x68k::Config::has020(); }
     // 画面の出し方 (video_scale=、video_filter=) をメニューで変えられるか
@@ -780,6 +836,14 @@ public:
             fileKey(u);
             return open_;
         }
+        if (page_ == PROFILES) {
+            profileKey(u);
+            return open_;
+        }
+        if (page_ == SAVE_NAME) {
+            nameKey(u, (mods & 0x22) != 0);
+            return open_;
+        }
         if (page_ == WRITE) {
             writeKey(u);
             return open_;
@@ -787,6 +851,10 @@ public:
         if (paged() && jumpKey(u)) return open_;
         // 拡張ボードと画面の出し方のページでは、Esc (か BS) は主のページに戻る
         if (page_ != MAIN && (u == menu_key::ESC || u == menu_key::BACKSPACE)) {
+            if (page_ == PROFILE_ASK) {
+                host_.beginAction(MENU_ACTION_OTHER); // 書き戻せずに断った Yes の 2 度押しは、忘れてもらう
+                status_.clear();
+            }
             leavePage();
             restartHint(); // このページで「*」の項目を変えたら、主のページの案内も合わせる
             return open_;
@@ -927,6 +995,8 @@ public:
     const char* currentLabel() const {
         if (prompt_) return promptLabel(promptCursor_);
         if (page_ == FILES) return "files";
+        if (page_ == PROFILES) return profileRowName(profileCursor_);
+        if (page_ == SAVE_NAME) return nameKeyLabel();
         if (page_ == WRITE) return writeYes_ ? "Yes" : "No";
         if (page_ == WIFI) return wifi_.currentLabel(labelBuf_, sizeof labelBuf_);
         if (page_ == BLUETOOTH) return bt_.currentLabel(labelBuf_, sizeof labelBuf_);
@@ -935,10 +1005,14 @@ public:
     // テスト用: 選んでいる項目の値の文字 (メニューの行の、名前の右に出すもの)。buf に入れて返す
     const char* currentValue(char* buf, size_t size) const {
         MenuText t(buf, size);
-        if (page_ != FILES && page_ != WRITE) value(item(cursor_), t);
+        if (page_ != FILES && page_ != WRITE && page_ != PROFILES && page_ != SAVE_NAME) value(item(cursor_), t);
         return t.str();
     }
     bool inFileList() const { return page_ == FILES; }
+    bool inProfileList() const { return page_ == PROFILES; }
+    bool inNameEditor() const { return page_ == SAVE_NAME; }
+    const char* newProfileName() const { return newName_; }   // 打っている名前
+    const char* newProfileTitle() const { return newTitle_; } // 新しい組み合わせの題
     bool inWifi() const { return page_ == WIFI; }
     bool inBluetooth() const { return page_ == BLUETOOTH; }
     // 閉じる前の確かめ (保存していない変更、再起動しないと反映されない変更があるとき) を出しているか
@@ -962,7 +1036,9 @@ public:
     // 文字の行 (buildLines()) と同じ項目を同じ順に並べ、名前と値を分けて渡す。描き方は使う側が決める。
     // 大きい (約 13KB) ので、ベアメタル版はスタックに置かない
     struct ViewRow {
-        enum Kind : uint8_t { ITEM, SPECIAL, UP, FOLDER, FILE, PROMPT, NOTE };
+        // INPUT は打っている字 (value。item が 0 なら見せるだけ)。KEYS は字の一覧の 1 行 (label の 1 字ずつ)、BUTTONS は「|」で区切った label を並べた
+        // 1 行で、どちらも selected なら item が選んでいる列
+        enum Kind : uint8_t { ITEM, SPECIAL, UP, FOLDER, FILE, PROMPT, NOTE, INPUT, KEYS, BUTTONS };
         Kind kind = ITEM;
         int item = -1;        // ITEM なら Item
         bool changed = false; // 「*」(Restart で反映する変更)
@@ -972,8 +1048,9 @@ public:
         char value[LINE_BYTES] = {};
     };
     struct View {
-        // TEXT は、名前と値に分けていないページ (Wi-Fi、Bluetooth、Write XDF)。rows の label に文字の行をそのまま入れる
-        enum Kind : uint8_t { ITEMS, FILES, PROMPT, TEXT };
+        // TEXT は、名前と値に分けていないページ (Wi-Fi、Bluetooth、Write XDF)。rows の label に文字の行をそのまま入れる。
+        // NAME は、字の一覧から選んで名前を打つページ
+        enum Kind : uint8_t { ITEMS, FILES, PROMPT, TEXT, NAME };
         Kind kind = ITEMS;
         int page = 0;             // Page
         int fileKind = 0;         // FILES: MenuFileKind
@@ -1034,12 +1111,7 @@ public:
             if (!fileWrite_) t.add(": choose an image");
             copyString(v.sub, LINE_BYTES, folderLine_[0] == ' ' ? folderLine_ + 1 : folderLine_);
             const int total = fileRows();
-            int first = 0;
-            if (total > MAX_ROWS) {
-                first = fileCursor_ - MAX_ROWS / 2;
-                if (first > total - MAX_ROWS) first = total - MAX_ROWS;
-                if (first < 0) first = 0;
-            }
+            const int first = firstRow(fileCursor_, total, MAX_ROWS);
             v.first = first;
             v.total = total;
             const int last = first + MAX_ROWS < total ? first + MAX_ROWS : total;
@@ -1059,6 +1131,37 @@ public:
                 r->selected = i == fileCursor_;
             }
             if (files_.count() == 0) copyString(v.note, LINE_BYTES, "no image files found");
+        } else if (page_ == PROFILES) {
+            // 名前と題の一覧 (描き方と、動かして出す決まりはファイルの一覧と同じ)
+            v.kind = View::FILES;
+            copyString(v.title, LINE_BYTES, "Choose a boot profile");
+            MenuText t(v.sub, LINE_BYTES);
+            t.add("now: ").add(currentProfile());
+            v.total = profileRows();
+            v.first = firstRow(profileCursor_, v.total, MAX_ROWS);
+            for (int i = v.first; i < v.total && i < v.first + MAX_ROWS; i++) {
+                ViewRow* r = row(ViewRow::FILE);
+                if (r == nullptr) break;
+                copyString(r->label, LINE_BYTES, profileRowName(i));
+                profileTitleText(i, r->value, LINE_BYTES);
+                r->selected = i == profileCursor_;
+            }
+        } else if (page_ == SAVE_NAME) {
+            v.kind = View::NAME;
+            copyString(v.title, LINE_BYTES, "Name the new profile");
+            ViewRow* r = row(ViewRow::INPUT);
+            copyString(r->label, LINE_BYTES, "Name");
+            copyString(r->value, LINE_BYTES, newName_);
+            r = row(ViewRow::INPUT);
+            r->item = 0; // 打てない (枠とカーソルを出さない)
+            copyString(r->label, LINE_BYTES, "Title");
+            copyString(r->value, LINE_BYTES, newTitle_);
+            for (int i = 0; i < NAME_ROWS; i++) {
+                r = row(i == NAME_BUTTONS ? ViewRow::BUTTONS : ViewRow::KEYS);
+                copyString(r->label, LINE_BYTES, kNameKeys[i]);
+                r->selected = i == nameRow_;
+                r->item = r->selected ? nameCol_ : -1;
+            }
         } else if (page_ == WRITE) {
             v.kind = View::TEXT;
             copyString(v.title, LINE_BYTES, "Write XDF (experimental)");
@@ -1108,8 +1211,16 @@ public:
                                             : page_ == SOUND    ? "Sound"
                                             : page_ == ROLLBACK ? "Roll back to the previous version?"
                                             : page_ == UPDATE   ? "Update to the new version?"
+                                            : page_ == SAVE_TO  ? "Save settings"
                                                                 : "pix68k");
-            if (page_ == MAIN) copyString(v.sub, LINE_BYTES, "X68000 is paused");
+            if (page_ == PROFILE_ASK) askProfileTitle(v.title, LINE_BYTES);
+            if (page_ == SAVE_ASK) askReplaceTitle(v.title, LINE_BYTES);
+            if (page_ == MAIN) {
+                // 組み合わせを使っていれば、動いているものの名前も出す
+                MenuText t(v.sub, LINE_BYTES);
+                if (host_.bootProfile() != nullptr) t.add(currentProfile()).add(" / ");
+                t.add("X68000 is paused");
+            }
             if (page_ == MIXER && mixerKnown_) copyString(v.sub, LINE_BYTES, mixer_.sources);
             const int count = itemCount();
             for (int i = 0; i < count; i++) {
@@ -1135,11 +1246,11 @@ public:
         if (v.kind != View::FILES) v.total = v.count;
     }
 
-    enum Page { MAIN, FILES, BOARDS, DISPLAY, MIXER, WRITE, ROLLBACK, UPDATE, WIFI, BLUETOOTH, JOYSTICK, SYSTEM, DISKS, STATE, SOUND, PAGE_COUNT };
+    enum Page { MAIN, FILES, BOARDS, DISPLAY, MIXER, WRITE, ROLLBACK, UPDATE, WIFI, BLUETOOTH, JOYSTICK, SYSTEM, DISKS, STATE, SOUND, PROFILES, PROFILE_ASK, SAVE_TO, SAVE_NAME, SAVE_ASK, PAGE_COUNT };
     enum Item {
         I_FD0, I_FD1, I_FD0_DUMP, I_FD1_DUMP, I_UFD_WRITE, I_HD0, I_CD, I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED,
         I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_JOYSTICK, I_BOARDS, I_DISPLAY, I_MIXER, I_USB_AUDIO, I_OSD, I_OSD_BARS,
-        I_WIFI, I_BLUETOOTH, I_SLOT, I_SAVE_STATE, I_LOAD_STATE, I_RESET, I_SAVE_SETTINGS, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_CLOSE,
+        I_WIFI, I_BLUETOOTH, I_SLOT, I_SAVE_STATE, I_LOAD_STATE, I_RESET, I_SAVE_SETTINGS, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_PROFILE, I_RESTART, I_CLOSE,
         // ページに分けるとき (menuLayout()) だけ使う項目
         I_DISKS, I_STATE, I_SOUND, I_SYSTEM, I_PAGE_BACK,
         // ここから拡張ボードのページの項目
@@ -1153,7 +1264,13 @@ public:
         // 前の版に戻してよいかを尋ねるページ (はじめは No)
         I_ROLLBACK_NO, I_ROLLBACK_YES,
         // 更新してよいかを尋ねるページ (はじめは No)
-        I_UPDATE_NO, I_UPDATE_YES, I_COUNT
+        I_UPDATE_NO, I_UPDATE_YES,
+        // 選んだ起動の組み合わせで再起動してよいかを尋ねるページ (はじめは No)
+        I_PROFILE_NO, I_PROFILE_YES, I_PROFILE_DISCARD,
+        // 設定の保存先を選ぶページ
+        I_SAVE_OVER, I_SAVE_NEW, I_SAVE_BACK,
+        // 同じ名前の組み合わせを置き換えてよいかを尋ねるページ (はじめは No)
+        I_REPLACE_NO, I_REPLACE_YES, I_COUNT
     };
 
 private:
@@ -1194,6 +1311,8 @@ private:
         case I_USB_AUDIO: return host_.hasUsbAudio();
         case I_MIXER: return host_.hasMixer();
         case I_ROLLBACK: return host_.rollbackVersion() != nullptr;
+        case I_PROFILE: return host_.bootProfile() != nullptr;
+        case I_PROFILE_DISCARD: return host_.restartSaves() && host_.wouldSave(pending_); // 捨てる変更 (保存すれば書く差分) があるときだけ
         case I_UPDATE_CHECK: return host_.hasUpdateCheck();
         case I_UPDATE_APPLY: return host_.hasUpdateCheck() && host_.updateVersion() != nullptr;
         case I_PAD_SETUP: return host_.hasPadSetup();
@@ -1214,7 +1333,7 @@ private:
         static const uint8_t kDisks[] = {I_HD0, I_CD, I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_FD0_DUMP, I_FD1_DUMP, I_UFD_WRITE, I_PAGE_BACK, I_COUNT};
         static const uint8_t kState[] = {I_SAVE_STATE, I_LOAD_STATE, I_SLOT, I_PAGE_BACK, I_COUNT};
         static const uint8_t kSound[] = {I_MIXER, I_USB_AUDIO, I_MIDI, I_MIDI_OUT, I_MIDI_DEVICE, I_PAGE_BACK, I_COUNT};
-        static const uint8_t kSystem[] = {I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED, I_BOARDS, I_WIFI, I_BLUETOOTH, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_PAGE_BACK, I_COUNT};
+        static const uint8_t kSystem[] = {I_PROFILE, I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED, I_BOARDS, I_WIFI, I_BLUETOOTH, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_PAGE_BACK, I_COUNT};
         static const uint8_t kBoards[] = {I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_SPRITE_RAM, I_BACK, I_COUNT};
         static const uint8_t kDisplay[] = {I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_BEZEL, I_OSD, I_OSD_BARS, I_DISPLAY_BACK, I_COUNT};
         if (layout == MENU_LAYOUT_CLASSIC) return nullptr;
@@ -1244,7 +1363,7 @@ private:
     }
     // 項目を出すページ
     static Page pageOf(Item it) {
-        return it >= I_UPDATE_NO ? UPDATE : it >= I_ROLLBACK_NO ? ROLLBACK : it >= I_VOL_OPM ? MIXER : it >= I_SCALE ? DISPLAY : it >= I_JOY1 ? JOYSTICK : it >= I_FPU_BOARD ? BOARDS : MAIN;
+        return it >= I_REPLACE_NO ? SAVE_ASK : it >= I_SAVE_OVER ? SAVE_TO : it >= I_PROFILE_NO ? PROFILE_ASK : it >= I_UPDATE_NO ? UPDATE : it >= I_ROLLBACK_NO ? ROLLBACK : it >= I_VOL_OPM ? MIXER : it >= I_SCALE ? DISPLAY : it >= I_JOY1 ? JOYSTICK : it >= I_FPU_BOARD ? BOARDS : MAIN;
     }
     // いま開いているページに出す項目か
     bool shown(Item it) const { return usable(it) && pageOf(it) == page_; }
@@ -1267,13 +1386,13 @@ private:
             if (!shown((Item)i)) continue;
             if (index-- == 0) return (Item)i;
         }
-        return page_ == BOARDS ? I_BACK : page_ == JOYSTICK ? I_JOY_BACK : page_ == DISPLAY ? I_DISPLAY_BACK : page_ == MIXER ? I_MIXER_BACK : page_ == ROLLBACK ? I_ROLLBACK_NO : page_ == UPDATE ? I_UPDATE_NO : I_CLOSE;
+        return page_ == BOARDS ? I_BACK : page_ == JOYSTICK ? I_JOY_BACK : page_ == DISPLAY ? I_DISPLAY_BACK : page_ == MIXER ? I_MIXER_BACK : page_ == ROLLBACK ? I_ROLLBACK_NO : page_ == UPDATE ? I_UPDATE_NO : page_ == PROFILE_ASK ? I_PROFILE_NO : page_ == SAVE_TO ? I_SAVE_BACK : page_ == SAVE_ASK ? I_REPLACE_NO : I_CLOSE;
     }
     const char* label(Item it) const {
         static const char* const kLabels[I_COUNT] = {
             "FD0", "FD1", "Save FD0 image", "Save FD1 image", "Write XDF", "HD0 (SASI)", "CD-ROM", "CPU", "Clock", "RAM", "High memory", "Local memory", "Max speed",
             "SCSI board", "SC0", "SC1", "SC2", "SC3", "SC4", "SC5", "SC6", "Input", "Boards", "Display", "Sound mixer", "USB audio", "OSD", "OSD bars",
-            "Wi-Fi", "Bluetooth", "State slot", "Save state", "Load state", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Restart", "Close",
+            "Wi-Fi", "Bluetooth", "State slot", "Save state", "Load state", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Boot profile", "Restart", "Close",
             "Disks / SCSI", "State", "Sound", "System", "Back",
             "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "MIDI device", "Sprite RAM", "Back",
             "Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Cursor keys as numpad", "Gamepad setup", "Back",
@@ -1281,11 +1400,20 @@ private:
             "OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back",
             "No", "Yes, roll back and restart",
             "No", "Yes, update and restart",
+            "No", "Yes, restart", "Yes, restart without saving",
+            "Overwrite", "Save as new", "Back",
+            "No, change the name", "Yes, replace it",
         };
         return kLabels[it];
     }
-    // 画面に出す名前。Restart は、変更があって保存もするときは「Save and restart」
-    const char* shownLabel(Item it) const { return it == I_RESTART && host_.restartSaves() && anyChanged() ? "Save and restart" : label(it); }
+    // 再起動するときに設定も保存することを出すか。閉じるときに尋ねるか (unsaved()) と違い、実際に書く差分があれば出す
+    bool savesOnRestart() const { return host_.restartSaves() && (anyChanged() || unsaved() || host_.wouldSave(pending_)); }
+    // 画面に出す名前。Restart と、組み合わせを選んだときの「Yes」は、設定も保存するときはそう出す
+    const char* shownLabel(Item it) const {
+        if (it == I_RESTART && savesOnRestart()) return "Save and restart";
+        if (it == I_PROFILE_YES && savesOnRestart()) return "Yes, save and restart";
+        return label(it);
+    }
     // その項目に対応する pix68k.cfg のキー (なければ nullptr)
     static const char* cfgKey(Item it) {
         switch (it) {
@@ -1555,6 +1683,13 @@ private:
         case I_ROLLBACK:
             if (host_.rollbackVersion() != nullptr) t.add("to ").add(host_.rollbackVersion());
             break;
+        case I_PROFILE:
+        case I_SAVE_OVER:
+            t.add(currentProfile());
+            break;
+        case I_SAVE_NEW:
+            t.add(newName_);
+            break;
         case I_UPDATE_CHECK:
             if (host_.updateInfo() != nullptr) t.add(host_.updateInfo());
             break;
@@ -1639,8 +1774,65 @@ private:
             int rows = 0;
             bt_.build(pending_, running_, [&](const char* s) { line(s); }, hl, rows, status_.str());
 
+        } else if (page_ == PROFILES) {
+            t.add("Choose a boot profile  (now: ").add(currentProfile()).add(")");
+            line(t.str());
+            line("");
+            const int total = profileRows(), cap = MAX_ROWS - 4, first = firstRow(profileCursor_, total, cap);
+            for (int i = first; i < total && i < first + cap; i++) {
+                char title[LINE_BYTES];
+                profileTitleText(i, title, sizeof title);
+                t.clear();
+                t.add(" ").add(profileRowName(i));
+                if (title[0]) {
+                    do t.add(" ");
+                    while (strlen(t.str()) < 14);
+                    // 入らない分は、描くときに字の切れ目で「…」にする (layoutLine())。行のバイト数に入る分だけ足す
+                    title[utf8Truncate(title, strlen(title), LINE_BYTES - 1 - strlen(t.str()))] = 0;
+                    t.add(title);
+                }
+                if (i == profileCursor_) hl = n;
+                line(t.str());
+            }
+            line("");
+            line(status_.str());
+        } else if (page_ == SAVE_NAME) {
+            line("Name the new profile  (Esc: back)");
+            line("");
+            t.clear();
+            t.add(" Name   ").add(newName_).add("_");
+            line(t.str());
+            t.clear();
+            t.add(" Title  ").add(newTitle_);
+            line(t.str());
+            line("");
+            for (int i = 0; i < NAME_ROWS; i++) {
+                // 選んでいる字 (か言葉) を [ ] で囲む
+                t.clear();
+                int col = 0;
+                const bool buttons = i == NAME_BUTTONS;
+                for (const char* p = kNameKeys[i]; *p; col++) {
+                    const bool sel = i == nameRow_ && col == nameCol_;
+                    t.add(sel ? "[" : " ");
+                    do {
+                        const char one[2] = {*p++, 0};
+                        t.add(one);
+                    } while (buttons && *p && *p != '|');
+                    if (*p == '|') p++;
+                    t.add(sel ? "]" : " ");
+                }
+                if (i == nameRow_) hl = n;
+                line(t.str());
+            }
+            line("");
+            line(status_.str());
         } else if (page_ != FILES) {
-            line(page_ == BOARDS    ? "Expansion boards  (Esc: back)"
+            char ask[LINE_BYTES];
+            if (page_ == PROFILE_ASK) askProfileTitle(ask, sizeof ask);
+            if (page_ == SAVE_ASK) askReplaceTitle(ask, sizeof ask);
+            line(page_ == PROFILE_ASK || page_ == SAVE_ASK ? ask
+                 : page_ == SAVE_TO ? "Save settings  (Esc: back)"
+                 : page_ == BOARDS    ? "Expansion boards  (Esc: back)"
                  : page_ == SYSTEM  ? "System  (Esc: back)"
                  : page_ == DISKS   ? "Disks / SCSI  (Esc: back)"
                  : page_ == STATE   ? "State  (Esc: back)"
@@ -1699,12 +1891,7 @@ private:
             // (見出しとフォルダの 2 行と、後ろの空行、状態、「no image files」の 3 行を除いた分)
             const int total = fileRows();
             const int cap = MAX_ROWS - 5;
-            int first = 0;
-            if (total > cap) {
-                first = fileCursor_ - cap / 2;
-                if (first > total - cap) first = total - cap;
-                if (first < 0) first = 0;
-            }
+            const int first = firstRow(fileCursor_, total, cap);
             const int last = first + cap < total ? first + cap : total;
             for (int i = first; i < last; i++) {
                 t.clear();
@@ -2049,7 +2236,7 @@ private:
     bool jumpKey(uint8_t u) {
         const char c = keyChar(u);
         if (c == 0) return false;
-        if (page_ == ROLLBACK || page_ == UPDATE) return true;
+        if (page_ == ROLLBACK || page_ == UPDATE || page_ == PROFILE_ASK || page_ == SAVE_ASK) return true;
         if (page_ == STATE && c >= '0' && c <= '9') {
             slot_ = c - '0';
             return true;
@@ -2095,6 +2282,9 @@ private:
         case I_UPDATE_CHECK: return "Look for a new pix68k version";
         case I_UPDATE_APPLY: return "Install the new version and restart";
         case I_ROLLBACK: return "Go back to the previous version";
+        case I_PROFILE: return "Restart with another pix68k-*.cfg";
+        case I_SAVE_OVER: return "Write to the file in use now";
+        case I_SAVE_NEW: return "Make a new file; keep the old one";
         case I_RESTART: return "Restart to apply the * changes";
         case I_CLOSE: return "Back to the X68000";
         case I_DISKS: return "Hard disks, CD-ROM and SCSI";
@@ -2184,7 +2374,8 @@ private:
             status_.clear();
         // ファイルの一覧を開くのは操作に数えない (FD の取り出しは一覧の中で選ぶ)。値を変える項目は change() が呼ぶ
         if (it == I_SAVE_STATE || it == I_LOAD_STATE || it == I_RESET || it == I_SAVE_SETTINGS || it == I_CLOSE ||
-            it == I_FD0_DUMP || it == I_FD1_DUMP || it == I_ROLLBACK_NO || it == I_UPDATE_CHECK || it == I_UPDATE_NO)
+            it == I_FD0_DUMP || it == I_FD1_DUMP || it == I_ROLLBACK_NO || it == I_UPDATE_CHECK || it == I_UPDATE_NO || it == I_PROFILE_NO ||
+            it == I_SAVE_OVER || it == I_SAVE_NEW || it == I_SAVE_BACK || it == I_REPLACE_NO || it == I_REPLACE_YES)
             host_.beginAction(MENU_ACTION_OTHER);
         else if (it == I_RESTART)
             host_.beginAction(MENU_ACTION_RESTART);
@@ -2192,6 +2383,10 @@ private:
             host_.beginAction(MENU_ACTION_ROLLBACK);
         else if (it == I_UPDATE_YES)
             host_.beginAction(MENU_ACTION_UPDATE);
+        else if (it == I_PROFILE_YES)
+            host_.beginAction(MENU_ACTION_PROFILE);
+        else if (it == I_PROFILE_DISCARD)
+            host_.beginAction(MENU_ACTION_PROFILE_DISCARD);
         switch (it) {
         case I_FD0:
         case I_FD1:
@@ -2259,7 +2454,24 @@ private:
         case I_MIXER_BACK:
         case I_ROLLBACK_NO:
         case I_UPDATE_NO:
+        case I_PROFILE_NO:
             leavePage();
+            break;
+        case I_PROFILE:
+            openProfiles();
+            break;
+        case I_PROFILE_YES:
+        case I_PROFILE_DISCARD:
+            // 再起動できなければ、理由を出してこのページに残る (ディスクを書き戻せないときは、もう一度 Enter で進む)
+            {
+                const bool saving = host_.wouldSave(pending_);
+                if (host_.restartWithProfile(pending_, profileValue(profileCursor_), it == I_PROFILE_YES, status_)) {
+                    restartPending_ = true;
+                    open_ = false;
+                } else if (saving && !host_.wouldSave(pending_)) {
+                    settingsSaved(); // 設定は保存できて、切り替えだけできなかった
+                }
+            }
             break;
         case I_UPDATE_APPLY:
             enterPage(UPDATE);
@@ -2305,15 +2517,25 @@ private:
             open_ = false;
             break;
         case I_SAVE_SETTINGS:
-            if (host_.saveSettings(pending_, status_)) {
-                settingsSaved();
-                savedTextMine_ = status_.str()[0] == 0;
-                if (savedTextMine_) {
-                    // 再起動しても使えない変更 (blockedReason()) があるときは、「再起動で反映」と言わずに理由を添える
-                    if (const char* why = blockedReason()) status_.add("settings saved; ").add(why);
-                    else status_.add(anyChanged() && host_.restartSaves() ? SAVED_NEEDS_RESTART : "settings saved");
-                }
-            }
+            // 組み合わせを作れる環境では、保存先を選ぶ (はじめは上書き。続けて Enter を押せば、前と同じ保存になる)
+            if (host_.canSaveProfile()) openSaveTo();
+            else saveHere();
+            break;
+        case I_SAVE_OVER:
+            leavePage();
+            saveHere();
+            break;
+        case I_SAVE_NEW:
+            nameRow_ = NAME_BUTTONS, nameCol_ = NAME_SAVE; // 案のままでよければ、もう一度 Enter (A ボタン) で保存する
+            enterPage(SAVE_NAME);
+            break;
+        case I_SAVE_BACK:
+        case I_REPLACE_NO:
+            leavePage();
+            break;
+        case I_REPLACE_YES:
+            leavePage();
+            saveAsNew(true);
             break;
         case I_RESTART:
             doRestart();
@@ -2377,6 +2599,7 @@ private:
     //   (前に保存せずに閉じた分は、開くたびに尋ねない)
     // ディスクのイメージの入れ替え (FD、すぐ反映された CD。cdSwapped()) は数えない (入れ替えるたびに尋ねない)
     bool unsaved() const {
+        if (host_.saveUncertain()) return true;
         static const char* const kLive[] = {"osd", "osd_bars", "usb_audio", "video_scale", "scale_up", "scale_down", "video_filter", "vol_opm", "vol_adpcm",
                                             "vol_mercury", "vol_ymf288", "vol_midi", "vol_cd", "vol_master",
                                             "cyber_swap", "cyber_invert_y", "cursor_numpad"};
@@ -2611,7 +2834,206 @@ private:
         leavePage();
     }
 
+    // ---- 起動の組み合わせの一覧 (#696) ----
+    // 行: 0 は pix68k.cfg だけ (組み合わせなし)、そのあとは起動時のメニュー (platform/boot_profile.h) と同じ、名前の順
+    static constexpr const char* NO_PROFILE = "pix68k.cfg";
+    int profileRows() const { return 1 + profiles_.count(); }
+    const char* profileValue(int row) const { return row > 0 && row < profileRows() ? profiles_.at(row - 1).name : ""; }
+    const char* profileRowName(int row) const { return row > 0 && row < profileRows() ? profiles_.at(row - 1).name : NO_PROFILE; }
+    // 題を UTF-8 で out に入れる
+    void profileTitleText(int row, char* out, size_t size) const {
+        out[0] = 0;
+        if (row <= 0 || row >= profileRows()) return;
+        const ProfileList::Entry& e = profiles_.at(row - 1);
+        if (e.sjis) sjisToUtf8(e.title, out, size);
+        else copyString(out, size, e.title); // PROFILE_TITLE_MAX は LINE_BYTES より短い
+    }
+    const char* currentProfile() const {
+        const char* p = host_.bootProfile();
+        return p != nullptr && p[0] ? p : NO_PROFILE;
+    }
+    void askProfileTitle(char* out, size_t size) const {
+        MenuText t(out, size);
+        t.add("Restart with ").add(profileRowName(profileCursor_)).add("?");
+    }
+    void openProfiles() {
+        host_.beginAction(MENU_ACTION_OTHER); // 状態の行が替わるので、断られた Restart の 2 度押しは数え直す
+        const char* cur = host_.bootProfile();
+        profiles_.clear();
+        profiles_.keep(cur);
+        const bool ok = host_.listProfiles(profiles_);
+        const int at = cur != nullptr && cur[0] ? profiles_.find(cur) : -1;
+        profileCursor_ = at + 1; // 動いているものから始める
+        enterPage(PROFILES);
+        if (!ok) status_.add("cannot read the profiles");
+        else if (profiles_.dropped() != 0) status_.add("too many profiles; ").add((long)profiles_.dropped()).add(" not listed");
+    }
+    void profileKey(uint8_t u) {
+        const int total = profileRows();
+        switch (u) {
+        case menu_key::UP: profileCursor_ = (profileCursor_ + total - 1) % total; break;
+        case menu_key::DOWN: profileCursor_ = (profileCursor_ + 1) % total; break;
+        case menu_key::PAGE_UP: profileCursor_ = profileCursor_ > 10 ? profileCursor_ - 10 : 0; break;
+        case menu_key::PAGE_DOWN: profileCursor_ = profileCursor_ + 10 < total ? profileCursor_ + 10 : total - 1; break;
+        case menu_key::HOME: profileCursor_ = 0; break;
+        case menu_key::END: profileCursor_ = total - 1; break;
+        case menu_key::ENTER:
+        case menu_key::KP_ENTER:
+            status_.clear();
+            enterPage(PROFILE_ASK);
+            if (savesOnRestart()) status_.add("save writes to ").add(currentProfile());
+            break;
+        case menu_key::ESC:
+        case menu_key::BACKSPACE:
+        case menu_key::LEFT:
+            status_.clear();
+            leavePage();
+            restartHint();
+            break;
+        default:
+            if (isMenuKey(u, true)) {
+                status_.clear();
+                requestClose();
+            } else if (const char c = paged() ? keyChar(u) : (char)0) {
+                // その字で始まる次の名前へ (最後まで行ったら頭から)
+                for (int k = 1; k <= total; k++) {
+                    const int i = (profileCursor_ + k) % total;
+                    if (!startsWith(profileRowName(i), c)) continue;
+                    profileCursor_ = i;
+                    break;
+                }
+            }
+            break;
+        }
+    }
+
     // ---- ファイルの一覧 ----
+    // ---- 設定の保存先 (#696) ----
+    void saveHere() {
+        if (!host_.saveSettings(pending_, status_)) return;
+        settingsSaved();
+        savedTextMine_ = status_.str()[0] == 0;
+        if (savedTextMine_) {
+            // 再起動しても使えない変更 (blockedReason()) があるときは、「再起動で反映」と言わずに理由を添える
+            if (const char* why = blockedReason()) status_.add("settings saved; ").add(why);
+            else status_.add(anyChanged() && host_.restartSaves() ? SAVED_NEEDS_RESTART : "settings saved");
+        }
+    }
+    // 名前と題の案を作って、保存先のページを開く。案は、入っている FD (なければ HD0、SC0-SC6) のファイル名から
+    void openSaveTo() {
+        const char* disk[2] = {"", ""};
+        int n = 0;
+        for (int d = 0; d < 2; d++)
+            if (!host_.hasRealFloppy(d) && host_.diskName(d)[0]) disk[n++] = host_.diskName(d);
+        if (n == 0) {
+            disk[0] = pending_.hd0;
+            for (int i = 0; i < 7 && !disk[0][0]; i++) disk[0] = pending_.sc[i];
+        }
+        const char* cur = host_.bootProfile();
+        proposeProfile(disk[0], disk[1], cur != nullptr ? cur : "", newName_, newTitle_, [this](const char* s) { return host_.findProfile(s) == ProfileFound::YES; });
+        enterPage(SAVE_TO);
+    }
+    void askReplaceTitle(char* out, size_t size) const {
+        MenuText t(out, size);
+        t.add("Replace ").add(newName_).add("?");
+    }
+    // 名前のページから保存する。できたら主のページに戻り、できなければ理由を出して名前のページに残る
+    void saveAsNew(bool replace) {
+        status_.clear();
+        if (!host_.saveSettingsAs(pending_, newName_, newTitle_, replace, status_)) return;
+        settingsSaved();
+        savedTextMine_ = false;
+        leavePage(); // 名前
+        leavePage(); // 保存先
+        if (status_.str()[0] == 0) status_.add("saved; now using ").add(newName_);
+    }
+    // 名前を打つページ: 字の一覧から、矢印と Enter (パッドの方向と A) で選ぶ。キーボードの字はそのまま入る。
+    // 字は最後に足し、最後から消す
+    static constexpr int NAME_ROWS = 4, NAME_BUTTONS = 3, NAME_COLS = 13;
+    enum { NAME_DELETE, NAME_SAVE, NAME_CANCEL, NAME_BUTTON_COUNT };
+    static constexpr const char* kNameKeys[NAME_ROWS] = {"abcdefghijklm", "nopqrstuvwxyz", "0123456789-_", "Delete|Save|Cancel"};
+    static int nameCols(int row) { return row == NAME_BUTTONS ? (int)NAME_BUTTON_COUNT : (int)strlen(kNameKeys[row]); }
+    const char* nameKeyLabel() const {
+        static const char* const kButtons[] = {"Delete", "Save", "Cancel"};
+        if (nameRow_ == NAME_BUTTONS) return kButtons[nameCol_];
+        labelBuf_[0] = kNameKeys[nameRow_][nameCol_];
+        labelBuf_[1] = 0;
+        return labelBuf_;
+    }
+    void nameMoveRow(int d) {
+        const bool from = nameRow_ == NAME_BUTTONS;
+        nameRow_ = (nameRow_ + d + NAME_ROWS) % NAME_ROWS;
+        const bool to = nameRow_ == NAME_BUTTONS;
+        // 字の行と、3 つの言葉の行の間は、画面で近い列に移る
+        if (!from && to) nameCol_ = nameCol_ * NAME_BUTTON_COUNT / NAME_COLS;
+        if (from && !to) nameCol_ = (nameCol_ * 2 + 1) * NAME_COLS / (2 * NAME_BUTTON_COUNT);
+        if (nameCol_ >= nameCols(nameRow_)) nameCol_ = nameCols(nameRow_) - 1;
+    }
+    void nameAdd(char c) {
+        const size_t n = strlen(newName_);
+        status_.clear();
+        if (n >= (size_t)PROFILE_NAME_MAX) {
+            status_.add("up to ").add((long)PROFILE_NAME_MAX).add(" characters");
+            return;
+        }
+        newName_[n] = c;
+        newName_[n + 1] = 0;
+    }
+    void nameDelete() {
+        status_.clear();
+        if (const size_t n = strlen(newName_)) newName_[n - 1] = 0;
+    }
+    void nameDone() {
+        status_.clear();
+        if (!validProfileName(newName_)) {
+            status_.add("enter a name");
+            return;
+        }
+        switch (host_.findProfile(newName_)) {
+        case ProfileFound::YES: enterPage(SAVE_ASK); break;
+        case ProfileFound::NO: saveAsNew(false); break;
+        case ProfileFound::UNKNOWN: status_.add("not saved; cannot check the name (SD card?)"); break;
+        }
+    }
+    void nameKey(uint8_t u, bool shift) {
+        const int cols = nameCols(nameRow_);
+        switch (u) {
+        case menu_key::UP: nameMoveRow(-1); return;
+        case menu_key::DOWN: nameMoveRow(1); return;
+        case menu_key::LEFT: nameCol_ = (nameCol_ + cols - 1) % cols; return;
+        case menu_key::RIGHT: nameCol_ = (nameCol_ + 1) % cols; return;
+        case menu_key::BACKSPACE: nameDelete(); return;
+        case menu_key::ESC:
+            status_.clear();
+            leavePage();
+            return;
+        case menu_key::ENTER:
+        case menu_key::KP_ENTER:
+            host_.beginAction(MENU_ACTION_OTHER);
+            if (nameRow_ != NAME_BUTTONS) nameAdd(kNameKeys[nameRow_][nameCol_]);
+            else if (nameCol_ == NAME_DELETE) nameDelete();
+            else if (nameCol_ == NAME_SAVE) nameDone();
+            else {
+                status_.clear();
+                leavePage();
+            }
+            return;
+        default: break;
+        }
+        if (isMenuKey(u, true)) {
+            status_.clear();
+            requestClose();
+            return;
+        }
+        // 名前に使う字は、JIS 配列でも US 配列と同じ所にある (JIS の _ は「ろ」のキー)。使えない字は入れない
+        const char one[2] = {u == 0x87 ? '_' : hidToCharUs(u, shift), 0};
+        if (!validProfileName(one)) return;
+        nameAdd(one[0]);
+        nameRow_ = NAME_BUTTONS, nameCol_ = NAME_SAVE; // 打ち終わったら、そのまま Enter で保存できるように
+    }
+
+    // total 行のうち cap 行だけを出すときの、最初の行 (cursor の行が真ん中に来るように)
+    static int firstRow(int cursor, int total, int cap) { return total <= cap ? 0 : clamp(cursor - cap / 2, 0, total - cap); }
     // 一覧の根からのパスの大きさ。設定の値 (PATH_SIZE) に、/pix68k/ からの相対パスと根からのパスの違い (pix68k/) を足す
     static constexpr size_t LIST_PATH = Settings::PATH_SIZE + 16;
     // 行: 0 は [Eject] / [None] / [Cancel]、根でなければ 1 が [..] (上へ)、そのあとにフォルダ、ファイル
@@ -2978,6 +3400,11 @@ private:
     int promptCursor_ = 0;
     uint64_t openHash_[kSettingKeyCount] = {};  // 開いたときの pending_ の、設定ごとの keyHash()
     uint64_t savedHash_[kSettingKeyCount] = {}; // 保存してある設定の、設定ごとの keyHash()
+    ProfileList profiles_;  // 起動の組み合わせ (「Boot profile」を選んだときに読む)
+    int profileCursor_ = 0;
+    char newName_[PROFILE_NAME_MAX + 1] = {};   // 新しい組み合わせの名前 (打っているもの)
+    char newTitle_[PROFILE_TITLE_MAX + 1] = {}; // その題
+    int nameRow_ = 0, nameCol_ = 0;             // 字の一覧で選んでいる所
     MenuFileList files_;
     MenuFileKind fileKind_ = MenuFileKind::FLOPPY;
     char dir_[LIST_PATH] = {};        // 一覧のフォルダ (一覧の根からの相対パス。"" か / で終わる)

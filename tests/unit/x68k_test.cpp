@@ -96,7 +96,9 @@ void testResetVector() {
 }
 
 void testMemoryMapPeek() {
-    x68k::Machine m;
+    x68k::Config cfg;
+    cfg.internalScsi = x68k::Config::INTERNAL_SCSI_OFF; // 内蔵 SCSI のない機種
+    x68k::Machine m(cfg);
     Rom rom;
     rom.b[0] = 0x12;
     m.setIplRom(rom.b, sizeof rom.b);
@@ -111,7 +113,7 @@ void testMemoryMapPeek() {
     CHECK_EQ(ok, true);
     CHECK_EQ(m.peek8(0xf00000, ok), 0x34);
     CHECK_EQ(m.peek8(0xfbffff, ok), 0x56);
-    // 内蔵 SCSI の ROM はない: $FC0000-$FDFFFF は使われておらず、IPL ROM と同じものが読める (#560。ch30_omake.sys は
+    // $FC0000-$FDFFFF は使われておらず、IPL ROM と同じものが読める (Inside X68000 の PDF 470 ページ。ch30_omake.sys は
     // バスエラーの用意をせずに $FC0024 を読んで、内蔵 SCSI の ROM があるかを見る)
     CHECK_EQ(m.peek8(0xfc0000, ok), 0x12);
     CHECK_EQ(ok, true);
@@ -161,30 +163,77 @@ void testBusErrors() {
     // ROM への書き込み
     CHECK_EQ(causesBusError({0x13c0, 0x00fe, 0x0000}), true); // move.b d0,$fe0000
     CHECK_EQ(causesBusError({0x13c0, 0x00f0, 0x0000}), true); // move.b d0,$f00000 (CGROM)
-    // 内蔵 SCSI の ROM の場所は、ROM がなくても読める (IPL ROM と同じものが見える。#560)
-    CHECK_EQ(causesBusError({0x2039, 0x00fc, 0x0024}), false); // move.l $fc0024,d0
-    CHECK_EQ(causesBusError({0x1039, 0x00fd, 0xffff}), false); // move.b $fdffff,d0
-    CHECK_EQ(causesBusError({0x13c0, 0x00fc, 0x0000}), true); // move.b d0,$fc0000 (書き込みはバスエラーのまま)
-    // XVI、Compact、X68030 の IPL ROM (SRAM の初期値の ROM 起動の番地が $FC0000) では、内蔵 SCSI の ROM がなければバスエラー
-    // (これらの IPL ROM は STD の起動で $FC0000 を読み、バスエラーで内蔵 SCSI がないとみる)
-    // IPL ROM 1.0 でも、SRAM の ROM 起動の番地 ($ED000C) がいま $FC0000-$FDFFFF を指していればバスエラー (IPL ROM 1.0 も
-    // STD の起動でこの番地を読む。XVI などの IPL ROM で初期化した SRAM を使い回したとき)。
+    // 内蔵 SCSI の ROM がないときの $FC0000-$FDFFFF (Machine::fcRom())。off なら IPL ROM と同じものが見え (Inside X68000 の
+    // PDF 470 ページ)、on ならバスエラー。auto は、見分けられない 68000 の IPL ROM (ここの試験用のもの) では off と同じで、SRAM の
+    // ROM 起動の番地 ($ED000C) がこの範囲のときだけバスエラー (番地の上位 8 ビットは見ない)。書き込みはどれもバスエラー。
+    // 本物の IPL ROM の起動は tests/x68k/ipl_fc.sh で見る。
     // ウェイトを入れるとき (68000 の既定) と入れないとき (読み出しが表 (updateFastPages) を通る) の両方で見る
+    const struct {
+        uint32_t boot;
+        bool inFc;
+    } boots[] = {{0, false}, {0x00bffffc, false}, {0x00ea0020, false}, {0x00fbffff, false}, {0x00fc0000, true},
+                 {0x00fdffff, true}, {0x00fe0000, false}, {0x12fc0000, true}, {0x12ea0020, false}};
     for (bool waits : {true, false})
-        for (uint32_t def : {0x00fc0000u, 0x00bffffcu})
-            for (uint32_t live : {0x00000000u, 0x00fc0000u, 0x00ea0020u}) {
-                x68k::Config cfg;
-                cfg.busWait68000 = waits;
-                x68k::Machine m(cfg);
-                Rom rom;
-                memcpy(rom.b + 0x10842, "\x82\x77" "68000W", 8);
-                rom.put32(0x10842 + 0x0c, def);
-                for (int i = 0; i < 4; i++) m.sram()[0x0c + i] = (uint8_t)(live >> (24 - 8 * i));
-                rom.code({0x2039, 0x00fc, 0x0024}); // move.l $fc0024,d0
-                Result r = runRom(m, rom);
-                CHECK_EQ(r.d7 == 1, def == 0x00fc0000u || live == 0x00fc0000u);
-                CHECK_EQ(x68k::Machine::iplExpectsScsiRom(rom.b), def == 0x00fc0000u);
-            }
+        for (auto mode : {x68k::Config::INTERNAL_SCSI_AUTO, x68k::Config::INTERNAL_SCSI_ON, x68k::Config::INTERNAL_SCSI_OFF})
+            for (const auto& b : boots)
+                for (uint32_t addr : {0x00fc0000u, 0x00fc0024u, 0x00fdfffcu}) {
+                    const uint16_t hi = (uint16_t)(addr >> 16), lo = (uint16_t)addr;
+                    for (bool write : {false, true}) {
+                        x68k::Config cfg;
+                        cfg.busWait68000 = waits;
+                        cfg.internalScsi = mode;
+                        x68k::Machine m(cfg);
+                        for (int i = 0; i < 4; i++) m.sram()[0x0c + i] = (uint8_t)(b.boot >> (24 - 8 * i));
+                        Rom rom;
+                        rom.put32((addr + 0x20000) & 0x1ffff, 0x13579bdf);
+                        if (addr == 0x00fc0000u) rom.put32(0, 0x00002000); // 先頭はリセットのベクタなので、その値で見る
+                        if (write) rom.code({0x23c0, hi, lo}); // move.l d0,addr
+                        else rom.code({0x2039, hi, lo});       // move.l addr,d0
+                        const Result r = runRom(m, rom);
+                        const bool mirror = mode == x68k::Config::INTERNAL_SCSI_OFF || (mode == x68k::Config::INTERNAL_SCSI_AUTO && !b.inFc);
+                        CHECK_EQ(r.d7 == 1, write || !mirror);
+                        if (!write && mirror) {
+                            m68k::Registers regs;
+                            m.getRegisters(regs);
+                            bool ok;
+                            const uint32_t same = (uint32_t)m.peek8(addr + 0x20000, ok) << 24 | (uint32_t)m.peek8(addr + 0x20001, ok) << 16 |
+                                                  (uint32_t)m.peek8(addr + 0x20002, ok) << 8 | m.peek8(addr + 0x20003, ok);
+                            CHECK_EQ(regs.d[0], same);
+                        }
+                    }
+                }
+    // 動かしている途中で SRAM の番地が変われば、すぐに切り替わる
+    {
+        x68k::Machine m;
+        Rom rom;
+        m.setIplRom(rom.b, sizeof rom.b);
+        bool ok = false;
+        for (bool in : {false, true, false}) {
+            m.sram()[0x0c] = 0;
+            m.sram()[0x0d] = in ? 0xfc : 0xea;
+            m.peek8(0xfc0024, ok);
+            CHECK_EQ(ok, !in);
+        }
+    }
+#ifndef PIX68K_NO_CPU020
+    // 68000 でなければ、auto はバスエラー
+    {
+        x68k::Config cfg;
+        cfg.setCpu(68030);
+        x68k::Machine m(cfg);
+        Rom rom;
+        m.setIplRom(rom.b, sizeof rom.b);
+        bool ok = true;
+        m.peek8(0xfc0024, ok);
+        CHECK_EQ(ok, false);
+    }
+#endif
+    // 機種はファイル全体の SHA-256 だけで見分ける
+    using M = x68k::Machine;
+    CHECK_EQ((int)M::iplModelOf("8ead1d0f4ebb9c59a7fa118596f819e191c310442a00c56ab5ec5e9e7a189677"), (int)M::IPL_WITHOUT_SCSI);
+    CHECK_EQ((int)M::iplModelOf("743436ba571b73ba7d9e12cde2767d05f2885e1ec275fbc3cd0904994675b79a"), (int)M::IPL_WITH_SCSI);
+    CHECK_EQ((int)M::iplModelOf("02ee212ef089924e760056dd5a481dc634da614a5c377899f1e379cec87b2e22"), (int)M::IPL_WITH_SCSI);
+    CHECK_EQ((int)M::iplModelOf("0000000000000000000000000000000000000000000000000000000000000000"), (int)M::IPL_UNKNOWN);
     // ボードがない I/O
     CHECK_EQ(causesBusError({0x1039, 0x00ea, 0x0000}), true); // 外付け SCSI
     CHECK_EQ(causesBusError({0x1039, 0x00e9, 0xe000}), true); // 数値演算プロセッサ
@@ -459,7 +508,7 @@ void testSramWriteProtect() {
 }
 
 // SRAM のメインメモリの容量 ($ED0008) は、電源投入でつないだ容量 (既定 4MB) に合わせる
-// (XEiJ の説明書の modifymemorysize)。合わせないと IPL ROM の初期値 (1MB) のままになり、大きなプログラムがメモリ不足で実行できない
+// (XEiJ の説明書の modifymemorysize)。合わせないと IPL ROM の初期値 (版で違い、1.0 は 1MB) のままになり、大きなプログラムがメモリ不足で実行できない
 void testSramMemorySize() {
     // 初期化済みの SRAM (1MB) は、電源投入で 4MB に直る
     {
@@ -477,44 +526,6 @@ void testSramMemorySize() {
         CHECK_EQ(m.sram()[0x0d], 0xbf); // ほかは変えない
         CHECK_EQ(m.sramDirty(), true);
     }
-    // 空の SRAM: IPL ROM が初期値 (1MB) を書くとき、容量だけ 4MB にする。そのあとの書き込みはそのまま
-    {
-        x68k::Machine m;
-        Rom rom;
-        rom.code({0x13fc, 0x0031, 0x00e8, 0xe00d});                 // move.b #$31,$e8e00d
-        rom.code({0x23fc, 0x8277, 0x3638, 0x00ed, 0x0000});         // move.l #$82773638,$ed0000
-        rom.code({0x23fc, 0x3030, 0x3057, 0x00ed, 0x0004});         // move.l #'000W',$ed0004
-        rom.code({0x23fc, 0x0010, 0x0000, 0x00ed, 0x0008});         // move.l #$00100000,$ed0008
-        rom.code({0x23fc, 0x0010, 0x0000, 0x00ed, 0x000c});         // move.l #$00100000,$ed000c
-        rom.code({0x13fc, 0x0020, 0x00ed, 0x0009});                 // move.b #$20,$ed0009 (SWITCH.X などで 2MB に)
-        Result r = runRom(m, rom);
-        CHECK_EQ(r.d7, 0);
-        CHECK_EQ(m.sram()[0], 0x82);
-        CHECK_EQ(m.sram()[8], 0x00);
-        CHECK_EQ(m.sram()[9], 0x20);
-        CHECK_EQ(m.sram()[0x0d], 0x10);
-        // 書かれた 2MB は、次の電源投入で 4MB に直る
-        m.powerOn();
-        CHECK_EQ(m.sram()[9], 0x40);
-    }
-    // 空の SRAM で、識別子 ("\x82\x77" "68000W") より先に容量が書かれた場合も 4MB に差し替える。
-    // 識別子がまだないので初期化は終わったとみなさず、続けて書かれた値も差し替える
-    {
-        x68k::Machine m; // 既定の構成 (メインメモリ 4MB、容量を合わせる)
-        Rom rom;         // 書き込みを許可して、識別子を書かずに容量を書く
-        // 許可の前 ($E8E00D に $31 を書く前) の書き込みは無視され、差し替えも終わらせない
-        rom.code({0x23fc, 0x0010, 0x0000, 0x00ed, 0x0008}); // move.l #$00100000,$ed0008 (書き込み禁止の間)
-        rom.code({0x13fc, 0x0031, 0x00e8, 0xe00d});         // move.b #$31,$e8e00d
-        rom.code({0x23fc, 0x0010, 0x0000, 0x00ed, 0x0008}); // move.l #$00100000,$ed0008
-        rom.code({0x13fc, 0x0020, 0x00ed, 0x0009});         // move.b #$20,$ed0009
-        CHECK_EQ(runRom(m, rom).d7, 0);
-        const uint8_t* sizeBytes = m.sram() + 8;
-        CHECK_EQ(sizeBytes[0], 0x00);
-        CHECK_EQ(sizeBytes[1], 0x40);
-        CHECK_EQ(sizeBytes[2], 0x00);
-        CHECK_EQ(sizeBytes[3], 0x00);
-        CHECK_EQ(m.sramDirty(), 1);
-    }
     // sram_memsize=keep (Config::fixSramMemorySize が false) なら、初期化済みの SRAM の 1MB は電源投入のあとも 1MB で、
     // SRAM は書き換えない (書き戻しも起きない)
     {
@@ -527,20 +538,6 @@ void testSramMemorySize() {
         runRom(m, rom, 0); // 電源投入だけ
         for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[8 + k], kInit1M[8 + k]);
         CHECK_EQ(m.sramDirty(), 0);
-    }
-    // keep で空の SRAM なら、IPL ROM が書く初期値 (1MB) をそのまま残す
-    {
-        x68k::Config keepCfg;
-        keepCfg.fixSramMemorySize = false;
-        x68k::Machine m(keepCfg);
-        Rom rom; // IPL ROM と同じく、識別子を書いてから容量を書く
-        rom.code({0x13fc, 0x0031, 0x00e8, 0xe00d});         // move.b #$31,$e8e00d
-        rom.code({0x23fc, 0x8277, 0x3638, 0x00ed, 0x0000}); // move.l #$82773638,$ed0000
-        rom.code({0x23fc, 0x3030, 0x3057, 0x00ed, 0x0004}); // move.l #'000W',$ed0004
-        rom.code({0x23fc, 0x0010, 0x0000, 0x00ed, 0x0008}); // move.l #$00100000,$ed0008
-        CHECK_EQ(runRom(m, rom).d7, 0);
-        static const uint8_t kOneMB[4] = {0x00, 0x10, 0x00, 0x00};
-        for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[8 + k], kOneMB[k]);
     }
     // sram_boot=rom$EA0020: 初期化済みの SRAM は、電源投入で起動装置と ROM の番地が変わる
     x68k::Config romCfg;
@@ -557,21 +554,6 @@ void testSramMemorySize() {
         CHECK_EQ(m.sram()[0x18], 0xa0);
         CHECK_EQ(m.sram()[0x19], 0x00);
         CHECK_EQ(m.sramDirty(), true);
-    }
-    // 空の SRAM: IPL ROM が初期値を書くときに差し替える。そのあとの書き込みはそのまま
-    {
-        x68k::Machine m(romCfg);
-        Rom rom;
-        rom.code({0x13fc, 0x0031, 0x00e8, 0xe00d});         // move.b #$31,$e8e00d
-        rom.code({0x23fc, 0x8277, 0x3638, 0x00ed, 0x0000}); // move.l #$82773638,$ed0000
-        rom.code({0x23fc, 0x3030, 0x3057, 0x00ed, 0x0004}); // move.l #'000W',$ed0004
-        rom.code({0x23fc, 0x00bf, 0xfffc, 0x00ed, 0x000c}); // move.l #$00bffffc,$ed000c
-        rom.code({0x33fc, 0x0000, 0x00ed, 0x0018});         // move.w #0,$ed0018
-        rom.code({0x13fc, 0x0090, 0x00ed, 0x0018});         // move.b #$90,$ed0018 (SWITCH.X などで変える)
-        CHECK_EQ(runRom(m, rom).d7, 0);
-        for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[0x0c + k], kRomAddress[k]);
-        CHECK_EQ(m.sram()[0x18], 0x90);
-        CHECK_EQ(m.sram()[0x19], 0x00);
     }
     // sram_boot=ram$ED0100: SRAM 起動の番地 ($ED0010) を変え、ROM 起動の番地は変えない
     {
@@ -607,195 +589,6 @@ void testSramMemorySize() {
         uint8_t head[x68k::Machine::SRAM_HEAD_SIZE];
         m.sramHeadWithBootOverride(head);
         CHECK_EQ(memcmp(head, m.sram(), sizeof head), 0);
-    }
-    // 空の SRAM で電源を入れたあと (差し替えを待っている間) に、初期化済みの SRAM のステートを読むと、差し替えはやめる
-    // (SWITCH.X などのゲストの書き込みはそのまま)。差し替えの状態を持たない版 27 の空の SRAM のステートを読めば、
-    // 初期化の書き込みを差し替える。版 28 は、IPL ROM が識別子を書いたあと、起動の設定を書く前のステートでも差し替える
-    {
-        static const uint8_t kInit[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
-        Rom rom; // 何もしない IPL ROM (ステートは同じ IPL ROM のものしか読まない)
-        rom.end();
-        x68k::Machine valid, empty;
-        valid.setIplRom(rom.b, sizeof rom.b);
-        empty.setIplRom(rom.b, sizeof rom.b);
-        memcpy(valid.sram(), kInit, sizeof kInit);
-        const size_t cap = x68k::stateSize(valid) + 4096;
-        uint8_t* bufValid = new uint8_t[cap];
-        uint8_t* bufEmpty = new uint8_t[cap];
-        size_t nValid = 0, nEmpty = 0;
-        CHECK_EQ(x68k::saveState(valid, bufValid, cap, nValid), true);
-        CHECK_EQ(x68k::saveState(empty, bufEmpty, cap, nEmpty, 27), true); // 版 27 は差し替えの状態を持たない
-        const char* err = nullptr;
-        {
-            x68k::Machine m(romCfg); // 空の SRAM
-            m.setIplRom(rom.b, sizeof rom.b);
-            m.powerOn();
-            CHECK_EQ(x68k::loadState(m, bufValid, nValid, err), true);
-            m.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA); // SRAM に書けるようにする
-            m.write16(0xed0018, 0x9070, m68k::FC_SUPER_DATA);
-            CHECK_EQ(m.sram()[0x18], 0x90);
-            CHECK_EQ(m.sram()[0x19], 0x70);
-        }
-        {
-            x68k::Machine m(romCfg);
-            memcpy(m.sram(), kInit, sizeof kInit);
-            m.setIplRom(rom.b, sizeof rom.b);
-            m.powerOn(); // 初期化済みなので差し替えは待たない
-            CHECK_EQ(x68k::loadState(m, bufEmpty, nEmpty, err), true);
-            m.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
-            m.write16(0xed0018, 0x0000, m68k::FC_SUPER_DATA); // IPL ROM が空の SRAM に初期値を書く
-            CHECK_EQ(m.sram()[0x18], 0xa0);
-        }
-        {
-            x68k::Machine src(romCfg); // 空の SRAM
-            src.setIplRom(rom.b, sizeof rom.b);
-            src.powerOn();
-            src.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
-            for (int k = 0; k < 8; k++) src.write8(0xed0000 + k, kInit[k], m68k::FC_SUPER_DATA); // 識別子だけ書いた
-            size_t nMid = 0;
-            uint8_t* bufMid = new uint8_t[cap];
-            CHECK_EQ(x68k::saveState(src, bufMid, cap, nMid), true);
-            x68k::Machine m(romCfg);
-            memcpy(m.sram(), kInit, sizeof kInit);
-            m.setIplRom(rom.b, sizeof rom.b);
-            m.powerOn();
-            CHECK_EQ(x68k::loadState(m, bufMid, nMid, err), true);
-            m.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
-            m.write16(0xed0018, 0x0000, m68k::FC_SUPER_DATA); // IPL ROM が初期値を書く
-            CHECK_EQ(m.sram()[0x18], 0xa0);
-            // 違う番地を書く sram_boot= (std。起動装置の 2 バイトだけ) で読むと、その起動では差し替えない
-            x68k::Config stdCfg;
-            stdCfg.sramBootDevice = 0;
-            x68k::Machine m2(stdCfg);
-            memcpy(m2.sram(), kInit, sizeof kInit);
-            m2.setIplRom(rom.b, sizeof rom.b);
-            m2.powerOn();
-            CHECK_EQ(x68k::loadState(m2, bufMid, nMid, err), true);
-            m2.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
-            m2.write16(0xed0018, 0x9070, m68k::FC_SUPER_DATA);
-            CHECK_EQ(m2.sram()[0x18], 0x90);
-            CHECK_EQ(m2.sram()[0x19], 0x70);
-            m2.write8(0xed000d, 0xbf, m68k::FC_SUPER_DATA);
-            CHECK_EQ(m2.sram()[0x0d], 0xbf);
-            delete[] bufMid;
-        }
-        // 初期化の途中のステートを、保存したときと同じ番地に同じ値を書く設定で読めば、待っていた番地だけを差し替える。違う番地か
-        // 違う値を書く設定 (rom$ と ram$、rom$EA0020 と rom$FC0000 など) で読めば、その起動では差し替えない (次に電源を入れたときに書く)。読んだ SRAM が空なら、
-        // 今の設定の番地をすべて差し替える
-        x68k::Config ramCfg2;
-        ramCfg2.sramBootDevice = 0xb000;
-        ramCfg2.sramBootAddress = 0xed0100;
-        x68k::Config stdCfg2;
-        stdCfg2.sramBootDevice = 0;
-        // 空の SRAM で電源を入れ、識別子と、wrote の番地 (IPL ROM が書き終えた番地) を書いたところで保存する
-        auto midState = [&](const x68k::Config& cfg, std::initializer_list<uint32_t> wrote, bool magic,
-                            std::vector<uint8_t>& out) {
-            x68k::Machine src(cfg); // 空の SRAM
-            src.setIplRom(rom.b, sizeof rom.b);
-            src.powerOn();
-            src.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
-            if (magic)
-                for (int k = 0; k < 8; k++) src.write8(0xed0000 + k, kInit[k], m68k::FC_SUPER_DATA);
-            for (uint32_t a : wrote) src.write8(0xed0000 + a, 0x55, m68k::FC_SUPER_DATA);
-            out.resize(cap);
-            size_t len = 0;
-            CHECK_EQ(x68k::saveState(src, out.data(), cap, len), true);
-            out.resize(len);
-        };
-        auto loadInto = [&](std::vector<uint8_t>& state, x68k::Machine& m) {
-            memcpy(m.sram(), kInit, sizeof kInit);
-            m.setIplRom(rom.b, sizeof rom.b);
-            m.powerOn();
-            CHECK_EQ(x68k::loadState(m, state.data(), state.size(), err), true);
-            m.write8(0xe8e00d, 0x31, m68k::FC_SUPER_DATA);
-        };
-        // ゲストが offset に v を書いたあと、SRAM にある値
-        auto after = [](x68k::Machine& m, uint32_t offset, uint8_t v) {
-            m.write8(0xed0000 + offset, v, m68k::FC_SUPER_DATA);
-            return m.sram()[offset];
-        };
-        {
-            std::vector<uint8_t> st; // 同じ設定 (rom$) で、$ED000C と $ED000D を書き終えたところ
-            midState(romCfg, {0x0c, 0x0d}, true, st);
-            x68k::Machine m(romCfg);
-            loadInto(st, m);
-            CHECK_EQ(after(m, 0x0c, 0x77), 0x77); // 書き終えた番地は差し替えない
-            CHECK_EQ(after(m, 0x0d, 0x77), 0x77);
-            CHECK_EQ(after(m, 0x0e, 0x77), 0x00); // まだの番地は $EA0020 に
-            CHECK_EQ(after(m, 0x0f, 0x77), 0x20);
-            CHECK_EQ(after(m, 0x18, 0x77), 0xa0);
-        }
-        {
-            std::vector<uint8_t> st; // 同じ設定 (ram$) で、識別子だけを書いたところ
-            midState(ramCfg2, {}, true, st);
-            x68k::Machine m(ramCfg2);
-            loadInto(st, m);
-            CHECK_EQ(after(m, 0x11, 0x00), 0xed);
-            CHECK_EQ(after(m, 0x18, 0x00), 0xb0);
-        }
-        {
-            std::vector<uint8_t> st; // rom$ の途中 ($ED000C まで) を ram$ で読む: 差し替えない
-            midState(romCfg, {0x0c}, true, st);
-            x68k::Machine m(ramCfg2);
-            loadInto(st, m);
-            CHECK_EQ(after(m, 0x0d, 0x12), 0x12);
-            CHECK_EQ(after(m, 0x11, 0x34), 0x34);
-            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
-        }
-        {
-            std::vector<uint8_t> st; // ram$ の途中を rom$ で読む: 差し替えない
-            midState(ramCfg2, {}, true, st);
-            x68k::Machine m(romCfg);
-            loadInto(st, m);
-            CHECK_EQ(after(m, 0x0d, 0x12), 0x12);
-            CHECK_EQ(after(m, 0x10, 0x34), 0x34);
-            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
-        }
-        {
-            std::vector<uint8_t> st; // rom$EA0020 の途中を rom$FC0000 で読む: 書く番地は同じでも値が違うので差し替えない
-            midState(romCfg, {0x0c, 0x0d}, true, st);
-            x68k::Config romFcCfg;
-            romFcCfg.sramBootDevice = 0xa000;
-            romFcCfg.sramBootAddress = 0xfc0000;
-            x68k::Machine m(romFcCfg);
-            loadInto(st, m);
-            CHECK_EQ(after(m, 0x0e, 0x12), 0x12);
-            CHECK_EQ(after(m, 0x0f, 0x34), 0x34);
-            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
-        }
-        {
-            std::vector<uint8_t> st; // std の途中を rom$ で読む: 差し替えない
-            midState(stdCfg2, {}, true, st);
-            x68k::Machine m(romCfg);
-            loadInto(st, m);
-            CHECK_EQ(after(m, 0x0d, 0xbf), 0xbf);
-            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
-        }
-        {
-            std::vector<uint8_t> st; // 初期化を終えたステートは、同じ設定で読んでも差し替えない
-            x68k::Machine src(romCfg);
-            memcpy(src.sram(), kInit, sizeof kInit);
-            src.setIplRom(rom.b, sizeof rom.b);
-            src.powerOn();
-            st.resize(cap);
-            size_t len = 0;
-            CHECK_EQ(x68k::saveState(src, st.data(), cap, len), true);
-            st.resize(len);
-            x68k::Machine m(romCfg);
-            loadInto(st, m);
-            CHECK_EQ(after(m, 0x0d, 0x34), 0x34);
-            CHECK_EQ(after(m, 0x18, 0x90), 0x90);
-        }
-        {
-            std::vector<uint8_t> st; // 空の SRAM のステート (版 28) は、違う設定で読んでも今の設定の番地をすべて差し替える
-            midState(romCfg, {}, false, st);
-            x68k::Machine m(ramCfg2);
-            loadInto(st, m);
-            CHECK_EQ(after(m, 0x11, 0x00), 0xed);
-            CHECK_EQ(after(m, 0x18, 0x00), 0xb0);
-        }
-        delete[] bufValid;
-        delete[] bufEmpty;
     }
     // sram_boot=scsi2: 番地はつながっている SCSI で決める。外付けボードがあれば $EA0028、内蔵 SCSI だけなら $FC0008、
     // どちらもなければ (scsi_ex=on でボードの ROM が読めなかったときも) SRAM を変えない
@@ -837,6 +630,487 @@ void testSramMemorySize() {
             static const uint8_t kExternal[4] = {0x00, 0xea, 0x00, 0x28};
             for (int k = 0; k < 4; k++) CHECK_EQ(m.sram()[0x0c + k], kExternal[k]);
         }
+    }
+}
+
+// 空の SRAM の初期化。IPL ROM の代わりに、記録した書き込み (2026-12-27) をバスから書く。番地と順番は記録のとおり。
+// $ED001A〜$ED005A の値は仮のもので、あとの区間の一部は省いた
+struct SramWrites {
+    x68k::Machine& m;
+    int left; // あと何バイト書いたら止めるか (途中で電源を切る試験)。負なら止めない
+    void gate(uint8_t v) {
+        if (left != 0) m.write8(0xe8e00d, v, m68k::FC_SUPER_DATA);
+    }
+    void put(uint32_t offset, uint8_t v) {
+        if (left == 0) return;
+        if (left > 0) left--;
+        m.write8(0xed0000 + offset, v, m68k::FC_SUPER_DATA);
+    }
+    void put32(uint32_t offset, uint32_t v) {
+        for (int i = 0; i < 4; i++) put(offset + (uint32_t)i, (uint8_t)(v >> (24 - 8 * i)));
+    }
+};
+
+enum class InitRom { V10, XVI, X68030, V16 }; // Compact の書き込みは XVI と同じ
+
+uint32_t initRomMemory(InitRom rom, uint32_t ram) {
+    return rom == InitRom::V10 ? 0x100000 : rom == InitRom::XVI ? 0x200000 : rom == InitRom::X68030 ? 0x400000 : ram;
+}
+
+// IPL ROM と同じく、識別子があれば初期化しない。stopAfter バイト書いたら止める (負なら止めない)。
+// 戻り値は、最初の許可の区間で (止めなければ) 書くバイト数。1.6 があとで書き直す分は数えない
+int initSram(x68k::Machine& m, InitRom rom, int stopAfter = -1) {
+    static const uint8_t kMagic[8] = {0x82, 0x77, '6', '8', '0', '0', '0', 'W'};
+    if (memcmp(m.sram(), kMagic, 8) == 0) return 0;
+    SramWrites w{m, stopAfter};
+    w.gate(0x31);
+    int count = 0;
+    const auto head = [&](uint32_t memory) {
+        for (int i = 0; i < 8; i++) w.put((uint32_t)i, kMagic[i]);
+        w.put32(0x08, memory);
+        w.put32(0x0c, rom == InitRom::V10 ? 0x00bffffc : 0x00fc0000);
+        w.put32(0x10, 0x00ed0100);
+        w.put32(0x14, 0xffffffff);
+        w.put(0x18, 0);
+        w.put(0x19, 0);
+        for (uint32_t i = 0x1a; i <= 0x5a; i++) w.put(i, 0x4e);
+        count += 0x5b;
+    };
+    if (rom == InitRom::X68030 || rom == InitRom::V16) {
+        for (uint32_t i = 0; i < 0x100; i++) w.put(i, 0);
+        count += 0x100;
+    }
+    head(rom == InitRom::V16 ? 0xc00000 : initRomMemory(rom, m.config().ramSize));
+    if (rom == InitRom::V16) {
+        w.put32(0x08, m.config().ramSize);
+        w.put32(0x0c, 0x00fc0000);
+        w.put(0x5a, 0);
+        count += 9;
+    }
+    w.put(0x100, 0);
+    w.put(0x101, 0);
+    count += 2;
+    w.gate(0x00);
+    if (rom == InitRom::V16) { // あとで、今の値をそのまま書き直す
+        w.gate(0x31);
+        for (uint32_t i = 0; i < 0x2710; i++) w.put(i, m.sram()[i]);
+        w.gate(0x00);
+    }
+    return count;
+}
+
+uint32_t sram32(x68k::Machine& m, uint32_t o) {
+    return (uint32_t)m.sram()[o] << 24 | (uint32_t)m.sram()[o + 1] << 16 | (uint32_t)m.sram()[o + 2] << 8 | m.sram()[o + 3];
+}
+uint32_t sram16(x68k::Machine& m, uint32_t o) { return (uint32_t)m.sram()[o] << 8 | m.sram()[o + 1]; }
+
+struct SramCase {
+    InitRom rom;
+    int cpu;
+    uint32_t ram;
+    bool fix;
+    int32_t device; // sram_boot= (-1 なら指定なし)
+    uint8_t fill;   // 空の SRAM の中身
+};
+
+x68k::Config sramConfig(const SramCase& k) {
+    x68k::Config c;
+    CHECK_EQ(c.setCpu(k.cpu), true);
+    c.ramSize = k.ram;
+    c.fixSramMemorySize = k.fix;
+    c.sramBootDevice = k.device;
+    c.sramBootAddress = k.device == 0xb000 ? 0xed0200 : 0xea0020;
+    return c;
+}
+
+// 初期化のあとの値
+void checkSramSettings(x68k::Machine& m, const SramCase& k) {
+    const uint32_t init = initRomMemory(k.rom, k.ram);
+    CHECK_EQ(sram32(m, 0x08), k.fix ? k.ram : init);
+    CHECK_EQ(sram16(m, 0x18), k.device < 0 ? 0 : k.device);
+    CHECK_EQ(sram32(m, 0x0c), k.device == 0xa000 ? 0xea0020 : k.rom == InitRom::V10 ? 0xbffffc : 0xfc0000);
+    CHECK_EQ(sram32(m, 0x10), k.device == 0xb000 ? 0xed0200 : 0xed0100);
+    CHECK_EQ(m.sram()[0x90], k.cpu == 68060 ? 3 : k.rom == InitRom::X68030 || k.rom == InitRom::V16 ? 0 : k.fill);
+    CHECK_EQ(m.sram()[0x1a], 0x4e); // ほかの初期値もそろっている
+    CHECK_EQ(m.sram()[0x59], 0x4e);
+    CHECK_EQ(m.sramDirty(), true);
+}
+
+// SWITCH.X のように、初期化のあとに書く
+void userWritesSram(x68k::Machine& m) {
+    SramWrites w{m, -1};
+    w.gate(0x31);
+    w.put32(0x08, 0x00300000);
+    w.put32(0x0c, 0x00e90000);
+    w.put32(0x10, 0x00ed0300);
+    w.put(0x18, 0x90);
+    w.put(0x19, 0x70);
+    w.put(0x90, 1);
+    w.gate(0x00);
+}
+void checkUserSram(x68k::Machine& m) {
+    CHECK_EQ(sram32(m, 0x08), 0x300000);
+    CHECK_EQ(sram32(m, 0x0c), 0xe90000);
+    CHECK_EQ(sram32(m, 0x10), 0xed0300);
+    CHECK_EQ(sram16(m, 0x18), 0x9070);
+    CHECK_EQ(m.sram()[0x90], 1);
+}
+
+std::vector<SramCase> sramCases() {
+    std::vector<SramCase> v;
+    const struct { InitRom rom; int cpu; } kMachines[] = {{InitRom::V10, 68000}, {InitRom::XVI, 68000}, {InitRom::X68030, 68030},
+                                                         {InitRom::X68030, 68060}, {InitRom::V16, 68060}};
+    for (const auto& k : kMachines) {
+        if (k.cpu != 68000 && !x68k::Config::has020()) continue;
+        for (uint32_t mb : {2u, 4u, 12u})
+            for (int fix = 0; fix < 2; fix++)
+                for (int32_t device : {-1, 0, 0x9070, 0xa000, 0xb000})
+                    v.push_back({k.rom, k.cpu, mb << 20, fix != 0, device, (uint8_t)(mb == 4 ? 0xff : 0x00)});
+    }
+    return v;
+}
+
+void testSramInit() {
+    for (const SramCase& k : sramCases()) {
+        const int before = failures;
+        x68k::Machine m(sramConfig(k));
+        memset(m.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+        m.powerOn();
+        initSram(m, k.rom);
+        checkSramSettings(m, k);
+        userWritesSram(m);
+        checkUserSram(m);
+        // 電源を入れ直すと、中身のある SRAM として扱う ($ED0090 は変えない)
+        m.powerOn();
+        CHECK_EQ(initSram(m, k.rom), 0);
+        CHECK_EQ(sram32(m, 0x08), k.fix ? k.ram : 0x300000);
+        CHECK_EQ(sram16(m, 0x18), k.device < 0 ? 0x9070 : k.device);
+        CHECK_EQ(m.sram()[0x90], 1);
+        if (failures != before) printf("  rom %d cpu %d ram %x fix %d device %x\n", (int)k.rom, k.cpu, k.ram, k.fix, k.device);
+    }
+}
+
+// 初期化の途中のどこで電源を入れ直しても、最後は同じ値になる
+void testSramInitPowerCycle() {
+    for (const SramCase& k : sramCases()) {
+        if (k.ram != 0x400000 || (k.device != 0xa000 && k.device != -1)) continue;
+        const int before = failures;
+        x68k::Machine m(sramConfig(k));
+        memset(m.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+        m.powerOn();
+        const int total = initSram(m, k.rom);
+        for (int stop = 1; stop <= total; stop++) {
+            memset(m.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+            m.powerOn();
+            initSram(m, k.rom, stop);
+            m.powerOn();
+            initSram(m, k.rom);
+            checkSramSettings(m, k);
+            if (failures != before) {
+                printf("  rom %d cpu %d fix %d device %x stop %d\n", (int)k.rom, k.cpu, k.fix, k.device, stop);
+                break;
+            }
+        }
+    }
+    // 起動装置の初期値が 0 でないとき: sram_boot= の指定がなければそのまま、std (0) を指定すれば 0 にする
+    for (int32_t device : {-1, 0}) {
+        x68k::Machine b(sramConfig({InitRom::V10, 68000, 0x400000, true, device, 0xff}));
+        memset(b.sram(), 0xff, x68k::Machine::SRAM_SIZE);
+        b.powerOn();
+        initSram(b, InitRom::V10, 0x5b); // 許可を閉じる前まで
+        SramWrites bw{b, -1};
+        bw.put(0x18, 0x90);
+        bw.put(0x19, 0x70);
+        bw.gate(0x00);
+        CHECK_EQ(sram16(b, 0x18), device < 0 ? 0x9070 : 0);
+        CHECK_EQ(sram32(b, 0x08), 0x400000);
+    }
+    // sram_boot=scsi2: 番地はつながっている SCSI で決まる。どちらもなければ、IPL ROM が書いた値のまま
+    static uint8_t scsiRom[x68k::Machine::SCSI_ROM_SIZE];
+    memset(scsiRom, 0x4e, sizeof scsiRom);
+    for (int scsi = 0; scsi < 3; scsi++) { // 0 = なし、1 = 内蔵、2 = 内蔵と外付け
+        x68k::Config c;
+        c.sramBootDevice = 0xa000;
+        c.sramBootScsiId = 2;
+        x68k::Machine b(c);
+        if (scsi >= 1) CHECK_EQ(b.setScsiRom(scsiRom, sizeof scsiRom), true);
+        if (scsi == 2) CHECK_EQ(b.setScsiExRom(scsiRom, 8192), true);
+        b.powerOn();
+        initSram(b, InitRom::V10);
+        CHECK_EQ(sram16(b, 0x18), scsi == 0 ? 0 : 0xa000);
+        CHECK_EQ(sram32(b, 0x0c), scsi == 0 ? 0xbffffc : scsi == 1 ? 0xfc0008 : 0xea0028);
+        CHECK_EQ(sram32(b, 0x08), 0x400000);
+    }
+    // 許可を開けて閉じただけ、識別子のない書き込みだけでは、何も入れない
+    x68k::Machine m;
+    m.powerOn();
+    SramWrites w{m, -1};
+    w.gate(0x31);
+    w.put(0x40, 0x12);
+    w.gate(0x00);
+    CHECK_EQ(sram32(m, 0x08), 0);
+    initSram(m, InitRom::V10);
+    CHECK_EQ(sram32(m, 0x08), 0x400000);
+}
+
+// 空の SRAM で電源を入れたあとに、環境が中身のある SRAM を写す (libretro 版の起動の順番)。中身のある SRAM として扱う
+void testSramCopiedAfterPowerOn() {
+    for (const SramCase& k : sramCases()) {
+        if (k.ram != 0x400000) continue;
+        const int before = failures;
+        // 保存してあった SRAM: 初期化のあと、利用者が書いたもの
+        x68k::Machine saved(sramConfig(k));
+        saved.powerOn();
+        initSram(saved, k.rom);
+        userWritesSram(saved);
+        saved.sram()[0x3000] = 0xa5; // IPL ROM が書かない所の、利用者のデータ
+        // 電源を入れ直したあとの、あるべき中身
+        x68k::Machine want(sramConfig(k));
+        memcpy(want.sram(), saved.sram(), x68k::Machine::SRAM_SIZE);
+        want.powerOn();
+        x68k::Machine count(sramConfig(k));
+        count.powerOn();
+        const int total = initSram(count, k.rom);
+        const bool clears = k.rom == InitRom::X68030 || k.rom == InitRom::V16; // 先に $100 バイトを 0 にする
+        const int id = clears ? 0x100 : 0;
+        // 写すまでに CPU が書いたバイト数: 何もしない、識別子の途中まで、識別子がそろった、許可が閉じる直前、初期化が終わった
+        for (int ran : {0, id + 7, id + 8, total, -1}) {
+            for (int cycle = 0; cycle < 2; cycle++) { // 写したあとに電源を入れ直すか
+                x68k::Machine m(sramConfig(k));
+                memset(m.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+                m.powerOn();
+                if (ran) initSram(m, k.rom, ran);
+                memcpy(m.sram(), saved.sram(), x68k::Machine::SRAM_SIZE);
+                if (cycle) {
+                    m.powerOn();
+                    CHECK_EQ(initSram(m, k.rom), 0); // 識別子が残っている
+                    CHECK_EQ(sram32(m, 0x08), k.fix ? k.ram : 0x300000);
+                    CHECK_EQ(sram16(m, 0x18), k.device < 0 ? 0x9070 : k.device);
+                    CHECK_EQ(m.sram()[0x90], 1);
+                    CHECK_EQ(m.sram()[0x59], 0x4e);
+                    CHECK_EQ(memcmp(m.sram(), want.sram(), x68k::Machine::SRAM_SIZE), 0);
+                }
+                // 入れ直さなくても、利用者があとで書いた値は変えない
+                userWritesSram(m);
+                checkUserSram(m);
+                CHECK_EQ(memcmp(m.sram(), saved.sram(), 8), 0);
+            }
+        }
+        // CPU が何バイト書いたところで写しても、電源を入れ直すと、写した中身が残る
+        for (int stop = 1; stop <= total && failures == before; stop++) {
+            x68k::Machine m(sramConfig(k));
+            memset(m.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+            m.powerOn();
+            initSram(m, k.rom, stop);
+            memcpy(m.sram(), saved.sram(), x68k::Machine::SRAM_SIZE);
+            m.powerOn();
+            CHECK_EQ(memcmp(m.sram(), want.sram(), x68k::Machine::SRAM_SIZE), 0);
+            if (failures != before) printf("  stop %d\n", stop);
+        }
+        // 識別子がそろってから許可が閉じるまで
+        for (int stop : {id + 8, total}) {
+            // 違うのが 1 バイトだけでも、写されたと分かる。CPU がそのバイトを書いたあとでも同じ
+            for (bool overwritten : {false, true}) {
+                x68k::Machine m(sramConfig(k));
+                memset(m.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+                m.powerOn();
+                initSram(m, k.rom, stop);
+                m.sram()[x68k::Machine::SRAM_SIZE - 1] ^= 0xff;
+                if (overwritten) SramWrites{m, -1}.put(x68k::Machine::SRAM_SIZE - 1, k.fill);
+                m.powerOn();
+                CHECK_EQ(initSram(m, k.rom), 0);
+                CHECK_EQ(m.sram()[x68k::Machine::SRAM_SIZE - 1], overwritten ? k.fill : (uint8_t)~k.fill);
+            }
+            // 写したあとに許可が閉じても、設定の値は入れない (次に電源を入れたときに入る)
+            {
+                x68k::Machine m(sramConfig(k));
+                m.powerOn();
+                initSram(m, k.rom, stop);
+                memcpy(m.sram(), saved.sram(), x68k::Machine::SRAM_SIZE);
+                SramWrites{m, -1}.gate(0x00);
+                CHECK_EQ(memcmp(m.sram(), saved.sram(), x68k::Machine::SRAM_SIZE), 0);
+                m.powerOn();
+                CHECK_EQ(memcmp(m.sram(), want.sram(), x68k::Machine::SRAM_SIZE), 0);
+            }
+            // 空の SRAM を写したら、次の初期化で設定の値が入る (電源を入れ直しても、入れ直さなくても)
+            for (bool cycle : {false, true}) {
+                x68k::Machine m(sramConfig(k));
+                memset(m.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+                m.powerOn();
+                initSram(m, k.rom, stop);
+                memset(m.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+                if (cycle) m.powerOn();
+                initSram(m, k.rom);
+                checkSramSettings(m, k);
+            }
+        }
+        if (failures != before) printf("  rom %d cpu %d fix %d device %x\n", (int)k.rom, k.cpu, k.fix, k.device);
+    }
+}
+
+// ステートの中の、SRAM の次の場所。SRAM の最後のバイトだけを変えて保存し、違う所から探す
+size_t sramStateSpace(x68k::Machine& m, uint32_t version) {
+    std::vector<uint8_t> a(x68k::stateSize(m)), b(a.size());
+    size_t n = 0;
+    CHECK_EQ(x68k::saveState(m, a.data(), a.size(), n, version), true);
+    uint8_t& last = m.sram()[x68k::Machine::SRAM_SIZE - 1];
+    last ^= 0xff;
+    CHECK_EQ(x68k::saveState(m, b.data(), b.size(), n, version), true);
+    last ^= 0xff;
+    size_t i = 64; // ヘッダ (CRC がある) の次から
+    while (i < n && a[i] == b[i]) i++;
+    CHECK_EQ(i < n, true);
+    return i + 1;
+}
+
+// 中身を書き換えたステートの CRC-32 (+56) を直す
+void fixStateCrc(uint8_t* data, size_t size) {
+    uint32_t crc = 0xffffffff;
+    for (size_t i = 64; i < size; i++) {
+        crc ^= data[i];
+        for (int k = 0; k < 8; k++) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+    crc = ~crc;
+    for (int i = 0; i < 4; i++) data[56 + i] = (uint8_t)(crc >> (8 * i));
+}
+
+void testSramInitState() {
+    const SramCase k = {InitRom::V10, 68000, 0x400000, true, 0xa000, 0xff};
+    std::vector<uint8_t> file(32 << 20);
+    uint8_t junk = 0;
+    const auto save = [&](x68k::Machine& m, uint32_t version) {
+        size_t n = 0;
+        CHECK_EQ(x68k::saveState(m, file.data(), file.size(), n, version), true);
+        // 前の版のこの場所に何が入っていても、結果は変わらない
+        if (!x68k::stateHasSramInit(version)) {
+            const size_t bytes = version < x68k::STATE_SRAM_BOOT ? 2 : 2 + x68k::STATE_SRAM_BOOT_BYTES;
+            memset(&file[sramStateSpace(m, version)], junk, bytes);
+            fixStateCrc(file.data(), n);
+        }
+        return n;
+    };
+    const auto load = [&](x68k::Machine& m, size_t n) {
+        const char* why = nullptr;
+        CHECK_EQ(x68k::loadState(m, file.data(), n, why), true);
+        if (why) printf("  %s\n", why);
+    };
+    const uint32_t versions[] = {27, 28, 30, 31, 32, 33, x68k::STATE_VERSION};
+    for (uint32_t version : versions) {
+        for (int fill : {0x00, 0x01, 0xff}) {
+            junk = (uint8_t)fill;
+            // 初期化の前に保存した
+            x68k::Machine a(sramConfig(k));
+            memset(a.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+            a.powerOn();
+            size_t n = save(a, version);
+            {
+                x68k::Machine b(sramConfig(k)); // 識別子があり、初期化の終わった Machine に読む
+                b.powerOn();
+                initSram(b, k.rom);
+                load(b, n);
+                initSram(b, k.rom);
+                checkSramSettings(b, k);
+            }
+            // 初期化が終わって、利用者が書いたあとに保存した
+            initSram(a, k.rom);
+            userWritesSram(a);
+            n = save(a, version);
+            {
+                x68k::Machine b(sramConfig(k)); // 初期化の前の Machine に読む
+                memset(b.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+                b.powerOn();
+                load(b, n);
+                checkUserSram(b);
+                userWritesSram(b);
+                checkUserSram(b);
+            }
+        }
+    }
+    // 前の版で、識別子を書いたあと、許可を閉じる前に保存した。初期化は終わっているとみなし、書かれた値を変えない
+    for (uint32_t version : {27u, 28u, 30u, 31u, 33u}) {
+        x68k::Machine a(sramConfig(k));
+        memset(a.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+        a.powerOn();
+        initSram(a, k.rom, 0x5b);
+        junk = 0xff;
+        const size_t n = save(a, version);
+        x68k::Machine b(sramConfig(k));
+        b.powerOn();
+        load(b, n);
+        SramWrites{b, -1}.gate(0x00);
+        CHECK_EQ(sram32(b, 0x08), 0x100000);
+        CHECK_EQ(sram16(b, 0x18), 0);
+        CHECK_EQ(sram32(b, 0x0c), 0xbffffc);
+        userWritesSram(b);
+        checkUserSram(b);
+    }
+    // 初期化の途中 (識別子を書いたあと) に保存した。続きを書いて、許可を閉じる
+    for (uint32_t version : {32u, x68k::STATE_VERSION}) {
+        for (int stop : {8, 10, 0x19, 0x5b}) {
+            x68k::Machine a(sramConfig(k));
+            memset(a.sram(), k.fill, x68k::Machine::SRAM_SIZE);
+            a.powerOn();
+            initSram(a, k.rom, stop);
+            const size_t n = save(a, version);
+            x68k::Machine b(sramConfig(k));
+            b.powerOn();
+            load(b, n);
+            SramWrites w{b, -1};
+            w.put32(0x08, 0x00100000);
+            w.put(0x200, 0x5a); // 設定で決まらない番地。許可も復元されていれば残る
+            w.gate(0x00);
+            CHECK_EQ(b.sram()[0x200], 0x5a);
+            CHECK_EQ(sram32(b, 0x08), k.ram);
+            CHECK_EQ(sram16(b, 0x18), 0xa000);
+            CHECK_EQ(sram32(b, 0x0c), 0xea0020);
+            userWritesSram(b);
+            checkUserSram(b);
+            // 途中のステートを読んだあとに電源を入れ直す
+            load(b, n);
+            b.powerOn();
+            initSram(b, k.rom);
+            checkSramSettings(b, k);
+            // 中身のある SRAM を、途中のステートを読んだあとに写すか (0)、写してから保存して読む (1)。どちらも、電源を
+            // 入れ直しても、許可が閉じても、写した中身が残る
+            x68k::Machine saved(sramConfig(k));
+            saved.powerOn();
+            initSram(saved, k.rom);
+            userWritesSram(saved);
+            saved.sram()[0x3000] = 0xa5;
+            x68k::Machine want(sramConfig(k));
+            memcpy(want.sram(), saved.sram(), x68k::Machine::SRAM_SIZE);
+            want.powerOn();
+            for (int when = 0; when < 2; when++) {
+                for (bool closes : {false, true}) {
+                    x68k::Machine c(sramConfig(k)), d(sramConfig(k));
+                    c.powerOn();
+                    d.powerOn();
+                    initSram(c, k.rom, stop);
+                    if (when == 1) memcpy(c.sram(), saved.sram(), x68k::Machine::SRAM_SIZE);
+                    load(d, save(c, version));
+                    if (when == 0) memcpy(d.sram(), saved.sram(), x68k::Machine::SRAM_SIZE);
+                    if (closes) {
+                        SramWrites{d, -1}.gate(0x00);
+                        CHECK_EQ(memcmp(d.sram(), saved.sram(), x68k::Machine::SRAM_SIZE), 0);
+                    }
+                    d.powerOn();
+                    CHECK_EQ(memcmp(d.sram(), want.sram(), x68k::Machine::SRAM_SIZE), 0);
+                }
+            }
+        }
+    }
+    // 前の版で、識別子がそろってから許可が閉じるまでに保存した。容量と起動装置は、次に電源を入れたときに入る
+    for (uint32_t version : {27u, 28u, 30u, 31u, 33u}) {
+        x68k::Machine a(sramConfig(k)), b(sramConfig(k));
+        a.powerOn();
+        initSram(a, k.rom, 0x5b);
+        load(b, save(a, version));
+        SramWrites{b, -1}.gate(0x00);
+        b.powerOn();
+        CHECK_EQ(initSram(b, k.rom), 0); // SRAM は消えない
+        CHECK_EQ(sram32(b, 0x08), k.ram);
+        CHECK_EQ(sram16(b, 0x18), 0xa000);
+        CHECK_EQ(sram32(b, 0x0c), 0xea0020);
     }
 }
 
@@ -1203,11 +1477,16 @@ void testOldStopState() {
     m68k::Registers r;
     m.getRegisters(r);
     CHECK_EQ(r.pc, 0x10000); // 止まっている間は STOP 自身の番地
-    // 版 28 の並びで書けば、元のファイルと同じになる
+    // 版 28 の並びで書けば、元のファイルと同じになる。違ってよいのは、空の SRAM の初期化の状態の場所 (12 バイト。版 31 までの
+    // 値は使わず、0 を書く) と、そのために変わる中身の CRC (+56 の 4 バイト) だけ
     std::vector<uint8_t> back(x68k::stateSize(m));
     size_t n = 0;
     CHECK_EQ(x68k::saveState(m, back.data(), back.size(), n, 28), true);
     back.resize(n);
+    CHECK_EQ(back.size(), old.size());
+    const size_t space = sramStateSpace(m, 28);
+    for (size_t i = 0; i < 2 + x68k::STATE_SRAM_BOOT_BYTES && space + i < old.size(); i++) old[space + i] = 0;
+    for (size_t i = 56; i < 60; i++) back[i] = old[i];
     CHECK_EQ(back == old, true);
     checkWake(m);
 }
@@ -1647,25 +1926,203 @@ void testCrtcMirrorAndRasterCopy() {
     delete v;
 }
 
-void testTvramSimultaneousWrite() {
-    x68k::Video* v = new x68k::Video;
-    v->reset();
-    // R21: 同時アクセス (bit8) でプレーン 0 と 2 (bit4、bit6) に書く
-    v->crtcWrite(0x2a, 0x01);
-    v->crtcWrite(0x2b, 0x50);
-    v->tvramWrite(0x10, 0xaa);
-    CHECK_EQ(v->tvramRead(0x10), 0xaa);
-    CHECK_EQ(v->tvramRead(0x20010), 0x00);
-    CHECK_EQ(v->tvramRead(0x40010), 0xaa);
-    // ビットマスク (bit9): R23 の 1 のビットは書き換えない
-    v->crtcWrite(0x2a, 0x02);
-    v->crtcWrite(0x2e, 0xf0);
-    v->tvramWrite(0x10, 0x55);
-    CHECK_EQ(v->tvramRead(0x10), 0xa5);
-    // R20、R21 は読める
-    CHECK_EQ(v->crtcRead(0x2a), 0x02);
-    CHECK_EQ(v->crtcRead(0x00), 0x00);
-    delete v;
+// H-SYNC (GPIP7) は、水平同期パルスの間だけ 1: ラスタの始まりから (R01 + 1) x 8 ドット。1 命令ずつ進めて、1 だった時間の割合と、
+// 1 になった回数、R09 のラスタの始まりで 1 になることを見る
+void checkHsync(uint16_t r20, uint16_t r00, uint16_t r01, uint16_t r02, uint16_t r03, int width) {
+    x68k::Machine m;
+    Rom rom;
+    runRom(m, rom, 0);
+    x68k::Video& v = m.video();
+    auto crtc = [&](uint32_t n, uint16_t val) {
+        v.crtcWrite(n * 2, (uint8_t)(val >> 8));
+        v.crtcWrite(n * 2 + 1, (uint8_t)val);
+    };
+    crtc(0, r00);
+    crtc(1, r01);
+    crtc(2, r02);
+    crtc(3, r03);
+    crtc(9, 100);
+    crtc(20, r20);
+    m.run(20000); // 前の設定のラスタが終わるまで
+    const uint64_t dots = v.horizontalTotalDots();
+    uint64_t high = 0;
+    int rises = 0, rasters = 0;
+    bool h = m.mfp().gpip(x68k::Mfp::GPIP_HSYNC), c = m.mfp().gpip(x68k::Mfp::GPIP_CIRQ);
+    const uint64_t start = m.cpu().cycles();
+    uint64_t now = start;
+    while (now - start < 1000000) {
+        m.run(1);
+        const uint64_t next = m.cpu().cycles();
+        const bool h2 = m.mfp().gpip(x68k::Mfp::GPIP_HSYNC), c2 = m.mfp().gpip(x68k::Mfp::GPIP_CIRQ);
+        if (h) high += next - now;
+        if (h2 && !h) rises++;
+        if (c && !c2) {
+            rasters++;
+            if (width <= r00) CHECK_EQ(h2 && !h, true); // ラスタの始まりで、両方が同時に変わる
+        }
+        h = h2;
+        c = c2;
+        now = next;
+    }
+    const double lines = (double)(now - start) * v.dotClock() / (16000000.0 * (double)dots);
+    const double got = (double)high / (double)(now - start), want = width > r00 ? 1.0 : (double)width / (r00 + 1);
+    if (got < want - 0.005 || got > want + 0.005) printf("  R00 %x R01 %x: high %f, want %f\n", r00, r01, got, want);
+    CHECK_EQ(got >= want - 0.005 && got <= want + 0.005, true);
+    const double wantRises = width > r00 ? 0 : lines;
+    if (rises < wantRises - 2 || rises > wantRises + 2) printf("  R00 %x R01 %x: rises %d, lines %f\n", r00, r01, rises, lines);
+    CHECK_EQ(rises >= wantRises - 2 && rises <= wantRises + 2, true);
+    CHECK_EQ(rasters >= 2, true);
+}
+
+void testHsyncPulse() {
+    checkHsync(0x16, 0x89, 0x0e, 0x1c, 0x7c, 15);     // 768x512
+    checkHsync(0x10, 0x2d, 0x04, 0x06, 0x26, 5);      // 256x256 (31kHz)
+    checkHsync(0x00, 0x25, 0x01, 0x00, 0x20, 2);      // 256x256 (15kHz)
+    checkHsync(0x16, 0x89, 0xff0e, 0x1c, 0x7c, 15);   // R01 の bit15-8 は見ない
+    checkHsync(0x16, 0x89, 0x40, 0x1c, 0x7c, 0x41);   // パルスの終わりが表示の始まりよりあと
+    checkHsync(0x16, 0x89, 0x80, 0x1c, 0x7c, 0x81);   // パルスの終わりが表示の終わりよりあと
+    checkHsync(0x16, 0x89, 0x0e, 0x7c, 0x1c, 15);     // 水平表示期間がない
+    checkHsync(0x16, 0x89, 0x0e, 0x1c, 0xff, 15);     // 表示がラスタの終わりまで続く
+    checkHsync(0x16, 0x89, 0x89, 0x1c, 0x7c, 0x8a);   // パルスがラスタの長さと同じ (1 のまま)
+}
+
+// CPU から CRTC に書いてラスタコピーをする。転送は、水平表示期間の終わりの bit3、R21、R22 で決まる
+// (実機で測れたことと未確認のことは、machine.cpp の ioWrite() の注釈)。
+// GPIP7 (H-SYNC) は水平同期パルスの間だけ 1 なので、R01 と R02 を、パルスの終わりと表示の始まりが同じ位置になるように変えて、
+// ラスタの前半の帰線期間 (1) と表示期間 (0) を見分ける
+void testRasterCopyFromCpu() {
+    x68k::Machine m;
+    Rom rom;
+    auto waitBlank = [&] { rom.code({0x4a39, 0x00e8, 0x8001, 0x6af8}); };   // tst.b $e88001 / bpl.s (1 になるまで)
+    auto waitDisplay = [&] { rom.code({0x4a39, 0x00e8, 0x8001, 0x6bf8}); }; // tst.b $e88001 / bmi.s (0 になるまで)
+    auto r22 = [&](uint16_t v) { rom.code({0x33fc, v, 0x00e8, 0x002c}); };  // move.w #v,$e8002c
+    auto port = [&](uint16_t v) { rom.code({0x33fc, v, 0x00e8, 0x0480}); }; // move.w #v,$e80480
+    rom.code({0x33fc, 0x003f, 0x00e8, 0x0002}); // move.w #$3f,$e80002 (R01)
+    rom.code({0x33fc, 0x0040, 0x00e8, 0x0004}); // move.w #$40,$e80004 (R02)
+    // ラスタ $00-$7F (4 ラインずつの番号) の先頭の語に、番号 + 1 を書く
+    rom.code({0x41f9, 0x00e0, 0x0000, // lea $e00000,a0
+              0x7801,                 // moveq #1,d4
+              0x3084,                 // loop: move.w d4,(a0)
+              0x41e8, 0x0200,         // lea $200(a0),a0
+              0x5244,                 // addq.w #1,d4
+              0x0c44, 0x0081,         // cmpi.w #$81,d4
+              0x66f2});               // bne.s loop
+    rom.code({0x33fc, 0x0001, 0x00e8, 0x002a}); // move.w #1,$e8002a (R21: プレーン 0)
+    // 表示期間に指示する: 書いた直後は転送しておらず、次の水平帰線期間に入ると転送してある
+    r22(0x00f0);
+    waitBlank();
+    waitDisplay();
+    port(8);
+    rom.code({0x3039, 0x00e1, 0xe000}); // move.w $e1e000,d0 (ラスタ $F0)
+    waitBlank();
+    rom.code({0x3239, 0x00e1, 0xe000}); // move.w $e1e000,d1
+    port(0);
+    // 水平帰線期間の途中で指示する: 次の水平帰線期間に転送する
+    r22(0x01f1);
+    waitDisplay();
+    waitBlank();
+    port(8);
+    rom.code({0x13f9, 0x00e8, 0x8001, 0x0000, 0x4006}); // move.b $e88001,$4006 (まだ水平帰線期間の中か)
+    waitDisplay();
+    rom.code({0x3439, 0x00e1, 0xe200}); // move.w $e1e200,d2 (ラスタ $F1)
+    waitBlank();
+    rom.code({0x3639, 0x00e1, 0xe200}); // move.w $e1e200,d3
+    port(0);
+    // 表示期間に bit3 を 1 にして、水平帰線期間より前に 0 に戻すと、転送しない
+    r22(0x02f2);
+    waitDisplay();
+    port(8);
+    port(0);
+    waitBlank();
+    waitDisplay();
+    // bit3 を 1 にしたままにすると、CRTC に何も書かなくても、水平帰線期間ごとに繰り返す。転送元だけを変えて確かめる
+    r22(0x03f3);
+    port(8);
+    waitBlank();
+    waitDisplay();
+    rom.code({0x33f9, 0x00e1, 0xe600, 0x0000, 0x4008}); // move.w $e1e600,$4008 (ラスタ $F3。1 回目の転送)
+    rom.code({0x33fc, 0x1234, 0x00e0, 0x0600}); // move.w #$1234,$e00600 (ラスタ 3)
+    waitBlank();
+    waitDisplay();
+    // bit3 を 1 にしたまま表示期間に R22 を書き換える: 書いた直後は転送しておらず、次の水平帰線期間に入ると転送してある
+    r22(0x04f4);
+    rom.code({0x33fc, 0x0004, 0x00e0, 0x0600}); // move.w #4,$e00600 (ラスタ 3 を元に戻す)
+    rom.code({0x33f9, 0x00e1, 0xe800, 0x0000, 0x4000}); // move.w $e1e800,$4000 (ラスタ $F4)
+    waitBlank();
+    rom.code({0x33f9, 0x00e1, 0xe800, 0x0000, 0x4002}); // move.w $e1e800,$4002
+    // bit3 を 1 にしたまま表示期間に R21 を書き換える: 次の水平帰線期間には、書き換えたあとのプレーンだけを転送する (実機では未確認)
+    rom.code({0x33fc, 0x0077, 0x00e2, 0x0a00}); // move.w #$77,$e20a00 (プレーン 1 のラスタ 5)
+    r22(0x05f5);
+    waitDisplay();
+    rom.code({0x33fc, 0x0002, 0x00e8, 0x002a}); // move.w #2,$e8002a (R21: プレーン 1)
+    rom.code({0x33f9, 0x00e3, 0xea00, 0x0000, 0x4004}); // move.w $e3ea00,$4004 (プレーン 1 のラスタ $F5)
+    waitBlank();
+    port(0);
+    rom.code({0x33fc, 0x0001, 0x00e8, 0x002a}); // move.w #1,$e8002a (R21: プレーン 0)
+    waitDisplay();
+    // bit3 を 1 にしてから最初の転送までに R21 と R22 を書き換える: 書き換えたあとの値だけを使う (R21 と転送元は、実機では未確認)
+    rom.code({0x33fc, 0x0088, 0x00e2, 0x0e00}); // move.w #$88,$e20e00 (プレーン 1 のラスタ 7)
+    r22(0x06f6);
+    waitBlank();
+    waitDisplay();
+    port(8);
+    r22(0x07f7);
+    rom.code({0x33fc, 0x0002, 0x00e8, 0x002a}); // move.w #2,$e8002a (R21: プレーン 1)
+    waitBlank();
+    port(0);
+    rom.code({0x33fc, 0x0001, 0x00e8, 0x002a}); // move.w #1,$e8002a (R21: プレーン 0)
+    waitDisplay();
+    // 同じ水平帰線期間に、R22 を変えて 2 回指示する: 2 回目だけを転送する
+    waitBlank();
+    r22(0x08f8);
+    port(8);
+    r22(0x09f9);
+    port(8);
+    rom.code({0x13f9, 0x00e8, 0x8001, 0x0000, 0x400a}); // move.b $e88001,$400a (まだ水平帰線期間の中か)
+    waitDisplay();
+    waitBlank();
+    port(0);
+    waitDisplay();
+    // 水平帰線期間ごとに R22 を書き換えて、ラスタ $00-$63 を $80-$E3 に続けて写す
+    rom.code({0x383c, 0x0080}); // move.w #$0080,d4
+    waitBlank();                // loop:
+    rom.code({0x33c4, 0x00e8, 0x002c}); // move.w d4,$e8002c
+    port(8);
+    waitDisplay();
+    rom.code({0x0644, 0x0101,   // addi.w #$0101,d4
+              0x0c44, 0x64e4,   // cmpi.w #$64e4,d4
+              0x66d8});         // bne.s loop
+    waitBlank(); // 最後の 1 つを転送させてから止める
+    port(0);
+    const Result res = runRom(m, rom, 200000);
+    CHECK_EQ(res.d6, 1); // 最後まで進んだ
+    CHECK_EQ(res.d7, 0);
+    m68k::Registers r;
+    m.getRegisters(r);
+    CHECK_EQ(r.d[0] & 0xffff, 0);
+    CHECK_EQ(r.d[1] & 0xffff, 1);
+    CHECK_EQ(r.d[2] & 0xffff, 0);
+    CHECK_EQ(r.d[3] & 0xffff, 2);
+    auto row = [&](uint32_t n) { return m.video().tvramRead(n * 512) << 8 | m.video().tvramRead(n * 512 + 1); };
+    CHECK_EQ(row(0xf2), 0);
+    CHECK_EQ(row(0xf3), 0x1234);
+    CHECK_EQ(row(0xf5), 0);
+    CHECK_EQ(row(0x100 + 0xf5), 0x77); // プレーン 1
+    CHECK_EQ(row(0xf6), 0);
+    CHECK_EQ(row(0xf7), 0);
+    CHECK_EQ(row(0x100 + 0xf6), 0);
+    CHECK_EQ(row(0x100 + 0xf7), 0x88);
+    CHECK_EQ(row(0xf8), 0);
+    CHECK_EQ(row(0xf9), 10);
+    bool ok = false;
+    CHECK_EQ(m.peek8(0x400a, ok) & 0x80, 0x80);
+    CHECK_EQ(m.peek8(0x4000, ok) << 8 | m.peek8(0x4001, ok), 0);
+    CHECK_EQ(m.peek8(0x4002, ok) << 8 | m.peek8(0x4003, ok), 5);
+    CHECK_EQ(m.peek8(0x4004, ok) << 8 | m.peek8(0x4005, ok), 0);
+    CHECK_EQ(m.peek8(0x4006, ok) & 0x80, 0x80);
+    CHECK_EQ(m.peek8(0x4008, ok) << 8 | m.peek8(0x4009, ok), 4);
+    for (uint32_t i = 0; i < 100; i++) CHECK_EQ(row(0x80 + i), i + 1);
+    CHECK_EQ(row(0xe4), 0);
 }
 
 // IPL ROM の IOCS のラスタコピー ($FF7862-$FF7889) と同じループ: 水平帰線期間 (GPIP7 = 1) を待ち、
@@ -1711,7 +2168,29 @@ void testRasterCopyLoop() {
     CHECK_EQ(rasterCopyLoop(25000000), true);
 }
 
-void testHsyncAcrossLongInstructions() {
+void testTvramSimultaneousWrite() {
+    x68k::Video* v = new x68k::Video;
+    v->reset();
+    // R21: 同時アクセス (bit8) でプレーン 0 と 2 (bit4、bit6) に書く
+    v->crtcWrite(0x2a, 0x01);
+    v->crtcWrite(0x2b, 0x50);
+    v->tvramWrite(0x10, 0xaa);
+    CHECK_EQ(v->tvramRead(0x10), 0xaa);
+    CHECK_EQ(v->tvramRead(0x20010), 0x00);
+    CHECK_EQ(v->tvramRead(0x40010), 0xaa);
+    // ビットマスク (bit9): R23 の 1 のビットは書き換えない
+    v->crtcWrite(0x2a, 0x02);
+    v->crtcWrite(0x2e, 0xf0);
+    v->tvramWrite(0x10, 0x55);
+    CHECK_EQ(v->tvramRead(0x10), 0xa5);
+    // R20、R21 は読める
+    CHECK_EQ(v->crtcRead(0x2a), 0x02);
+    CHECK_EQ(v->crtcRead(0x00), 0x00);
+    delete v;
+}
+
+// aer: $80 なら立ち上がり (パルスの始まり)、0 なら立ち下がり (パルスの終わり) で割り込む
+void checkHsyncAcrossLongInstructions(uint16_t aer) {
     // 10MHz で DIVU (約 140 サイクル) を続けても、H-SYNC の割り込みがラスタごとに 1 回入る
     x68k::Config cfg;
     cfg.cpuHz = 10000000;
@@ -1721,7 +2200,7 @@ void testHsyncAcrossLongInstructions() {
     rom.put16(0x0d02, 0x4e73); // rte
     rom.code({0x21fc, 0x00fe, 0x0d00, 0x013c}); // move.l #$fe0d00,$13c.w (ベクタ $4f)
     rom.code({0x13fc, 0x0040, 0x00e8, 0x8017}); // VR = $40
-    rom.code({0x13fc, 0x0080, 0x00e8, 0x8003}); // AER = $80 (0→1: 帰線期間の始まり)
+    rom.code({0x13fc, aer, 0x00e8, 0x8003}); // AER
     rom.code({0x13fc, 0x0080, 0x00e8, 0x8007}); // IERA = $80
     rom.code({0x13fc, 0x0080, 0x00e8, 0x8013}); // IMRA = $80
     rom.code({0x7a00,                           // moveq #0,d5
@@ -1744,6 +2223,433 @@ void testHsyncAcrossLongInstructions() {
     if (irqs < lines - 2 || irqs > lines + 2) printf("  lines %lld, interrupts %lld\n", (long long)lines, (long long)irqs);
     CHECK_EQ(irqs >= lines - 2 && irqs <= lines + 2, true);
     CHECK_EQ(lines > 3000, true);
+}
+
+void testHsyncAcrossLongInstructions() {
+    checkHsyncAcrossLongInstructions(0x80);
+    checkHsyncAcrossLongInstructions(0x00);
+}
+
+// H-SYNC の割り込みが届く時刻: 立ち上がりはラスタの始まり、立ち下がりは R01 のパルスの終わりのすぐあと
+void testHsyncIrqTime() {
+    for (int fall = 0; fall < 2; fall++) {
+        x68k::Machine m;
+        Rom rom;
+        rom.put16(0x0d00, 0x5285); // addq.l #1,d5
+        rom.put16(0x0d02, 0x4e73); // rte
+        rom.code({0x21fc, 0x00fe, 0x0d00, 0x013c}); // move.l #$fe0d00,$13c.w (ベクタ $4f)
+        rom.code({0x13fc, 0x0040, 0x00e8, 0x8017}); // VR = $40
+        rom.code({0x13fc, (uint16_t)(fall ? 0 : 0x80), 0x00e8, 0x8003}); // AER
+        rom.code({0x13fc, 0x0080, 0x00e8, 0x8007}); // IERA = $80
+        rom.code({0x13fc, 0x0080, 0x00e8, 0x8013}); // IMRA = $80
+        rom.code({0x46fc, 0x2000});                 // move.w #$2000,sr
+        rom.code({0x4e71, 0x60fc});                 // nop / bra.s
+        runRom(m, rom, 5000);
+        // 1 ラスタは 507.9 サイクル。パルスは 15/138 で 55.2 サイクル
+        m68k::Registers r;
+        uint64_t rise = 0;
+        int seen = 0;
+        bool h = m.mfp().gpip(x68k::Mfp::GPIP_HSYNC);
+        m.getRegisters(r);
+        uint32_t count = r.d[5];
+        for (int i = 0; i < 20000 && seen < 50; i++) {
+            m.run(1);
+            const bool h2 = m.mfp().gpip(x68k::Mfp::GPIP_HSYNC);
+            if (h2 && !h) rise = m.cpu().cycles();
+            h = h2;
+            m.getRegisters(r);
+            if (r.d[5] == count) continue;
+            count = r.d[5];
+            if (!rise) continue;
+            // 割り込みの受け付け (44) と addq (8) と、命令の切れ目のずれ
+            const int64_t t = (int64_t)(m.cpu().cycles() - rise), base = fall ? 55 : 0;
+            if (t < base + 30 || t > base + 100) printf("  fall %d: %lld\n", fall, (long long)t);
+            CHECK_EQ(t >= base + 30 && t <= base + 100, true);
+            seen++;
+        }
+        CHECK_EQ(seen, 50);
+    }
+}
+
+// パルスの途中で立ち下がりの割り込みを許可しても、パルスの終わりで届く。1 回の run() の中で、許可してから届くまでの
+// 命令の数を数える。表示の始まり (R02) を遅くして、次のイベントまで遅れたときと区別する
+void testHsyncFallIrqEnabledInPulse() {
+    x68k::Machine m;
+    Rom rom;
+    rom.put16(0x0d00, 0x2604); // move.l d4,d3
+    rom.put16(0x0d02, 0x5285); // addq.l #1,d5
+    rom.put16(0x0d04, 0x4e73); // rte
+    rom.code({0x21fc, 0x00fe, 0x0d00, 0x013c}); // move.l #$fe0d00,$13c.w (ベクタ $4f)
+    rom.code({0x33fc, 0x001f, 0x00e8, 0x0002}); // move.w #$1f,$e80002 (R01。約 118 サイクル)
+    rom.code({0x33fc, 0x0060, 0x00e8, 0x0004}); // move.w #$60,$e80004 (R02。約 353 サイクル)
+    rom.code({0x13fc, 0x0040, 0x00e8, 0x8017}); // VR = $40
+    rom.code({0x13fc, 0x0000, 0x00e8, 0x8003}); // AER = 0
+    rom.code({0x13fc, 0x0080, 0x00e8, 0x8013}); // IMRA = $80
+    rom.code({0x46fc, 0x2000,                   // move.w #$2000,sr
+              0x7800, 0x7600,                   // moveq #0,d4 / moveq #0,d3
+              0x4a39, 0x00e8, 0x8001, 0x6bf8,   // 0 になるまで待つ
+              0x4a39, 0x00e8, 0x8001, 0x6af8,   // 1 になるまで待つ
+              0x13fc, 0x0080, 0x00e8, 0x8007}); // IERA = $80
+    for (int i = 0; i < 45; i++) rom.code({0x5284}); // addq.l #1,d4 (8 サイクル。次のラスタのパルスの終わりより前に終わる)
+    rom.code({0x13fc, 0x0000, 0x00e8, 0x8007}); // IERA = 0
+    runRom(m, rom, 20000);
+    m68k::Registers r;
+    m.getRegisters(r);
+    CHECK_EQ(r.d[6], 1);
+    CHECK_EQ(r.d[5], 1); // 1 回だけ
+    if (r.d[3] > 18) printf("  %u instructions\n", r.d[3]);
+    CHECK_EQ(r.d[3] <= 18, true); // 表示の始まりまで遅れると 30 を超える
+}
+
+// 68030 / 68060 でも、パルスの途中で許可した立ち下がりの割り込みが、パルスの終わりで届く。パルスの始まりから届くまでの
+// 繰り返しの数を、前から許可していたときと比べる。表示の始まり (R02 = $60) まで遅れると、約 3 倍になる
+void testHsyncFallIrqEnabledInPulse020() {
+    for (int cpu : {68030, 68060}) {
+        uint32_t loops[2] = {0, 0};
+        for (int late = 0; late < 2; late++) {
+            x68k::Config cfg;
+            if (!cfg.setCpu(cpu)) return;
+            x68k::Machine m(cfg);
+            CHECK_EQ(m.ok(), true);
+            Rom rom;
+            rom.put16(0x0d00, 0x7a01); // moveq #1,d5
+            rom.put16(0x0d02, 0x4e73); // rte
+            rom.code({0x21fc, 0x00fe, 0x0d00, 0x013c}); // move.l #$fe0d00,$13c.w (ベクタ $4f)
+            rom.code({0x33fc, 0x001f, 0x00e8, 0x0002}); // move.w #$1f,$e80002 (R01)
+            rom.code({0x33fc, 0x0060, 0x00e8, 0x0004}); // move.w #$60,$e80004 (R02)
+            rom.code({0x13fc, 0x0040, 0x00e8, 0x8017}); // VR = $40
+            rom.code({0x13fc, 0x0000, 0x00e8, 0x8003}); // AER = 0
+            rom.code({0x13fc, 0x0080, 0x00e8, 0x8013}); // IMRA = $80
+            rom.code({0x46fc, 0x2000});                 // move.w #$2000,sr
+            rom.code({0x13fc, (uint16_t)(late ? 0 : 0x80), 0x00e8, 0x8007}); // IERA
+            rom.code({0x4a39, 0x00e8, 0x8001, 0x6bf8,   // 0 になるまで待つ
+                      0x4a39, 0x00e8, 0x8001, 0x6af8,   // 1 になるまで待つ
+                      0x7a00, 0x7800,                   // moveq #0,d5 / moveq #0,d4
+                      0x13fc, 0x0080, 0x00e8, 0x8007,   // IERA = $80
+                      0x5284, 0x4a85, 0x67fa,           // loop: addq.l #1,d4 / tst.l d5 / beq.s loop
+                      0x13fc, 0x0000, 0x00e8, 0x8007}); // IERA = 0
+            CHECK_EQ(runRom(m, rom, 100000).d6, 1);
+            m68k::Registers r;
+            m.getRegisters(r);
+            loops[late] = r.d[4];
+        }
+        const bool ok = loops[0] >= 8 && loops[1] * 2 > loops[0] && loops[1] * 2 < loops[0] * 3;
+        if (!ok) printf("  %d: %u, %u loops\n", cpu, loops[0], loops[1]);
+        CHECK_EQ(ok, true);
+    }
+}
+
+// ラスタコピーは、水平表示期間がない設定と、表示がラスタの終わりまで続く設定でも、ラスタごとに 1 回、R03 の位置
+// (ラスタの長さ以上なら、ラスタの終わり) で起きる。画面を合成する相手にも、ラスタごとに 1 回知らせる
+void testRasterCopyDisplayPeriods() {
+    struct Count : x68k::LineListener {
+        int rasters = 0, last = -1;
+        bool inOrder = true;
+        void onRaster(int raster) override {
+            if (last >= 0 && raster != last + 1) inOrder = false;
+            last = raster;
+            rasters++;
+        }
+        void onFrameEnd() override { last = -1; }
+    };
+    struct { uint8_t r02, r03; } const kCases[] = {
+        {0x1c, 0x7c}, // ふつうの 768 ドット
+        {0x7c, 0x1c}, // R02 > R03
+        {0x40, 0x40}, // R02 = R03
+        {0x1c, 0x8a}, // 表示がラスタの終わり (R00 + 1 = $8A) まで続く
+        {0x1c, 0xff}, // R03 がラスタの長さより大きい
+        {0xf0, 0xff}, // R02 も R03 もラスタの長さより大きい
+        {0xf0, 0x60}, // R02 がラスタの長さより大きく、R03 は中
+    };
+    for (const auto& c : kCases) {
+        Count count;
+        x68k::Machine m;
+        Rom rom;
+        rom.code({0x33fc, 0x000f, 0x00e8, 0x002a});                  // R21: 全プレーンをコピー
+        rom.code({0x33fc, c.r02, 0x00e8, 0x0004});                   // R02
+        rom.code({0x33fc, c.r03, 0x00e8, 0x0006});                   // R03
+        rom.code({0x33fc, 0x0001, 0x00e8, 0x002c});                  // R22: ラスタブロック 0 → 1
+        rom.code({0x13fc, 0x0008, 0x00e8, 0x0481});                  // 動作ポート: bit3 = 1
+        rom.code({0x4e71, 0x60fc});                                  // nop / bra.s
+        runRom(m, rom, 5000);
+        m.setLineListener(&count);
+        const int total = m.video().horizontalTotal() + 1;
+        CHECK_EQ(total, 0x8a);
+        const uint32_t dst = 4 * 128;
+        m.video().tvramWrite(0, 0x5a);
+        m.video().tvramWrite(dst, 0);
+        bool h = m.mfp().gpip(x68k::Mfp::GPIP_HSYNC), started = false;
+        uint64_t rise = 0;
+        int lines = 0, copies = 0, bad = 0;
+        // 1 ラスタは 507.9 サイクル。R03 の位置を、ラスタの始まりからのサイクル数にする
+        const int64_t at = c.r03 < total ? (int64_t)(16000000.0 * 1104 / 34776000 * c.r03 / total) : 0;
+        while (lines <= 1200 && m.cpu().cycles() < 2000000) { // 2 フレームを超える
+            m.run(1);
+            const bool h2 = m.mfp().gpip(x68k::Mfp::GPIP_HSYNC);
+            if (h2 && !h) {
+                rise = m.cpu().cycles();
+                lines++;
+                if (!started) { // 数え始める。前のラスタの分は捨てる
+                    started = true;
+                    m.video().tvramWrite(dst, 0);
+                    copies = 0;
+                }
+            }
+            h = h2;
+            if (m.video().tvramRead(dst) == 0) continue;
+            m.video().tvramWrite(dst, 0);
+            if (!started) continue;
+            copies++;
+            const int64_t t = (int64_t)(m.cpu().cycles() - rise);
+            if (t < at - 24 || t > at + 24) bad++;
+        }
+        // 最後のラスタは始まったところで終わる。R03 がラスタの長さ以上なら、その始まりで前のラスタの分も数えている
+        const bool ok = lines == 1201 && copies == 1200 && bad == 0;
+        if (!ok) printf("  R02 $%02x R03 $%02x: lines %d, copies %d, bad %d\n", c.r02, c.r03, lines, copies, bad);
+        CHECK_EQ(ok, true);
+        CHECK_EQ(count.inOrder, true); // 抜けも重なりもない
+        CHECK_EQ(count.rasters > 1000, true);
+        m.setLineListener(nullptr);
+    }
+}
+
+// ラスタの途中で R00-R03 を書いて次のイベントを早めると、1 回の長い run() の中でも、早めた時刻に起きる。
+// 書いてから起きるまでの繰り返しの数を、初めから早い値にしていたとき (同じ値を書く) と比べる
+void testCrtcWriteMovesEvents() {
+    // R02 が早めるイベントの時刻は、画面を合成する相手への知らせで見る
+    struct Raster : x68k::LineListener {
+        x68k::Machine* m = nullptr;
+        uint32_t loops = 0;
+        bool seen = false;
+        void onRaster(int) override {
+            bool ok;
+            if (seen || m->peek8(0x4000, ok) != 1) return;
+            m68k::Registers r;
+            m->getRegisters(r);
+            loops = r.d[4];
+            seen = true;
+        }
+        void onFrameEnd() override {}
+    };
+    for (int cpu : {68000, 68030, 68060}) {
+        for (int reg = 0; reg <= 3; reg++) {
+            uint32_t loops[2] = {0, 0};
+            for (int late = 0; late < 2; late++) {
+                x68k::Config cfg;
+                if (cpu != 68000 && !cfg.setCpu(cpu)) continue;
+                x68k::Machine m(cfg);
+                CHECK_EQ(m.ok(), true);
+                Raster raster;
+                raster.m = &m;
+                m.setLineListener(&raster);
+                // 書く前と後の値。R01 のとき、表示の始まりはパルスより後にする
+                static const uint16_t kFrom[4] = {0x89, 0x60, 0x60, 0x7c}, kTo[4] = {0xff, 0x20, 0x28, 0x48};
+                // R00 を増やすと、このラスタの長さは変わらず、R03 の位置が 138 / 256 に早まる。ラスタの長さをそろえるため、
+                // 比べる相手は R00 を変えずに、R03 を $7C の 138 / 256 にする
+                const uint16_t to = reg == 0 && !late ? kFrom[0] : kTo[reg];
+                const uint16_t addr = (uint16_t)(reg * 2);
+                Rom rom;
+                rom.put16(0x0d00, 0x7a01); // moveq #1,d5
+                rom.put16(0x0d02, 0x4e73); // rte
+                rom.code({0x21fc, 0x00fe, 0x0d00, 0x013c}); // move.l #$fe0d00,$13c.w (ベクタ $4f)
+                if (reg == 1) rom.code({0x33fc, 0x0068, 0x00e8, 0x0004}); // R02
+                if ((reg == 0 || reg == 3) && cpu != 68000) rom.code({0x33fc, 0x0008, 0x00e8, 0x0004}); // R02 (速い CPU でも、書くのが表示の始まりより後)
+                rom.code({0x33fc, late ? kFrom[reg] : to, 0x00e8, addr});
+                if (reg == 0) rom.code({0x33fc, (uint16_t)(late ? 0x7c : 0x43), 0x00e8, 0x0006}); // R03
+                rom.code({0x33fc, 0x0001, 0x00e8, 0x002a});  // R21: プレーン 0 をコピー
+                rom.code({0x33fc, 0x0001, 0x00e8, 0x002c});  // R22: ラスタブロック 0 → 1
+                rom.code({0x13fc, 0x00ff, 0x00e0, 0x0000});  // move.b #$ff,$e00000 (転送元)
+                rom.code({0x13fc, 0x0008, 0x00e8, 0x0481});  // 動作ポート: bit3 = 1
+                rom.code({0x13fc, 0x0040, 0x00e8, 0x8017});  // VR = $40
+                rom.code({0x13fc, 0x0000, 0x00e8, 0x8003});  // AER = 0
+                rom.code({0x4238, 0x4000});                  // clr.b $4000
+                if (reg == 1) {
+                    rom.code({0x13fc, 0x0080, 0x00e8, 0x8013}); // IMRA = $80
+                    rom.code({0x13fc, 0x0080, 0x00e8, 0x8007}); // IERA = $80
+                    rom.code({0x46fc, 0x2000});                 // move.w #$2000,sr
+                }
+                if (reg == 2) { // 垂直表示期間の始まりを待つ (GPIP4)
+                    rom.code({0x0839, 0x0004, 0x00e8, 0x8001, 0x66f6,   // btst #4,$e88001 / bne
+                              0x0839, 0x0004, 0x00e8, 0x8001, 0x67f6}); // beq
+                }
+                if (reg == 1 || reg == 2) {
+                    rom.code({0x4a39, 0x00e8, 0x8001, 0x6bf8,   // 0 になるまで待つ
+                              0x4a39, 0x00e8, 0x8001, 0x6af8}); // 1 になるまで待つ
+                } else {
+                    rom.code({0x4a39, 0x00e8, 0x8001, 0x6af8,   // 1 になるまで待つ
+                              0x4a39, 0x00e8, 0x8001, 0x6bf8}); // 0 になるまで待つ
+                }
+                rom.code({0x7a00, 0x7800});                             // moveq #0,d5 / moveq #0,d4
+                if (reg == 0 || reg == 3) rom.code({0x4239, 0x00e0, 0x0200});       // clr.b $e00200 (転送先)
+                rom.code({0x33fc, to, 0x00e8, addr});
+                if (reg == 1) rom.code({0x5284, 0x4a85, 0x67fa});       // addq.l #1,d4 / tst.l d5 / beq.s
+                if (reg == 2) rom.code({0x11fc, 0x0001, 0x4000,         // move.b #1,$4000
+                                        0x5284, 0x0c84, 0x0000, 0x0400, 0x66f6}); // addq.l #1,d4 / cmpi.l #$400,d4 / bne.s
+                if (reg == 0 || reg == 3) rom.code({0x5284, 0x4a39, 0x00e0, 0x0200, 0x67f6}); // addq.l #1,d4 / tst.b $e00200 / beq.s
+                rom.code({0x13fc, 0x0000, 0x00e8, 0x8007}); // IERA = 0
+                CHECK_EQ(runRom(m, rom, m.cpuHz() / 20).d6, 1); // 長い run() を 1 回だけ
+                m68k::Registers r;
+                m.getRegisters(r);
+                loops[late] = r.d[4];
+                if (reg == 2) {
+                    CHECK_EQ(raster.seen, true);
+                    loops[late] = raster.loops;
+                }
+                m.setLineListener(nullptr);
+            }
+            const int diff = (int)loops[1] - (int)loops[0];
+            if (diff < -1 || diff > 1) printf("  %d R%02d: %u, %u loops\n", cpu, reg, loops[0], loops[1]);
+            CHECK_EQ(diff >= -1 && diff <= 1, true);
+        }
+    }
+}
+
+// 前の作りのステートは、水平帰線期間の間ずっと H-SYNC が 1 になっている。それを版 version で保存して読み、割り込みの要求が
+// 何回出るかを確かめる。aer: $80 なら立ち上がり、0 なら立ち下がり。wait: パルスの始まりから保存するまでのサイクル数。
+// again: 読んだすぐあとに保存し、もう一度読む
+void checkHsyncOldState(uint32_t version, uint16_t aer, int wait, bool again) {
+    x68k::Machine a, b, c;
+    Rom rom;
+    rom.code({0x13fc, aer, 0x00e8, 0x8003});    // AER
+    rom.code({0x13fc, 0x0080, 0x00e8, 0x8007}); // IERA = $80
+    runRom(a, rom, 5000);
+    bool h = true;
+    for (int i = 0; i < 1000; i++) { // パルスの始まりを待つ
+        a.run(1);
+        const bool h2 = a.mfp().gpip(x68k::Mfp::GPIP_HSYNC);
+        if (h2 && !h) break;
+        h = h2;
+    }
+    a.run(wait);
+    CHECK_EQ(a.mfp().gpip(x68k::Mfp::GPIP_HSYNC), false);
+    a.mfp().setGpip(x68k::Mfp::GPIP_HSYNC, true);
+    a.mfp().write(5, 0x7f); // IPRA の bit7 を消す (前の割り込みは受け付けた)
+    std::vector<uint8_t> buf(x68k::stateSize(a) + 1024);
+    size_t n = 0;
+    CHECK_EQ(x68k::saveState(a, buf.data(), buf.size(), n, version), true);
+    const char* err = nullptr;
+    for (x68k::Machine* m : {&b, &c}) {
+        m->setIplRom(rom.b, sizeof rom.b);
+        m->powerOn();
+    }
+    CHECK_EQ(x68k::loadState(b, buf.data(), n, err), true);
+    x68k::Machine* m = &b;
+    if (again) {
+        CHECK_EQ(x68k::saveState(b, buf.data(), buf.size(), n), true);
+        CHECK_EQ(x68k::loadState(c, buf.data(), n, err), true);
+        m = &c;
+    }
+    // at までに (パルスの始まりからのサイクル数)、要求が want 回出る
+    int pos = wait;
+    auto expect = [&](int at, bool want) {
+        m->run(at - pos);
+        pos = at;
+        const bool got = (m->mfp().read(5) & 0x80) != 0;
+        if (got != want) printf("  version %u, AER $%02x, %d, again %d: at %d\n", version, aer, wait, again, at);
+        CHECK_EQ(got, want);
+        m->mfp().write(5, 0x7f);
+    };
+    // 1 ラスタは約 508 サイクル。パルスの終わりは約 55、表示は約 103 から約 456 まで
+    const bool rise = aer != 0;
+    if (wait < 103) expect(wait + 4, !rise); // 前の作りの立ち下がりがまだ済んでいない
+    expect(490, false);
+    // 次のパルスの始まり。表示のあとに保存していたら、前の作りの立ち上がりは済んでいる
+    expect(508 + 30, rise && wait < 103);
+    CHECK_EQ(m->mfp().gpip(x68k::Mfp::GPIP_HSYNC), true);
+    expect(508 + 90, !rise); // パルスの終わり
+    CHECK_EQ(m->mfp().gpip(x68k::Mfp::GPIP_HSYNC), false);
+    expect(1016 + 30, rise); // その次からは、ふつうに要求する
+    expect(1016 + 90, !rise);
+}
+
+// 水平同期パルスが表示の終わりより後まで続く設定 (R01 + 1 > R03) で、表示の終わりとパルスの終わりの間に保存したステート。
+// 前の作りでもこの作りでも、この時刻の H-SYNC は 1 で、見分けるのは版だけ。版 32 までなら次のラスタのパルスの終わりまで 1 のまま、
+// 今の版ならパルスの終わりで立ち下がり、次のラスタの始まりで立ち上がる。
+// again: 版 32 までのステートを読み、パルスの終わりより後に今の版で保存して、もう一度読む
+void checkHsyncLongPulseState(uint32_t version, uint16_t aer, bool again) {
+    x68k::Machine a, b, c;
+    Rom rom;
+    rom.code({0x33fc, 0x0060, 0x00e8, 0x0002}); // R01 = $60: パルスの終わりは約 357 サイクル
+    rom.code({0x33fc, 0x0008, 0x00e8, 0x0004}); // R02 = $08
+    rom.code({0x33fc, 0x0030, 0x00e8, 0x0006}); // R03 = $30: 表示の終わりは約 177 サイクル
+    rom.code({0x13fc, aer, 0x00e8, 0x8003});    // AER
+    rom.code({0x13fc, 0x0080, 0x00e8, 0x8007}); // IERA = $80
+    runRom(a, rom, 5000);
+    bool h = true;
+    for (int i = 0; i < 1000; i++) { // パルスの始まりを待つ
+        a.run(1);
+        const bool h2 = a.mfp().gpip(x68k::Mfp::GPIP_HSYNC);
+        if (h2 && !h) break;
+        h = h2;
+    }
+    const uint64_t rise0 = a.cycles();
+    a.run(230);
+    CHECK_EQ(a.mfp().gpip(x68k::Mfp::GPIP_HSYNC), true);
+    a.mfp().write(5, 0x7f); // IPRA の bit7 を消す
+    std::vector<uint8_t> buf(x68k::stateSize(a) + 1024);
+    size_t n = 0;
+    CHECK_EQ(x68k::saveState(a, buf.data(), buf.size(), n, version), true);
+    const char* err = nullptr;
+    for (x68k::Machine* m : {&b, &c}) {
+        m->setIplRom(rom.b, sizeof rom.b);
+        m->powerOn();
+    }
+    CHECK_EQ(x68k::loadState(b, buf.data(), n, err), true);
+    x68k::Machine* m = &b;
+    int pos = (int)(a.cycles() - rise0); // run() は少し超えるので、実際に進んだサイクル数で数える
+    auto expect = [&](int at, bool level, bool want) {
+        const uint64_t c0 = m->cycles();
+        m->run(at - pos);
+        pos += (int)(m->cycles() - c0);
+        const bool got = (m->mfp().read(5) & 0x80) != 0, now = m->mfp().gpip(x68k::Mfp::GPIP_HSYNC);
+        if (got != want || now != level) printf("  version %u, AER $%02x, again %d: at %d (%d)\n", version, aer, again, at, pos);
+        CHECK_EQ(got, want);
+        CHECK_EQ(now, level);
+        m->mfp().write(5, 0x7f);
+    };
+    const bool rise = aer != 0, old = version <= 32;
+    expect(420, old, !old && !rise); // 今のラスタのパルスの終わり
+    if (again) {
+        CHECK_EQ(x68k::saveState(b, buf.data(), buf.size(), n), true);
+        CHECK_EQ(x68k::loadState(c, buf.data(), n, err), true);
+        m = &c;
+    }
+    expect(490, old, false);
+    expect(508 + 40, true, !old && rise); // 次のラスタの始まり
+    expect(508 + 400, false, !rise);      // そのパルスの終わり
+    expect(1016 + 40, true, rise);
+}
+
+void testHsyncOldState() {
+    for (uint16_t aer : {(uint16_t)0x80, (uint16_t)0}) {
+        for (uint32_t version : {31u, 32u}) {
+            checkHsyncLongPulseState(version, aer, false);
+            checkHsyncLongPulseState(version, aer, true);
+        }
+        checkHsyncLongPulseState(x68k::STATE_VERSION, aer, false);
+    }
+    for (uint32_t version : {31u, 32u, (uint32_t)x68k::STATE_VERSION}) {
+        for (uint16_t aer : {(uint16_t)0x80, (uint16_t)0}) {
+            for (int wait : {70, 470}) {
+                checkHsyncOldState(version, aer, wait, false);
+                checkHsyncOldState(version, aer, wait, true);
+            }
+        }
+    }
+}
+
+// RESET 命令で、MFP のレジスタが 0 に戻る
+void testMfpResetInstruction() {
+    // AER、IERA、IMRA、VR
+    static const struct { uint32_t addr; uint8_t value; } kRegs[] = {{0xe88003, 0x46}, {0xe88007, 0x21}, {0xe88013, 0x21}, {0xe88017, 0x48}};
+    for (bool reset : {false, true}) {
+        Rom rom;
+        for (const auto& r : kRegs) rom.code({0x13fc, r.value, (uint16_t)(r.addr >> 16), (uint16_t)r.addr}); // move.b #,addr
+        if (reset) rom.code({0x4e70});
+        x68k::Machine m{x68k::Config()};
+        runRom(m, rom, 1000);
+        for (const auto& r : kRegs) CHECK_EQ(m.read8(r.addr, m68k::FC_SUPER_DATA), reset ? 0 : r.value);
+    }
 }
 
 void testHrlDotClock() {
@@ -2560,6 +3466,215 @@ void testReachesBus24() {
     }
 }
 
+// グラフィックの高速クリアの時刻 (issue #665)
+// 測ったのは X68000 Compact XVI (68000 24MHz) だけ。512x512 で、V-DISP の立ち上がりから先頭の行が消えたと読めるまで 27〜36us
+// (VRAM を順に読む間隔の約 20us と、1us 刻みのタイマの読み違いを含む)、bit1 が 1 の長さは最大 18049us (1 フレーム)。
+// 水平表示期間の終わりに消すこと、bit1 が V-DISP と同時に変わること、68030 と 68060 でも同じことは、pix68k の決め方で、測った結果では
+// ない。下の範囲は、その決め方から計算した時刻
+void testGraphicClearTiming() {
+    for (int cpu : {68000, 68030, 68060}) {
+        x68k::Config cfg;
+        if (!cfg.setCpu(cpu)) continue;
+        x68k::Machine m(cfg);
+        Rom rom;
+        runRom(m, rom, 0);
+        x68k::Video& v = m.video();
+        auto crtc = [&](uint32_t n, uint16_t val) {
+            v.crtcWrite(n * 2, (uint8_t)(val >> 8));
+            v.crtcWrite(n * 2 + 1, (uint8_t)val);
+        };
+        crtc(0, 91); // 512x512 (31kHz)
+        crtc(1, 9);
+        crtc(2, 17);
+        crtc(3, 81);
+        crtc(4, 567);
+        crtc(6, 40);
+        crtc(7, 552);
+        crtc(20, 0x0315);
+        crtc(21, 0x000f);
+        crtc(12, 0);
+        crtc(13, 0);
+        for (uint32_t o = 0; o < x68k::Video::GVRAM_SIZE; o++) v.gvramWrite(o, 0xff);
+        auto vdisp = [&] { return m.mfp().gpip(x68k::Mfp::GPIP_VDISP); };
+        auto bit1 = [&] { return (v.crtcRead(0x481) & 2) != 0; };
+        while (!vdisp()) m.run(1);
+        while (vdisp()) m.run(1);
+        v.crtcWrite(0x481, 0x02);
+        bool previous = false;
+        int rises = 0;
+        uint64_t started = 0, ended = 0, first = 0, last = 0;
+        while (rises < 3) {
+            m.run(1);
+            const bool now = vdisp();
+            if (now && !previous) {
+                rises++;
+                if (rises == 1) started = m.cycles();
+                if (rises == 2) ended = m.cycles();
+                if (rises == 1) CHECK_EQ(v.gvramWord(0), 0xffff);
+            }
+            previous = now;
+            if (bit1() != (rises == 1)) {
+                CHECK_EQ(bit1(), rises == 1);
+                break;
+            }
+            if (!first && v.gvramWord(0) == 0) first = m.cycles();
+            if (!last && v.gvramWord(511 * 512) == 0) last = m.cycles();
+        }
+        const double us = 1e6 / (double)cfg.cpuHz;
+        const double toFirst = (double)(first - started) * us, toLast = (double)(last - started) * us;
+        const double length = (double)(ended - started) * us;
+        CHECK_EQ(toFirst > 26 && toFirst < 32, true);
+        CHECK_EQ(toLast > 16240 && toLast < 16260, true); // 511 ラスタあと
+        CHECK_EQ(length > 18000 && length < 18060, true); // 実機の len_us の最大は 18049
+        if (failures) printf("  %d: first %.1fus, last %.1fus, length %.1fus\n", cpu, toFirst, toLast, length);
+    }
+}
+
+// 高速クリアの途中で垂直表示期間 (R06、R07) を変える。実機では測っていない。安全な側として、V-DISP が 0 の間に CPU が書いたものは
+// 消さず、V-DISP が 1 の間は、描いているのと同じラインだけを消す
+void testGraphicClearWindowChange() {
+    struct Rows : x68k::LineListener {
+        void onRaster(int raster) override {
+            if (on && raster >= 0) shown[raster & 511] = true;
+        }
+        void onFrameEnd() override {}
+        bool on = false;
+        bool shown[512] = {};
+    };
+    struct Change {
+        const char* name;
+        int start, end; // R06 と R07 (変える前は 40 と 552)
+    };
+    for (const Change& k : {Change{"same", 40, 552}, Change{"end before now", 40, 100}, Change{"shorter", 40, 400},
+                            Change{"longer", 40, 566}, Change{"start later", 60, 552}, Change{"start earlier", 20, 552},
+                            Change{"start after now", 400, 552}, Change{"empty", 300, 200}, Change{"wide and past", 0, 100}}) {
+        x68k::Machine m;
+        Rom rom;
+        runRom(m, rom, 0);
+        x68k::Video& v = m.video();
+        auto crtc = [&](uint32_t n, uint16_t val) {
+            v.crtcWrite(n * 2, (uint8_t)(val >> 8));
+            v.crtcWrite(n * 2 + 1, (uint8_t)val);
+        };
+        const uint16_t regs[][2] = {{0, 91}, {1, 9}, {2, 17}, {3, 81}, {4, 567}, {6, 40}, {7, 552}, {20, 0x0315}, {21, 0x000f}, {12, 0}, {13, 0}};
+        for (const auto& r : regs) crtc(r[0], r[1]);
+        auto fill = [&] {
+            for (uint32_t o = 0; o < x68k::Video::GVRAM_SIZE; o++) v.gvramWrite(o, 0xff);
+        };
+        auto vdisp = [&] { return m.mfp().gpip(x68k::Mfp::GPIP_VDISP); };
+        auto bit1 = [&] { return (v.crtcRead(0x481) & 2) != 0; };
+        auto wrong = [&](const bool* cleared) { // cleared の行だけが 0 か
+            int n = 0;
+            for (uint32_t y = 0; y < 512; y++) n += v.gvramWord(y * 512) != (cleared[y] ? 0 : 0xffff);
+            return n;
+        };
+        static const bool none[512] = {};
+        Rows rows;
+        m.setLineListener(&rows);
+        while (!vdisp()) m.run(1);
+        while (vdisp()) m.run(1);
+        fill();
+        v.crtcWrite(0x481, 0x02);
+        while (!bit1()) m.run(1);
+        rows.on = true;
+        while (v.gvramWord(200 * 512) != 0) m.run(1); // ライン 200 を消したところ
+        crtc(6, (uint16_t)k.start);
+        crtc(7, (uint16_t)k.end);
+        while (vdisp()) m.run(1);
+        CHECK_EQ(bit1(), true);
+        CHECK_EQ(wrong(rows.shown), 0);
+        // 帰線期間に書いたものは、クリアが終わるまで残る
+        fill();
+        for (int i = 0; i < 1000000 && !vdisp() && bit1(); i++) m.run(64);
+        CHECK_EQ(wrong(none), 0);
+        if (k.start < k.end) CHECK_EQ(bit1(), false); // 次の V-DISP の立ち上がりで終わる
+        if (failures) {
+            printf("  %s\n", k.name);
+            m.setLineListener(nullptr);
+            return;
+        }
+        m.setLineListener(nullptr);
+    }
+}
+
+// 水平表示の途中 (ラスタを描いてから消すまで) に CRTC を変えても、描いたラインを消す (実機では測っていない)。その途中で保存して
+// 別の Machine に読んでも同じ
+void testGraphicClearRasterChange() {
+    struct Lines : x68k::LineListener {
+        void onRaster(int raster) override {
+            last = raster;
+            if (raster < 0) return;
+            // Renderer::onRaster() と同じ分け方。インタレースは 2 ラインを描き、その片方を消す。
+            // ここでは残りの垂直表示期間が 1 回なので、奇数のほう (Video::latchGraphicClear())
+            const unsigned vd = v->reg(20) >> 2 & 3;
+            int line = raster;
+            if (vd == 0) {
+                if (raster & 1) return;
+                line = raster / 2;
+            } else if (vd >= 2) {
+                line = raster * 2 + 1;
+            }
+            cleared[(line + v->reg(13)) & 511] = true;
+        }
+        void onFrameEnd() override {}
+        x68k::Video* v = nullptr;
+        int last = -1;
+        bool cleared[512] = {};
+    };
+    struct Change {
+        int reg;
+        uint16_t value;
+    };
+    for (const Change& k : {Change{6, 40}, Change{6, 20}, Change{6, 60}, Change{6, 400}, Change{7, 100}, Change{7, 566},
+                            Change{13, 77}, Change{20, 0x0310}, Change{20, 0x0319}}) {
+        x68k::Machine m, loaded;
+        Rom rom, rom2;
+        runRom(m, rom, 0);
+        runRom(loaded, rom2, 0);
+        x68k::Video& v = m.video();
+        auto crtc = [&](uint32_t n, uint16_t val) {
+            v.crtcWrite(n * 2, (uint8_t)(val >> 8));
+            v.crtcWrite(n * 2 + 1, (uint8_t)val);
+        };
+        const uint16_t regs[][2] = {{0, 91}, {1, 9}, {2, 17}, {3, 81}, {4, 567}, {6, 40}, {7, 552}, {20, 0x0315}, {21, 0x000f}, {12, 0}, {13, 0}};
+        for (const auto& r : regs) crtc(r[0], r[1]);
+        auto vdisp = [](x68k::Machine& x) { return x.mfp().gpip(x68k::Mfp::GPIP_VDISP); };
+        while (!vdisp(m)) m.run(1);
+        while (vdisp(m)) m.run(1);
+        for (uint32_t o = 0; o < x68k::Video::GVRAM_SIZE; o++) v.gvramWrite(o, 0xff);
+        v.crtcWrite(0x481, 0x02);
+        Lines lines;
+        lines.v = &v;
+        m.setLineListener(&lines);
+        while (lines.last != 201 || !vdisp(m)) m.run(1);
+        CHECK_EQ(v.gvramWord(200 * 512), 0);
+        CHECK_EQ(v.gvramWord(201 * 512), 0xffff); // 描いたが、まだ消していない
+        crtc((uint32_t)k.reg, k.value);
+        std::vector<uint8_t> buf(x68k::stateSizeBound(m));
+        size_t n = 0;
+        const char* err = nullptr;
+        CHECK_EQ(x68k::saveState(m, buf.data(), buf.size(), n), true);
+        CHECK_EQ(x68k::loadState(loaded, buf.data(), n, err), true);
+        Lines lines2 = lines;
+        lines2.v = &loaded.video();
+        loaded.setLineListener(&lines2);
+        auto check = [&](x68k::Machine& x, Lines& l) {
+            while (vdisp(x)) x.run(1);
+            int wrong = 0;
+            for (uint32_t y = 0; y < 512; y++) wrong += x.video().gvramWord(y * 512) != (l.cleared[y] ? 0 : 0xffff);
+            CHECK_EQ(l.cleared[201], true);
+            CHECK_EQ(wrong, 0);
+            x.setLineListener(nullptr);
+        };
+        check(m, lines);
+        check(loaded, lines2);
+        if (failures) {
+            printf("  R%02d = %u\n", k.reg, k.value);
+            return;
+        }
+    }
+}
+
 int main() {
     const Case cases[] = {
         {"reset vector", testResetVector},
@@ -2571,6 +3686,10 @@ int main() {
         {"68000 memory (12MB, no high memory)", testMemory68000},
         {"SRAM write protect", testSramWriteProtect},
         {"SRAM memory size", testSramMemorySize},
+        {"SRAM initialization", testSramInit},
+        {"SRAM initialization and power cycle", testSramInitPowerCycle},
+        {"SRAM copied after power on", testSramCopiedAfterPowerOn},
+        {"SRAM initialization and state", testSramInitState},
         {"CPU info", testCpuInfo},
         {"MFP timer interrupt", testMfpTimerInterrupt},
         {"STOP and interrupt cycles", testStopAndInterruptCycles},
@@ -2591,8 +3710,20 @@ int main() {
         {"H-SYNC interrupt", testHsyncInterrupt},
         {"line timing", testLineTiming},
         {"CRTC mirror and raster copy", testCrtcMirrorAndRasterCopy},
+        {"H-SYNC pulse", testHsyncPulse},
+        {"H-SYNC interrupt time", testHsyncIrqTime},
+        {"H-SYNC falling interrupt enabled in the pulse", testHsyncFallIrqEnabledInPulse},
+        {"H-SYNC falling interrupt enabled in the pulse (68030/68060)", testHsyncFallIrqEnabledInPulse020},
+        {"CRTC writes that move the next event", testCrtcWriteMovesEvents},
+        {"H-SYNC in an old state", testHsyncOldState},
+        {"raster copy without a display period", testRasterCopyDisplayPeriods},
+        {"raster copy from CPU", testRasterCopyFromCpu},
+        {"graphic clear timing", testGraphicClearTiming},
+        {"graphic clear: window changed on the way", testGraphicClearWindowChange},
+        {"graphic clear: CRTC changed after a raster was drawn", testGraphicClearRasterChange},
         {"raster copy loop (IOCS)", testRasterCopyLoop},
         {"H-SYNC across long instructions", testHsyncAcrossLongInstructions},
+        {"MFP registers after the RESET instruction", testMfpResetInstruction},
         {"HRL dot clock", testHrlDotClock},
         {"68000 clock", testClock000},
         {"TVRAM simultaneous write", testTvramSimultaneousWrite},

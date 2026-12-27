@@ -198,6 +198,10 @@ bool Mfp::sourceOpen(int src) const {
     return (reg_[IERA + b] & reg_[IMRA + b] & bit(src)) != 0;
 }
 
+bool Mfp::hsyncFallIrq() const {
+    return (reg_[AER] & (1u << GPIP_HSYNC)) == 0 && sourceOpen(SRC_GPIP7);
+}
+
 uint32_t Mfp::clocksToTimerIrq() const {
     static const int8_t kSrc[4] = {SRC_TIMER_A, SRC_TIMER_B, SRC_TIMER_C, SRC_TIMER_D};
     uint32_t best = NO_TIMER_IRQ;

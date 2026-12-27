@@ -284,23 +284,101 @@ void testGraphicVram() {
     CHECK_EQ(S.v.gvramRead((uint32_t)(10 * 1024 + 20 + 512) * 2 + 1), 0x09);
 }
 
-void testFastClear() {
-    S.init();
-    S.gword(5, 5, 0xffff);
-    S.gword(300, 400, 0xffff);
-    // R21 の bit0..3 が消すブロック。動作ポートの bit1 で始まり、終わると 0 に戻る (図 24、図 25)
-    S.crtc(21, 0x0005);
-    S.v.crtcWrite(0x481, 0x02);
-    S.v.beginVerticalDisplay();
-    CHECK_EQ(S.v.crtcRead(0x481) & 0x02, 0x02); // 消している間
-    CHECK_EQ(S.v.gvramWord(5 * 512 + 5), 0xf0f0);
-    CHECK_EQ(S.v.gvramWord(400 * 512 + 300), 0xf0f0);
-    S.v.beginVerticalDisplay();
-    CHECK_EQ(S.v.crtcRead(0x481) & 0x02, 0x00);
-    // 終わったあとは、もう消さない
-    S.gword(5, 5, 0xffff);
-    S.v.beginVerticalDisplay();
-    CHECK_EQ(S.v.gvramWord(5 * 512 + 5), 0xffff);
+// 高速クリアの実行中の表示 (issue #665 の実機の動画)。消さないページも含めて、グラフィックが色コード 0 として表示され、テキストは
+// 残る。動画で見たのは 16 色と 256 色で、65536 色、実画面 1024x1024、半透明は、同じ決まりとしたもの (実機で未確認)。
+// CP (R21) で選んだページは実際に消えるので、終わったあとは、消えた分だけを 0 にした画面と比べる
+void testFastClearDisplay() {
+    printf("display during a fast clear\n");
+    struct Mode {
+        const char* name;
+        uint16_t r20, vc0, vc2;
+    };
+    for (const Mode& k : {Mode{"16", 0x0015, 0, 0x2f}, Mode{"16, one page", 0x0015, 0, 0x21}, Mode{"256", 0x0115, 1, 0x2f},
+                          Mode{"65536", 0x0315, 3, 0x2f}, Mode{"1024", 0x0415, 4, 0x30}, Mode{"half", 0x0015, 0, 0x1f2f},
+                          Mode{"half, 256", 0x0115, 1, 0x1f2f}, Mode{"half, 65536", 0x0315, 3, 0x1d2f},
+                          Mode{"special", 0x0015, 0, 0x142f}, Mode{"off", 0x0015, 0, 0x20}})
+        for (uint16_t vc1 : {0x06e4, 0x12e4})     // テキストがグラフィックより手前、奥
+            for (int zero : {0, 1})               // グラフィックパレット 0 が透明か、色があるか
+            for (uint16_t cp : {0x0, 0x2, 0xc, 0xf}) { // R21。実画面 1024x1024 では、CP に関係なく消える
+                static Screen want, source, shadow;
+                static uint32_t ring[1 << 14];
+                x68k::VideoJournal journal;
+                journal.init(ring, 14);
+                x68k::VideoReplayer replayer(journal, shadow.v, shadow.r);
+                auto pump = [&] {
+                    journal.publish();
+                    while (replayer.step()) {
+                    }
+                };
+                // want はグラフィック VRAM が全部 0 の画面、source は中身のある画面
+                for (Screen* s : {&want, &source}) {
+                    s->init();
+                    s->crtc(20, k.r20);
+                    s->vc(0, k.vc0);
+                    s->vc(1, vc1);
+                    s->vc(2, k.vc2);
+                    s->palette(0, zero ? 0xfd40 : 0);
+                    for (int x = 4; x < 12; x++) s->tdot(x, 100, x - 3);
+                }
+                for (int y : {0, 100, 511})
+                    for (int x = 0; x < 512; x++) source.gword(x, y, (uint16_t)(0x1111 * (1 + x % 15)));
+                shadow.r.setTarget(shadow.px, Renderer::MAX_WIDTH, Renderer::MAX_WIDTH, Renderer::MAX_HEIGHT);
+                x68k::copyVideoState(source.v, shadow.v);
+                source.v.setJournal(&journal);
+                auto same = [](const uint32_t* a, const uint32_t* b) { return memcmp(a, b, 512 * 4) == 0; };
+                static uint32_t before[3][512];
+                // 1 フレームを、ラスタごとに描く、水平表示期間の終わり、の順に動かし、ライン 0、100、511 を見る
+                auto frame = [&](bool clearing, bool first) {
+                    source.v.beginVerticalDisplay();
+                    for (int y = 0; y < 512; y++) {
+                        source.v.beginRaster(y);
+                        source.r.onRaster(y);
+                        journal.push(x68k::VideoJournal::make(x68k::VideoJournal::OP_RASTER, (uint32_t)y, 0));
+                        if (clearing) source.crtc(13, 256); // 描いたあとで変えても、描いたラインが消える (記録を通しても)
+                        source.v.horizontalBlank();
+                        if (clearing) source.crtc(13, 0);
+                        pump();
+                        const int which = y == 0 ? 0 : y == 100 ? 1 : y == 511 ? 2 : -1;
+                        if (which < 0) continue;
+                        const uint32_t* line = source.px + y * Renderer::MAX_WIDTH;
+                        CHECK_EQ(same(line, shadow.px + y * Renderer::MAX_WIDTH), true); // 記録を通しても同じ
+                        if (first) memcpy(before[which], line, sizeof before[which]);
+                        if (clearing) {
+                            want.r.renderLine(y);
+                            CHECK_EQ(same(line, want.px + y * Renderer::MAX_WIDTH), true);
+                            if (k.vc2 != 0x20) CHECK_EQ(same(line, before[which]), false);
+                        } else {
+                            CHECK_EQ(same(line, before[which]), true);
+                        }
+                    }
+                };
+                source.crtc(21, cp);
+                frame(false, true);
+                source.v.crtcWrite(0x481, 0x02);
+                frame(true, false);
+                // 終わったあと: 消えたビットを 0 にした画面に戻る
+                uint16_t erased = k.vc0 == 4 ? 0x00ff : 0; // 実画面 1024x1024 の上半分は、語の下位バイト
+                for (int p = 0; p < 4 && k.vc0 != 4; p++)
+                    if (cp >> p & 1) erased |= (uint16_t)(0xf << p * 4);
+                int row = 0;
+                for (int y : {0, 100, 511}) {
+                    for (int x = 0; x < 512; x++) {
+                        const uint16_t left = (uint16_t)(0x1111 * (1 + x % 15) & ~erased);
+                        CHECK_EQ(source.v.gvramWord((uint32_t)(y * 512 + x)), left);
+                        want.gword(x, y, left);
+                    }
+                    want.r.renderLine(y);
+                    memcpy(before[row++], want.px + y * Renderer::MAX_WIDTH, sizeof before[0]);
+                }
+                frame(false, false);
+                pump();
+                source.v.setJournal(nullptr);
+                CHECK_EQ(memcmp(source.v.gvramWords(), shadow.v.gvramWords(), Video::GVRAM_SIZE), 0);
+                if (failures) {
+                    printf("  mode %s, R1 %04x, palette 0 %d, CP %x\n", k.name, vc1, zero, cp);
+                    return;
+                }
+            }
 }
 
 // ---- Renderer: 画面の大きさとラスタ ----
@@ -1499,7 +1577,7 @@ void testIndexedCapture() {
     pix68k_retro::PalettedFrame frame;
     frame.skipSoftware = true;
     unsigned captured = 0, fallback = 0;
-    for (int mode : {0, 1, 3}) for (int zero : {0, 1}) {
+    for (int mode : {0, 1, 3}) for (int zero : {0, 1}) for (bool clearing : {false, true}) {
         S.init();
         S.crtc(20, (uint16_t)((mode << 8) | 0x15));
         S.vc(0, (uint16_t)mode);
@@ -1511,6 +1589,10 @@ void testIndexedCapture() {
             S.tdot(x, 4, x % 4 == 0 ? 5 : x % 3);
             S.gword(x, 4, (uint16_t)(x % 7));
         }
+        S.palette(0, 0xfd40);
+        if (clearing) S.v.crtcWrite(0x481, 0x02);
+        S.v.beginVerticalDisplay();
+        CHECK_EQ(S.v.graphicClearing(), clearing);
         for (int ranks = 0; ranks < 64; ranks++) for (int enable : {0, 0x20, 0x40, 0x60, 0x6f, 0x406f, 0x146f}) {
             S.vc(1, (uint16_t)((ranks << 8) | 0xe4));
             S.vc(2, (uint16_t)enable);
@@ -2061,7 +2143,7 @@ int main() {
     testPaletteColor();
     testTextVram();
     testGraphicVram();
-    testFastClear();
+    testFastClearDisplay();
     testGeometryAndRasters();
     testText();
     testGraphic16Colors();

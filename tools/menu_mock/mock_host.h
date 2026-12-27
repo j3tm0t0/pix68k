@@ -43,6 +43,25 @@ public:
     const char* imageRootName() override { return "/pix68k/"; }
     bool insertDisk(int d, const char* n, MenuText&) override { return copyString(fd[d], sizeof fd[d], n), true; }
     const char* diskName(int d) override { return fd[d]; }
+    const char* bootProfile() const override { return profiles ? current : nullptr; }
+    char current[PROFILE_NAME_MAX + 1] = "action";
+    bool profiles = true; // 起動の組み合わせがある
+    bool listProfiles(ProfileList& l) override {
+        static const char* const kTitles[][2] = {{"action", "アクションゲーム (10MHz)"}, {"human", "Human68k ver 3.02"}, {"music", "音楽を聴く (MIDI: SC-55)"},
+                                                 {"puzzle", ""}, {"racing-060", "レースゲーム (060turbo、とても長い題の組み合わせの見本)"}, {"sxwindow", "SX-WINDOW ver 3.1"}, {"x68030", "X68030 の開発環境"}};
+        for (const auto& t : kTitles) l.add(t[0], t[1]);
+        for (int i = 1; i <= 35; i++) {
+            char n[16];
+            MenuText b(n, sizeof n);
+            b.add(i < 10 ? "game-0" : "game-").add((long)i);
+            l.add(n, "ゲームの題");
+        }
+        return true;
+    }
+    bool canSaveProfile() const override { return profiles; }
+    ProfileFound findProfile(const char* n) override { return strcmp(n, "action") == 0 || strcmp(n, "human") == 0 ? ProfileFound::YES : ProfileFound::NO; }
+    bool saveSettingsAs(const Settings&, const char* n, const char*, bool, MenuText&) override { return copyString(current, sizeof current, n), true; }
+    bool restartWithProfile(const Settings&, const char*, bool, MenuText&) override { return true; }
     void resetMachine() override { resets++; }
     bool saveState(int, MenuText&) override { return true; }
     bool loadState(int, MenuText&) override { return true; }

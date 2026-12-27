@@ -11,6 +11,7 @@
 //                 6 / 10 / 12 バイト)、ステータス、センス (SASI はセンスの 1 バイト目、SCSI はセンスキー) を表示する
 //   -s: SCSI のハードディスクのイメージ (HDS、512 バイト / ブロック) を内蔵 SCSI の ID 0 につなぐ。書き込みはファイルに戻さない
 //   --scsi-rom: 内蔵 SCSI の ROM のファイル。渡すと内蔵 SCSI の機種として動かす
+//   --internal-scsi auto|on|off: Config::internalScsi (既定 auto)
 //   --scsi-trace: SCSI のコマンドが終わるたびに (内蔵と外付けの両方)、PC、ID、コマンド、ステータスを表示する
 //   --stream: -s のイメージを、ベアメタル版の大きなイメージと同じくチャンクのキャッシュ (x68k/disk_cache.h) を通して
 //             読み書きする。頼まれたチャンクはフレームの終わりにまとめて読む (コントローラは最大 1 フレーム待つ)
@@ -18,8 +19,8 @@
 //   --se: SCSI のハードディスクのイメージ (HDS) を外付け SCSI の ID 0 につなぐ。書き込みはファイルに戻さない
 //   --cd: CD-ROM のイメージ (ISO、2048 バイト / セクタ) を SCSI の CD-ROM 装置としてつなぐ。
 //         外付け SCSI ボードがあればそちら、なければ内蔵 SCSI。ID は --cd-id (既定 6)
-//   --sram-cache 値: SRAM のキャッシュの設定 ($ED0090。X68030 / 060turbo。bit0 が命令キャッシュ、bit1 がデータキャッシュ) を
-//         書き換えて電源を入れ直す (空の SRAM では 0 で、060turbo.sys はキャッシュを有効にしない)
+//   --sram-cache 値: SRAM のキャッシュの設定 ($ED0090。X68030 / 060turbo。bit0 が命令キャッシュ、bit1 がデータキャッシュ。
+//         docs/060turbo.md) を書き換えて電源を入れ直す (X68030 の IPL ROM が空の SRAM に書く値は 0 で、どちらも無効)
 //   --boot-rom アドレス: SRAM の起動デバイスを ROM 起動 ($ED0018 = $A000) にし、ROM 起動のアドレス ($ED000C) を
 //         この値 (16 進) にして起動する (外付け SCSI の ID n なら EA0020 + n x 4)。一度電源を入れて IPL ROM に
 //         SRAM を初期化させてから書き換え、電源を入れ直す
@@ -44,7 +45,7 @@
 //   --trace-unimpl: 未実装の命令などの例外 (不当命令、F ライン、未実装整数命令) を表示する
 //   --check-prompt: --expect "A>" と同じ (Human68k のプロンプトが出ているか)
 //   --check-no-disk: ディスクがないときの「ディスクから起動できません」がテキスト画面に出ているかを調べ、
-//                    出ていれば 0、出ていなければ 1 で終わる。ROM がなければ 77 (ctest の SKIP_RETURN_CODE)
+//                    出ていれば 0、出ていなければ 1 で終わる。IPL ROM か CGROM がなければ 77 (ctest の SKIP_RETURN_CODE)
 //   --type 文字列: -f のフレーム数だけ動かしたあと、キーボードからこの文字列を打つ (\n は改行、\p は 5 秒待つ、\w は 2 秒待つ、
 //                  \d は ↓、\u は ↑、\e は ESC、\+HH と \-HH は USB の usage が 16 進 HH のキーを押す / 離して 10 フレーム待つ、\z は 30 フレーム待つ)。
 //                  打ち終えてから --after のフレーム数 (既定 300) だけ動かす
@@ -194,8 +195,8 @@ static void darkPixels(x68k::Machine& m, uint8_t* out) {
 }
 
 // 「ディスクから起動できません。」の 1 行目 (212x16 ドット、1 = 暗い画素)。
-// IPL ROM は CGROM ではなく自分の字形でこの文を描くので、公開されている X68000 の IPL ROM
-// (IPLROM.DAT) で表示されたものを写してある。ほかの版の IPL ROM では字形が違うかもしれない
+// 公開されている X68000 の IPL ROM (IPLROM.DAT) と CGROM (CGROM.DAT) で表示されたものを写してある。
+// 文字は CGROM の字形で描かれるので、CGROM がなければ出ない
 static const int kMsgW = 212, kMsgH = 16, kMsgBytes = 27;
 static const char kMsg[kMsgH][kMsgBytes + 1] = {
     "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06\x00\x18\x00\x07\x60\x00\x00\x06\x00\x01\x80\x00\x00\x03\x00\x00",
@@ -360,6 +361,7 @@ int main(int argc, char** argv) {
     const char* cdIso = nullptr;
     int cdId = 6;
     long bootRom = -1;
+    x68k::Config::InternalScsi internalScsi = x68k::Config::INTERNAL_SCSI_AUTO;
     long sramCache = -1;
     uint32_t sramSet[16][2] = {};
     int sramSetCount = 0;
@@ -448,6 +450,10 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "%s: --cd-id: must be 0..6 (7 is the host)\n", argv[0]);
                 return 2;
             }
+        }
+        else if (!strcmp(argv[i], "--internal-scsi") && i + 1 < argc) {
+            const char* v = argv[++i];
+            internalScsi = !strcmp(v, "on") ? x68k::Config::INTERNAL_SCSI_ON : !strcmp(v, "off") ? x68k::Config::INTERNAL_SCSI_OFF : x68k::Config::INTERNAL_SCSI_AUTO;
         }
         else if (!strcmp(argv[i], "--boot-rom") && i + 1 < argc) bootRom = strtol(argv[++i], nullptr, 16);
         else if (!strcmp(argv[i], "--sram-cache") && i + 1 < argc) sramCache = strtol(argv[++i], nullptr, 0);
@@ -550,16 +556,15 @@ int main(int argc, char** argv) {
     }
     snprintf(path, sizeof path, "%s/CGROM.DAT", romDir);
     bool haveCg = loadFile(path, cg, sizeof cg);
-    if (!haveCg && (nexpect > 0 || nreject > 0)) {
-        fprintf(stderr, "cannot read %s (768KB); --expect needs it\n", path);
+    if (!haveCg && (check || nexpect > 0 || nreject > 0)) {
+        // --check-no-disk の文も CGROM の字形で描かれる (CGROM がないと、文字の所が空白になる)
+        fprintf(stderr, "cannot read %s (768KB); --expect and --check-no-disk need it\n", path);
         return missing; // ROM がないときと同じに扱う
     }
-    if (!haveCg) {
-        // ディスクがないときの文は IPL ROM の字形で描かれるので、CGROM がなくても確かめられる
-        fprintf(stderr, "warning: cannot read %s (768KB); characters will be blank\n", path);
-    }
+    if (!haveCg) fprintf(stderr, "warning: cannot read %s (768KB); characters will be blank\n", path);
 
     // Machine は大きいので (SRAM、FDC のバッファなど) スタックに置かない
+    config.internalScsi = internalScsi;
     static x68k::Machine m(config);
     if (!m.ok()) {
         fprintf(stderr, "out of memory\n");

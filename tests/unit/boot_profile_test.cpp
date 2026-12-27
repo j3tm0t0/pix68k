@@ -291,6 +291,449 @@ void testWriteProfileBom() {
     CHECK_EQ(same(prof, "\xef\xbb\xbf" "fd0 = GR2A.XDF\nvideo_filter=scanline\n"), 1);
 }
 
+// 「Save settings」の「新しく保存」(#696): 元のファイルの写し方
+void testNewProfile() {
+    char t[PROFILE_TITLE_MAX + 1];
+    // 元が組み合わせ: 注釈、知らない行、共通の項目の行も全部写し、題を 1 行目に足す
+    ConfigText p;
+    load(p, "# 前の題\r\ncpu = 68000 ; x\r\nvideo_scale = off\r\nfuture_key = 1\r\n");
+    CHECK_EQ(makeNewProfile(p, false, "新しい題"), 1);
+    CHECK_EQ(same(p, "# 新しい題\r\n# 前の題\r\ncpu = 68000 ; x\r\nvideo_scale = off\r\nfuture_key = 1\r\n"), 1);
+    CHECK_EQ(profileTitle(p.data(), p.size(), t, sizeof t), 1);
+    CHECK_EQ(strcmp(t, "新しい題"), 0);
+    // 同じ題でもう一度作っても、題の行は増えない
+    CHECK_EQ(makeNewProfile(p, false, "新しい題"), 1);
+    CHECK_EQ(same(p, "# 新しい題\r\n# 前の題\r\ncpu = 68000 ; x\r\nvideo_scale = off\r\nfuture_key = 1\r\n"), 1);
+    // # や空白で始まる題、空白で終わる題、制御文字の入った題でも増えない
+    static const char* const kTitles[] = {"#1 GAME", "  # GAME ", "\tGAME\t", "A\nB"};
+    for (const char* title : kTitles) {
+        ConfigText q;
+        load(q, "clock = 10\n");
+        CHECK_EQ(makeNewProfile(q, false, title), 1);
+        const size_t once = q.size();
+        CHECK_EQ(makeNewProfile(q, false, title), 1);
+        CHECK_EQ(q.size(), once);
+    }
+    // 元が pix68k.cfg: 共通の項目の行 (何行あっても、前の書き方も) は除く。注釈と知らない行は残す
+    ConfigText b;
+    load(b, "\xef\xbb\xbf" "net_token = secret # 合言葉\nclock = 16\n# 注釈\nnet = on\nfuture_key = 1\nscanline = on\nnet = off\nfd0 = A.XDF");
+    CHECK_EQ(makeNewProfile(b, true, "A"), 1);
+    CHECK_EQ(same(b, "\xef\xbb\xbf" "# A\nclock = 16\n# 注釈\nfuture_key = 1\nfd0 = A.XDF"), 1);
+    // 前のファイルが Shift_JIS でも、題は UTF-8 として読める
+    ConfigText j;
+    load(j, "# \x93\xfa\x96\x7b\nclock = 16\n");
+    CHECK_EQ(makeNewProfile(j, false, "日本語"), 1);
+    bool sjis = true;
+    CHECK_EQ(profileTitle(j.data(), j.size(), t, sizeof t, &sjis), 1);
+    CHECK_EQ(sjis, false);
+    CHECK_EQ(strcmp(t, "日本語"), 0);
+}
+
+// 新しい組み合わせに保存する手順: 書く順番、途中で失敗したときに残るもの、次の起動で読む値
+void testSaveAsProfile() {
+    struct Ops {
+        Ops(const char* b, const char* c) : baseText(b), currentText(c) {}
+        const char *baseText, *currentText;
+        int failAt = 0; // n 回目の書き込みに失敗する (0 なら失敗しない)
+        bool unreadable = false;
+        ConfigText base, profile;
+        char order[8] = "";
+        int writes = 0;
+        bool step(char c) {
+            order[writes++] = c;
+            order[writes] = 0;
+            return writes != failAt;
+        }
+        bool loadBase(ConfigText& t) { return !unreadable && t.load(baseText, strlen(baseText)); }
+        bool loadCurrent(ConfigText& t) { return currentText != nullptr && t.load(currentText, strlen(currentText)); }
+        bool prepareProfile(const ConfigText& t) { return step('p') && profile.load(t.data(), t.size()); }
+        CommitResult commitProfile() { return step('r') ? CommitResult::DONE : CommitResult::KEPT; }
+        void discardProfile() { discarded = true; }
+        bool discarded = false;
+        bool writeBase(const ConfigText& t) { return step('b') && base.load(t.data(), t.size()); }
+        bool choose() { return step('c'); }
+    };
+    const auto warn = [](bool, const char*, const char*, SettingResult) {};
+    const auto bad = [](bool, const char*) {};
+    const char* const kBase = "net = on\nnet_token = secret\nvideo_scale = integer\nclock = 16\nram = 4\n";
+    const char* const kCurrent = "# 前\nclock = 10\nfd0 = A.XDF\n";
+    for (int fromBase = 0; fromBase < 2; fromBase++) {
+        ConfigText base, cur;
+        load(base, kBase);
+        load(cur, kCurrent);
+        Settings saved;
+        readProfileSettings(base, fromBase ? nullptr : &cur, saved, false, warn, bad);
+        Settings s = saved;
+        copyString(s.fd[1], sizeof s.fd[1], "B.XDF");
+        s.ramMB = 8;
+        s.videoScale = VIDEO_SCALE_OFF; // 共通の項目
+        Ops ok(kBase, fromBase ? nullptr : kCurrent);
+        CHECK_EQ((int)saveAsProfile(ok, fromBase != 0, "題", s, saved), (int)ProfileSave::OK);
+        CHECK_EQ(strcmp(ok.order, "pbrc"), 0);
+        CHECK_EQ(ok.discarded, 0);
+        CHECK_EQ(same(ok.base, "net = on\nnet_token = secret\nvideo_scale = off\nclock = 16\nram = 4\n"), 1);
+        CHECK_EQ(same(ok.profile, fromBase ? "# 題\nclock = 16\nram = 8\nfd1=B.XDF\n" : "# 題\n# 前\nclock = 10\nfd0 = A.XDF\nfd1=B.XDF\nram=8\n"), 1);
+        // 次の起動で読む値が、保存した設定と同じ
+        Settings again;
+        readProfileSettings(ok.base, &ok.profile, again, false, warn, bad);
+        CHECK_EQ(anySettingDiffers(again, s), 0);
+        // 共通の項目を変えていなければ、pix68k.cfg には書かない
+        s.videoScale = saved.videoScale;
+        Ops noBase(kBase, fromBase ? nullptr : kCurrent);
+        CHECK_EQ((int)saveAsProfile(noBase, fromBase != 0, "題", s, saved), (int)ProfileSave::OK);
+        CHECK_EQ(strcmp(noBase.order, "prc"), 0);
+        // 書けない字の値、元のファイルを読めない: 何も書かない
+        copyString(s.fd[0], sizeof s.fd[0], "A#1.XDF");
+        Ops hash(kBase, fromBase ? nullptr : kCurrent);
+        CHECK_EQ((int)saveAsProfile(hash, fromBase != 0, "題", s, saved), (int)ProfileSave::BAD_VALUE);
+        CHECK_EQ(hash.writes, 0);
+        Ops unread(kBase, nullptr);
+        unread.unreadable = fromBase != 0;
+        CHECK_EQ((int)saveAsProfile(unread, fromBase != 0, "題", s, saved), (int)ProfileSave::NOT_READ);
+        CHECK_EQ(unread.writes, 0);
+    }
+}
+
+// 同じ手順を、作り物のファイルシステムの上で最後まで動かし、ファイルの操作を 1 つずつ失敗させる。
+// 1 回だけの失敗なら、どこでも「両方とも前のまま」か「両方とも新しい」。そこから先が全部失敗しても (電源が切れたときと
+// 同じ)、どのファイルも前のままか、最後まで書いた新しいもの。確かめられなければ BASE_LEFT か UNKNOWN になる
+struct SaveFs {
+    struct File {
+        char name[16];
+        char data[256];
+        unsigned size;
+        bool dir;
+    } files[8] = {};
+    int calls = 0, failAt = 0;
+    bool stays = false; // failAt 回目からずっと失敗
+    bool removed = false; // 消すのに失敗したと返すが、実際には消えている
+    bool renamed = false; // 名前を変えるのに失敗したと返すが、実際には済んでいる
+    bool broken() const { return stays && failAt != 0 && calls >= failAt; }
+    bool fails() { return calls++, failAt != 0 && (stays ? calls >= failAt : calls == failAt); }
+    File* find(const char* n) {
+        for (File& f : files)
+            if (strcmp(f.name, n) == 0) return &f;
+        return nullptr;
+    }
+    void put(const char* n, const void* d, unsigned size) {
+        File* f = find(n);
+        if (f == nullptr) f = find("");
+        copyString(f->name, sizeof f->name, n);
+        memcpy(f->data, d, size);
+        f->size = size;
+    }
+    FsResult exists(const char* n) { return fails() || isDir(n) ? FsResult::ERROR : find(n) ? FsResult::OK : FsResult::NO_FILE; }
+    bool isDir(const char* n) { return find(n) != nullptr && find(n)->dir; }
+    FsResult write(const char* n, const void* d, unsigned size) {
+        const bool bad = fails();
+        if (isDir(n)) return FsResult::ERROR;
+        put(n, d, bad ? size / 2 : size); // 失敗すると、途中までのファイルが残る
+        return bad ? FsResult::ERROR : FsResult::OK;
+    }
+    FsResult remove(const char* n) {
+        const bool bad = fails();
+        if ((bad && !removed) || isDir(n)) return FsResult::ERROR;
+        File* f = find(n);
+        if (f != nullptr) f->name[0] = 0;
+        return bad ? FsResult::ERROR : f != nullptr ? FsResult::OK : FsResult::NO_FILE;
+    }
+    FsResult rename(const char* a, const char* b) {
+        const bool bad = fails();
+        if (bad && !renamed) return FsResult::ERROR;
+        if (find(a) == nullptr || find(b) != nullptr) return FsResult::ERROR;
+        copyString(find(a)->name, sizeof files[0].name, b);
+        return bad ? FsResult::ERROR : FsResult::OK;
+    }
+    // 起動するときと同じ読み方: cfg があれば cfg、なければ new
+    bool load(const char* cfg, const char* tmp, ConfigText& t) {
+        const File* f = find(cfg) ? find(cfg) : find(tmp);
+        return t.load(f ? f->data : "", f ? f->size : 0);
+    }
+};
+void testSaveAsProfileFailures() {
+    struct Ops {
+        SaveFs& fs;
+        bool replace;
+        bool loadBase(ConfigText& t) { return !fs.broken() && fs.load("base.cfg", "base.new", t); }
+        bool loadCurrent(ConfigText& t) { return fs.load("cur.cfg", "cur.new", t); }
+        bool prepareProfile(const ConfigText& t) { return prepareFile(fs, "save.tmp", t.data(), (unsigned)t.size()) == FsResult::OK; }
+        CommitResult commitProfile() { return commitFile(fs, "to.cfg", "to.new", "save.tmp", replace); }
+        void discardProfile() { fs.remove("save.tmp"); }
+        bool writeBase(const ConfigText& t) { return replaceFile(fs, "base.cfg", "base.new", t.data(), (unsigned)t.size()) == FsResult::OK; }
+        bool choose() { return replaceFile(fs, "sel", "sel.new", "to\n", 3) == FsResult::OK; }
+    };
+    const char *const kBase = "net = on\nvideo_scale = integer\n", *const kNewBase = "net = on\nvideo_scale = off\n";
+    const char *const kCur = "# 前\nclock = 10\n", *const kOld = "# 置き換える前\nclock = 16\n", *const kNew = "# 題\n# 前\nclock = 10\nram=8\n";
+    ConfigText base, cur;
+    load(base, kBase);
+    load(cur, kCur);
+    Settings saved;
+    readProfileSettings(base, &cur, saved, false, [](bool, const char*, const char*, SettingResult) {}, [](bool, const char*) {});
+    Settings s = saved;
+    s.ramMB = 8;
+    s.videoScale = VIDEO_SCALE_OFF;
+    int unknown[2] = {}; // UNKNOWN のとき、前のまま、新しい中身だった回数
+    // before: 0 まだない名前、1 .cfg がある、2 前の置き換えの途中で .new だけ残った、3 .cfg と古い .new がある
+    for (int before = 0; before < 4; before++)
+        for (int mode = 0; mode < 6; mode++) {
+            const bool stays = mode % 2 != 0; // 0、1: ただの失敗。2、3: 消えたのに失敗。4、5: 名前が変わったのに失敗
+            int total = 0;
+            for (int n = 0; n == 0 || n <= total; n++) {
+                SaveFs fs;
+                fs.put("base.cfg", kBase, (unsigned)strlen(kBase));
+                fs.put("cur.cfg", kCur, (unsigned)strlen(kCur));
+                fs.put("save.tmp", "# 途", 5); // 前に途中で止まって残ったもの
+                if (before == 1 || before == 3) fs.put("to.cfg", kOld, (unsigned)strlen(kOld));
+                if (before == 2) fs.put("to.new", kOld, (unsigned)strlen(kOld));
+                if (before == 3) fs.put("to.new", "# 古い", 8);
+                fs.failAt = n;
+                fs.stays = stays;
+                fs.removed = mode / 2 == 1;
+                fs.renamed = mode / 2 == 2;
+                Ops ops{fs, before != 0};
+                const ProfileSave r = saveAsProfile(ops, false, "題", s, saved);
+                if (n == 0) total = fs.calls;
+                ConfigText b, to, c;
+                fs.load("base.cfg", "base.new", b);
+                fs.load("to.cfg", "to.new", to);
+                fs.load("cur.cfg", "cur.new", c);
+                const bool oldTo = same(to, before ? kOld : ""), newTo = same(to, kNew);
+                const bool oldBase = same(b, kBase), newBase = same(b, kNewBase);
+                CHECK_EQ(same(c, kCur), 1);
+                CHECK_EQ(oldTo || newTo, 1);
+                CHECK_EQ(oldBase || newBase, 1);
+                const bool done = r == ProfileSave::OK || r == ProfileSave::CHOICE_FAILED;
+                if (r == ProfileSave::UNKNOWN) unknown[newTo]++;
+                else CHECK_EQ(done, newTo); // 「保存できなかった」と言ったら、必ず前のまま
+                if (done || r == ProfileSave::UNKNOWN) CHECK_EQ(newBase, 1);
+                else if (r != ProfileSave::BASE_LEFT) CHECK_EQ(oldBase, 1);
+                if (n == 0) CHECK_EQ((int)r, (int)ProfileSave::OK);
+                if (!stays) CHECK_EQ(r != ProfileSave::BASE_LEFT && r != ProfileSave::UNKNOWN, 1); // 1 回だけの失敗なら、必ず戻せる
+                if (!stays && done) CHECK_EQ(fs.find("save.tmp") == nullptr, 1);
+            }
+            CHECK_EQ(total > 8, 1);
+        }
+    CHECK_EQ(unknown[0] > 0 && unknown[1] > 0, 1);
+    // .cfg か .new の名前のフォルダがあれば、消さずに断る
+    for (int i = 0; i < 2; i++) {
+        SaveFs fs;
+        fs.put("base.cfg", kBase, (unsigned)strlen(kBase));
+        fs.put("cur.cfg", kCur, (unsigned)strlen(kCur));
+        if (i) fs.put("to.cfg", kOld, (unsigned)strlen(kOld));
+        fs.put(i ? "to.new" : "to.cfg", "", 0);
+        fs.find(i ? "to.new" : "to.cfg")->dir = true;
+        Ops ops{fs, true};
+        CHECK_EQ((int)saveAsProfile(ops, false, "題", s, saved), (int)ProfileSave::PROFILE_FAILED);
+        CHECK_EQ(fs.isDir(i ? "to.new" : "to.cfg"), 1);
+        ConfigText b, to;
+        fs.load("base.cfg", "base.new", b);
+        fs.load("to.cfg", "to.new", to);
+        CHECK_EQ(same(b, kBase), 1);
+        if (i) CHECK_EQ(same(to, kOld), 1);
+    }
+    // 置き換えてよいと確かめていなければ、同じ名前のファイルは変えない
+    SaveFs fs;
+    fs.put("to.cfg", kOld, (unsigned)strlen(kOld));
+    Ops ops{fs, false};
+    CHECK_EQ((int)saveAsProfile(ops, false, "題", s, saved), (int)ProfileSave::PROFILE_FAILED);
+    ConfigText to;
+    fs.load("to.cfg", "to.new", to);
+    CHECK_EQ(same(to, kOld), 1);
+}
+
+// 保存の結果を確かめられなかったあと、値を元に戻して保存し直すと、ファイルも元の値になる (CKernel::SaveConfig() と同じ手順)。
+// 失敗する所を全部回す
+void testSaveAfterUnknown() {
+    const char *const kBase = "video_scale = integer\n", *const kCur = "clock = 10\nvol_opm = -3\n";
+    const auto warn = [](bool, const char*, const char*, SettingResult) {};
+    const auto bad = [](bool, const char*) {};
+    int unknown = 0, mixed = 0;
+    for (int volumesOnly = 0; volumesOnly < 2; volumesOnly++)
+        for (int mode = 0; mode < 6; mode++)
+            for (int n = 1; n < 24; n++) {
+                SaveFs fs;
+                fs.put("base.cfg", kBase, (unsigned)strlen(kBase));
+                fs.put("cur.cfg", kCur, (unsigned)strlen(kCur));
+                ConfigText b, p;
+                Settings file;
+                SettingKeySet uncertain;
+                const auto read = [&](Settings& s) {
+                    fs.load("base.cfg", "base.new", b);
+                    fs.load("cur.cfg", "cur.new", p);
+                    readProfileSettings(b, &p, s, false, warn, bad);
+                };
+                const auto save = [&](const Settings& s, bool vol) {
+                    const SettingKeySet force = vol ? uncertain.volumes() : uncertain;
+                    fs.load("base.cfg", "base.new", b);
+                    fs.load("cur.cfg", "cur.new", p);
+                    bool cb, cp, written = false;
+                    CHECK_EQ(writeProfileSettings(b, p, s, file, cb, cp, Settings(), &force), 1);
+                    for (int i = 0; i < 2; i++) {
+                        if (!(i ? cb : cp)) continue;
+                        const ConfigText& t = i ? b : p;
+                        const FsResult r = i ? replaceFile(fs, "base.cfg", "base.new", t.data(), (unsigned)t.size())
+                                             : replaceFile(fs, "cur.cfg", "cur.new", t.data(), (unsigned)t.size());
+                        if (r != FsResult::OK) {
+                            unknown += r == FsResult::UNKNOWN;
+                            mixed += written && r == FsResult::ERROR;
+                            if (r == FsResult::UNKNOWN || written) uncertain.addDifferent(s, file);
+                            return false;
+                        }
+                        written = true;
+                    }
+                    file = s;
+                    uncertain.remove(force);
+                    return true;
+                };
+                read(file);
+                const Settings before = file;
+                Settings s = file;
+                s.videoScale = VIDEO_SCALE_OFF;
+                s.clockMHz = 16;
+                s.volume[0] = -10;
+                fs.failAt = n;
+                fs.stays = mode % 2 != 0;
+                fs.removed = mode / 2 == 1;
+                fs.renamed = mode / 2 == 2;
+                const bool ok = save(s, false);
+                fs.failAt = 0; // SD カードが直った
+                Settings now;
+                read(now);
+                if (!ok && !uncertain.any()) CHECK_EQ(anySettingDiffers(now, before), 0);
+                if (volumesOnly) {
+                    // ミキサーの保存: 音量だけを書き、ほかの項目には触らない
+                    Settings v = file, want = now;
+                    v.volume[0] = want.volume[0] = before.volume[0];
+                    CHECK_EQ(save(v, true), 1);
+                    CHECK_EQ(uncertain.volumes().any(), 0);
+                    read(now);
+                    CHECK_EQ(anySettingDiffers(now, want), 0);
+                }
+                CHECK_EQ(save(before, false), 1);
+                CHECK_EQ(uncertain.any(), 0);
+                read(now);
+                CHECK_EQ(anySettingDiffers(now, before), 0);
+            }
+    CHECK_EQ(unknown > 0 && mixed > 0, 1);
+}
+
+// 全部の項目で: 書いていない → 値を書いた → 書けたか分からない → 書いていないときの値に戻す。ファイルが新しい値に
+// なっていても、前のままでも、保存し直したあとに読む値は、書いていないときと同じ
+void testEveryKeyAfterUnknown() {
+    const auto warn = [](bool, const char*, const char*, SettingResult) {};
+    const auto bad = [](bool, const char*) {};
+    int noText = 0;
+    for (const SettingKey& k : kSettingKeys) {
+        const Settings unset;
+        Settings s = unset;
+        char v[Settings::PATH_SIZE];
+        // いまの値と違う、書ける値を 1 つ入れる
+        bool set = false;
+        const auto attempt = [&](const char* text) {
+            if (set || applySetting(s, k.key, text) != SettingResult::OK) return;
+            set = !sameSetting(s, unset, k);
+        };
+        if (k.kind == SettingKey::PATH) {
+            attempt("X.XDF"), attempt("scsi0"), attempt("hd0"), attempt("fd0"), attempt("1234:5678");
+        } else if (k.kind == SettingKey::INT) {
+            for (int i = k.lo; i <= k.hi && !set; i++) formatDecimal(i, v, sizeof v), attempt(v);
+        } else if (k.kind == SettingKey::ONOFF) {
+            attempt("on"), attempt("off");
+        } else {
+            for (int i = 0; k.choices[i]; i++) attempt(k.choices[i]);
+        }
+        if (!set) printf("  %s: no other value\n", k.key);
+        CHECK_EQ(set, 1);
+        if (!formatSetting(unset, k, v, sizeof v)) {
+            noText++;
+            CHECK_EQ(strcmp(k.key, "local_mem"), 0); // 「書いていない」を特別な値で持つのは、いまはこれだけ
+        }
+        SettingKeySet force;
+        force.addDifferent(s, unset);
+        for (int reached = 0; reached < 2; reached++) { // 書けたか分からない保存が、実は 0 書けていない、1 書けていた
+            ConfigText only, base, prof;
+            bool cb, cp;
+            if (reached) {
+                CHECK_EQ(writeSettings(only, s, unset), 1);
+                CHECK_EQ(writeProfileSettings(base, prof, s, unset, cb, cp), 1);
+                CHECK_EQ(cb != cp, 1);
+            }
+            Settings now;
+            readProfileSettings(only, nullptr, now, true, warn, bad);
+            CHECK_EQ(sameSetting(now, reached ? s : unset, k), 1);
+            CHECK_EQ(writeSettings(only, unset, unset, &force), 1);
+            CHECK_EQ(writeProfileSettings(base, prof, unset, unset, cb, cp, Settings(), &force), 1);
+            if (reached) CHECK_EQ(cb || cp, 1); // ファイルを書き直す
+            Settings a, b;
+            readProfileSettings(only, nullptr, a, true, warn, bad);
+            readProfileSettings(base, &prof, b, false, warn, bad);
+            if (anySettingDiffers(a, unset) || anySettingDiffers(b, unset)) printf("  %s\n", k.key);
+            CHECK_EQ(anySettingDiffers(a, unset), 0);
+            CHECK_EQ(anySettingDiffers(b, unset), 0);
+        }
+    }
+    CHECK_EQ(noText, 1);
+}
+
+// 組み合わせに書いた net_token と wifi は、その組み合わせで起動したときに使われる (pix68k.cfg に勝つ)。
+// だから、その組み合わせから作るときは写し、新しい組み合わせでも同じ値になる
+void testProfileKeepsNetwork() {
+    const auto warn = [](bool, const char*, const char*, SettingResult) {};
+    const auto bad = [](bool, const char*) {};
+    ConfigText base, p;
+    load(base, "net_token = common\nwifi = off\n");
+    load(p, "net_token = own\nwifi = on\nclock = 10\n");
+    for (int i = 0; i < 2; i++) {
+        Settings s;
+        readProfileSettings(base, &p, s, false, warn, bad);
+        CHECK_EQ(strcmp(s.netToken, "own"), 0);
+        CHECK_EQ(s.wifi != 0, 1);
+        CHECK_EQ(makeNewProfile(p, false, "題"), 1);
+    }
+}
+
+// 名前と題の案 (platform/profile_name.h)
+void testProposeProfile() {
+    struct Case {
+        const char *disk0, *disk1, *current, *name, *title;
+    };
+    static const Case kCases[] = {
+        {"STARSHIP.XDF", "", "", "starship", "STARSHIP"},
+        {"games/Star Ship (Disk 1).xdf", "games/Star Ship (Disk 2).xdf", "", "star-ship", "Star Ship"},
+        {"STAR_A.XDF", "STAR_B.XDF", "", "star", "STAR"},
+        {"STAR1.HDM", "STAR2.HDM", "", "star", "STAR"},
+        {"Star Disk 1.xdf", "", "", "star", "Star"},
+        {"Star [disc 1 of 2].xdf", "", "", "star", "Star"},
+        {"STAR_2.XDF", "", "", "star_2", "STAR_2"},            // 続編の番号かもしれない
+        {"MYDISK1.XDF", "", "", "mydisk1", "MYDISK1"},         // 名前の一部
+        {"A.XDF", "B.XDF", "", "a", "A"},                      // 消すと何も残らない
+        {"宇宙の旅 ディスク1.xdf", "宇宙の旅 ディスク2.xdf", "gr", "gr-3", "宇宙の旅 (3)"},
+        {"宇宙の旅2.xdf", "", "gr-2", "gr-3", "宇宙の旅2 (3)"}, // 数字だけは名前にしない
+        {"宇宙の旅.xdf", "", "", "profile-2", "宇宙の旅 (2)"},
+        {"ＳＴＡＲ宇宙.xdf", "", "", "star", "ＳＴＡＲ宇宙"},     // 全角の英字
+        {"used.xdf", "", "", "used-3", "used (3)"},            // used と used-2 がある
+        {"", "", "", "profile-2", "profile (2)"},
+        {"1942.XDF", "", "", "1942", "1942"},
+        {"abcdefghijklmnopqrstuvwxyz0123456789.xdf", "", "", "abcdefghijklmnopqrstuvwxyz012345", "abcdefghijklmnopqrstuvwxyz0123456789"},
+    };
+    const auto exists = [](const char* n) { return strcmp(n, "used") == 0 || strcmp(n, "used-2") == 0 || strcmp(n, "gr-2") == 0; };
+    char name[PROFILE_NAME_MAX + 1], title[PROFILE_TITLE_MAX + 1];
+    for (const Case& c : kCases) {
+        proposeProfile(c.disk0, c.disk1, c.current, name, title, exists);
+        const bool ok = strcmp(name, c.name) == 0 && strcmp(title, c.title) == 0;
+        if (!ok) printf("%s: %s / %s\n", c.disk0, name, title);
+        CHECK_EQ(ok, 1);
+        CHECK_EQ(validProfileName(name), 1);
+    }
+    // 長い題は字の切れ目で切り、番号を足しても入る。名前が全部使われていても終わる
+    char longDisk[Settings::PATH_SIZE] = "";
+    while (strlen(longDisk) + 8 < sizeof longDisk) strcat(longDisk, "星");
+    proposeProfile(longDisk, "", "abcdefghijklmnopqrstuvwxyz012345", name, title, [](const char*) { return true; });
+    CHECK_EQ(validProfileName(name), 1);
+    CHECK_EQ(strlen(title) <= (size_t)PROFILE_TITLE_MAX, 1);
+    CHECK_EQ(profile_detail::utf8Valid(title, strlen(title), false), 1);
+}
+
 // osd_bars= (画面の右下の使用率のバー) は共通の項目: 組み合わせを選んでも pix68k.cfg の値を受け継ぎ、組み合わせに
 // 書けばそちらが勝つ。メニューで変えて保存すると、行のあるほうに書き、読み直すと同じ値になる
 void testOsdBarsProfile() {
@@ -540,13 +983,13 @@ void testList() {
     ProfileList big;
     char n[8];
     for (int i = PROFILE_MAX + 4; i >= 0; i--) {
-        snprintf(n, sizeof n, "p%02d", i);
+        snprintf(n, sizeof n, "p%03d", i);
         big.add(n, "");
     }
     CHECK_EQ(big.count(), PROFILE_MAX);
     CHECK_EQ(big.dropped(), 5);
-    CHECK_EQ(strcmp(big.at(0).name, "p00"), 0);
-    snprintf(n, sizeof n, "p%02d", PROFILE_MAX - 1);
+    CHECK_EQ(strcmp(big.at(0).name, "p000"), 0);
+    snprintf(n, sizeof n, "p%03d", PROFILE_MAX - 1);
     CHECK_EQ(strcmp(big.at(PROFILE_MAX - 1).name, n), 0);
     // 前回の選択 (keep()) は、名前の順で後ろでも捨てない。足す順 (前、途中、後ろ) によらない
     for (int pos = 0; pos < 3; pos++) {
@@ -556,16 +999,16 @@ void testList() {
         for (int i = 0; i <= total; i++) {
             if (i == keepAt) kept.add("zz", "last");
             if (i < total) {
-                snprintf(n, sizeof n, "p%02d", i);
+                snprintf(n, sizeof n, "p%03d", i);
                 kept.add(n, "");
             }
         }
         CHECK_EQ(kept.count(), PROFILE_MAX);
         CHECK_EQ(kept.dropped(), 4);
         CHECK_EQ(kept.find("zz"), PROFILE_MAX - 1);
-        snprintf(n, sizeof n, "p%02d", PROFILE_MAX - 2);
+        snprintf(n, sizeof n, "p%03d", PROFILE_MAX - 2);
         CHECK_EQ(kept.find(n), PROFILE_MAX - 2);
-        CHECK_EQ(strcmp(kept.at(0).name, "p00"), 0);
+        CHECK_EQ(strcmp(kept.at(0).name, "p000"), 0);
     }
 }
 
@@ -792,7 +1235,7 @@ void testDraw() {
     ProfileList l;
     for (int i = 0; i < PROFILE_MAX; i++) {
         char n[8];
-        snprintf(n, sizeof n, "p%02d", i);
+        snprintf(n, sizeof n, "p%03d", i);
         l.add(n, "とても長い題とても長い題とても長い題とても長い題とても長い題とても長い題");
     }
     static const int kSizes[][2] = {{640, 480}, {1920, 1080}, {100, 40}, {16, 16}, {720, 480}};
@@ -814,6 +1257,51 @@ void testDraw() {
             for (size_t i = pitch; i < (size_t)pitch * (h + 1); i++) sel = sel || px[i] == (0x2050b0u | 0xff000000u);
         CHECK_EQ(sel, w >= 640);
         delete[] px;
+    }
+}
+
+// 30 を超える一覧 (前の上限): すべて入り、入りきらない高さでも、選んだ行を動かして出す。空にして使い回せる
+void testLongList() {
+    ProfileList l;
+    for (int i = 40; i >= 0; i--) {
+        char n[8];
+        snprintf(n, sizeof n, "p%03d", i);
+        l.add(n, "");
+    }
+    CHECK_EQ(l.count(), 41);
+    CHECK_EQ(l.dropped(), 0);
+    BootMenu m;
+    m.open(&l, 0, 0, 5000);
+    const int w = 640, h = 480;
+    static uint32_t px[w * h];
+    for (int i = 0; i < 42; i++) {
+        CHECK_EQ(m.cursor(), i);
+        m.draw(px, w, w, h, 0, nullptr, 0);
+        bool sel = false;
+        for (uint32_t p : px) sel = sel || p == 0x2050b0u;
+        CHECK_EQ(sel, 1);
+        m.key(mk::DOWN);
+    }
+    CHECK_EQ(m.cursor(), 0);
+    l.clear();
+    CHECK_EQ(l.count(), 0);
+    l.add("a", "");
+    CHECK_EQ(l.count(), 1);
+    CHECK_EQ(l.find("p000"), -1);
+}
+
+// Shift_JIS の題を UTF-8 にする (設定メニューの一覧)
+void testSjisToUtf8() {
+    char out[64];
+    sjisToUtf8("A \x88\x9f\xb1\x81\x63", out, sizeof out); // 亜、半角のア、…
+    CHECK_EQ(strcmp(out, "A \xe4\xba\x9c\xef\xbd\xb1\xe2\x80\xa6"), 0);
+    sjisToUtf8("\x81\x7d", out, sizeof out); // ± (2 バイト)
+    CHECK_EQ(strcmp(out, "\xc2\xb1"), 0);
+    sjisToUtf8("\x87\x40\xf0\x40\x88", out, sizeof out); // CGROM にない字、外字、切れた 1 バイト
+    CHECK_EQ(strcmp(out, "???"), 0);
+    for (size_t size = 1; size < 8; size++) { // 字の途中で切らない
+        sjisToUtf8("\x88\x9f\x88\x9f", out, size);
+        CHECK_EQ(strlen(out), (size - 1) / 3 * 3);
     }
 }
 
@@ -1094,6 +1582,13 @@ int main() {
     testMerge();
     testWriteSplit();
     testWriteProfileBom();
+    testNewProfile();
+    testSaveAsProfile();
+    testSaveAsProfileFailures();
+    testSaveAfterUnknown();
+    testEveryKeyAfterUnknown();
+    testProfileKeepsNetwork();
+    testProposeProfile();
     testOsdBarsProfile();
     testVideoProfile();
     testList();
@@ -1106,6 +1601,8 @@ int main() {
     testMenuRollback();
     testMenu();
     testDraw();
+    testLongList();
+    testSjisToUtf8();
     testAutoTyper();
     return finish();
 }

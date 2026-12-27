@@ -112,6 +112,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `max_speed_limit` | `0`〜`6400` | `0` (上限なし) | 060turbo の最高速モードの上限 (選んだクロックの実機の 68060 を 100 とした %) | ○ |
 | `bus_sync_sprite` | `on`、`off` | `off` | X68030 と 060turbo で、スプライト ($EB0000-$EBFFFF) の読み書きも I/O と同じ 1.6 マイクロ秒ごとの区切りにそろえる。測っていない仮定の値で、`on` にすると Outrun (CBX68) のスプライトが崩れる ([060turbo.md](docs/060turbo.md)) | ○ |
 | `cut_fc2_pin` | `on`、`off` | `off` | FC2 ピンをカットした本体にする。CPU のユーザモードのアクセスにも、I/O 領域とエリアセットの範囲の保護が働かなくなる (DMAC の転送には働く)。NetBSD/x68k の X サーバを動かすときに使う (設定は機種や CPU を問わず使える。[060turbo.md](docs/060turbo.md) の「NetBSD を動かすとき」) | ○ |
+| `internal_scsi` | `auto`、`on`、`off` | `auto` | 内蔵 SCSI のある機種か。内蔵 SCSI の ROM がないときの `$FC0000`〜`$FDFFFF` が、`on` ではバスエラー、`off` では IPL ROM と同じ内容になる (内蔵 SCSI のない機種の動き)。`auto` は、`cpu=68000` では XVI と Compact の IPL ROM だけ `on`、ほかは `off` と同じ (SRAM の ROM 起動の番地がこの範囲のときはバスエラー)。`cpu=68000` 以外では `on` と同じ | ○ |
 | `sram_memsize` | `fix`、`keep` | `fix` | `fix` は起動のたびに SRAM のメインメモリの容量を `ram` に合わせる | ○ |
 | `sram_boot` | `keep`、`std`、`hd0`〜`hd15`、`scsi0`〜`scsi6`、`2hd0`〜`2hd3`、`rom$XXXXXX`、`ram$XXXXXX` | `keep` | 起動のたびに SRAM の起動装置を書き換える (`SWITCH.X` の `BOOT=` と同じ書き方)。`SWITCH.X` で変えた起動装置も次の起動で戻る ([disks-and-scsi.md](docs/disks-and-scsi.md) の「68000 の機種で SCSI から起動できないとき」) | ○ |
 | `scsi_ex` | `on`、`off` | `off` | 外付け SCSI ボード ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
@@ -264,11 +265,12 @@ autotype_wait = 15
   X68000 の構成 (CPU、メモリ、ディスク、拡張ボード、MIDI、`autotype`) は組み合わせのファイルだけから読む。書いていない項目は既定の値になる。
   `pix68k.cfg` の `fd0=` などが組み合わせに混ざらないようにするためで、`pix68k.cfg` に写して使っていた控えのファイルは、そのまま置けば写したときと同じ構成になる。
   組み合わせのファイルに共通の項目を書けば、そちらを使う
-- **前回の選択**は `/pix68k/profile.sel` に名前を 1 行で書いて覚える。前と違うものを選んだときと、HTTP で頼まれたときだけ書く
+- **前回の選択**は `/pix68k/profile.sel` に名前を 1 行で書いて覚える。前と違うものを選んだときと、設定メニューか HTTP で頼まれたときだけ書く
+- **設定メニュー**: X68000 を動かしている間も、設定メニューの System のページの「Boot profile」で一覧から選んで再起動できる。[settings-menu.md](docs/settings-menu.md)
 - **autotype**: `autotype=` の文字列を、X68000 を動かし始めて `autotype_wait=` 秒 (既定 10) たったら打つ。書き方は HTTP の `POST /type` と同じ
   (`\n` は Enter、`\e` は ESC。`#` は注釈になるので書けない)。`pix68k.cfg` に書けば、組み合わせなしで起動したときに打つ
 - **HTTP**: `POST /reboot?profile=<名前>` で、`pix68k.cfg` を書き換えずにその組み合わせで再起動する (メニューは出さない)。[network-api.md](docs/network-api.md)
-- **設定メニューの「Save settings」**は、組み合わせで動いているときは、共通の項目を `pix68k.cfg` に、そのほかを組み合わせのファイルに書く (共通の項目でも、組み合わせのファイルにその行があれば組み合わせのファイルに書く)
+- **設定メニューの「Save settings」**は、組み合わせで動いているときは、共通の項目を `pix68k.cfg` に、そのほかを組み合わせのファイルに書く (共通の項目でも、組み合わせのファイルにその行があれば組み合わせのファイルに書く)。ベアメタル版では「Save as new」を選ぶと、いまの設定で新しい組み合わせのファイルを作れる
 - ホスト版は `--profile <名前>` で、`--config` のファイルと同じディレクトリの `pix68k-<名前>.cfg` を同じように重ねて読む (メニューはない)
 
 ### cmdline.txt (ベアメタル版)

@@ -6,6 +6,7 @@
 #include "platform/setting_warning.h"
 #include "test_check.h"
 
+#include <initializer_list>
 #include <string.h>
 
 namespace {
@@ -169,6 +170,18 @@ void testBom() {
     k.load(t4, strlen(t4));
     CHECK_EQ(k.removeLines("crt"), 2);
     CHECK_EQ(same(k, "\xef\xbb\xbf"), 1);
+    // 注釈の行を先頭に足す: BOM の直後。改行の形はほかの行に合わせ、制御文字は空白にする
+    ConfigText top;
+    top.load(t4, strlen(t4));
+    CHECK_EQ(top.prependComment("題\n x"), 1);
+    CHECK_EQ(same(top, "\xef\xbb\xbf" "# 題  x\r\ncrt=full\r\ncrt=off\r\n"), 1);
+    ConfigText empty;
+    CHECK_EQ(empty.prependComment("a"), 1);
+    CHECK_EQ(same(empty, "# a\n"), 1);
+    ConfigText lf;
+    lf.load("\ncpu=68030", 10);
+    CHECK_EQ(lf.prependComment("a"), 1);
+    CHECK_EQ(same(lf, "# a\n\ncpu=68030"), 1);
     // BOM でない 3 バイト (「表」の UTF-8 は E8 A1 A8) は読み飛ばさない
     ConfigText g;
     g.load("\xe8\xa1\xa8=1\n", 6);
@@ -236,6 +249,15 @@ void testSettings() {
         s.toConfig(cfg);
         CHECK_EQ(cfg.cutFc2Pin, false);
     }
+    CHECK_EQ(s.internalScsi, (int)x68k::Config::INTERNAL_SCSI_AUTO); // 既定は IPL ROM で見分ける
+    for (auto v : {x68k::Config::INTERNAL_SCSI_ON, x68k::Config::INTERNAL_SCSI_OFF, x68k::Config::INTERNAL_SCSI_AUTO}) {
+        const char* const text = v == x68k::Config::INTERNAL_SCSI_ON ? "on" : v == x68k::Config::INTERNAL_SCSI_OFF ? "off" : "auto";
+        CHECK_EQ((int)applySetting(s, "internal_scsi", text), (int)SettingResult::OK);
+        x68k::Config cfg;
+        s.toConfig(cfg);
+        CHECK_EQ((int)cfg.internalScsi, (int)v);
+    }
+    CHECK_EQ((int)applySetting(s, "internal_scsi", "yes"), (int)SettingResult::BAD_VALUE);
     CHECK_EQ((int)applySetting(s, "max_speed_limit", "100"), (int)SettingResult::OK);
     CHECK_EQ(s.maxSpeedLimit, 100);
     CHECK_EQ((int)applySetting(s, "max_speed_limit", "-1"), (int)SettingResult::BAD_VALUE);

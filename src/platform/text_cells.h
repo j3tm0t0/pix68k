@@ -49,6 +49,42 @@ inline bool sjisNext(const char* s, size_t n, size_t& i, uint16_t& code, int& wi
 
 } // namespace text_detail
 
+// Shift_JIS の s を UTF-8 にして out に入れる (size は終わりの 0 を含む。入らなければ字の切れ目で切る)。
+// CGROM にない区点と、正しくないバイトは「?」にする
+inline void sjisToUtf8(const char* s, char* out, size_t size) {
+    if (size == 0) return;
+    const size_t n = strlen(s);
+    size_t i = 0, o = 0;
+    uint16_t code;
+    int width;
+    while (text_detail::sjisNext(s, n, i, code, width)) {
+        uint32_t cp = code;
+        if (width == 2) {
+            const int row = code >> 8, col = (code & 0xff) - 0x21;
+            const int r = row >= 0x21 && row <= 0x28 ? row - 0x21 : row >= 0x30 ? row - 0x30 + 8 : -1;
+            cp = r >= 0 && r < JIS_TABLE_ROWS && col >= 0 && col < 94 ? kJisToUnicode[r][col] : 0;
+            if (cp == 0) cp = '?';
+        } else if (code >= 0xa1) {
+            cp = 0xff61u + (code - 0xa1u);
+        }
+        char b[3];
+        size_t len = 1;
+        if (cp < 0x80) {
+            b[0] = (char)cp;
+        } else if (cp < 0x800) {
+            b[0] = (char)(0xc0 | cp >> 6), b[1] = (char)(0x80 | (cp & 0x3f));
+            len = 2;
+        } else {
+            b[0] = (char)(0xe0 | cp >> 12), b[1] = (char)(0x80 | (cp >> 6 & 0x3f)), b[2] = (char)(0x80 | (cp & 0x3f));
+            len = 3;
+        }
+        if (o + len >= size) break;
+        memcpy(out + o, b, len);
+        o += len;
+    }
+    out[o] = 0;
+}
+
 // UTF-8 (sjis なら Shift_JIS) の s を、maxCols 桁 (半角の桁。全角は 2 桁) の升目に並べる (コードは
 // platform/osd_message.h の升目と同じ: ASCII、半角カタカナ 0xA1-0xDF、全角の区点か MSG_CELL_TOFU、その右の桁は
 // MSG_CELL_RIGHT)。Shift_JIS は Unicode を経ずに区点に直す (text_detail::sjisNext())。

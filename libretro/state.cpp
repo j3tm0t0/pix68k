@@ -112,6 +112,7 @@ bool unserialize(StateContext c, const void* buffer, size_t size, std::string& e
         x68k::loadState(c.machine, previous.data(), previousSize, ignored);
         return reject(error, why ? why : "cannot restore machine state");
     }
+    if (x68k::stateScsiViewUnknown(c.machine, in + nativeOffset)) error = x68k::STATE_SCSI_VIEW_NOTE;
     c.sound().restoreOutputPosition(phase);
     auto& ring = c.sound().ring();
     ring.clearStopped();

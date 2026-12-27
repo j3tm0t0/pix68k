@@ -60,6 +60,8 @@ public:
     uint32_t clocksToTimerIrq() const;
     // 割り込み要因 src が許可されていて (IER)、マスクされていない (IMR) か
     bool sourceOpen(int src) const;
+    // GPIP7 (H-SYNC) が 1 → 0 に変わると割り込みになる設定か (AER の bit7 が 0 で、要因が許可されている)
+    bool hsyncFallIrq() const;
 
     // キーボードからの受信データ (USART)。受信バッファに入れて受信割り込みを立てる
     void receive(uint8_t data);

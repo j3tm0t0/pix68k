@@ -2434,12 +2434,12 @@ void testStateMidModeSelect() {
         if (bytes == 20) CHECK_EQ(finish(), 0);
     };
     const char* err = nullptr;
-    for (uint32_t version : {30u, x68k::STATE_VERSION}) {
+    for (uint32_t version : {30u, 31u, 32u, 33u, 34u, x68k::STATE_VERSION}) {
         for (bool ok : {true, false}) {
             list[33] = ok ? 250 : 251;
             for (uint32_t cut : {1u, 6u, 7u, 8u, 12u, 16u, 17u, 18u, 25u, 32u, 33u, 34u, 256u, 270u, 283u}) {
-                // 版 30 までのステートには、先頭の 256 バイトしか残っていない。それより後ろなら、反映せずに正常に終わる
-                const bool lost = version == 30 && cut > 256;
+                // 版 30 までと 32 のステートには、先頭の 256 バイトしか残っていない。それより後ろなら、反映せずに正常に終わる
+                const bool lost = (version == 30 || version == 32) && cut > 256;
                 for (bool acked : {false, true}) { // true: マニュアル転送で、ACK を出したところで保存する
                     for (uint32_t other : {5u, 12u, 20u}) {
                         start();
@@ -2620,14 +2620,31 @@ void testAudioPageState() {
     int total = 0, n = 0;
     for (uint32_t c = 40 * kClocks; (n = cd.produce(c, out, 588)) > 0; c = 0) total += n;
     CHECK_EQ(total, 12 * 588);
-    // 版 28 から 30 の並び: ページは既定の値になる。止まる位置は、保存したときに決まっていたところ
-    for (uint32_t version : {28u, 29u, 30u}) {
+    // 版 31、33、34 の並び: ページも、指定された終わりも戻る
+    for (uint32_t version : {31u, 33u, 34u}) {
+        cd.setAudioPage(p.b);
+        CHECK_EQ(cd.play(148, 160), true);
+        size_t len = 0;
+        CHECK_EQ(x68k::saveState(*m, bad, cap, len, version), true);
+        CHECK_EQ(bad[8], version);
+        CHECK_EQ(len + x68k::STATE_GRAPHIC_CLEAR_BYTES, size);
+        cd.reset();
+        CHECK_EQ(x68k::loadState(*m, bad, len, err), true);
+        page(got);
+        CHECK_EQ(memcmp(got, want, 16), 0);
+        cd.setAudioPage(AudioPage(0x04, 1, 255, 2, 255).b);
+        total = 0;
+        for (uint32_t c = 40 * kClocks; (n = cd.produce(c, out, 588)) > 0; c = 0) total += n;
+        CHECK_EQ(total, 12 * 588);
+    }
+    // 版 28 から 30 と、31 とは別に作った 32 の並び: ページは既定の値になる。止まる位置は、保存したときに決まっていたところ
+    for (uint32_t version : {28u, 29u, 30u, 32u}) {
         cd.setAudioPage(p.b);
         CHECK_EQ(cd.play(148, 160), true);
         size_t old = 0;
         CHECK_EQ(x68k::saveState(*m, bad, cap, old, version), true);
         CHECK_EQ(bad[8], version);
-        if (version == 30) CHECK_EQ(size, old + x68k::STATE_CD_AUDIO_PAGE_BYTES);
+        if (version >= 30) CHECK_EQ(size, old + x68k::STATE_CD_AUDIO_PAGE_BYTES + x68k::STATE_GRAPHIC_CLEAR_BYTES);
         CHECK_EQ(x68k::loadState(*m, bad, old, err), true);
         page(got);
         CHECK_EQ(memcmp(got, def, 16), 0);
@@ -2635,11 +2652,11 @@ void testAudioPageState() {
         total = 0;
         for (uint32_t c = 40 * kClocks; (n = cd.produce(c, out, 588)) > 0; c = 0) total += n;
         CHECK_EQ(total, 2 * 588);
-        // CD-ROM 装置がなければ、版 30 と 31 の大きさは同じ
+        // CD-ROM 装置がなければ、版 30 と今の版の大きさの違いは、版 35 の高速クリアの分だけ
         size_t a = 0, b = 0;
         CHECK_EQ(x68k::saveState(*bare, bad, cap, a, 30), true);
         CHECK_EQ(x68k::saveState(*bare, bad, cap, b), true);
-        CHECK_EQ(a, b);
+        CHECK_EQ(a + x68k::STATE_GRAPHIC_CLEAR_BYTES, b);
     }
     // 版 31 で、止まる位置が SOTC と TOC に合わない: 決め直す。148 から始めて、トラック 3 は 150 から
     const uint8_t tag[4] = {0x20, 0x20, 0x44, 0x43}; // "CD  "

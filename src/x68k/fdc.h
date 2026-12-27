@@ -25,7 +25,7 @@ public:
     bool irq() const { return irq_; }
     // ディスクの出し入れの割り込み (IOC の FDD の要因)。$E94005 か $E94007 に書くと消える (FUK の fuk.cpp と同じ)
     bool fddIrq() const { return fddIrq_; }
-    // OPM のレジスタ $1B の bit7 (CT2): FDD を強制レディにする
+    // OPM のレジスタ $1B の bit6 (CT1): FDD を強制レディにする (Inside X68000 の PDF 302 ページ)
     void setForceReady(bool on) { forceReady_ = on; }
 
     // ドライブにイメージを入れる / 出す (イメージは環境が持ち、ここは指すだけ)。

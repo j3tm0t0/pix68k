@@ -2,11 +2,11 @@
 //
 // 流れ (ReadConfig() から ChooseProfile() を呼ぶ。X68000 を用意する前):
 //   1. /pix68k の pix68k-*.cfg を一覧にする (ListProfiles())。1 つもなければ何もしない (今までどおり pix68k.cfg だけ)
-//   2. /pix68k/profile.sel を読む。2 行目が once (POST /reboot?profile= で頼まれた) なら、メニューを出さずに
+//   2. /pix68k/profile.sel を読む。2 行目が once (POST /reboot?profile= か設定メニューの Boot profile で頼まれた) なら、メニューを出さずに
 //      その組み合わせにし、once を消して書き直す
 //   3. そうでなければ、HDMI にメニューを出す (RunBootMenu())。USB の装置は、ふだんは X68000 を動かし始めてから探すが、
 //      メニューのキーボードとゲームパッドのため、ここで探す。メニューの間はログを画面に出さない
-//   4. 前回と違うものを選んだら profile.sel を書く (SD カードに書くのは、選び直したときと HTTP で頼まれたときだけ)
+//   4. 前回と違うものを選んだら profile.sel を書く (SD カードに書くのは、選び直したときと頼まれたときだけ)
 // autotype= は、X68000 を動かし始めてから主ループで打つ (StartAutoType()、ServiceAutoType())。
 #include <circle/bcmframebuffer.h>
 #include <circle/startup.h>
@@ -19,32 +19,61 @@ static const char FromProfile[] = "profile";
 
 static uint32_t NowMs() { return (uint32_t)(CTimer::GetClockTicks64() / (CLOCKHZ / 1000)); }
 
+static platform::ProfileFound FindFile(const char* drive, const char* name, bool tmp, FRESULT& r) {
+    using platform::ProfileFound;
+    char file[64];
+    r = FR_INVALID_NAME;
+    if (!platform::profileFileName(name, file, sizeof file, tmp)) return ProfileFound::UNKNOWN;
+    CString path;
+    path.Format("%s/pix68k/%s", drive, file);
+    FILINFO fi;
+    r = f_stat(path, &fi);
+    if (r == FR_NO_FILE || r == FR_NO_PATH) return ProfileFound::NO;
+    return r == FR_OK && !(fi.fattrib & AM_DIR) ? ProfileFound::YES : ProfileFound::UNKNOWN;
+}
+
 // 組み合わせのファイルがあるか (pix68k-<名前>.cfg か、保存の途中で止まって残った pix68k-<名前>.new。
 // LoadConfigText() は .cfg がなければ .new を読む)。一覧の上限 (PROFILE_MAX) とは関係なく、ファイルを直接見る
 bool CKernel::ProfileFileExists(const char* name) {
+    FRESULT r;
+    return FindFile(m_BootDrive, name, false, r) == platform::ProfileFound::YES || FindFile(m_BootDrive, name, true, r) == platform::ProfileFound::YES;
+}
+
+// 新しく保存する前に調べる。.cfg と .new のどちらかでも、SD カードを読めないか、同じ名前のフォルダがあれば UNKNOWN
+// (その名前では保存しない。置き換えると .new を消すので、.cfg があっても .new を見る)
+platform::ProfileFound CKernel::FindProfileFile(const char* name) {
+    using platform::ProfileFound;
+    ProfileFound found = ProfileFound::NO;
     for (int tmp = 0; tmp < 2; tmp++) {
-        char file[64];
-        if (!platform::profileFileName(name, file, sizeof file, tmp != 0)) return false;
-        CString path;
-        path.Format("%s/pix68k/%s", m_BootDrive, file);
-        FILINFO fi;
-        if (f_stat(path, &fi) == FR_OK && !(fi.fattrib & AM_DIR)) return true;
+        FRESULT r;
+        const ProfileFound f = FindFile(m_BootDrive, name, tmp != 0, r);
+        if (f == ProfileFound::UNKNOWN) {
+            m_Logger.Write(FromProfile, LogWarning, "pix68k-%s.%s: %s (FRESULT %d)", name, tmp ? "new" : "cfg", r == FR_OK ? "is a folder" : "cannot check", (int)r);
+            return f;
+        }
+        if (f == ProfileFound::YES) found = f;
     }
-    return false;
+    return found;
 }
 
 // /pix68k の pix68k-<名前>.cfg を list に入れる (題はファイルの 1 行目)。保存の途中で止まって
 // pix68k-<名前>.new だけが残っている組み合わせも入れる (選べば .new を読み、次に保存したときに .cfg に戻る)
-void CKernel::ListProfiles(platform::ProfileList& list) {
+// 読めなければ (フォルダを開けない、メモリが足りない) false
+bool CKernel::ListProfiles(platform::ProfileList& list) {
     CString dirPath;
     dirPath.Format("%s/pix68k", m_BootDrive);
     static const char* const kPatterns[] = {"pix68k-*.cfg", "pix68k-*.new"};
-    bool full = false;
+    bool full = false, readable = true;
     for (const char* pattern : kPatterns) {
         DIR dir;
         FILINFO info;
         FRESULT r = f_findfirst(&dir, &info, dirPath, pattern);
+        if (r != FR_OK) {
+            readable = false;
+            continue;
+        }
         for (; !full && r == FR_OK && info.fname[0] != 0; r = f_findnext(&dir, &info)) {
+            KeepAlive();
             if (info.fattrib & AM_DIR) continue;
             char name[platform::PROFILE_NAME_MAX + 1];
             bool tmp = false;
@@ -82,15 +111,40 @@ void CKernel::ListProfiles(platform::ProfileList& list) {
                 full = true;
             }
         }
+        if (r != FR_OK) readable = false;
         f_closedir(&dir);
     }
     if (list.dropped() != 0)
         m_Logger.Write(FromProfile, LogWarning, "more than %d profiles; %d not listed", platform::PROFILE_MAX,
                        list.dropped());
+    return readable && !full;
+}
+
+// 組み合わせのファイル (.cfg か、保存の途中で残った .new) が 1 つでもあるか (題は読まない)。フォルダを 1 回だけたどり、
+// 見つかったところでやめる。ファイルが多いと時間がかかるので、かかった時間をログに出す
+bool CKernel::AnyProfile() {
+    const uint32_t t0 = NowMs();
+    CString dirPath;
+    dirPath.Format("%s/pix68k", m_BootDrive);
+    DIR dir;
+    FILINFO info;
+    bool found = false;
+    FRESULT r = f_findfirst(&dir, &info, dirPath, "pix68k-*");
+    if (r != FR_OK) return false;
+    for (; !found && r == FR_OK && info.fname[0] != 0; r = f_findnext(&dir, &info)) {
+        KeepAlive();
+        char name[platform::PROFILE_NAME_MAX + 1];
+        bool tmp = false;
+        found = !(info.fattrib & AM_DIR) && platform::profileNameFromFile(info.fname, name, sizeof name, &tmp);
+    }
+    f_closedir(&dir);
+    m_Logger.Write(FromProfile, LogNotice, "looked for boot profiles in %u ms (%s)", (unsigned)(NowMs() - t0), found ? "found" : "none");
+    return found;
 }
 
 // /pix68k/profile.sel を書く (platform/boot_profile.h の formatProfileChoice())
 bool CKernel::WriteProfileChoice(const char* name, bool once) {
+    m_SaveUnknown = false;
     char data[platform::PROFILE_NAME_MAX + 16];
     const size_t n = platform::formatProfileChoice(name, once, data, sizeof data);
     if (n == 0) return false;
@@ -98,9 +152,9 @@ bool CKernel::WriteProfileChoice(const char* name, bool once) {
     CString path, tmp;
     path.Format("%s/pix68k/%s", m_BootDrive, platform::PROFILE_CHOICE_FILE);
     tmp.Format("%s/pix68k/%s", m_BootDrive, platform::PROFILE_CHOICE_TMP);
-    const FRESULT r = WriteFileReplacing(path, tmp, data, (unsigned)n);
+    const FRESULT r = WriteFileReplacing(path, tmp, data, (unsigned)n, &m_SaveUnknown);
     if (r != FR_OK) {
-        m_Logger.Write(FromProfile, LogWarning, "%s: write failed (FRESULT %d)", (const char*)path, (int)r);
+        m_Logger.Write(FromProfile, LogWarning, "%s: %s (FRESULT %d)", (const char*)path, m_SaveUnknown ? platform::SAVE_UNKNOWN_TEXT : "write failed", (int)r);
         return false;
     }
     return true;
@@ -131,21 +185,21 @@ void CKernel::ChooseProfile() {
     ListProfiles(list);
     // once を消せなければ (SD に書けない)、毎回 once の起動になってメニューが出なくなるので、この起動はメニューを出す
     if (once && !WriteProfileChoice(last, false)) {
-        m_Logger.Write(FromProfile, LogWarning, "cannot clear the network request in %s; showing the menu",
+        m_Logger.Write(FromProfile, LogWarning, "cannot clear the request in %s; showing the menu",
                        platform::PROFILE_CHOICE_FILE);
         once = false;
     }
     if (once) {
-        // POST /reboot?profile= で頼まれた起動。メニューを出さずにその組み合わせにする。
-        // 一覧 (名前の順で PROFILE_MAX まで) に入っていなくても、ファイルがあれば使う (HTTP もファイルの有無で受けた)
+        // POST /reboot?profile= か設定メニューの Boot profile で頼まれた起動。メニューを出さずにその組み合わせにする。
+        // 一覧 (名前の順で PROFILE_MAX まで) に入っていなくても、ファイルがあれば使う (頼まれたときもファイルの有無で受けた)
         if (last[0] != 0 && !ProfileFileExists(last)) {
-            m_Logger.Write(FromProfile, LogWarning, "pix68k-%s.cfg (requested over the network) not found; using pix68k.cfg",
+            m_Logger.Write(FromProfile, LogWarning, "pix68k-%s.cfg (requested before the restart) not found; using pix68k.cfg",
                            last);
             return;
         }
         const int i = last[0] != 0 ? list.find(last) : -1;
         platform::copyString(m_Profile, sizeof m_Profile, i >= 0 ? list.at(i).name : last);
-        m_Logger.Write(FromProfile, LogNotice, "%s (requested over the network)", m_Profile[0] ? m_Profile : "pix68k.cfg");
+        m_Logger.Write(FromProfile, LogNotice, "%s (requested before the restart)", m_Profile[0] ? m_Profile : "pix68k.cfg");
         return;
     }
     if (list.count() == 0) return;
@@ -295,21 +349,25 @@ void CKernel::ReapplyInputSettings(int keyboard, int hat) {
 }
 
 // POST /reboot?profile= (HTTP のタスク)。次の起動の組み合わせを、この場で profile.sel に once 付きで書く
-// (書けなければ WRITE_FAILED を返し、HTTP は再起動せずに 500 を返す)。
+// (書けなければ WRITE_FAILED か UNKNOWN を返し、HTTP は再起動せずに 500 を返す)。
 // name が nullptr (profile= なしの POST /reboot) なら、前に頼まれて、ディスクを書き戻せずに再起動を断った組み合わせを
 // 忘れる (profile.sel を前回の選択に書き戻す)
 platform::ProfileRequest CKernel::netBootProfile(const char* name) {
     if (name == nullptr) {
-        return CancelProfileChoice() ? platform::ProfileRequest::OK : platform::ProfileRequest::WRITE_FAILED;
+        return CancelProfileChoice() ? platform::ProfileRequest::OK : platform::ProfileRequest::UNKNOWN;
     }
+    return RequestBootProfile(name, "requested over the network");
+}
+
+// 次の起動の組み合わせ (空なら pix68k.cfg だけ) を確かめて、profile.sel に once 付きで書く。who はログに出す
+platform::ProfileRequest CKernel::RequestBootProfile(const char* name, const char* who) {
     if (m_BootDrive == nullptr) return platform::ProfileRequest::NO_DRIVE;
     if (name[0] != 0) {
         if (!platform::validProfileName(name)) return platform::ProfileRequest::BAD_NAME;
         if (!ProfileFileExists(name)) return platform::ProfileRequest::NOT_FOUND;
     }
-    if (!RequestProfileChoice(name)) return platform::ProfileRequest::WRITE_FAILED;
-    m_Logger.Write(FromProfile, LogNotice, "next boot: %s (requested over the network)",
-                   name[0] ? name : "pix68k.cfg");
+    if (!RequestProfileChoice(name)) return m_ProfileChoice.pending() ? platform::ProfileRequest::UNKNOWN : platform::ProfileRequest::WRITE_FAILED;
+    m_Logger.Write(FromProfile, LogNotice, "next boot: %s (%s)", name[0] ? name : "pix68k.cfg", who);
     return platform::ProfileRequest::OK;
 }
 

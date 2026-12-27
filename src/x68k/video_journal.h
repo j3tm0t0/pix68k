@@ -2,7 +2,7 @@
 //
 // しくみ:
 //   X68000 を動かすコア (書き手) は、Video の状態を変える操作 (VRAM、パレット、スプライト、CRTC への書き込み、
-//   ラスタコピー、垂直表示期間の始まりの処理 (高速クリア)、リセット、コントラスト) をすべて 32 ビットの記録にしてリングに入れる。画面の合成のラスタ (onRaster) と
+//   ラスタコピー、高速クリアの 1 ラスタ分、垂直表示期間の始まりの処理 (高速クリアの始まりと終わり)、リセット、コントラスト) をすべて 32 ビットの記録にしてリングに入れる。画面の合成のラスタ (onRaster) と
 //   フレームの終わり (onFrameEnd) も同じリングに入れる。
 //   合成するコア (読み手) は自分の Video の写し (shadow) を持ち、記録を順に同じ Video の関数で写しに当て、
 //   ラスタの記録が来たらそのラスタを写しから描く (VideoReplayer)。
@@ -29,10 +29,12 @@ public:
         OP_PALETTE = 2, // paletteWrite(offset, v)
         OP_SPRITE = 3,  // spriteWrite(offset, v)
         OP_CRTC = 4,    // crtcWrite(offset, v)
-        OP_HBLANK = 5,  // horizontalBlank()
+        OP_HBLANK = 5,  // ラスタコピーか高速クリアをするラスタだけ。値が HBLANK_*
         OP_RASTER = 6,  // LineListener::onRaster(offset)
         OP_CONTROL = 7, // offset が CTL_*
     };
+    // HBLANK_END: horizontalBlank()。HBLANK_BEGIN: beginRaster(offset) (高速クリアの実行中だけ)
+    enum Hblank : uint32_t { HBLANK_END = 0, HBLANK_BEGIN = 1 };
     // CTL_VDISP: beginVerticalDisplay()。CTL_CONTRAST: setContrast(値)。CTL_SPRITE_RAM: setSpriteRam(値)。
     // CTL_STEREO: setStereo(値)
     enum Control : uint32_t {

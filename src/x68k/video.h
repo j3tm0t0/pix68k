@@ -182,20 +182,32 @@ public:
     //   R04 (垂直の全体)、R06 / R07 (垂直表示の始まりと終わり)、R09 (ラスタ割り込み) は bit9-0
     // これらのレジスタを使う所 (screenSize()、horizontalDisplay()、Machine のラスタと表示期間の判定、
     // Renderer のスプライトの位置) は、すべて下のアクセサを通す。reg() は書いた 16 ビットの値をそのまま返す。
-    // R01、R05、R08 (同期パルスと水平の調整) はどこからも読まないので、アクセサを置いていない
+    // R01 (水平同期パルスの終わり) は bit7-0 だけを使う。R05、R08 (垂直の同期パルスと水平の調整) はどこからも読まないので、
+    // アクセサを置いていない
     bool highResolution() const { return (crtc_[20] & 0x10) != 0; }
     int horizontalTotal() const { return crtc_[0] & 0xff; } // R00
+    // 水平同期パルスの幅 (8 ドット単位)。パルスはラスタの始まりから始まり、幅は R01 + 1 (Inside X68000 の PDF 236、237 ページ。
+    // 標準の設定値から計算すると、PDF 235 ページの 3.45us / 3.30us になる)
+    int horizontalSyncWidth() const { return (crtc_[1] & 0xff) + 1; }
     uint32_t horizontalTotalDots() const { return ((uint32_t)horizontalTotal() + 1) * 8; }
     // Hz。hrl はシステムポート $E8E007 の bit1 (HRL)
     uint32_t dotClock(bool hrl = false) const;
-    // 水平帰線期間の始まりに呼ぶ (ラスタコピー)
+    // 水平表示期間の終わりに、ラスタごとに 1 回呼ぶ (ラスタコピーと、高速クリアの 1 ラスタ分)。rasterJobs() が偽なら呼ばなくてよい。
     void horizontalBlank();
-    // 垂直表示期間の始まりに呼ぶ (高速クリアを始める / 終える)
+    bool rasterJobs() const { return rasterJobs_ != 0; } // horizontalBlank() ですることがあるか
+    // ラスタを描くとき (LineListener::onRaster() と同じ時) に呼ぶ。raster も onRaster() と同じ。高速クリアの実行中なら、このラスタの
+    // horizontalBlank() で消す範囲を決める。描いたあとでレジスタが変わっても、描いたラインを消すため
+    void beginRaster(int raster) {
+        if (graphicClearing()) latchGraphicClear(raster);
+    }
+    void dropRaster() { clearDots_ = 0; } // beginRaster() で決めた範囲を捨てる (ステートを読んだとき)
+    // 垂直表示期間の始まり (V-DISP の立ち上がり) に呼ぶ (高速クリアを始める / 終える)
     void beginVerticalDisplay();
     // インタレースの画面か (31kHz の 1024 ライン、15kHz の 512 ライン)
     bool interlaced() const;
-    // 高速クリアを要求してから終わるまで (動作ポートの bit1 に 1 が読める間)
-    bool fastClearBusy() const { return fastClearRequested_ || fastClearFields_ > 0; }
+    // 高速クリアの実行中か (動作ポートの bit1 に 1 が読める間)。始まりと終わりは垂直表示期間の始まりだけ。
+    // この間は、グラフィックがどのページも色コード 0 として表示される (render.cpp)
+    bool graphicClearing() const { return clearFieldsLeft_ > 0; }
     int verticalTotal() const;       // (R04 & 0x3ff) + 1。16 より小さければ 16
     // 表示期間 (R02 / R03 は 8 ドット単位、R06 / R07 はラスタ単位)
     int horizontalDisplayStart() const { return crtc_[2] & 0xff; }
@@ -205,6 +217,8 @@ public:
     int rasterInterruptLine() const { return crtc_[9] & 0x3ff; } // R09
     // 1 ラスタの中で水平表示期間が占める範囲 (0..1 を 65536 倍した値)
     void horizontalDisplay(uint32_t& start, uint32_t& end) const;
+    // 1 ラスタの中で水平同期パルスが終わる位置 (同じ単位)。ラスタより長い設定なら 65536
+    uint32_t horizontalSyncEnd() const;
 
 private:
     // $E82000-$E827FF のバイトの位置を palette_ の添字にする。パレット (0x000-0x3FF) はそのまま。
@@ -215,16 +229,29 @@ private:
     // パレットから作る表を全部作り直す
     void rebuildPaletteTables();
     void rasterCopy();
-    void fastClear();
+    void advanceGraphicClear();
+    void latchGraphicClear(int raster);
+    void clearGraphicLine();
+    static constexpr uint8_t OP_CLEAR = 0x02;       // 動作ポートの bit1
+    static constexpr uint8_t OP_RASTER_COPY = 0x08; // 動作ポートの bit3
+    // ラスタごとにすることがあるかを、1 回で見られるようにする
+    void updateRasterJobs() { rasterJobs_ = (uint8_t)((operation_ & OP_RASTER_COPY) | (graphicClearing() ? OP_CLEAR : 0)); }
     VideoJournal* journal_ = nullptr;
     uint16_t crtc_[24] = {};
     uint32_t crtcWrites_ = 0;
     uint32_t spriteRowsWrites_ = 0; // Derived renderer cache generation; not serialized.
-    uint8_t operation_ = 0;
+    uint8_t operation_ = 0; // 動作ポートに書いた値。bit1 (高速クリア) は入れない
+    uint8_t rasterJobs_ = 0; // updateRasterJobs()。ステートには書かない
     uint8_t contrast_ = 14; // SysPort::CONTRAST_POWER_ON
     uint8_t stereo_ = 0;    // 立体視端子のシャッター (setStereo())
-    bool fastClearRequested_ = false; // 高速クリアを要求された (次の垂直表示期間の始まりで消す)
-    int fastClearFields_ = 0;         // 消し始めてから終わるまでの、残りの垂直表示期間の数
+    // 高速クリア (video.cpp の advanceGraphicClear() の前の説明)
+    bool clearWanted_ = false; // 要求があり、次の垂直表示期間の始まりで始める
+    int clearFieldsLeft_ = 0;  // 実行中なら、終わるまでの垂直表示期間の数 (1 か 2)。していなければ 0
+    bool clearErased_ = false; // 実行中だが、全部を消してある (前の版のステート)。終わるまで何も消さない
+    // 今のラスタで消す範囲。描くときに決め、水平表示期間の終わりに消したら clearDots_ を 0 にする
+    uint16_t clearX_ = 0, clearY_ = 0; // 左端 (0..510 の偶数) と行 (0..511)
+    uint16_t clearDots_ = 0;           // 語の数 (0..512)。0 なら消さない
+    uint16_t clearBits_ = 0;           // 消すビット
     uint8_t tvram_[TVRAM_SIZE];
     uint16_t gvram_[GVRAM_SIZE / 2];
     uint8_t palette_[PALETTE_SIZE];

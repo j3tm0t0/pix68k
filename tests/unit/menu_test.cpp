@@ -3,6 +3,7 @@
 #include "platform/menu.h"
 #include "platform/menu_glyphs.h"
 #include "platform/menu_paint.h"
+#include "platform/menu_restart.h"
 #include "platform/settings_file.h"
 #include "platform/sound_info.h"
 #include "test_check.h"
@@ -3843,6 +3844,647 @@ void pagedOpen(Menu& m) {
     m.open(s, s);
 }
 
+// ---- 起動の組み合わせの一覧 (#696) ----
+class ProfileHost : public PagedHost {
+public:
+    int count = 45;             // g00、g01、...
+    const char* current = "g01"; // nullptr なら項目を出さない
+    bool classic = false, readable = true;
+    int lists = 0, starts = 0;
+    const char* refuse = nullptr; // 再起動を断る理由 (profile.sel を書けないなど)
+    char chosen[PROFILE_NAME_MAX + 1] = "?";
+    Settings with;
+    MenuLayout menuLayout() const override { return classic ? MENU_LAYOUT_CLASSIC : MENU_LAYOUT_PAGES; }
+    bool restartSaves() const override { return true; }
+    const char* bootProfile() const override { return current; }
+    bool listProfiles(ProfileList& l) override {
+        lists++;
+        for (int i = count - 1; i >= 0; i--) {
+            char n[16];
+            snprintf(n, sizeof n, "g%02d", i);
+            if (i == 2) l.add(n, "\x93\xfa\x96\x7b\x8c\xea \xb1\xb2", true); // Shift_JIS の「日本語 ｱｲ」
+            else if (i == 3) l.add(n, "on");
+            else l.add(n, i % 2 ? "ゲームの題" : "");
+        }
+        if (count > 0) l.add("human", "Human68k");
+        return readable;
+    }
+    bool restartWithProfile(const Settings& s, const char* name, bool, MenuText& msg) override {
+        starts++;
+        copyString(chosen, sizeof chosen, name);
+        with = s;
+        if (cannotWrite && !discard.confirmed()) {
+            msg.add("cannot write back; Yes again to discard");
+            discard.arm(MENU_ACTION_PROFILE);
+            return false;
+        }
+        if (refuse != nullptr) {
+            msg.add(refuse);
+            return false;
+        }
+        return true;
+    }
+};
+void openProfileList(Menu& m) {
+    pagedOpen(m);
+    moveTo(m, "System");
+    m.key(mk::ENTER);
+    CHECK_EQ(moveTo(m, "Boot profile"), true);
+    m.key(mk::ENTER);
+}
+// 「Save settings」の保存先の選択と、名前の編集 (#696)
+void testSaveTo() {
+    class Host : public ProfileHost {
+    public:
+        bool can = true;
+        const char *fd0 = "宇宙/Star Ship (Disk 1).xdf", *failure = nullptr;
+        int over = 0, made = 0;
+        char name[PROFILE_NAME_MAX + 1] = "", title[PROFILE_TITLE_MAX + 1] = "";
+        Settings got;
+        bool canSaveProfile() const override { return can; }
+        bool unreadable = false, replaced = false, uncertain = false;
+        bool saveUncertain() const override { return uncertain; }
+        ProfileFound findProfile(const char* n) override { return unreadable ? ProfileFound::UNKNOWN : strcmp(n, "human") == 0 ? ProfileFound::YES : ProfileFound::NO; }
+        const char* diskName(int d) override { return d == 0 ? fd0 : ""; }
+        bool saveSettings(const Settings& s, MenuText&) override { return got = s, over++, true; }
+        bool saveSettingsAs(const Settings& s, const char* n, const char* t, bool replace, MenuText& msg) override {
+            replaced = replace;
+            if (failure != nullptr) return msg.add(failure), false;
+            copyString(name, sizeof name, n);
+            copyString(title, sizeof title, t);
+            current = name;
+            return got = s, made++, true;
+        }
+    } h;
+    static Menu::View v;
+    Menu m(h);
+    const auto at = [&](const char* label) { return strcmp(m.currentLabel(), label) == 0; };
+    const auto open = [&] {
+        pagedOpen(m);
+        CHECK_EQ(moveTo(m, "Save settings"), true);
+        m.key(mk::ENTER);
+    };
+    const auto type = [&](const char* s) {
+        for (; *s; s++) m.key((uint8_t)(*s == '-' ? 0x2d : *s >= 'a' ? *s - 'a' + 4 : *s == '0' ? 0x27 : *s - '1' + 0x1e));
+    };
+    // 組み合わせを作れない環境では、すぐ保存する
+    h.can = false;
+    open();
+    CHECK_EQ(h.over, 1);
+    h.can = true;
+    // はじめは上書き: 続けて Enter なら前と同じ保存
+    open();
+    CHECK_EQ(h.over, 1);
+    m.buildView(v);
+    CHECK_EQ(strcmp(v.title, "Save settings"), 0);
+    CHECK_EQ(at("Overwrite"), 1);
+    char val[64];
+    CHECK_EQ(strcmp(m.currentValue(val, sizeof val), "g01"), 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(h.over, 2);
+    CHECK_EQ(at("Save settings"), 1);
+    CHECK_EQ(strcmp(m.status(), "settings saved"), 0);
+    // Esc で戻る: 何も書かない
+    open();
+    m.key(mk::ESC);
+    CHECK_EQ(at("Save settings"), 1);
+    // 前の保存で書けたかを確かめられなければ、値を変えていなくても、閉じるときに尋ねる
+    pagedOpen(m);
+    m.key(mk::ESC);
+    CHECK_EQ(m.isOpen(), 0);
+    h.uncertain = true;
+    pagedOpen(m);
+    m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), 1);
+    h.uncertain = false;
+    // 新しく保存: 案の名前のまま、Enter だけで保存できる。変えた値を渡す
+    pagedOpen(m);
+    moveTo(m, "System"), m.key(mk::ENTER), moveTo(m, "RAM");
+    const int ram = m.pending().ramMB;
+    m.key(mk::RIGHT), m.key(mk::ESC);
+    moveTo(m, "Save settings");
+    m.key(mk::ENTER), m.key(mk::DOWN);
+    CHECK_EQ(at("Save as new"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(m.inNameEditor(), 1);
+    CHECK_EQ(strcmp(m.newProfileName(), "star-ship"), 0);
+    CHECK_EQ(at("Save"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(h.made, 1);
+    CHECK_EQ(h.replaced, 0);
+    CHECK_EQ(strcmp(h.name, "star-ship"), 0);
+    CHECK_EQ(strcmp(h.title, "Star Ship"), 0);
+    CHECK_EQ(h.got.ramMB, ram + 1);
+    CHECK_EQ(at("Save settings"), 1);
+    CHECK_EQ(strcmp(m.status(), "saved; now using star-ship"), 0);
+    m.buildView(v);
+    CHECK_EQ(strcmp(v.sub, "star-ship / X68000 is paused"), 0);
+    m.key(mk::ESC); // 保存はしたが、RAM は再起動しないと反映されないので、それを尋ねる
+    CHECK_EQ(m.inLeavePrompt(), 1);
+    // キーボードで名前を打つ。使えない字は入れない。大文字も入る
+    open();
+    m.key(mk::DOWN), m.key(mk::ENTER);
+    for (int i = 0; i < 40; i++) m.key(mk::BACKSPACE);
+    CHECK_EQ(m.newProfileName()[0], 0);
+    m.key(mk::ENTER); // 空では保存しない
+    CHECK_EQ(h.made, 1);
+    CHECK_EQ(strcmp(m.status(), "enter a name"), 0);
+    type("ab-10");
+    m.key(0x2c), m.key(0x37); // 空白と .
+    CHECK_EQ(strcmp(m.newProfileName(), "ab-10"), 0);
+    for (int i = 0; i < 40; i++) type("x");
+    CHECK_EQ(strlen(m.newProfileName()), (size_t)PROFILE_NAME_MAX);
+    for (int i = 0; i < 40; i++) m.key(mk::BACKSPACE);
+    // 同じ名前がある: No から尋ね、No と Esc は名前に戻る
+    type("human");
+    m.key(mk::ENTER);
+    CHECK_EQ(at("No, change the name"), 1);
+    m.buildView(v);
+    CHECK_EQ(strcmp(v.title, "Replace human?"), 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(m.inNameEditor(), 1);
+    m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ESC);
+    CHECK_EQ(m.inNameEditor(), 1);
+    CHECK_EQ(strcmp(m.newProfileName(), "human"), 0);
+    CHECK_EQ(h.made, 1);
+    // あるかどうかを確かめられない: 保存も、置き換えの確認もしない
+    h.unreadable = true;
+    m.key(mk::ENTER);
+    CHECK_EQ(m.inNameEditor(), 1);
+    CHECK_EQ(at("Save"), 1);
+    CHECK_EQ(h.made, 1);
+    CHECK_EQ(strcmp(m.status(), "not saved; cannot check the name (SD card?)"), 0);
+    h.unreadable = false;
+    // 書けない: 理由を出して名前のページに残る
+    h.failure = "cannot write pix68k-human.cfg";
+    m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(m.inNameEditor(), 1);
+    CHECK_EQ(strcmp(m.status(), h.failure), 0);
+    h.failure = nullptr;
+    m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(h.made, 2);
+    CHECK_EQ(h.replaced, 1);
+    CHECK_EQ(strcmp(h.name, "human"), 0);
+    // パッドだけ (方向、Enter、Esc) で名前を打って保存する。どの字にも届く
+    open();
+    m.key(mk::DOWN), m.key(mk::ENTER);
+    const auto go = [&](const char* label) {
+        for (int r = 0; r < 4; r++, m.key(mk::DOWN))
+            for (int c = 0; c < 13; c++, m.key(mk::RIGHT))
+                if (at(label)) return true;
+        return false;
+    };
+    CHECK_EQ(go("Delete"), 1);
+    for (int i = 0; i < 40; i++) m.key(mk::ENTER);
+    CHECK_EQ(m.newProfileName()[0], 0);
+    const char* const kAll = "abcdefghijklmnopqrstuvwxyz012345";
+    for (const char* p = kAll; *p; p++) {
+        const char one[2] = {*p, 0};
+        CHECK_EQ(go(one), 1);
+        m.key(mk::ENTER);
+    }
+    CHECK_EQ(strcmp(m.newProfileName(), kAll), 0);
+    CHECK_EQ(go("Delete"), 1);
+    m.key(mk::ENTER), m.key(mk::ENTER);
+    CHECK_EQ(go("-"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(go("_"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(go("Save"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(h.made, 3);
+    CHECK_EQ(strcmp(h.name, "abcdefghijklmnopqrstuvwxyz0123-_"), 0);
+    // Cancel は保存先のページに戻る
+    open();
+    m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(go("Cancel"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(at("Save as new"), 1);
+    CHECK_EQ(h.made, 3);
+    // 閉じるときの「Save settings and close」と Restart は、保存先を尋ねずに、いまの組み合わせに書く
+    pagedOpen(m);
+    m.key(mk::HOME);
+    moveTo(m, "Sound"), m.key(mk::ENTER), moveTo(m, "Sound mixer"), m.key(mk::ENTER);
+    m.key(mk::HOME), m.key(mk::LEFT);
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(m.inLeavePrompt(), 1);
+    CHECK_EQ(at("Save settings and close"), 1);
+    const int over = h.over, restarts = h.restarts;
+    m.key(mk::ENTER);
+    CHECK_EQ(m.isOpen(), 0);
+    CHECK_EQ(h.over, over + 1);
+    pagedOpen(m);
+    moveTo(m, "System"), m.key(mk::ENTER), moveTo(m, "RAM"), m.key(mk::RIGHT), m.key(mk::ESC);
+    m.key(mk::END), m.key(mk::UP), m.key(mk::ENTER);
+    CHECK_EQ(m.isOpen(), 0);
+    CHECK_EQ(h.restarts, restarts + 1);
+    CHECK_EQ(h.made, 3);
+}
+
+// 切り替えの確かめの「保存せずに再起動」(#696)
+void testSwitchDiscard() {
+    class Host : public ProfileHost {
+    public:
+        int saved = -1;
+        bool wouldSave(const Settings& s) const override { return s.ramMB != Settings().ramMB; }
+        bool restartWithProfile(const Settings& s, const char* name, bool save, MenuText& msg) override {
+            saved = save;
+            return ProfileHost::restartWithProfile(s, name, save, msg);
+        }
+    } h;
+    static Menu::View v;
+    Menu m(h);
+    for (int change = 0; change < 2; change++) {
+        pagedOpen(m);
+        moveTo(m, "System"), m.key(mk::ENTER);
+        if (change) moveTo(m, "RAM"), m.key(mk::RIGHT);
+        moveTo(m, "Boot profile");
+        m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ENTER);
+        m.buildView(v);
+        // 保存する変更がないときは出さない
+        CHECK_EQ(v.count, change ? 3 : 2);
+        if (!change) continue;
+        CHECK_EQ(strcmp(m.currentLabel(), "No"), 0);
+        m.key(mk::UP); // 最後の行
+        CHECK_EQ(strcmp(m.currentLabel(), v.rows[2].label), 0);
+        m.key(mk::ENTER);
+        CHECK_EQ(h.saved, 0);
+        CHECK_EQ(m.restartRequested(), 1);
+    }
+}
+
+// 「Close without saving」で閉じた、すぐ反映される変更も、再起動すれば保存される。それを項目の名前と確かめに出す (#697)
+void testRestartSaves() {
+    class Host : public ProfileHost {
+    public:
+        Settings file; // 保存してある設定
+        const char* fd0 = "";
+        bool choiceFails = false;
+        bool hasMixer() const override { return true; }
+        const char* diskName(int d) override { return d == 0 ? fd0 : ""; }
+        bool wouldSave(const Settings& s) const override { return anySettingDiffers(s, file); }
+        bool restartWithProfile(const Settings& s, const char*, bool save, MenuText& msg) override {
+            if (save) file = s;
+            if (choiceFails) msg.add("cannot write profile.sel; not restarted");
+            return !choiceFails;
+        }
+    } h;
+    static Menu::View v;
+    Menu m(h);
+    Settings running;
+    h.file = running;
+    const auto shows = [&](const char* restart, const char* yes, bool status) {
+        m.open(running, h.file);
+        CHECK_EQ(moveTo(m, "System"), true);
+        m.key(mk::ENTER);
+        m.buildView(v);
+        bool found = false;
+        for (int i = 0; i < v.count; i++) found = found || strcmp(v.rows[i].label, restart) == 0;
+        CHECK_EQ(found, 1);
+        moveTo(m, "Boot profile");
+        m.key(mk::ENTER), m.key(mk::HOME), m.key(mk::ENTER);
+        m.buildView(v);
+        CHECK_EQ(strcmp(v.rows[1].label, yes), 0);
+        CHECK_EQ(v.status[0] != 0, status);
+    };
+    shows("Restart", "Yes, restart", false);
+    // 前に開いたときに音量を変えて、保存せずに閉じた: 動いている値だけが違う
+    running.volume[0] = -6;
+    shows("Save and restart", "Yes, save and restart", true);
+    // 閉じるときは、前に断った分を尋ね直さない (今までどおり)
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(m.isOpen(), 0);
+    // 保存はできて profile.sel を書けない: メニューに残り、もう保存する変更はない
+    shows("Save and restart", "Yes, save and restart", true);
+    h.choiceFails = true;
+    m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(m.isOpen(), 1);
+    CHECK_EQ(strcmp(m.status(), "cannot write profile.sel; not restarted"), 0);
+    m.buildView(v);
+    CHECK_EQ(strcmp(v.rows[1].label, "Yes, restart"), 0);
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(m.isOpen(), 0);
+    CHECK_EQ(v.count, 2); // 捨てる変更がなければ、「保存せずに」は出さない
+    // 入れ替えた FD も保存される
+    h.fd0 = "B.XDF";
+    h.choiceFails = false;
+    shows("Save and restart", "Yes, save and restart", true);
+    // 保存せずに切り替える: 保存してある設定は変わらない
+    CHECK_EQ(v.count, 3);
+    CHECK_EQ(strcmp(v.rows[2].label, "Yes, restart without saving"), 0);
+    m.key(mk::DOWN), m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(m.restartRequested(), 1);
+    CHECK_EQ(h.file.fd[0][0], 0);
+}
+// 再起動の前の手順: SRAM を書けないときも断る。profile.sel は、設定を保存し終えてから最後に書く (#697)
+void testRestartSteps() {
+    struct {
+        bool disks = true, sram = true;
+        int sramWrites = 0;
+        bool flushDisks() { return disks; }
+        bool flushSram() { return sramWrites++, sram; }
+    } f;
+    MenuDiscardConfirm discard;
+    char buf[80];
+    MenuText msg(buf, sizeof buf);
+    const auto run = [&](int action) {
+        discard.begin(action);
+        msg.clear();
+        return flushForRestart(f, discard, action, "Restart", msg);
+    };
+    CHECK_EQ(run(MENU_ACTION_RESTART), 1);
+    f.sram = false;
+    CHECK_EQ(run(MENU_ACTION_RESTART), 0);
+    CHECK_EQ(strcmp(buf, "cannot save SRAM; Restart again to discard"), 0);
+    CHECK_EQ(run(MENU_ACTION_PROFILE), 0); // ほかの操作をはさんだら、また断る
+    CHECK_EQ(run(MENU_ACTION_RESTART), 0);
+    CHECK_EQ(run(MENU_ACTION_RESTART), 1); // 続けてもう一度なら進む
+    f.disks = false, f.sram = true, f.sramWrites = 0;
+    CHECK_EQ(run(MENU_ACTION_RESTART), 0);
+    CHECK_EQ(strcmp(buf, "cannot save disks; Restart again to discard"), 0);
+    CHECK_EQ(f.sramWrites, 1); // ディスクを書けなくても、SRAM は書いておく
+    f.sram = false;
+    CHECK_EQ(run(MENU_ACTION_PROFILE), 0);
+    CHECK_EQ(strcmp(buf, "cannot save disks+SRAM; Restart again to discard"), 0);
+    CHECK_EQ(strlen(buf) <= (size_t)Menu::COLS, 1);
+    CHECK_EQ(run(MENU_ACTION_PROFILE), 1);
+    // 1 回目と違うものを書けなかったら、知らせてもう一度断る。知らせたものだけなら進む
+    for (int first = 0; first < 2; first++) {
+        discard.clear();
+        f.disks = first != 0, f.sram = first == 0;
+        CHECK_EQ(run(MENU_ACTION_RESTART), 0);
+        f.disks = !f.disks, f.sram = !f.sram;
+        CHECK_EQ(run(MENU_ACTION_RESTART), 0);
+        CHECK_EQ(strcmp(buf, first ? "cannot save disks; Restart again to discard" : "cannot save SRAM; Restart again to discard"), 0);
+        f.disks = first != 0, f.sram = first == 0; // どちらも知らせてある
+        CHECK_EQ(run(MENU_ACTION_RESTART), 1);
+        // ほかの操作をはさんだら、知らせたことも忘れる
+        discard.clear();
+        CHECK_EQ(run(MENU_ACTION_RESTART), 0);
+        discard.begin(MENU_ACTION_OTHER);
+        CHECK_EQ(run(MENU_ACTION_RESTART), 0);
+        // 片方だけ知らせたあとで両方書けなければ、両方を知らせる。そのあと片方だけなら進む
+        f.disks = f.sram = false;
+        CHECK_EQ(run(MENU_ACTION_RESTART), 0);
+        CHECK_EQ(strcmp(buf, "cannot save disks+SRAM; Restart again to discard"), 0);
+        f.sram = true;
+        CHECK_EQ(run(MENU_ACTION_RESTART), 1);
+    }
+
+    struct Steps {
+        int fail; // この番目の手順で失敗する (電源が切れたとみてもよい)
+        char log[8] = {};
+        bool step(char c) {
+            const size_t n = strlen(log);
+            log[n] = c;
+            return (int)n != fail;
+        }
+        bool exists() { return step('e'); }
+        bool flush() { return step('f'); }
+        bool saveSettings() { return step('s'); }
+        bool choose() { return step('c'); }
+    };
+    static const struct {
+        int fail;
+        ProfileRestart result;
+        const char* log;
+    } kCases[] = {{0, ProfileRestart::NOT_FOUND, "e"}, {1, ProfileRestart::NOT_FLUSHED, "ef"}, {2, ProfileRestart::SETTINGS_FAILED, "efs"},
+                  {3, ProfileRestart::CHOICE_FAILED, "efsc"}, {9, ProfileRestart::OK, "efsc"}};
+    for (const auto& c : kCases) {
+        Steps s{c.fail};
+        CHECK_EQ((int)prepareProfileRestart(s), (int)c.result);
+        CHECK_EQ(strcmp(s.log, c.log), 0);
+    }
+}
+void testProfiles() {
+    static Menu::View v;
+    const auto at = [](Menu& m, const char* label) { return strcmp(m.currentLabel(), label) == 0; };
+    {
+        // 組み合わせがない環境では、項目も、最初のページの名前も出さない
+        ProfileHost h;
+        h.current = nullptr;
+        Menu m(h);
+        pagedOpen(m);
+        m.buildView(v);
+        CHECK_EQ(strcmp(v.sub, "X68000 is paused"), 0);
+        moveTo(m, "System");
+        m.key(mk::ENTER);
+        CHECK_EQ(at(m, "CPU"), 1);
+        m.buildView(v);
+        for (int i = 0; i < v.count; i++) CHECK_EQ(strcmp(v.rows[i].label, "Boot profile") != 0, 1);
+        CHECK_EQ(h.lists, 0);
+    }
+    ProfileHost h;
+    Menu m(h);
+    pagedOpen(m);
+    m.buildView(v);
+    CHECK_EQ(strcmp(v.sub, "g01 / X68000 is paused"), 0);
+    char val[64];
+    openProfileList(m);
+    CHECK_EQ(m.inProfileList(), 1);
+    CHECK_EQ(h.lists, 1);
+    CHECK_EQ(at(m, "g01"), 1); // 動いているものから始める
+    m.buildView(v);
+    CHECK_EQ((int)v.kind, (int)Menu::View::FILES);
+    CHECK_EQ(strcmp(v.sub, "now: g01"), 0);
+    CHECK_EQ(v.total, 47); // pix68k.cfg、g00-g44、human (MAX_ROWS より多い)
+    CHECK_EQ(v.count, Menu::MAX_ROWS);
+    CHECK_EQ(v.first, 0);
+    CHECK_EQ(strcmp(v.rows[0].label, "pix68k.cfg"), 0);
+    CHECK_EQ(strcmp(v.rows[1].label, "g00"), 0);
+    CHECK_EQ(strcmp(v.rows[2].value, "ゲームの題"), 0);
+    CHECK_EQ(strcmp(v.rows[3].value, "日本語 ｱｲ"), 0);
+    // 下の行まで動く。どこにいても、選んでいる行が 1 つだけ入っている
+    for (int i = 0; i < 47; i++) {
+        m.buildView(v);
+        int sel = 0;
+        for (int k = 0; k < v.count; k++)
+            if (v.rows[k].selected) {
+                sel++;
+                CHECK_EQ(strcmp(v.rows[k].label, m.currentLabel()), 0);
+            }
+        CHECK_EQ(sel, 1);
+        CHECK_EQ(v.first >= 0 && v.first + v.count <= v.total, 1);
+        m.key(mk::DOWN);
+    }
+    CHECK_EQ(at(m, "g01"), 1); // 1 周した
+    m.key(mk::UP), m.key(mk::UP), m.key(mk::UP);
+    CHECK_EQ(at(m, "human"), 1);
+    m.buildView(v);
+    CHECK_EQ(v.first, 47 - Menu::MAX_ROWS);
+    m.key(mk::HOME);
+    CHECK_EQ(at(m, "pix68k.cfg"), 1);
+    m.key(0x0b); // H
+    CHECK_EQ(at(m, "human"), 1);
+    m.key(mk::PAGE_UP);
+    CHECK_EQ(at(m, "g35"), 1);
+    m.key(mk::PAGE_DOWN), m.key(mk::PAGE_DOWN);
+    CHECK_EQ(at(m, "human"), 1);
+    // 確かめは No から。No でも Esc でも一覧に戻り、行は変わらない
+    m.key(mk::ENTER);
+    CHECK_EQ(at(m, "No"), 1);
+    m.buildView(v);
+    CHECK_EQ(strcmp(v.title, "Restart with human?"), 0);
+    CHECK_EQ(strcmp(v.rows[1].label, "Yes, restart"), 0);
+    CHECK_EQ(v.status[0], 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(at(m, "human"), 1);
+    m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ESC);
+    CHECK_EQ(at(m, "human"), 1);
+    CHECK_EQ(h.starts, 0);
+    m.key(mk::ESC);
+    CHECK_EQ(at(m, "Boot profile"), 1);
+    CHECK_EQ(strcmp(m.currentValue(val, sizeof val), "g01"), 0);
+    m.key(mk::ENTER);
+    CHECK_EQ(at(m, "g01"), 1); // 開き直すと、動いているものから
+    CHECK_EQ(h.lists, 2);
+    // profile.sel に書けない: 再起動せず、理由を出して残る
+    h.refuse = "cannot write profile.sel; not restarted";
+    m.key(mk::DOWN), m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(h.starts, 1);
+    CHECK_EQ(m.isOpen(), 1);
+    CHECK_EQ(m.restartRequested(), 0);
+    CHECK_EQ(strcmp(m.status(), h.refuse), 0);
+    CHECK_EQ(at(m, "Yes, restart"), 1);
+    m.key(mk::ESC);
+    CHECK_EQ(m.status()[0], 0);
+    // ディスクを書き戻せない: 1 回は断り、続けて選べば進む。間に戻ったら、また断る
+    h.refuse = nullptr;
+    h.cannotWrite = true;
+    m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(m.isOpen(), 1);
+    m.key(mk::ESC), m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(m.isOpen(), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(m.isOpen(), 0);
+    CHECK_EQ(m.restartRequested(), 1);
+    CHECK_EQ(strcmp(h.chosen, "g02"), 0);
+    h.cannotWrite = false;
+    // 保存していない変更: Yes が保存もすることを出し、変えた値を渡す。先頭の行は空の名前 (pix68k.cfg だけ)
+    pagedOpen(m);
+    CHECK_EQ(m.restartRequested(), 0);
+    moveTo(m, "System");
+    m.key(mk::ENTER);
+    moveTo(m, "RAM");
+    const int ram = m.pending().ramMB;
+    m.key(mk::RIGHT);
+    moveTo(m, "Boot profile");
+    m.key(mk::ENTER), m.key(mk::HOME), m.key(mk::ENTER);
+    m.buildView(v);
+    CHECK_EQ(strcmp(v.title, "Restart with pix68k.cfg?"), 0);
+    CHECK_EQ(strcmp(v.rows[1].label, "Yes, save and restart"), 0);
+    // 書き込む先 (動いている組み合わせ) を出す
+    char saved[64];
+    MenuText savedTo(saved, sizeof saved);
+    savedTo.add("save writes to ").add(h.current);
+    CHECK_EQ(strcmp(v.status, saved), 0);
+    m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(m.restartRequested(), 1);
+    CHECK_EQ(h.chosen[0], 0);
+    CHECK_EQ(h.with.ramMB, ram + 1);
+    CHECK_EQ(h.restarts, 0);
+    // 一覧でメニューのキー: 変更がなければそのまま閉じる
+    openProfileList(m);
+    m.key(mk::SCROLL_LOCK);
+    CHECK_EQ(m.isOpen(), 0);
+    CHECK_EQ(m.restartRequested(), 0);
+    // 読めない、動いているもののファイルが消えている (先頭から始める)
+    h.readable = false;
+    h.count = 0;
+    openProfileList(m);
+    CHECK_EQ(at(m, "pix68k.cfg"), 1);
+    CHECK_EQ(strcmp(m.status(), "cannot read the profiles"), 0);
+    m.key(mk::DOWN), m.key(mk::UP), m.key(mk::PAGE_DOWN), m.key(mk::END);
+    CHECK_EQ(at(m, "pix68k.cfg"), 1);
+    // 上限を超えても、動いているものは残る
+    h.readable = true;
+    h.count = PROFILE_MAX + 5;
+    h.current = "human";
+    openProfileList(m);
+    CHECK_EQ(at(m, "human"), 1);
+    m.buildView(v);
+    CHECK_EQ(v.total, PROFILE_MAX + 1);
+    CHECK_EQ(strcmp(m.status(), "too many profiles; 6 not listed"), 0);
+    // 文字の行: 長い題でも行からはみ出さず、選んだ行が入る
+    static char lines[Menu::MAX_ROWS][Menu::LINE_BYTES];
+    int hl = -1;
+    const int n = m.linesForTest(lines, hl);
+    CHECK_EQ(n <= Menu::MAX_ROWS && hl >= 0, 1);
+    CHECK_EQ(strncmp(lines[hl], " human", 6), 0);
+    // ページに分けない並びでも選べる
+    h.classic = true;
+    h.count = 3;
+    h.current = "";
+    m.key(mk::SCROLL_LOCK);
+    pagedOpen(m);
+    CHECK_EQ(moveTo(m, "Boot profile"), true);
+    CHECK_EQ(strcmp(m.currentValue(val, sizeof val), "pix68k.cfg"), 0);
+    m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ENTER);
+    m.linesForTest(lines, hl);
+    CHECK_EQ(strcmp(lines[0], "Restart with g00?"), 0);
+    CHECK_EQ(strcmp(lines[hl], " No"), 0);
+    m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(strcmp(h.chosen, "g00"), 0);
+    CHECK_EQ(m.restartRequested(), 1);
+}
+
+// 一覧の絵: カーソルを動かしたときの描き直しが、すべて描いた絵と同じ (題が "on" の行も、スイッチにしない)
+void testPaintProfiles() {
+    static Menu::View v;
+    static uint8_t memory[MenuGlyphCache::BYTES + 8];
+    static MenuGlyphCache g;
+    g.init((void*)(((uintptr_t)memory + 7) & ~(uintptr_t)7));
+    const int w = 768, h = 512;
+    static uint32_t all[w * h], part[w * h];
+    for (MenuLook look : {MenuLook::SMOOTH, MenuLook::DOTS}) {
+        ProfileHost host;
+        Menu m(host);
+        openProfileList(m);
+        MenuPainter p(look), q(look);
+        m.buildView(v);
+        memset(part, 0, sizeof part);
+        p.draw(part, w, w, h, v, &g);
+        for (int i = 0; i < 60; i++) {
+            m.key(i < 50 ? mk::DOWN : mk::UP);
+            m.buildView(v);
+            memset(all, 0, sizeof all);
+            q.draw(all, w, w, h, v, &g);
+            MenuPainter::Rect r[MenuPainter::MAX_RECTS];
+            const int n = p.movedRects(w, h, v, r);
+            CHECK_EQ(n > 0, 1);
+            for (int k = 0; k < n; k++) {
+                for (int y = r[k].y0; y < r[k].y1; y++)
+                    for (int x = r[k].x0; x < r[k].x1; x++) part[y * w + x] = 0;
+                p.draw(part, w, w, h, v, &g, 0, nullptr, 0, &r[k]);
+            }
+            CHECK_EQ(memcmp(all, part, sizeof all), 0);
+        }
+    }
+}
+
+// 名前を打つページ: 同じ行の中で字を移っただけでも描き直す (行の番号だけを見て、描かずに済ませない)
+void testPaintNameEditor() {
+    static Menu::View v;
+    static uint32_t px[768 * 512];
+    struct : ProfileHost {
+        bool canSaveProfile() const override { return true; }
+    } host;
+    Menu m(host);
+    pagedOpen(m);
+    moveTo(m, "Save settings");
+    m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(m.inNameEditor(), 1);
+    MenuPainter p(MenuLook::DOTS);
+    for (uint8_t u : {mk::RIGHT, mk::UP, mk::RIGHT, mk::ENTER, mk::BACKSPACE}) {
+        m.buildView(v);
+        p.draw(px, 768, 768, 512, v, nullptr);
+        m.key(u);
+        m.buildView(v);
+        MenuPainter::Rect r[MenuPainter::MAX_RECTS];
+        CHECK_EQ(p.movedRects(768, 512, v, r), 0); // 0 なら、呼ぶ側が全部描く
+    }
+}
+
 // 行を覚える、頭文字での移動、数字でのスロットの選択
 void testPaged() {
     PagedHost host;
@@ -4672,6 +5314,13 @@ void testGlyphs() {
 
 int main() {
     testPaged();
+    testProfiles();
+    testSaveTo();
+    testSwitchDiscard();
+    testRestartSaves();
+    testRestartSteps();
+    testPaintProfiles();
+    testPaintNameEditor();
     testPagedReturn();
     testPagedView();
     testPaint();

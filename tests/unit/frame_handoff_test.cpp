@@ -117,14 +117,14 @@ void testPendingFrame() {
     CHECK_EQ(n, 2u);
     CHECK_EQ(shown[0], first);
     CHECK_EQ(shown[1], second);
-    CHECK_EQ(next, second); // 写し終えたバッファにまた描く
+    CHECK_EQ(next != second, true); // 写し終えたバッファは残し、別のバッファに描く (#717)
     CHECK_EQ(h.selfPresented(), 2u);
     int waits = 0;
     h.end([&] { waits++; });
     CHECK_EQ(waits, 0);
     CHECK_EQ(h.take(), -1); // 残っていたフレームは写したので、コア 0 には渡らない
     h.publish([](unsigned) { CHECK_EQ(0, 1); }); // 戻したあとは、ふだんの受け渡し
-    CHECK_EQ(h.take(), (int)second);
+    CHECK_EQ(h.take(), (int)next);
     CHECK_EQ(h.dropped(), 0u);
 }
 
@@ -246,7 +246,7 @@ void testLatest() {
     draw();
     h.publish([](unsigned) {});
     CHECK_EQ(seq[h.latest()], 3u);
-    CHECK_EQ(h.latest(), (int)h.writer()); // 書き手が写したフレームは、次に描くバッファのまま
+    CHECK_EQ(h.latest() != (int)h.writer(), true); // 書き手が写したフレームにも、次のフレームは描かない (#717)
     h.end([] {});
     CHECK_EQ(h.take(), -1); // コア 0 には渡らないが、latest() で分かる
     CHECK_EQ(seq[h.latest()], 3u);
@@ -258,6 +258,88 @@ void testLatest() {
     draw();
     h.publish([](unsigned) {});
     CHECK_EQ(seq[h.latest()], 4u);
+}
+
+// 設定メニューの下に描くフレーム (pausedFrame()): コア 0 が 1 枚受け取ったあと、書き手が 200 枚を自分で写してから
+// 止まったら、受け取ったフレームではなく、最後のフレームを選ぶ (#717)。動いていれば、受け取ったフレームのまま
+void testPausedFrame() {
+    printf("frame under the menu\n");
+    struct Emu {
+        platform::FrameHandoff h;
+        unsigned frames[3] = {0, 0, 0}; // 中身は何番目のフレームか
+        bool stopped = false;
+        const unsigned* latestFrameWhilePaused() const {
+            return stopped && h.latest() >= 0 ? &frames[h.latest()] : nullptr;
+        }
+    } emu;
+    const unsigned* last = nullptr;
+    emu.stopped = true; // まだ 1 枚も合成していない
+    CHECK_EQ(platform::pausedFrame(emu, last) == nullptr, true);
+    emu.stopped = false;
+    unsigned n = 0, shown = 0;
+    const auto draw = [&] {
+        emu.frames[emu.h.writer()] = ++n;
+        emu.h.publish([&](unsigned i) { shown = emu.frames[i]; });
+    };
+    draw();
+    last = &emu.frames[emu.h.take()];
+    emu.h.begin();
+    for (int i = 0; i < 200; i++) draw();
+    CHECK_EQ(shown, 201u);
+    CHECK_EQ(*platform::pausedFrame(emu, last), 1u);
+    emu.h.end([] {});
+    CHECK_EQ(emu.h.take(), -1);
+    emu.stopped = true;
+    CHECK_EQ(*platform::pausedFrame(emu, last), 201u); // 画面に出ていたもの
+    // 止まる前の最後のフレームを、コア 0 が受け取る前と後
+    emu.stopped = false;
+    draw();
+    emu.stopped = true;
+    CHECK_EQ(*platform::pausedFrame(emu, last), 202u);
+    last = &emu.frames[emu.h.take()];
+    CHECK_EQ(*platform::pausedFrame(emu, last), 202u);
+}
+
+// 書き手が自分で写したあと、次のフレームの頭のラインを描いたところで止まる (コア 1 は次の表示期間に入ってから止まる)。
+// 画面モードが変わって幅も違う。最後に描き終えたフレームに、次のフレームのラインが混ざらないこと (#717)
+void testStopAfterNextFrameBegins() {
+    printf("stop after the next frame begins\n");
+    constexpr int ROWS = 8;
+    struct Buffer {
+        int width = 0;
+        unsigned row[ROWS] = {};
+    } frames[3];
+    platform::FrameHandoff h;
+    unsigned n = 0;
+    int width = 256;
+    const auto rows = [&](int count) {
+        for (int y = 0; y < count; y++) frames[h.writer()].row[y] = n * 1000 + (unsigned)width;
+    };
+    const auto check = [&](unsigned frame, int w) {
+        const Buffer& f = frames[h.latest()];
+        CHECK_EQ(f.width, w);
+        for (int y = 0; y < ROWS; y++) CHECK_EQ(f.row[y], frame * 1000 + (unsigned)w);
+    };
+    for (int round = 0; round < 6; round++) {
+        const bool self = round % 3 != 0; // コア 0 が写す役を持っているときと、書き手に任せているとき
+        if (self) h.begin();
+        n++;
+        rows(ROWS);
+        frames[h.writer()].width = width;
+        unsigned shown = 0;
+        h.publish([&](unsigned i) { shown = frames[i].row[ROWS - 1]; });
+        CHECK_EQ(shown, self ? n * 1000 + (unsigned)width : 0u);
+        const unsigned done = n;
+        const int doneWidth = width;
+        width = width == 256 ? 768 : 256;
+        n++;
+        rows(2); // 次のフレームの頭
+        check(done, doneWidth);
+        if (self) h.end([] {});
+        const int taken = h.take();
+        CHECK_EQ(taken, self ? -1 : h.latest());
+        check(done, doneWidth);
+    }
 }
 
 // 画面の写しでフレームを待つ時間 (platform/snapshot_wait.h)。時計を模して ms で数える (wait() を呼ぶたびに 1ms 進む)。
@@ -544,6 +626,8 @@ int main() {
     testHandbackWhileBusy();
     testTakeWhileHanded();
     testLatest();
+    testPausedFrame();
+    testStopAfterNextFrameBegins();
     testSnapshotWait();
     testThreads();
     return finish();

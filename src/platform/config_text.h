@@ -93,6 +93,23 @@ public:
         return true;
     }
 
+    // 注釈の行「# <text>」を先頭に足す (BOM があればその直後)。text の改行などの制御文字は空白にする。
+    // 改行の形はほかの行に合わせる。メモリが足りなければ false (中身は変えない)
+    bool prependComment(const char* text) {
+        const size_t at = bomSize(), n = strlen(text);
+        const bool crlf = len_ > at && parseLine(at).crlf;
+        const size_t add = 2 + n + (crlf ? 2 : 1);
+        if (!reserve(len_ + add + 1)) return false;
+        memmove(buf_ + at + add, buf_ + at, len_ - at);
+        char* p = buf_ + at;
+        *p++ = '#', *p++ = ' ';
+        for (size_t i = 0; i < n; i++) *p++ = (uint8_t)text[i] < 0x20 ? ' ' : text[i];
+        if (crlf) *p++ = '\r';
+        *p = '\n';
+        len_ += add;
+        return true;
+    }
+
     // key の行をすべて消す (行の注釈と改行も)。消した行の数を返す
     int removeLines(const char* key) {
         const size_t klen = strlen(key);

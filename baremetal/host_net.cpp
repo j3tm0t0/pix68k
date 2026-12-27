@@ -30,6 +30,7 @@
 #error "PIX68K_WIFI on the Pi 3 needs USE_SDHOST (the Wi-Fi uses the EMMC controller)"
 #endif
 
+#include "platform/buffer_spread.h"
 #include "platform/wifi_cfg_edit.h"
 #include "platform/wifi_psk.h"
 #include "platform/wifi_config.h"
@@ -380,7 +381,10 @@ bool CVncTask::Allocate() {
     // Circle の new は足りないと全体を止めるので、空きを確かめてから取る (2 つ分)
     if (!m_Env.netCanAllocate(bytes * 2 + bytes / 2)) return false;
     m_pFrame = new uint32_t[kMaxPixels];
-    m_pShadow = new uint32_t[kMaxPixels];
+    // m_pFrame と比べるので、番地を離す (platform/buffer_spread.h、#713)。続けて確保すると、いつも遅い位置に入る
+    uint32_t* const block = new uint32_t[kMaxPixels + platform::BUFFER_SPREAD / 4];
+    const uintptr_t frame = (uintptr_t)m_pFrame;
+    if (block != nullptr) m_pShadow = block + platform::spreadShift((uintptr_t)block, &frame, 1) / 4;
     return m_pFrame != nullptr && m_pShadow != nullptr;
 }
 
@@ -1058,6 +1062,9 @@ void CHttpTask::Handle(CSocket* c, const u8 ip[4]) {
         case platform::ProfileRequest::NO_DRIVE: SendText(503, "no boot drive\n"); break;
         case platform::ProfileRequest::WRITE_FAILED:
             SendText(500, "cannot write /pix68k/profile.sel; not rebooting\n");
+            break;
+        case platform::ProfileRequest::UNKNOWN:
+            SendText(500, "cannot check /pix68k/profile.sel (SD card?); not rebooting, but the request may be used at the next boot\n");
             break;
         }
     } else if (strcmp(p, "/config/kernel") == 0 && m == M::POST) {
@@ -2096,10 +2103,11 @@ void CHttpTask::MixerSave() {
     save->request();
     const u64 t0 = CTimer::GetClockTicks64();
     while (!save->done() && CTimer::GetClockTicks64() - t0 < 5 * (u64)CLOCKHZ) CScheduler::Get()->MsSleep(10);
-    const bool done = save->done(), ok = save->ok(), busy = save->busy();
+    const bool done = save->done(), ok = save->ok(), busy = save->busy(), unknown = save->unknown();
     save->cancel();
     if (!done) SendText(503, "the save did not start\n");
     else if (busy) SendText(409, "the settings menu is open, or the X68000 is stopped for a restart\n");
+    else if (unknown) SendText(500, "cannot check whether the volumes were saved (SD card?)\n");
     else if (!ok) SendText(500, "cannot write the volumes\n");
     else SendText(200, "saved\n");
 }

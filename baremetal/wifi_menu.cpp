@@ -78,10 +78,11 @@ bool CWifiMenu::wifiWriteConfig(const char* text, size_t len, platform::MenuText
     CString path, tmp;
     path.Format("%s%s", drive, platform::WIFI_CONFIG_FILE);
     tmp.Format("%s%s", drive, platform::WIFI_CONFIG_TMP);
-    const FRESULT r = CKernel::WriteFileReplacing(path, tmp, text, (unsigned)len);
+    bool unknown = false;
+    const FRESULT r = CKernel::WriteFileReplacing(path, tmp, text, (unsigned)len, &unknown);
     if (r != FR_OK) {
         m_Kernel.m_Logger.Write(FromWifiMenu, LogWarning, "cannot write %s (FRESULT %d)", (const char*)path, (int)r);
-        msg.add("cannot write wifi.cfg");
+        msg.add(unknown ? platform::SAVE_UNKNOWN_TEXT : "cannot write wifi.cfg");
         return false;
     }
     m_Kernel.m_Logger.Write(FromWifiMenu, LogNotice, "%s written from the settings menu (%u bytes)", (const char*)path,

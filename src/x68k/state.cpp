@@ -1239,13 +1239,13 @@ void Spc::state(StateIO& s) {
         cd_->clearResetAttention();
         cd_->resetAudioPage();
     }
-    // MODE SELECT のパラメータの途中で、どこまで読んだかの入っていないステート (版 30 まで、または CD-ROM 装置なし):
+    // MODE SELECT のパラメータの途中で、どこまで読んだかの入っていないステート (版 30 までと 32、または CD-ROM 装置なし):
     // バッファに残っている始めからのバイトを読み直す。256 バイトを超えていれば残っていないので、反映しない。
     // 途中でなければ (上でコマンドを捨てたときも)、解析の状態を片付ける
     if (s.applying() && s.ok() && cd_) {
         const bool selecting = connected_ && isCdrom(target_) && tphase_ == PH_DATA_OUT && src_ == SRC_BUF;
-        if (!selecting || !hasCd || s.version() < STATE_CD_AUDIO_PAGE) cd_->modeSelectForget();
-        if (selecting && (!hasCd || s.version() < STATE_CD_AUDIO_PAGE) && pos_ <= sizeof buf_) {
+        if (!selecting || !hasCd || !stateHasCdAudioPage(s.version())) cd_->modeSelectForget();
+        if (selecting && (!hasCd || !stateHasCdAudioPage(s.version())) && pos_ <= sizeof buf_) {
             cd_->modeSelectBegin(cdb_[0] == scsi::OP_MODE_SELECT10);
             for (uint32_t i = 0; i < pos_; i++) cd_->modeSelectByte(buf_[i]);
         }
@@ -1265,7 +1265,7 @@ void CdDrive::state(StateIO& s) {
     s.io(frame_);
     s.range(acc_, 0u, 39999u); // クロックの端数 (40000 で割った余り。大きな値だと、そのぶんフレームを作る)
     s.io(buf_);
-    if (s.version() >= STATE_CD_AUDIO_PAGE) {
+    if (stateHasCdAudioPage(s.version())) {
         s.io(sotc_);
         for (uint8_t& sel : portSel_) s.range(sel, (uint8_t)0, (uint8_t)0x0f);
         s.io(portVol_);
@@ -1370,8 +1370,27 @@ void Video::state(StateIO& s) {
     s.tag(0x56494400); // "VID"
     s.io(crtc_);
     s.io(operation_);
-    s.io(fastClearRequested_);
-    s.range(fastClearFields_, 0, 2); // 高速クリアが終わるまでの垂直表示期間の数 (1、インタレースは 2 から数える)
+    s.io(clearWanted_);
+    s.range(clearFieldsLeft_, 0, 2);
+    if (s.version() >= STATE_GRAPHIC_CLEAR) {
+        s.io(clearErased_);
+        s.range(clearX_, 0, 510);
+        s.range(clearY_, 0, 511);
+        s.range(clearDots_, 0, 512);
+        s.io(clearBits_);
+        // この作りが書かない組み合わせは直す: 実行中でなければ「消してある」も消す範囲もない。「消してある」なら消す範囲はない。
+        // 実行中に次の要求はない (ラスタを描いてから消すまでの間でなければ、消す範囲はない。これは Machine::state() で見る)
+        if (s.applying()) {
+            if (graphicClearing()) clearWanted_ = false;
+            else clearErased_ = false;
+            if (!graphicClearing() || clearErased_) clearDots_ = 0;
+        }
+    } else if (s.applying()) {
+        // 前の版は、始まりで全部を消していた。実行中のものは、もう消さずに、終わるのを待つだけにする
+        clearErased_ = graphicClearing();
+        clearDots_ = 0;
+    }
+    if (s.applying()) updateRasterJobs();
     s.memory(tvram_, sizeof tvram_);
     s.memory((uint8_t*)gvram_, sizeof gvram_);
     s.io(palette_);
@@ -1418,15 +1437,29 @@ void Machine::state(StateIO& s) {
     if (localMem_) s.memory(localMem_, config_.localMemSize);
 #endif
     s.io(sram_);
-    s.io(sramInitPending_);
-    s.io(sramInitWritten_);
-    const bool havePending = s.version() >= STATE_SRAM_BOOT;
-    if (havePending) {
-        s.io(sramBootPending_);
-        s.io(sramBootWritten_.device);
-        s.io(sramBootWritten_.address);
+    // 空の SRAM の初期化の進み具合 (SramInit)。版 31 までと 33 のこの場所 (版 27 までは 2 バイト、版 28 からは 12 バイト) の値は使わず、
+    // SRAM の識別子がなければ終わっていないとする。識別子があれば終わっているとし、利用者が書いた値を変えない
+    // (識別子を書いてから許可を閉じるまでの間に保存したものは見分けられず、設定の値が入らない。容量と起動装置は次に
+    // 電源を入れたときに入るが、060turbo のキャッシュの設定 ($ED0090) は入らないまま。その区間は、記録した IPL ROM
+    // ではどれも 1 フレームの中で終わる)
+    size_t sramSpace = s.version() >= STATE_SRAM_BOOT ? 2 + STATE_SRAM_BOOT_BYTES : 2;
+    if (stateHasSramInit(s.version())) {
+        // 許可が閉じるのを待っている間に環境が SRAM を写していたら、写された中身で決めた値を書く。読んだ直後の SRAM は、
+        // 進み具合が SRAM_INIT_WRITING なら CPU が書いた結果とみなす。そのあとで写されたものは見分けられる
+        uint8_t init = sramInitState();
+        s.range(init, SRAM_INIT_NONE, SRAM_INIT_WRITING);
+        if (s.applying()) {
+            sramInit_ = init;
+            memcpy(sramByCpu_, sram_, sizeof sramByCpu_);
+        }
+        sramSpace--;
+    } else if (s.applying()) {
+        sramInit_ = sramInitialized() ? SRAM_INIT_NONE : SRAM_INIT_WAITING;
     }
-    if (!s.saving()) sramBootAfterLoad(havePending);
+    for (; sramSpace > 0; sramSpace--) {
+        uint8_t unused = 0;
+        s.io(unused);
+    }
     s.io(areaSet_);
     video_->state(s);
     mfp_.state(s);
@@ -1525,7 +1558,22 @@ void Machine::state(StateIO& s) {
             computeLine();
         }
         if (midi_) midi_->limitLag(now, far, config_.cpuHz);
+        // 高速クリアの、このラスタで消す範囲があるのは、垂直表示期間のラスタを描いてから消すまでの間だけ
+        if (hphase_ != 1 || !mfp_.gpip(Mfp::GPIP_VDISP)) video_->dropRaster();
         hdLineStart_ = ~0ull; // horizontalDisplayTimes() を計算し直させる
+        // 前の作り (版 32 までと、版 33 の初めのころ) では、H-SYNC (GPIP7) が水平帰線期間の間ずっと 1 だった。表示の終わりより後
+        // (hphase_ が 2) に 1 なら、立ち上がりはもう済んでいる。次のラスタのパルスとつなげて 1 のままにし、立ち上がりの
+        // 割り込みが余分に出ないようにする。表示の始まりより前 (0) なら、立ち下がりがまだなので、次に周辺機器を進めたときに
+        // 1 回だけ立ち下がる。
+        // 版 33 からは、水平同期パルスが表示の終わりより後まで続く設定 (R01 + 1 > R03) なら、パルスの途中の 1 は正しい状態なので、
+        // パルスが終わっているのに 1 のときだけ、前の作りとみなす。この設定で、版 32 までのステートを読んで 1 のままにしている間の、
+        // パルスの終わりより前に保存し直すと、見分けられない。それを読むと、立ち下がりと立ち上がりが 1 回ずつ余分に起きる
+        hsyncHold_ = false;
+        if (lineCycles_ && hphase_ == 2 && mfp_.gpip(Mfp::GPIP_HSYNC)) {
+            uint64_t start, end;
+            horizontalDisplayTimes(start, end);
+            hsyncHold_ = s.version() <= 32 || hdSyncEnd_ <= synced_;
+        }
         // 版 12 までの ADPCM の状態は、「再生中か」だけを読んだ (Adpcm::state())。発振と左右、周波数の選択を OPM と
         // 8255 から決め直す。再生の途中で保存したファイルなら、再生を始め直す (波形は中心から。止めたままだと DMAC の
         // チャネル 3 の転送が終わらず、終わりを待つソフトウェアが進まない)
@@ -1586,17 +1634,20 @@ size_t stateSizeBound(Machine& m) {
     return STATE_HEADER_SIZE + s.pos();
 }
 
+static const uint32_t kScsiBits = 3u << 9; // +60 の bit9 と bit10 (版 32 から。auto のときは 0 で、版 32 の auto の見え方は、今と違うことがある: stateScsiViewUnknown())
+
 // つないでいる拡張ボード (ヘッダの +60)
 static uint32_t boardBits(Machine& m) {
     return (m.fpuBoard() ? 1u : 0u) | (m.mercury() ? 2u : 0u) | (m.neptune() ? 4u : 0u) | (m.midiBoard() ? 8u : 0u) |
            (m.fpuBoard(1) ? 16u : 0u) | (m.ts6bga() ? 32u : 0u) |
            (m.ts6bga() && m.ts6bga()->window(0xef0000) ? 64u : 0u) | (m.video().spriteRam() ? 128u : 0u) |
-           (m.config().cpuModel == m68k::CpuModel::M68030 && !m.config().fpu030 ? 256u : 0u); // bit8: 68882 のない X68030
+           (m.config().cpuModel == m68k::CpuModel::M68030 && !m.config().fpu030 ? 256u : 0u) | // bit8: 68882 のない X68030
+           (uint32_t)m.fcRuleDiffers() << 9; // bit9、10: internal_scsi= で $FC0000-$FDFFFF の見え方を変えている
 }
 
 bool saveState(Machine& m, uint8_t* out, size_t cap, size_t& written, uint32_t version) {
     written = 0;
-    if (!m.ok() || cap < STATE_HEADER_SIZE || version < 2 || version > STATE_VERSION) return false;
+    if (!m.ok() || cap < STATE_HEADER_SIZE || (version < 2 || version > STATE_VERSION)) return false;
     if (m.fuk()) return false; // FUK (USB の先の FDC) の状態は保存できない
     if (version < 17 && m.ts6bga()) return false;
     if (version < STATE_SPRITE_RAM && m.video().spriteRam()) return false; // 版 22 までの並びに拡張側の SRAM はない
@@ -1617,9 +1668,23 @@ bool saveState(Machine& m, uint8_t* out, size_t cap, size_t& written, uint32_t v
     put32(out + 48, (uint32_t)payload);
     put32(out + 52, (uint32_t)((uint64_t)payload >> 32));
     put32(out + 56, crc32(out + STATE_HEADER_SIZE, payload));
-    put32(out + 60, boardBits(m));
+    put32(out + 60, version < STATE_INTERNAL_SCSI ? boardBits(m) & ~kScsiBits : boardBits(m));
     written = STATE_HEADER_SIZE + payload;
     return true;
+}
+
+const char STATE_SCSI_VIEW_NOTE[] =
+    "this state is from an older version; the internal SCSI area ($FC0000) may differ from when it was saved. "
+    "If the software stops, boot from the disk again";
+const char STATE_SCSI_VIEW_HINT[] = "; if it still stops after that, set internal_scsi=on";
+
+bool Machine::stateScsiViewUnknown(uint32_t version, m68k::CpuModel cpu, bool scsiRom, IplModel ipl, bool romBootInFc) {
+    return version < STATE_SCSI_AUTO_RULE && cpu == m68k::CpuModel::M68000 && !scsiRom && ipl == IPL_UNKNOWN && !romBootInFc;
+}
+
+bool stateScsiViewUnknown(const Machine& m, const uint8_t* data) {
+    if (get32(data + 60) & kScsiBits) return false; // internal_scsi= で決めた見え方 (合わなければ loadState() が読まない)
+    return Machine::stateScsiViewUnknown(get32(data + 8), m.config().cpuModel, m.scsiRom() != nullptr, m.iplModel(), m.romBootInFcArea());
 }
 
 bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error) {
@@ -1660,7 +1725,8 @@ bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error)
     // 版 15 までのファイルに 2 枚目のボード (bit4) はない (あれば作ったファイル。2 枚目をつないだ Machine とは
     // ボードの組み合わせが合わないので、どちらにしても読まない)
     const uint32_t boards = get32(data + 60);
-    if ((version < 17 && (boards & 96u)) || (version < STATE_SPRITE_RAM && (boards & 128u)) || (version < STATE_MMU030 && (boards & 256u)) || boards != boardBits(m) || (version < STATE_FPU_BOARD2 && (boards & 16u))) {
+    // bit9 と bit10 は版 31 まではない (auto で保存したものとして読む)
+    if ((version < STATE_INTERNAL_SCSI && (boards & kScsiBits)) || (version < 17 && (boards & 96u)) || (version < STATE_SPRITE_RAM && (boards & 128u)) || (version < STATE_MMU030 && (boards & 256u)) || boards != boardBits(m) || (version < STATE_FPU_BOARD2 && (boards & 16u))) {
         error = "expansion boards differ";
         return false;
     }

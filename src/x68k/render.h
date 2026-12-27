@@ -91,6 +91,7 @@ private:
     const uint32_t* sinkPalette(const uint32_t* src, SinkPalette& cache, bool front);
     void buildColorSplitTables();
     bool buildSpriteLine(int y, int w);
+    int blankGraphicLine(int w, uint16_t r0, bool split);
     int buildGraphicLine(int y, int w, uint16_t r0, uint16_t r1, uint16_t r2, bool split);
     void composeSpecial(int w, uint32_t* out, uint16_t r2, int graphic, const uint8_t* front, const uint8_t* back,
                         int stacking);

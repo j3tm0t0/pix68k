@@ -16,6 +16,7 @@
 #include <circle/util.h>
 
 #include "kernel.h"
+#include "platform/menu_restart.h"
 #include "platform/menu_fat_list.h"
 #include "platform/net_files.h"
 #include "usb_midi_out.h"
@@ -170,6 +171,7 @@ void CKernel::OpenMenu() {
     SilenceMidiUart(0);
     m_Discard.clear();
     FindRollback();
+    m_HasProfiles = m_BootDrive != nullptr && (m_Profile[0] != 0 || AnyProfile());
 #ifdef PIX68K_OTA
     // deploy で起動したときは出さない (試験用の起動で、終わると Linux に戻る)
     m_UpdateCheckShown = m_pHostNet != nullptr && m_pHostNet->IPv4() != 0 && m_DeploySeconds == 0;
@@ -184,10 +186,12 @@ void CKernel::CloseMenu() {
     m_Logger.Write(FromMenu, LogNotice, "closed%s%s%s", m_Menu.status()[0] ? " (" : "", m_Menu.status(),
                    m_Menu.status()[0] ? ")" : "");
     // 断った POST /reboot?profile= が残っていて前回の選択に戻せなければ、再起動せずに閉じる (X68000 を動かし直す)
-    if (m_Menu.restartRequested() && CancelProfileChoiceForRestart("menu Restart")) {
+    // (「Boot profile」で選んだときは、profile.sel に書いたばかりの組み合わせで再起動するので、取り消さない)
+    if (m_Menu.restartRequested() && (m_ProfileRestart || CancelProfileChoiceForRestart("menu Restart"))) {
         // Restart なら pix68k.cfg を書き、Roll back なら config.txt を替えてある (どちらも、ディスクは書き戻したか、捨てると
         // 決めた。rollBack() は取り消しも先に済ませてある)。SRAM を書いてから再起動する
         // (主ループが ShutdownReboot を返す)
+        // (Restart と Boot profile は、断れるように先に書いてあり、書けていればここでは書かない。FlushForRestart())
         if (m_pEmulator->machine().sramDirty() || m_pEmulator->pendingSram() != nullptr)
             SaveSram(m_pEmulator->machine().sram());
         CloseDiskFiles();
@@ -357,7 +361,7 @@ void CKernel::ServiceMixer() {
     if (m_Mixer.takeSave()) {
         bool ok = false;
         WhileComposerPresents([&] { ok = saveMixerVolumes(); });
-        m_Mixer.saved(ok);
+        m_Mixer.saved(ok, m_SaveUnknown);
     }
     EnterCritical();
     if (m_DeployHeld || m_pEmulator->paused()) m_Mixer.close();
@@ -385,10 +389,10 @@ void CKernel::ServiceWebMixer() {
             bool ok = false;
             WhileComposerPresents([&] { ok = saveMixerVolumes(); });
             if (m_Mixer.isOpen()) {
-                m_Mixer.saved(ok);
+                m_Mixer.saved(ok, m_SaveUnknown);
                 PublishMixer();
             }
-            m_WebSave.finish(ok);
+            m_WebSave.finish(ok, m_SaveUnknown);
         }
     }
     const uint32_t ms = (uint32_t)(CTimer::GetClockTicks64() / (CLOCKHZ / 1000));
@@ -412,7 +416,7 @@ bool CKernel::netMixerJson(char* out, unsigned size) {
     TakeSoundLevels(); // 読み始めるときは、ここまでの分を出さない
     m_WebLevels.touch(ms);
     platform::formatMixerJson(out, size, *this, m_WebLevels.recent(),
-                              memcmp(m_Settings.volume, m_FileSettings.volume, sizeof m_Settings.volume) != 0);
+                              memcmp(m_Settings.volume, m_FileSettings.volume, sizeof m_Settings.volume) != 0 || m_FileUncertain.volumes().any());
     return true;
 }
 
@@ -533,11 +537,12 @@ const char* CKernel::SavePadMap(const platform::PadMap& map, int slot) {
         return why;
     }
     MakeBootDir();
-    r = WriteFileReplacing(txt, tmp, buf, (unsigned)n);
+    bool unknown = false;
+    r = WriteFileReplacing(txt, tmp, buf, (unsigned)n, &unknown);
     delete[] buf;
     if (r != FR_OK) {
         m_Logger.Write(FromMenu, LogWarning, "%s: write failed (FRESULT %d)", (const char*)txt, (int)r);
-        return "cannot write pads.txt";
+        return unknown ? platform::SAVE_UNKNOWN_TEXT : "cannot write pads.txt";
     }
     char line[platform::PAD_LINE_MAX + 1];
     platform::formatPadLine(map, line, sizeof line);
@@ -579,7 +584,7 @@ const char* CKernel::SavePadMap(const platform::PadMap& map, int slot) {
 bool CKernel::saveMixerVolumes() {
     platform::Settings s = m_FileSettings;
     memcpy(s.volume, m_Settings.volume, sizeof s.volume);
-    return SaveConfig(s);
+    return SaveConfig(s, true);
 }
 
 // ---------------------------------------------------------------- MenuHost (X68000 は止まっている)
@@ -653,12 +658,14 @@ bool CKernel::saveState(int slot, platform::MenuText& msg) {
     bool ok = buf != nullptr && x68k::saveState(m, buf, cap, n);
     // USB メモリでは、書いたあとも空きが残るときだけ書く (CKernel::CanWriteNewFile()。足りなければ FR_DENIED で、
     // 前のステートは残る)
-    FRESULT r = ok ? WriteFileReplacing(path, tmp, buf, (unsigned)n) : FR_NOT_ENOUGH_CORE;
+    bool unknown = false;
+    FRESULT r = ok ? WriteFileReplacing(path, tmp, buf, (unsigned)n, &unknown) : FR_NOT_ENOUGH_CORE;
     delete[] buf;
     if (r != FR_OK) {
         m_Logger.Write(FromMenu, LogWarning, "%s: cannot save the state (FRESULT %d, %u bytes)", (const char*)path,
                        (int)r, (unsigned)cap);
-        msg.add("cannot save state ").add((long)slot);
+        if (unknown) msg.add(platform::SAVE_UNKNOWN_TEXT);
+        else msg.add("cannot save state ").add((long)slot);
         return false;
     }
     m_Logger.Write(FromMenu, LogNotice, "state saved to %s (%u bytes)", (const char*)path, (unsigned)n);
@@ -685,6 +692,7 @@ bool CKernel::loadState(int slot, platform::MenuText& msg) {
     }
     const char* error = nullptr;
     const bool ok = x68k::loadState(m_pEmulator->machine(), data, size, error);
+    const bool scsiViewUnknown = ok && x68k::stateScsiViewUnknown(m_pEmulator->machine(), data);
     delete[] data;
     if (!ok) {
         m_Logger.Write(FromMenu, LogWarning, "%s: not loaded: %s", (const char*)path, error ? error : "?");
@@ -693,6 +701,7 @@ bool CKernel::loadState(int slot, platform::MenuText& msg) {
     }
     m_pEmulator->resyncAfterLoad();
     m_Logger.Write(FromMenu, LogNotice, "state loaded from %s", (const char*)path);
+    if (scsiViewUnknown) m_Logger.Write(FromMenu, LogNotice, "%s%s", x68k::STATE_SCSI_VIEW_NOTE, x68k::STATE_SCSI_VIEW_HINT);
     msg.add("state ").add((long)slot).add(" loaded");
     return true;
 }
@@ -700,28 +709,125 @@ bool CKernel::loadState(int slot, platform::MenuText& msg) {
 bool CKernel::saveSettings(const platform::Settings& s, platform::MenuText& msg) {
     const bool flushed = FlushDisks();
     if (!SaveConfig(s)) {
-        msg.add("cannot write pix68k.cfg");
+        msg.add(m_SaveUnknown ? platform::SAVE_UNKNOWN_TEXT : "cannot write pix68k.cfg");
         return false;
     }
     if (!flushed) msg.add("settings saved; disks not written");
     return true;
 }
 
-bool CKernel::restart(const platform::Settings& s, platform::MenuText& msg) {
-    // 再起動すると書き戻していない内容は消えるので、書けなければ再起動しない。続けてもう一度 Restart を選んだら、
-    // 書き戻さずに再起動する (SD カードに空きがないときや、deploy の再起動を待たせているときに抜けられるように)
-    if (!FlushDisks()) {
-        if (!m_Discard.confirmed()) {
-            msg.add("cannot write back; Restart again to discard");
-            m_Discard.arm(platform::MENU_ACTION_RESTART);
-            return false;
+// 「Save settings」の「新しく保存」(#696)。動いている組み合わせ (なければ pix68k.cfg) の中身を写して pix68k-<name>.cfg を作り、
+// それを動いている組み合わせにする。手順は platform/boot_profile.h の saveAsProfile()
+bool CKernel::saveSettingsAs(const platform::Settings& s, const char* name, const char* title, bool replace, platform::MenuText& msg) {
+    // 動いている組み合わせと同じ名前 (FAT は大文字と小文字を区別しない) なら、上書きと同じ
+    if (m_Profile[0] != 0 && platform::profile_detail::equalNoCase(name, m_Profile)) return saveSettings(s, msg);
+    struct {
+        CKernel& k;
+        const char* name;
+        bool replace;
+        bool load(const char* profile, platform::ConfigText& t) {
+            char file[64] = "pix68k.cfg", tmp[64] = "pix68k.new";
+            if (profile != nullptr && (!platform::profileFileName(profile, file, sizeof file) || !platform::profileFileName(profile, tmp, sizeof tmp, true)))
+                return false;
+            return k.LoadSavedConfigText(file, tmp, t);
         }
-        m_Logger.Write(FromMenu, LogWarning, "restarting without writing back disks");
+        bool loadBase(platform::ConfigText& t) { return load(nullptr, t); }
+        bool loadCurrent(platform::ConfigText& t) { return load(k.m_Profile, t); }
+        bool prepareProfile(const platform::ConfigText& t) { return k.PrepareProfileFile(t); }
+        platform::CommitResult commitProfile() { return k.CommitProfileFile(name, replace); }
+        void discardProfile() { k.DiscardProfileFile(); }
+        bool writeBase(const platform::ConfigText& t) { return k.WriteConfigText("pix68k.cfg", "pix68k.new", t); }
+        bool choose() { return k.WriteProfileChoice(name, false); }
+    } ops = {*this, name, replace};
+    const bool flushed = FlushDisks();
+    const platform::ProfileSave r = platform::saveAsProfile(ops, m_Profile[0] == 0, title, s, m_FileSettings, platform::Settings(), &m_FileUncertain);
+    // pix68k.cfg に新しい値が入ったかもしれない (SaveConfig() と同じ)
+    if (r == platform::ProfileSave::BASE_LEFT || r == platform::ProfileSave::UNKNOWN) m_FileUncertain.addDifferent(s, m_FileSettings);
+    switch (r) {
+    case platform::ProfileSave::OK:
+    case platform::ProfileSave::CHOICE_FAILED: break;
+    case platform::ProfileSave::NOT_READ: msg.add("cannot read the settings file; not saved"); return false;
+    case platform::ProfileSave::BAD_VALUE: msg.add("cannot write a value (# in a name?); not saved"); return false;
+    case platform::ProfileSave::PROFILE_FAILED: msg.add("not saved; cannot write pix68k-").add(name).add(".cfg"); return false;
+    case platform::ProfileSave::BASE_FAILED: msg.add("not saved; cannot write pix68k.cfg"); return false;
+    case platform::ProfileSave::BASE_LEFT: msg.add("not saved; pix68k.cfg may have changed"); return false;
+    case platform::ProfileSave::UNKNOWN: msg.add(platform::SAVE_UNKNOWN_TEXT); return false;
     }
+    // ファイルは書けたので、これからの保存は新しいほうに書く
+    platform::copyString(m_Profile, sizeof m_Profile, name);
+    m_FileSettings = s;
+    m_FileUncertain = platform::SettingKeySet();
+    m_HasProfiles = true;
+    m_Logger.Write(FromMenu, LogNotice, "now using profile %s", m_Profile);
+    if (r == platform::ProfileSave::CHOICE_FAILED) msg.add(m_SaveUnknown ? "saved, but cannot check profile.sel" : "saved, but cannot write profile.sel");
+    else m_ProfileChoice.setSaved(name);
+    if (!flushed) msg.add(msg.str()[0] ? "; " : "saved; ").add("disks not written");
+    return true;
+}
+
+// 再起動の前にディスクと SRAM を書き戻す (platform/menu_restart.h)
+bool CKernel::FlushForRestart(int action, const char* again, platform::MenuText& msg) {
+    struct {
+        CKernel& k;
+        bool ok;
+        bool flushDisks() { return ok = k.FlushDisks(); }
+        bool flushSram() {
+            if (!k.m_pEmulator->machine().sramDirty() && k.m_pEmulator->pendingSram() == nullptr) return true;
+            if (!k.SaveSram(k.m_pEmulator->machine().sram())) return ok = false;
+            // 書けたので、書き戻しを待っているものはなくなった (待っていた写しは、いまの中身か、それより古い)。もう一度選んだときと
+            // CloseMenu() で、同じ中身をもう 1 つの控えにも書いて、1 つ前の控えをなくさないように。X68000 は止まっている
+            k.m_pEmulator->machine().clearSramDirty();
+            k.m_pEmulator->sramSaved();
+            return true;
+        }
+    } ops = {*this, true};
+    if (!platform::flushForRestart(ops, m_Discard, action, again, msg)) return false;
+    if (!ops.ok) m_Logger.Write(FromMenu, LogWarning, "restarting without writing back disks or SRAM");
+    return true;
+}
+
+bool CKernel::restart(const platform::Settings& s, platform::MenuText& msg) {
+    if (!FlushForRestart(platform::MENU_ACTION_RESTART, "Restart", msg)) return false;
     if (!SaveConfig(s)) {
-        msg.add("cannot write pix68k.cfg");
+        msg.add(m_SaveUnknown ? platform::SAVE_UNKNOWN_TEXT : "cannot write pix68k.cfg");
         return false;
     }
     msg.add("restarting");
+    return true;
+}
+
+// 起動の組み合わせの一覧 (起動時のメニューと同じ ListProfiles())。X68000 は止まっていて、読むのはコア 0 だけ
+bool CKernel::listProfiles(platform::ProfileList& list) {
+    const u64 t0 = CTimer::GetClockTicks64();
+    const bool ok = ListProfiles(list);
+    m_Logger.Write(FromMenu, LogNotice, "%d boot profile(s) listed in %u ms", list.count(),
+                   (unsigned)((CTimer::GetClockTicks64() - t0) / (CLOCKHZ / 1000)));
+    return ok;
+}
+
+// 設定メニューの「Boot profile」。restart() と同じく、ディスクと SRAM を書き戻し、設定を (動いている組み合わせに) 保存してから
+// 再起動する。profile.sel は POST /reboot?profile= と同じく once 付きで書く (次の起動はメニューを出さず、前回の選択として残る)。
+// 順番は platform/menu_restart.h の prepareProfileRestart()。save が false なら設定は書かない (試しに変えた設定を捨てて切り替える)
+bool CKernel::restartWithProfile(const platform::Settings& s, const char* name, bool save, platform::MenuText& msg) {
+    struct {
+        CKernel& k;
+        const platform::Settings& s;
+        const char* name;
+        bool save;
+        platform::MenuText& msg;
+        bool exists() { return name[0] == 0 || k.ProfileFileExists(name); }
+        bool flush() { return k.FlushForRestart(save ? platform::MENU_ACTION_PROFILE : platform::MENU_ACTION_PROFILE_DISCARD, "Yes", msg); }
+        bool saveSettings() { return !save || k.SaveConfig(s); }
+        bool choose() { return k.RequestBootProfile(name, "chosen in the settings menu") == platform::ProfileRequest::OK; }
+    } ops = {*this, s, name, save, msg};
+    switch (platform::prepareProfileRestart(ops)) {
+    case platform::ProfileRestart::OK: break;
+    case platform::ProfileRestart::NOT_FLUSHED: return false; // 理由は flushForRestart() が書いた
+    case platform::ProfileRestart::NOT_FOUND: msg.add("not found: pix68k-").add(name).add(".cfg"); return false;
+    case platform::ProfileRestart::SETTINGS_FAILED: msg.add(m_SaveUnknown ? platform::SAVE_UNKNOWN_TEXT : "cannot write the settings; not restarted"); return false;
+    case platform::ProfileRestart::CHOICE_FAILED: msg.add(m_ProfileChoice.pending() ? "cannot check profile.sel; not restarted" : "cannot write profile.sel; not restarted"); return false;
+    }
+    m_ProfileRestart = true;
+    msg.add("restarting with ").add(name[0] ? name : "pix68k.cfg");
     return true;
 }

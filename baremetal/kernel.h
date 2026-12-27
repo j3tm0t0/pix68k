@@ -43,6 +43,7 @@
 #include "platform/snapshot_wait.h"
 #include "platform/cyber_usb.h"
 #include "platform/input_map.h"
+#include "platform/buffer_spread.h"
 #include "platform/pad_map.h"
 #include "platform/pad_setup.h"
 #include "platform/key_log.h"
@@ -234,13 +235,18 @@ private:
     TShutdownMode RunMachine();
     void ReadConfig();
     void ApplySettings();
-    bool SaveConfig(const platform::Settings& s);
+    bool SaveConfig(const platform::Settings& s, bool volumesOnly = false);
+    bool m_SaveUnknown = false; // SaveConfig() と WriteProfileChoice() の失敗が、書けたかを確かめられないもの (platform::FsResult::UNKNOWN)
+    bool WriteConfigText(const char* name, const char* tmpName, const platform::ConfigText& text);
     // 起動の組み合わせ (platform/boot_profile.h。machine_run.cpp)
     void LoadPadMaps();
     FRESULT LoadConfigText(const char* name, const char* tmpName, platform::ConfigText& text, CString& path);
     bool LoadSavedConfigText(const char* name, const char* tmpName, platform::ConfigText& text);
     void ChooseProfile();
-    void ListProfiles(platform::ProfileList& list);
+    bool ListProfiles(platform::ProfileList& list);
+    bool AnyProfile();
+    platform::ProfileRequest RequestBootProfile(const char* name, const char* who);
+    platform::ProfileFound FindProfileFile(const char* name);
     bool ProfileFileExists(const char* name);
     int RunBootMenu(const platform::ProfileList& list, int initial);
     void DrawBootMenu(const platform::BootMenu& menu);
@@ -407,7 +413,7 @@ private:
     void EnableUsbFloppyWrite(bool readOk, const char* path, const platform::ConfigText& base);
     void LoadOpnRhythm();
     static FRESULT ReadFileChecked(const char* path, u8*& data, unsigned& size);
-    static FRESULT WriteFileReplacing(const char* path, const char* tmp, const void* data, unsigned size);
+    static FRESULT WriteFileReplacing(const char* path, const char* tmp, const void* data, unsigned size, bool* unknown = nullptr);
     static platform::ReadFrom<FRESULT> ReadWithFallback(const char* path, const char* tmp, u8*& data, unsigned& size);
     u8* ReadRom(const char* name, unsigned size);
     // user: 設定メニューで入れ替えた (実機のように FDD の割り込みを立て、少しあとに入れる。x68k::Machine::insertDisk())
@@ -542,7 +548,23 @@ private:
     bool loadState(int slot, platform::MenuText& msg) override;
     bool saveSettings(const platform::Settings& s, platform::MenuText& msg) override;
     bool restart(const platform::Settings& s, platform::MenuText& msg) override;
-    void beginAction(int action) override { m_Discard.begin(action); }
+    bool FlushForRestart(int action, const char* again, platform::MenuText& msg);
+    // 起動の組み合わせ (設定メニューの「Boot profile」)。1 つでもあるかは、メニューを開くときに見る
+    bool wouldSave(const platform::Settings& s) const override { return m_FileUncertain.any() || platform::anySettingDiffers(s, m_FileSettings); }
+    bool saveUncertain() const override { return m_FileUncertain.any(); }
+    const char* bootProfile() const override { return m_HasProfiles ? m_Profile : nullptr; }
+    bool listProfiles(platform::ProfileList& list) override;
+    bool restartWithProfile(const platform::Settings& s, const char* name, bool save, platform::MenuText& msg) override;
+    // 「Save settings」の「新しく保存」。組み合わせがまだ 1 つもなくても、起動ドライブがあれば作れる
+    bool canSaveProfile() const override { return m_BootDrive != nullptr; }
+    platform::ProfileFound findProfile(const char* name) override { return FindProfileFile(name); }
+    bool saveSettingsAs(const platform::Settings& s, const char* name, const char* title, bool replace, platform::MenuText& msg) override;
+    bool PrepareProfileFile(const platform::ConfigText& text);
+    platform::CommitResult CommitProfileFile(const char* name, bool replace);
+    void DiscardProfileFile();
+    void beginAction(int action) override {
+        m_Discard.begin(action);
+    }
     // ネットワークの口 (machine_run.cpp)
     void StartHostNet();
     void ServiceHostNet(unsigned waitUs);
@@ -995,10 +1017,13 @@ private:
     // pix68k.cfg の設定 (platform/settings.h)。m_Settings はいま動いている設定 (fd0= / fd1= はメニューで入れ替えると
     // 書き換える)、m_FileSettings は pix68k.cfg に書いてある設定 (メニューの「Save settings」はこれと違う項目だけを書く)
     platform::Settings m_Settings, m_FileSettings;
+    platform::SettingKeySet m_FileUncertain; // 保存の結果を確かめられず、ファイルの値が m_FileSettings か分からない項目 (次の保存で必ず書く)
     bool m_FdExplicit[2] = {false, false}; // pix68k.cfg に fd0= / fd1= の行がある (空なら、既定の名前を探さない)
     // 起動の組み合わせ (platform/boot_profile.h)。m_Profile は動いている組み合わせの名前 (空なら pix68k.cfg だけ)。
     // 組み合わせで動いているときは、m_FileSettings は pix68k.cfg と組み合わせのファイルを重ねた値
     char m_Profile[platform::PROFILE_NAME_MAX + 1] = {};
+    bool m_HasProfiles = false;     // 組み合わせのファイルがある (OpenMenu() が見る)
+    bool m_ProfileRestart = false;  // 設定メニューで選んだ組み合わせを profile.sel に書いた (このあと必ず再起動する)
     // profile.sel に書いてある前回の選択と、POST /reboot?profile= で once 付きで書いたか。再起動を断ったときと、
     // そのあと profile= なしの POST /reboot が来たときは、前回の選択に書き戻す
     platform::ProfileChoiceStore m_ProfileChoice;
@@ -1065,7 +1090,7 @@ private:
     platform::MixerView m_MixerPublished; // 写す役のコアに最後に渡した中身
     u8 m_MenuLastKey = 0;                 // 最後にメニューに渡したキー (押し続けたときの繰り返し用)
     volatile u8 m_LastMods = 0;           // 最後のレポートの修飾キー (すべてのキーボードを合わせたもの)
-    const Emulator::Frame* m_pLastFrame = nullptr; // 最後に出した X68000 の画面 (メニューの下に描き直す)
+    const Emulator::Frame* m_pLastFrame = nullptr; // コア 0 が最後に受け取った X68000 の画面 (合成するコアが写した分だけ古い)
     bool m_RebootRequested = false;       // メニューの「Restart」
     unsigned m_TextDumpSeconds = 0; // pix68k_textdump (0 なら出さない)
     char (*m_pLastDump)[x68k::TEXT_COLS + 1] = nullptr;
