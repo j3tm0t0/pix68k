@@ -79,7 +79,7 @@
 //   --scale-down F   画面を縮小して出すときの補間 (設定ファイルの scale_down=)。nearest、linear、area (CPU の面積平均。既定)
 //   --stereo-swap    左右の目を入れ替える (設定ファイルの stereo_swap=on。--no-stereo-swap で打ち消す)
 //   --neptune        ネットワークボード Neptune-X (NE2000 互換、$ECE000) をつなぐ (--no-neptune で外す)
-//   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME、nat (Windows 版を除く)。host_ether.h)。--neptune も付けたことになる
+//   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME、nat。host_ether.h)。--neptune も付けたことになる
 //   --neptune-mac M  ボードの MAC アドレス (既定 02:68:6b:00:00:01)
 //   --rs232c SPEC    RS-232C (SCC のチャネル A) の相手 (設定ファイルの rs232c=)。tcp:PORT で 127.0.0.1 の PORT に待ち受け、
 //                    tcp:ADDR:PORT で ADDR に待ち受ける。off (既定) はつながない (host_serial.h)
@@ -4575,13 +4575,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "neptune: bad MAC address %s (like 02:68:6b:00:00:01)\n", opt.neptuneMac);
             return 2;
         }
-        // nat はホスト版だけの値 (host_ether.h)。Windows 版には入れていない
-#ifdef _WIN32
-        if (isHostNatLink(opt.neptuneLink)) {
-            fprintf(stderr, "neptune: nat: not available on Windows\n");
-            return 2;
-        }
-#endif
+        // nat はホスト版だけの値 (host_ether.h)
         const platform::NeptuneLink kind =
             isHostNatLink(opt.neptuneLink) ? platform::NeptuneLink::ECHO : platform::parseNeptuneLink(opt.neptuneLink, arg);
         if (kind == platform::NeptuneLink::BAD) { // eth はベアメタル版の値なので、ホスト版は echo にする (host_ether.cpp)

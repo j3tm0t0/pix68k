@@ -5,11 +5,13 @@
 #include "host_nat.h"
 #include "test_check.h"
 
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <string.h>
 #include <sys/socket.h>
+#endif
+#include <string.h>
 #include <unistd.h>
 #include <algorithm>
 
@@ -17,6 +19,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include "host_nat_test_win.h"
+#endif
 
 namespace {
 

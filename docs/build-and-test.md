@@ -75,7 +75,7 @@ libgcc と libstdc++ は静的にリンクするが、`build/pix68k.exe` を動�
 設定ファイル (`pix68k.cfg` など) に日本語を含むパスを書くときは、ファイルを UTF-8 で保存する (Shift_JIS で保存するとパスが合わない)。
 先頭の BOM はあってもなくてもよい。
 
-Windows 版でも、RS-232C の TCP (`--rs232c`)、FUK (`--fuk`)、Neptune-X の `pcap:IF` を使える。Windows 11 で試験 (下の 5 つ) は通したが、
+Windows 版でも、RS-232C の TCP (`--rs232c`)、FUK (`--fuk`)、Neptune-X の `pcap:IF` と `nat` を使える。Windows 11 で試験 (下の 5 つ) は通したが、
 FUK を実物の COM ポートでつないだことと、Npcap を入れて `pcap:IF` を使ったことはまだない。
 FUK は `--fuk COM3,COM4` のように 2 本の COM ポートの名前を書く (`on` でポートを探すのは Linux だけ)。
 `pcap:IF` は [Npcap](https://npcap.com/) の `wpcap.dll` を起動したあとに読み込む (ビルドに Npcap の SDK は要らない)。Npcap が入っていなければ、

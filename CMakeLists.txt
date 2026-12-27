@@ -447,15 +447,16 @@ add_executable(cyber_usb_test tests/unit/cyber_usb_test.cpp)
 target_include_directories(cyber_usb_test PRIVATE src ${YAC68K_INCLUDE_DIRS} tests/unit)
 target_compile_options(cyber_usb_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME cyber_usb_test COMMAND cyber_usb_test)
-# ホスト版の Neptune-X の NAT (SDL2 は使わない)。POSIX のソケットで書いたので、Windows では作らない
-if(NOT WIN32)
-  add_executable(host_nat_test tests/unit/host_nat_test.cpp host/host_nat.cpp)
-  target_include_directories(host_nat_test PRIVATE host src)
-  target_link_libraries(host_nat_test x68k)
-  target_compile_options(host_nat_test PRIVATE -Wall -Wextra)
-  add_test(NAME host_nat_test COMMAND host_nat_test)
-  set_tests_properties(host_nat_test PROPERTIES TIMEOUT 120) # 試験が失敗してソケットを待ち続けても、止まらない
+# ホスト版の Neptune-X の NAT (SDL2 は使わない)
+add_executable(host_nat_test tests/unit/host_nat_test.cpp host/host_nat.cpp)
+target_include_directories(host_nat_test PRIVATE host src)
+target_link_libraries(host_nat_test x68k)
+if(WIN32)
+  target_link_libraries(host_nat_test ws2_32 iphlpapi) # Winsock と、DNS サーバを調べる GetNetworkParams()
 endif()
+target_compile_options(host_nat_test PRIVATE -Wall -Wextra)
+add_test(NAME host_nat_test COMMAND host_nat_test)
+set_tests_properties(host_nat_test PROPERTIES TIMEOUT 120) # 試験が失敗してソケットを待ち続けても、止まらない
 add_executable(input_map_test tests/unit/input_map_test.cpp)
 target_include_directories(input_map_test PRIVATE src ${YAC68K_INCLUDE_DIRS})
 target_compile_options(input_map_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
@@ -1120,11 +1121,7 @@ if(PIX68K_HOST)
     find_package(SDL2 CONFIG)
   endif()
   if(SDL2_FOUND)
-    add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_file.cpp host/host_serial.cpp host/host_fuk.cpp host/host_midi.cpp host/alsa_midi.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
-    if(NOT WIN32)
-      # neptune_link=nat (POSIX のソケットで書いたので、Windows では入れない。host_ether.cpp が使えないと知らせる)
-      target_sources(pix68k PRIVATE host/host_nat.cpp)
-    endif()
+    add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_nat.cpp host/host_file.cpp host/host_serial.cpp host/host_fuk.cpp host/host_midi.cpp host/alsa_midi.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
     target_include_directories(pix68k PRIVATE src)
     target_compile_options(pix68k PRIVATE -Wall -Wextra)
     if(WIN32 AND TARGET SDL2::SDL2main)
@@ -1137,8 +1134,8 @@ if(PIX68K_HOST)
     if(WIN32)
       # MSYS2 の UCRT64: libgcc、libstdc++、winpthread を静的にリンクする (実行には SDL2.dll だけ要る)
       target_link_options(pix68k PRIVATE -static-libgcc -static-libstdc++ -static)
-      # RS-232C の TCP は Winsock を使う
-      target_link_libraries(pix68k ws2_32)
+      # RS-232C の TCP と Neptune-X の nat は Winsock を、nat は DNS サーバを調べるのに iphlpapi も使う
+      target_link_libraries(pix68k ws2_32 iphlpapi)
     endif()
     pix68k_host_midi(pix68k)
     # Neptune-X の neptune_link=pcap:IF に使う。なければ pcap の口なしで作る
@@ -1204,19 +1201,11 @@ if(PIX68K_HOST)
     add_test(NAME host_neptune_eth COMMAND pix68k --frames 3 --no-sram --no-audio --neptune-link eth)
     set_tests_properties(host_neptune_eth PROPERTIES PASS_REGULAR_EXPRESSION "link eth is for the bare metal build; using echo"
       ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
-    if(WIN32)
-      # Windows 版は nat を使えないと知らせ、ROM を読む前に終了コード 2 で終わる
-      add_test(NAME host_neptune_nat COMMAND sh -c
-        "'$<TARGET_FILE:pix68k>' --frames 3 --no-sram --no-audio --neptune-link nat; echo \"exit=[$?]\"")
-      set_tests_properties(host_neptune_nat PROPERTIES PASS_REGULAR_EXPRESSION "neptune: nat: not available on Windows.*exit=\\[2\\]"
-        ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
-    else()
-      # NAT の口で起動する (ROM がなければテストパターンになり、口を開かないので飛ばす)
-      add_test(NAME host_neptune_nat COMMAND sh -c
-        "test -f \"$HOME/.cache/pix68k/rom/IPLROM.DAT\" || exit 77; '$<TARGET_FILE:pix68k>' --frames 3 --no-sram --no-audio --neptune-link nat; echo \"exit=[$?]\"")
-      set_tests_properties(host_neptune_nat PROPERTIES PASS_REGULAR_EXPRESSION "neptune: nat: X68000 10.0.2.15/24.*link nat.*exit=\\[0\\]"
-        SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
-    endif()
+    # NAT の口で起動する (ROM がなければテストパターンになり、口を開かないので飛ばす)
+    add_test(NAME host_neptune_nat COMMAND sh -c
+      "test -f \"$HOME/.cache/pix68k/rom/IPLROM.DAT\" || exit 77; '$<TARGET_FILE:pix68k>' --frames 3 --no-sram --no-audio --neptune-link nat; echo \"exit=[$?]\"")
+    set_tests_properties(host_neptune_nat PROPERTIES PASS_REGULAR_EXPRESSION "neptune: nat: X68000 10.0.2.15/24.*link nat.*exit=\\[0\\]"
+      SKIP_RETURN_CODE 77 ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
     set_tests_properties(host_smoke host_smoke_pattern host_config_empty_values host_neptune host_neptune_bad_link
       host_neptune_bad_mac PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy")
     # SRAM のファイル: 大きさの違うファイルを無視すること、一時ファイルと rename で書き戻すこと、次の起動で読むこと

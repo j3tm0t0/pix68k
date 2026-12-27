@@ -6,7 +6,7 @@
 //               BPF (/dev/bpf*) を読み書きする権限が要る。有線のインタフェースで使う (Wi-Fi では、ほかの MAC アドレスの
 //               フレームをアクセスポイントが通さないことが多い)
 //   tap:NAME    Linux の tap デバイス NAME に出し入れする (あらかじめ作り、使う人に読み書きを許しておく)
-//   nat         ホストのソケットにつなぎ替える (host_nat.h)。root の権限も、pcap も tap も要らない。Windows 版では使えない。
+//   nat         ホストのソケットにつなぎ替える (host_nat.h)。root (管理者) の権限も、pcap も tap も要らない。
 //               ホスト版だけの値なので、ベアメタル版と共通の platform::parseNeptuneLink() には足さず (カーネルを
 //               大きくしない)、isHostNatLink() で先に見分ける
 // pcap と tap は受け取るスレッドを動かし、platform::FrameRing で X68000 のスレッドに渡す。

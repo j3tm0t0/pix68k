@@ -91,7 +91,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | `--mercury`、`--no-mercury` | `mercury` | まーきゅりーゆにっと (16 ビットの PCM と YMF288 2 個、`$ECC080`) をつなぐ / 外す |
 | `--mercury-rhythm DIR` | `mercury_rhythm` | YMF288 のリズム音源の WAV (`2608_BD.WAV` など 6 つ) を置いたディレクトリ。指定すると `--mercury` も付けたことになる。なければ ROM のディレクトリから探す |
 | `--neptune`、`--no-neptune` | `neptune` | ネットワークボード Neptune-X (NE2000 互換、`$ECE000`) をつなぐ / 外す |
-| `--neptune-link L` | `neptune_link` | フレームの送受信の先 (`echo` (既定)、`loopback`、`pcap:IF`、`tap:NAME`、`nat` (Windows 版にはない))。`--neptune` も付けたことになる |
+| `--neptune-link L` | `neptune_link` | フレームの送受信の先 (`echo` (既定)、`loopback`、`pcap:IF`、`tap:NAME`、`nat`)。`--neptune` も付けたことになる |
 | `--neptune-mac M` | `neptune_mac` | ボードの MAC アドレス (既定 `02:68:6b:00:00:01`) |
 | `--rs232c SPEC` | `rs232c` | RS-232C (SCC のチャネル A) の相手。`tcp:PORT` で 127.0.0.1 の PORT に待ち受け、`tcp:ADDR:PORT` で ADDR に待ち受ける。`off` (既定) はつながない |
 | `--stereo off\|sbs` | `stereo` | 立体視端子 (3D スコープ) を使うソフトの絵の出し方。`sbs` は左右の目の絵を左右に並べて出す |

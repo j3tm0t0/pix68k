@@ -2,7 +2,7 @@
 // つなぎ替える。X68000 からは、次の小さなネットワークに見える:
 //   X68000      10.0.2.15 / 255.255.255.0 (DHCP で配る。手で設定してもよい)
 //   ゲートウェイ 10.0.2.2  (ホストの 127.0.0.1 につながる。ping に答える)
-//   DNS         10.0.2.3  (53 番だけ。ホストの /etc/resolv.conf の最初の nameserver に転送する。ping に答える)
+//   DNS         10.0.2.3  (53 番だけ。ホストの DNS サーバ (Windows 以外は /etc/resolv.conf の最初の nameserver) に転送する。ping に答える)
 // 扱うもの:
 //   ARP   10.0.2.2 と 10.0.2.3 の問い合わせに GATEWAY_MAC で答える (RFC 826)
 //   ICMP  10.0.2.2 と 10.0.2.3 宛ての echo request に答える (RFC 792)。外への ping は通さない
@@ -32,7 +32,7 @@ public:
     static constexpr uint8_t GATEWAY_MAC[6] = {0x02, 0x00, 0x0a, 0x00, 0x02, 0x02};
 
     struct Config {
-        uint32_t dnsAddr = 0;     // 10.0.2.3 の転送先 (ホストのバイト順)。0 なら /etc/resolv.conf から探す
+        uint32_t dnsAddr = 0;     // 10.0.2.3 の転送先 (ホストのバイト順)。0 ならホストの設定から探す
         uint16_t dnsPort = 53;    // 10.0.2.3 の 53 番の転送先のポート (テストで変える)
         unsigned rtoMs = 500;     // TCP の送り直しを始めるまでの時間 (送り直すたびに倍にする。上限 4 秒。4 秒より大きくしても、2 回目からは 4 秒)
         uint32_t firstIss = 0;    // 0 でなければ、最初の TCP の接続でこちらが使う最初のシーケンス番号 (テストで決める)
