@@ -146,6 +146,7 @@
 //                    (ネットワーク、画面の出し方など) に重ねて読む (platform/boot_profile.h。ベアメタル版の起動時の
 //                    メニューで選ぶのと同じ)。autotype= があれば --type / --type-after (autotype_wait= 秒を 55 フレーム / 秒で
 //                    数える) にする。メニューの「Save settings」は、共通の項目を --config に、そのほかを pix68k-NAME.cfg に書く
+//                    組み合わせはメニューの「Boot profile」でも切り替えられる
 //   --image-dir DIR  メニューでディスクのイメージを選ぶディレクトリ (既定は --config のディレクトリ、
 //                    なければ ~/.cache/pix68k/disk)
 //   --state-dir DIR  ステートのファイル (state0.p68 から state9.p68) の場所 (既定 ~/.cache/pix68k)
@@ -1999,6 +2000,8 @@ struct Disk {
 const int kMenuWidth = 768, kMenuHeight = 512;
 // runMachine() の戻り値: メニューの「Restart」で、新しい設定で作り直す
 const int kRestart = 3;
+// runMachine() と runWithArgs() の戻り値: メニューの「Boot profile」で、別の組み合わせにしてコマンドラインから読み直す
+const int kSwitchProfile = 4;
 
 // 実物のフロッピーディスクドライブ (Linux のブロックデバイス。USB-FDD の /dev/sdX) から、ディスクの全体を読む (#286)。
 // 読めなければ理由を出して nullptr。デバイスは読むだけで開く (host/real_floppy_dev.h)
@@ -2907,6 +2910,67 @@ public:
         return true;
     }
     const platform::Settings& restartSettings() const { return restart_; }
+    // 起動の組み合わせ。--config のディレクトリに pix68k-NAME.cfg があるときだけ、メニューに「Boot profile」を出す。
+    // ディレクトリは、メニューを開くときに refreshProfiles() で見る (bootProfile() は描くたびに呼ばれる)
+    void refreshProfiles() { hasProfiles_ = opt_.config[0] && (opt_.profile[0] || scanProfiles(nullptr)); }
+    const char* bootProfile() const override { return hasProfiles_ ? opt_.profile : nullptr; }
+    bool listProfiles(platform::ProfileList& list) override {
+        scanProfiles(&list);
+        return listed_;
+    }
+    // ホスト版の Restart と同じく、設定は保存しない (残すなら、先に Save settings)
+    bool restartWithProfile(const platform::Settings&, const char* name, bool, platform::MenuText& msg) override {
+        if (name[0]) {
+            char path[1200];
+            struct stat st;
+            if (!profilePathOf(name, path, sizeof path) || stat(path, &st) != 0) {
+                msg.add("not found: pix68k-").add(name).add(".cfg");
+                return false;
+            }
+        }
+        platform::copyString(nextProfile_, sizeof nextProfile_, name);
+        switchProfile_ = true;
+        msg.add("restarting with ").add(name[0] ? name : "pix68k.cfg");
+        return true;
+    }
+    bool switchProfile() const { return switchProfile_; }
+    const char* nextProfile() const { return nextProfile_; }
+    bool profilePathOf(const char* name, char* path, size_t size) const {
+        char file[64], dir[1024];
+        if (!platform::profileFileName(name, file, sizeof file)) return false;
+        dirName(opt_.config, dir, sizeof dir);
+        snprintf(path, size, "%s/%s", dir, file);
+        return true;
+    }
+    // --config のディレクトリの組み合わせを list に足す。list が nullptr なら、1 つでもあるかだけを返す
+    bool scanProfiles(platform::ProfileList* list) {
+        char dir[1024];
+        dirName(opt_.config, dir, sizeof dir);
+        DIR* d = opendir(dir);
+        listed_ = d != nullptr;
+        if (!d) return false;
+        bool found = false;
+        while (dirent* e = readdir(d)) {
+            char name[platform::PROFILE_NAME_MAX + 1], path[1200];
+            bool tmp = false;
+            if (!platform::profileNameFromFile(e->d_name, name, sizeof name, &tmp) || tmp) continue;
+            struct stat st;
+            if (!profilePathOf(name, path, sizeof path) || stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            found = true;
+            if (!list) break;
+            // 題は 1 行目だけなので、頭の 512 バイトを読む
+            char head[512], title[platform::PROFILE_TITLE_MAX + 1] = "";
+            bool sjis = false;
+            if (FILE* f = fopen(path, "rb")) {
+                const size_t n = fread(head, 1, sizeof head, f);
+                platform::profileTitle(head, n, title, sizeof title, &sjis, (size_t)st.st_size > n);
+                fclose(f);
+            }
+            if (!list->add(name, title, sjis)) listed_ = false;
+        }
+        closedir(d);
+        return found;
+    }
     void osdChanged(int osd) override { opt_.osd = osd; }
     void cursorNumpadChanged(int on) override { opt_.cursorNumpad = on != 0; } // HostInput がキーを送るたびに読む
     void cyberOptionsChanged(int swap, int invertY) override { // 主ループが HostInput に渡す
@@ -2996,6 +3060,8 @@ private:
     Disk* disks_;
     ScsiUnit* units_;
     platform::Settings restart_;
+    bool hasProfiles_ = false, listed_ = false, switchProfile_ = false;
+    char nextProfile_[platform::PROFILE_NAME_MAX + 1] = {};
     char rootName_[1100] = {};
     char diskAbs_[2][1100] = {};
 };
@@ -3677,6 +3743,7 @@ int runMachine(Options& opt) {
     platform::Menu menu(menuHost);
     platform::Mixer mixer(menuHost);
     HostInput input(m->input(), opt.joyKeys, &menu, [&]() {
+        menuHost.refreshProfiles();
         menu.open(runningSettings(opt), opt.fileSettings);
         printf("menu: opened\n");
     }, &mixer);
@@ -4052,6 +4119,11 @@ int runMachine(Options& opt) {
     free(screen);
     free(overlay);
     delete m;
+    if (restart && menuHost.switchProfile()) {
+        platform::copyString(opt.profile, sizeof opt.profile, menuHost.nextProfile());
+        printf("restarting with %s%s\n", opt.profile[0] ? "profile " : "pix68k.cfg", opt.profile);
+        return kSwitchProfile;
+    }
     if (restart) {
         // メニューで選んだ設定で作り直す (main() がもう一度 runMachine() を呼ぶ)
         applyRestartSettings(menuHost.restartSettings(), opt);
@@ -4097,16 +4169,11 @@ bool parseRange(const char* s, int lo, int hi, int& out) {
 
 } // namespace
 
-int main(int argc, char** argv) {
-#ifdef _WIN32
-    // 文字列は UTF-8 (host/windows/utf8.manifest でコードページを UTF-8 にしてある)。コマンドプロンプトに出すパスが
-    // 化けないよう、コンソールの出力のコードページを UTF-8 にし、終わるときに戻す。マニフェストが無視される
-    // Windows 10 1903 より前では、文字列は ANSI のコードページ (CP932 など) のままなので、コンソールも変えない
-    static unsigned consoleCp = GetConsoleOutputCP();
-    if (GetACP() == 65001 && consoleCp != 0 && consoleCp != 65001 && SetConsoleOutputCP(65001))
-        atexit([] { SetConsoleOutputCP(consoleCp); });
-#endif
+// コマンドラインを読んで動かす。profile が nullptr でなければ、--profile の代わりにそれを使う (空なら組み合わせなし。
+// メニューの「Boot profile」で切り替えたとき)。kSwitchProfile を返すときは、nextProfile に次の組み合わせを入れる
+static int runWithArgs(int argc, char** argv, const char* profile, char* nextProfile, size_t nextSize) {
     static Options opt;
+    opt = Options();
     const char* home = getenv("HOME");
 #ifdef _WIN32
     if (!home) home = getenv("USERPROFILE");
@@ -4143,6 +4210,7 @@ int main(int argc, char** argv) {
         snprintf(opt.config, sizeof opt.config, "%s", argv[i + 1]);
         i++;
     }
+    if (profile) snprintf(opt.profile, sizeof opt.profile, "%s", profile);
     // 設定ファイルは絶対パスにしておく。設定の値のパス (設定ファイルのディレクトリから) が絶対パスになり、メニューの値
     // (--image-dir からの相対パス) と見分けられる
     absolutePath(opt.config, sizeof opt.config);
@@ -4615,6 +4683,10 @@ int main(int argc, char** argv) {
     // ゲームコントローラは使えなくても動かす
     if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0)
         fprintf(stderr, "warning: game controllers are not available: %s\n", SDL_GetError());
+    if (profile) {
+        opt.press[0] = 0;     // --press は最初の起動だけ
+        opt.restarted = true; // 構成が変わって使えなくなった sram_boot= では、終わらない (Restart と同じ)
+    }
     int rc;
     if (opt.testPattern) {
         rc = runTestPattern(opt.maxFrames, opt.windowW, opt.windowH, opt.fullscreen, opt.scaleUp, opt.scaleDown);
@@ -4628,6 +4700,28 @@ int main(int argc, char** argv) {
             opt.restarted = true;
         } while (rc == kRestart);
     }
+    if (rc == kSwitchProfile) {
+        snprintf(nextProfile, nextSize, "%s", opt.profile);
+        return rc;
+    }
     SDL_Quit();
+    return rc;
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    // 文字列は UTF-8 (host/windows/utf8.manifest でコードページを UTF-8 にしてある)。コマンドプロンプトに出すパスが
+    // 化けないよう、コンソールの出力のコードページを UTF-8 にし、終わるときに戻す。マニフェストが無視される
+    // Windows 10 1903 より前では、文字列は ANSI のコードページ (CP932 など) のままなので、コンソールも変えない
+    static unsigned consoleCp = GetConsoleOutputCP();
+    if (GetACP() == 65001 && consoleCp != 0 && consoleCp != 65001 && SetConsoleOutputCP(65001))
+        atexit([] { SetConsoleOutputCP(consoleCp); });
+#endif
+    char profile[64] = {0};
+    int rc = runWithArgs(argc, argv, nullptr, profile, sizeof profile);
+    while (rc == kSwitchProfile) {
+        const std::string name = profile;
+        rc = runWithArgs(argc, argv, name.c_str(), profile, sizeof profile);
+    }
     return rc;
 }

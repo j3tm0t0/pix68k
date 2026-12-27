@@ -187,7 +187,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | State slot、Save state、Load state | - | ステートの保存と読み込み (スロット 0〜9) |
 | Reset | - | X68000 をリセットする |
 | Save settings | - | 設定ファイルに保存する |
-| Boot profile | - | 起動の組み合わせを選んで再起動する (ベアメタル版だけ。ホスト版は `--profile` で選ぶ) |
+| Boot profile | - | 起動の組み合わせを選んで再起動する。ホスト版では、`--config` のディレクトリに `pix68k-NAME.cfg` があるときに出る。`--profile` をその組み合わせに替えて起動し直すので、ほかのコマンドラインの指定は組み合わせより優先する。設定は保存しない (残すなら、先に Save settings) |
 | Restart | - | 電源を入れ直す |
 | Close | - | メニューを閉じる |
 
