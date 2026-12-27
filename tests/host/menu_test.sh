@@ -173,4 +173,20 @@ printf 'fpu030=off\nboot_warn=off\nscale_up=nearest\n' > cli.cfg
 for line in scale_up=linear scale_down=nearest video_scale=full video_filter=mask osd=off; do
   grep -q "^$line\$" cli.cfg || { echo "NG: $line not taken from the command line"; cat out.txt cli.cfg; exit 1; }
 done
+
+# 電源を入れ直す項目も、コマンドラインの値をメニューに出す。出しただけの値は Save settings で書かない
+cli() {
+  "$PIX68K" -r "$ROM_DIR" --config cli.cfg --no-sram --no-wait --no-audio --frames 200 --press-after 60 "$@" \
+    > out.txt 2>&1 || { cat out.txt; echo "NG: command line in the menu"; exit 1; }
+}
+printf 'clock=24\n' > cli.cfg
+cli --clock 10 --press menu,end,up,up,up,enter,esc
+grep -q '^clock=24$' cli.cfg || { cat out.txt cli.cfg; echo "NG: the command line clock was saved"; exit 1; }
+# System のページの Clock で → を 1 回押して保存する。出ているのがコマンドラインの 10 なら 16 になる (24 からなら 10)
+cli --clock 10 --press menu,16,16,16,enter,down,right,esc,end,up,up,up,enter,esc
+grep -q '^clock=16$' cli.cfg || { cat out.txt cli.cfg; echo "NG: the menu did not show the command line clock"; exit 1; }
+# メニューの Restart でも、コマンドラインの指定は残る
+printf '# Restart\n' > cli.cfg
+cli --mercury --press menu,end,up,enter
+[ "$(grep -c '^Mercury Unit at ' out.txt)" = 2 ] || { cat out.txt; echo "NG: Restart dropped --mercury"; exit 1; }
 echo OK

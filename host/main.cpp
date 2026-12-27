@@ -1906,6 +1906,10 @@ struct Options {
     long pressAfter = 60;
     // 設定ファイルを読んだときの値 (メニューの「Save settings」は、これと違う項目だけを書く)
     platform::Settings fileSettings = hostDefaultSettings();
+    // コマンドラインを反映した、起動したときの設定 (rememberCommandLine())。fromCommandLine[] は、設定ファイルの値と
+    // 違うもの (kSettingKeys の順)。menuSettings は、次に作り直すときの設定 (メニューに出す。Restart と Save settings で替わる)
+    platform::Settings commandLine, menuSettings;
+    bool fromCommandLine[platform::kSettingKeyCount] = {};
     // ディスクのイメージの名前 (-0 / -1 / -h か設定ファイル。メニューで替えると書き換える)
     char diskPath[2][1024] = {{0}, {0}};
     char hdfPath[1024] = {0};
@@ -2422,6 +2426,45 @@ platform::Settings runningSettings(const Options& opt) {
     return settingsForFile(opt, s);
 }
 
+// すぐに反映する項目。メニューはいまの値を出し (Menu::open())、Save settings はその値を書く
+bool isLiveSettingKey(const char* key) {
+    static const char* const kLive[] = {"fd0",       "fd1",        "osd",      "osd_bars",   "usb_audio",  "video_scale",
+                                        "video_filter", "scale_up", "scale_down", "cyber_swap", "cyber_invert_y",
+                                        "cursor_numpad"};
+    for (const char* k : kLive)
+        if (strcmp(k, key) == 0) return true;
+    return strncmp(key, "vol_", 4) == 0;
+}
+
+void copySetting(platform::Settings& to, const platform::Settings& from, const platform::SettingKey& k) {
+    const size_t size = k.kind == platform::SettingKey::PATH ? (size_t)platform::Settings::PATH_SIZE : sizeof(int);
+    memcpy((char*)&to + k.offset, (const char*)&from + k.offset, size);
+}
+
+// コマンドラインを読み終えたときに呼ぶ
+void rememberCommandLine(Options& opt) {
+    // メニューの Restart は、相対パスを設定ファイルのディレクトリからとして読む。コマンドラインで今のディレクトリから
+    // 渡したものは、絶対パスにしておく
+    for (char* p : {opt.mercuryRhythm, opt.midiSf2, opt.midiMt32Ctrl, opt.midiMt32Pcm, opt.midiSc55})
+        absolutePath(p, sizeof opt.midiSf2);
+    opt.commandLine = opt.menuSettings = runningSettings(opt);
+    for (int i = 0; i < platform::kSettingKeyCount; i++) {
+        const platform::SettingKey& k = platform::kSettingKeys[i];
+        opt.fromCommandLine[i] = !isLiveSettingKey(k.key) && !platform::sameSetting(opt.commandLine, opt.fileSettings, k);
+    }
+}
+
+// メニューに「保存してある (次に起動したときの) 設定」として渡す値。設定ファイルの値に、コマンドラインと、
+// メニューで Restart した値を重ねる
+platform::Settings menuSavedSettings(const Options& opt) {
+    platform::Settings s = opt.fileSettings;
+    for (int i = 0; i < platform::kSettingKeyCount; i++) {
+        const platform::SettingKey& k = platform::kSettingKeys[i];
+        if (!isLiveSettingKey(k.key)) copySetting(s, opt.menuSettings, k);
+    }
+    return s;
+}
+
 // 設定ファイルを読み、Options と opt.fileSettings に入れる。読めなければ false。
 // --profile があれば、そのファイルを設定ファイルの共通の項目に重ねて読む (platform/boot_profile.h)
 bool readConfigFile(Options& opt) {
@@ -2843,6 +2886,13 @@ public:
         return true;
     }
     bool saveSettings(const platform::Settings& s, platform::MenuText& msg) override {
+        if (!writeSettingsFile(s, msg)) return false;
+        for (int i = 0; i < platform::kSettingKeyCount; i++)
+            if (!platform::sameSetting(s, opt_.commandLine, platform::kSettingKeys[i])) opt_.fromCommandLine[i] = false;
+        opt_.menuSettings = s;
+        return true;
+    }
+    bool writeSettingsFile(const platform::Settings& s, platform::MenuText& msg) {
         if (!opt_.config[0]) {
             msg.add("no settings file (use --config)");
             return false;
@@ -2864,7 +2914,13 @@ public:
         platform::ConfigText text;
         text.load(data ? (const char*)data : "", data ? size : 0);
         free(data);
-        const platform::Settings fileValues = settingsForFile(opt_, s);
+        platform::Settings fileValues = settingsForFile(opt_, s);
+        // コマンドラインで指定しただけの値は書かない (メニューで替えた値は書く)
+        for (int i = 0; i < platform::kSettingKeyCount; i++) {
+            const platform::SettingKey& k = platform::kSettingKeys[i];
+            if (opt_.fromCommandLine[i] && platform::sameSetting(s, opt_.commandLine, k))
+                copySetting(fileValues, opt_.fileSettings, k);
+        }
         if (opt_.profile[0]) {
             // --profile のときは、共通の項目を --config に、そのほかを組み合わせのファイルに書く (platform/boot_profile.h)
             data = loadWhole(opt_.profilePath, size);
@@ -2957,7 +3013,7 @@ public:
         memcpy(s.volume, opt_.volume, sizeof s.volume);
         char buf[64];
         platform::MenuText msg(buf, sizeof buf);
-        const bool ok = saveSettings(s, msg);
+        const bool ok = writeSettingsFile(s, msg);
         if (!ok) fprintf(stderr, "mixer: volumes not saved: %s\n", buf);
         return ok;
     }
@@ -3677,7 +3733,7 @@ int runMachine(Options& opt) {
     platform::Menu menu(menuHost);
     platform::Mixer mixer(menuHost);
     HostInput input(m->input(), opt.joyKeys, &menu, [&]() {
-        menu.open(runningSettings(opt), opt.fileSettings);
+        menu.open(runningSettings(opt), menuSavedSettings(opt));
         printf("menu: opened\n");
     }, &mixer);
     menuHost.input = &input;
@@ -4055,6 +4111,7 @@ int runMachine(Options& opt) {
     if (restart) {
         // メニューで選んだ設定で作り直す (main() がもう一度 runMachine() を呼ぶ)
         applyRestartSettings(menuHost.restartSettings(), opt);
+        opt.menuSettings = menuHost.restartSettings();
         opt.press[0] = 0; // --press は最初の起動だけ
         printf("restarting with the new settings\n");
         return kRestart;
@@ -4619,6 +4676,7 @@ int main(int argc, char** argv) {
     if (opt.testPattern) {
         rc = runTestPattern(opt.maxFrames, opt.windowW, opt.windowH, opt.fullscreen, opt.scaleUp, opt.scaleDown);
     } else {
+        rememberCommandLine(opt);
         do {
             // X68030 と 060turbo の SRAM は X68000 のものと分ける (メモリの容量などが違う)
             if (!opt.sramGiven)
