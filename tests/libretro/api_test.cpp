@@ -3,7 +3,7 @@
 #include "libretro.h"
 #include "test_check.h"
 
-#include <dlfcn.h>
+#include "host_compat.h"
 #include <cstring>
 #include <initializer_list>
 

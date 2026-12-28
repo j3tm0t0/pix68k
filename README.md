@@ -413,7 +413,8 @@ cmake --build build/libretro --target pix68k_libretro libretro_api_test libretro
 ctest --test-dir build/libretro -R '^libretro_' --output-on-failure
 ```
 
-SDL2 は不要。出力は macOS では `pix68k_libretro.dylib`、Linux では `pix68k_libretro.so`。
+SDL2 は不要。出力は macOS では `pix68k_libretro.dylib`、Linux では `pix68k_libretro.so`、
+Windows (MSYS2 の UCRT64) では `pix68k_libretro.dll` (MSYS2 の DLL がなくても読み込める)。
 `PIX68K_HOST=ON` と併用すれば SDL2 版も作れる。RetroArch の「コアをロード」から読み込むか、
 `retroarch -L build/libretro/pix68k_libretro.so disk.xdf` で起動する (macOS では `.dylib`)。
 一緒にできる `pix68k_libretro.info` を RetroArch の「コア情報」のディレクトリに置くと、名前と必要な ROM が表示される。

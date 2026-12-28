@@ -4,7 +4,16 @@
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace pix68k_retro {
 namespace fs = std::filesystem;
@@ -17,6 +26,40 @@ constexpr size_t maxFloppiesTotal = 32u << 20;
 constexpr size_t maxHard = 256u << 20;
 constexpr size_t maxFloppiesTotal = 128u << 20;
 #endif
+
+#ifdef _WIN32
+// RetroArch が渡すパスは UTF-8。不正なバイトは U+FFFD にする (例外を使わないので u8path は避ける)
+std::wstring widen(const std::string& text) {
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), (int)text.size(), nullptr, 0);
+    std::wstring wide((size_t)std::max(size, 0), L'\0');
+    if(size > 0) MultiByteToWideChar(CP_UTF8, 0, text.data(), (int)text.size(), &wide[0], size);
+    return wide;
+}
+fs::path toPath(const std::string& text) { return fs::path(widen(text)); }
+std::string fromPath(const fs::path& path) { return path.u8string(); }
+FILE* openRead(const std::string& path) { return _wfopen(widen(path).c_str(), L"rb"); }
+
+bool atomicWrite(const std::string& path, const std::vector<uint8_t>& data) {
+    const std::wstring target = widen(path);
+    std::wstring pattern = target + L".tmp.XXXXXX";
+    std::vector<wchar_t> name(pattern.begin(), pattern.end());
+    name.push_back(0);
+    if(_wmktemp_s(name.data(), name.size()) != 0) return false;
+    FILE* f = _wfopen(name.data(), L"wbx");
+    if(!f) return false;
+    bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    if(std::fflush(f) != 0) ok = false;
+    if(ok && _commit(_fileno(f)) != 0) ok = false;
+    if(std::fclose(f) != 0) ok = false;
+    // rename() は既存のファイルを置き換えられない
+    if(ok) ok = MoveFileExW(name.data(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if(!ok) _wremove(name.data());
+    return ok;
+}
+#else
+fs::path toPath(const std::string& text) { return fs::path(text); }
+std::string fromPath(const fs::path& path) { return path.string(); }
+FILE* openRead(const std::string& path) { return std::fopen(path.c_str(), "rb"); }
 
 bool atomicWrite(const std::string& path, const std::vector<uint8_t>& data) {
     std::string pattern = path + ".tmp.XXXXXX";
@@ -34,6 +77,7 @@ bool atomicWrite(const std::string& path, const std::vector<uint8_t>& data) {
     if (!ok) std::remove(name.data());
     return ok;
 }
+#endif
 uint64_t imageHash(const std::string& path, const std::vector<uint8_t>& data) {
     uint64_t hash = 14695981039346656037ull;
     for (unsigned char b : path) { hash ^= b; hash *= 1099511628211ull; }
@@ -53,7 +97,7 @@ std::string copyName(const std::string& path, const std::vector<uint8_t>& data) 
 
 bool readFile(const std::string& path, std::vector<uint8_t>& data, size_t limit) {
     data.clear();
-    FILE* f = std::fopen(path.c_str(), "rb");
+    FILE* f = openRead(path);
     if (!f) return false;
     bool ok = std::fseek(f, 0, SEEK_END) == 0;
     long size = ok ? std::ftell(f) : -1;
@@ -88,11 +132,11 @@ std::string absolutePath(const std::string& path) {
         return path.substr(0, colon + 1) + fs::path(tail).lexically_normal().generic_string();
     }
     std::error_code ec;
-    auto p = fs::absolute(fs::path(path), ec);
-    return ec ? std::string() : p.lexically_normal().string();
+    auto p = fs::absolute(toPath(path), ec);
+    return ec ? std::string() : fromPath(p.lexically_normal());
 }
 std::string extension(const std::string& path) {
-    auto ext = fs::path(path).extension().string();
+    auto ext = fromPath(toPath(path).extension());
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) { return (char)std::tolower(ch); });
     return ext;
 }
@@ -146,11 +190,11 @@ std::unique_ptr<MediaImage> Media::loadImage(const std::string& name, bool hdf, 
     if (writable) {
         if (saveDirectory.empty()) { error = "frontend save directory is unavailable"; return nullptr; }
         std::error_code ec;
-        fs::path dir = fs::path(saveDirectory) / "pix68k-media";
+        fs::path dir = toPath(saveDirectory) / "pix68k-media";
         fs::create_directories(dir, ec);
-        if (ec) { error = "cannot create disk save directory: " + dir.string(); return nullptr; }
-        image->savePath = (dir / copyName(image->path, image->data)).string();
-        bool exists = fs::exists(image->savePath, ec);
+        if(ec) { error = "cannot create disk save directory: " + fromPath(dir); return nullptr; }
+        image->savePath = fromPath(dir / copyName(image->path, image->data));
+        bool exists = fs::exists(toPath(image->savePath), ec);
         if (ec) { error = "cannot inspect disk save copy: " + image->savePath; return nullptr; }
         if (exists) {
             const auto originalSize = image->data.size();
@@ -205,9 +249,9 @@ bool Media::load(const std::string& content, std::string& error) {
             if (a == std::string::npos || line[a] == '#') continue;
             line = line.substr(a, b - a + 1);
             if (paths.size() >= MAX_IMAGES) { error = "too many M3U images (maximum 64)"; return false; }
-            auto path = fs::path(line);
-            if (path.is_relative() && !mountedPath(line)) path = fs::path(absolutePath(content)).parent_path() / path;
-            paths.push_back(absolutePath(path.string()));
+            auto path = toPath(line);
+            if(path.is_relative() && !mountedPath(line)) path = toPath(absolutePath(content)).parent_path() / path;
+            paths.push_back(absolutePath(fromPath(path)));
         }
         if (paths.empty()) { error = "empty M3U playlist"; return false; }
     } else paths.push_back(content);
