@@ -174,6 +174,34 @@ bool same(const ConfigText& t, const char* want) {
     return ok;
 }
 
+// sram= と sram_dir=: pix68k.cfg の指定は組み合わせでも使い、組み合わせの指定が勝つ
+void testSramKeys() {
+    printf("sram and sram_dir\n");
+    auto warn = [](bool, const char*, const char*, SettingResult) {};
+    auto bad = [](bool, const char*) {};
+    ConfigText base, none, file, dir, both;
+    load(base, "sram = base.dat\nsram_dir = basedir\n");
+    load(none, "cpu = 68030\n");
+    load(file, "sram = gr2.dat\n");
+    load(dir, "sram_dir = gr2dir\n");
+    load(both, "sram_dir = gr2dir\nsram = gr2.dat\n");
+    Settings s;
+    readProfileSettings(base, nullptr, s, false, warn, bad);
+    CHECK_EQ(strcmp(s.sram, "base.dat"), 0);
+    CHECK_EQ(strcmp(s.sramDir, "basedir"), 0);
+    readProfileSettings(base, &none, s, false, warn, bad);
+    CHECK_EQ(strcmp(s.sram, "base.dat"), 0);
+    CHECK_EQ(strcmp(s.sramDir, "basedir"), 0);
+    readProfileSettings(base, &file, s, false, warn, bad);
+    CHECK_EQ(strcmp(s.sram, "gr2.dat"), 0);
+    readProfileSettings(base, &dir, s, false, warn, bad);
+    CHECK_EQ(s.sram[0], 0);
+    CHECK_EQ(strcmp(s.sramDir, "gr2dir"), 0);
+    readProfileSettings(base, &both, s, false, warn, bad);
+    CHECK_EQ(strcmp(s.sram, "gr2.dat"), 0);
+    CHECK_EQ(strcmp(s.sramDir, "gr2dir"), 0);
+}
+
 void testMerge() {
     ConfigText base, prof;
     load(base, "# 共通\nfd0 = HUMAN302.XDF\nclock = 10\nnet = on\nnet_token = secret\nkeyboard = pi400jp\n"
@@ -1604,5 +1632,6 @@ int main() {
     testLongList();
     testSjisToUtf8();
     testAutoTyper();
+    testSramKeys();
     return finish();
 }

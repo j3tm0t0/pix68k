@@ -75,7 +75,8 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 
 | オプション | 設定ファイルのキー | 内容 |
 |---|---|---|
-| `--sram FILE` | - | SRAM の保存先 (既定 `~/.cache/pix68k/sram.dat`。68030 は `sram30.dat`、060turbo は `sram060.dat`)。起動時に読み、書き換えられていたら終了時に書く |
+| `--sram FILE` | `sram` | SRAM の保存先 (既定 `~/.cache/pix68k/sram.dat`。68030 は `sram30.dat`、060turbo は `sram060.dat`)。起動時に読み、書き換えられていたら終了時に書く |
+| `--sram-dir DIR` | `sram_dir` | SRAM の保存先のディレクトリ。ファイル名は CPU ごとに `sram.dat`、`sram30.dat`、`sram060.dat`。ディレクトリは作らないので、先に作っておく。強い順に `--sram`、`--sram-dir`、`sram=`、`sram_dir=`。`sram=` と `sram_dir=` はホスト版だけで、組み合わせ (`--profile`) の指定が pix68k.cfg より優先する |
 | `--no-sram` | - | SRAM のファイルを読み書きしない |
 | `--sram-memsize fix\|keep` | `sram_memsize` | `fix` (既定) は起動のたびに、SRAM のメインメモリの容量を `--ram` の値に書き換える。`keep` は SRAM の値のまま |
 | `--sram-boot DEV` | `sram_boot` | 起動のたびに SRAM の起動装置を書き換える (`std`、`hd0`〜`hd15`、`scsi0`〜`scsi6`、`2hd0`〜`2hd3`、`rom$XXXXXX`、`ram$XXXXXX`。既定 `keep` は変えない) |

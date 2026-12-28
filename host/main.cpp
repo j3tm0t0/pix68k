@@ -9,6 +9,8 @@
 //   --frames N       X68000 の N フレーム分動かしたら終わる (CI 用。SDL_VIDEODRIVER=dummy と組み合わせる)
 //   --no-wait        実時間に合わせず、できるだけ速く動かす
 //   --sram FILE      SRAM の保存先 (既定 ~/.cache/pix68k/sram.dat)。起動時に読み、書き換えられていたら終了時に書く
+//   --sram-dir DIR   SRAM の保存先のディレクトリ。ファイル名は CPU ごと (sram.dat、sram30.dat、sram060.dat)。--sram が勝つ。
+//                    設定ファイルの sram= と sram_dir= でも指定できる (コマンドラインが優先)
 //   --no-sram        SRAM のファイルを読み書きしない
 //   --no-boot-warn   SRAM からの起動と、FD のブートセクタの書き換えを知らせない (設定ファイルの boot_warn=off)
 //   --screenshot F   終了時の画面を PPM で書き出す
@@ -1893,6 +1895,7 @@ struct Options {
     int videoScale = platform::VIDEO_SCALE_ASPECT; // video_scale= (メニューで変えるとすぐに反映する。既定は hostDefaultSettings())
     int videoFilter = 0;                            // video_filter= (同じ)
     bool sramGiven = false;
+    char sramDir[1024] = {0};   // --sram-dir、sram_dir= (空なら ~/.cache/pix68k)
     bool bootWarn = true;          // --no-boot-warn (boot_warn=。platform/boot_warn.h)
     bool fixSramMemorySize = true; // --sram-memsize (false なら keep)
     bool restarted = false;        // メニューの Restart で runMachine() を呼び直した (最初の起動ではない)
@@ -2481,6 +2484,12 @@ bool readConfigFile(Options& opt) {
         fprintf(stderr, "%s: video_filter=%s: the bezel is not supported by the host version; ignored\n",
                 opt.profile[0] ? opt.profilePath : opt.config, bz);
     applySettings(s, opt);
+    // SRAM の保存先は applySettings() に入れない (メニューの Restart で、コマンドラインの指定が設定ファイルの値に戻るため)
+    if (s.sram[0]) {
+        configPath(opt.config, s.sram, opt.sram, sizeof opt.sram);
+        opt.sramGiven = true;
+    }
+    if (s.sramDir[0]) configPath(opt.config, s.sramDir, opt.sramDir, sizeof opt.sramDir);
     // ファイル名は Options と同じ形 (設定ファイルのディレクトリから) にしておく (メニューの値と比べるため)
     for (int d = 0; d < 2; d++) platform::copyString(s.fd[d], sizeof s.fd[d], opt.diskPath[d]);
     platform::copyString(s.hd0, sizeof s.hd0, opt.hdfPath);
@@ -4065,7 +4074,7 @@ int runMachine(Options& opt) {
 void usage(const char* argv0) {
     fprintf(stderr,
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
-            "          [--sram file | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
+            "          [--sram file | --sram-dir dir | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
             "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|25..196]\n"
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
@@ -4117,7 +4126,7 @@ int main(int argc, char** argv) {
     // 設定ファイル (--config) と組み合わせ (--profile) を先に読む (コマンドラインのほうを優先する)。ほかのオプションの値 (--type "--config" など) を
     // 拾わないよう、値を取るオプションはその値を飛ばす
     static const char* const kTakesValue[] = {
-        "--frames", "-r", "-0", "-1", "-h", "--sram", "--screenshot", "--type", "--type-after", "--wav", "--time",
+        "--frames", "-r", "-0", "-1", "-h", "--sram", "--sram-dir", "--screenshot", "--type", "--type-after", "--wav", "--time",
         "--sram-memsize", "--sram-boot", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
@@ -4152,6 +4161,7 @@ int main(int argc, char** argv) {
     }
     if (opt.config[0] && !readConfigFile(opt)) return 2;
     bool clockGiven = false; // --clock を書いた (CPU に合わなければ警告する)
+    bool cliSram = false, cliSramDir = false;
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
         bool hasArg = i + 1 < argc;
@@ -4405,7 +4415,11 @@ int main(int argc, char** argv) {
             opt.readOnly = true;
         } else if (!strcmp(a, "--no-wait")) {
             opt.noWait = true;
+        } else if (!strcmp(a, "--sram-dir") && hasArg) {
+            snprintf(opt.sramDir, sizeof opt.sramDir, "%s", argv[++i]);
+            cliSramDir = true;
         } else if (!strcmp(a, "--sram") && hasArg) {
+            cliSram = true;
             snprintf(opt.sram, sizeof opt.sram, "%s", argv[++i]);
             opt.sramGiven = true;
         } else if (!strcmp(a, "--no-boot-warn")) {
@@ -4547,6 +4561,8 @@ int main(int argc, char** argv) {
         size_t n = strlen(opt.imageDir);
         while (n > 1 && opt.imageDir[n - 1] == '/') opt.imageDir[--n] = 0;
     }
+    // コマンドラインの --sram-dir は、設定ファイルの sram= より強い (--sram があればそちら)
+    if (cliSramDir && !cliSram) opt.sramGiven = false;
     // ハイメモリは X68030 だけ (68000 のアドレスバスは 24 ビットで $01000000 から上を区別できない。060turbo は
     // ローカルメモリを使う)
     if (opt.highMemMB && opt.cpu != 68030) fprintf(stderr, "warning: --high-mem is for --cpu 68030 only; ignored\n");
@@ -4621,9 +4637,13 @@ int main(int argc, char** argv) {
     } else {
         do {
             // X68030 と 060turbo の SRAM は X68000 のものと分ける (メモリの容量などが違う)
-            if (!opt.sramGiven)
-                snprintf(opt.sram, sizeof opt.sram, "%s/.cache/pix68k/%s", home ? home : ".",
-                         opt.cpu == 68030 ? "sram30.dat" : opt.cpu == 68060 ? "sram060.dat" : "sram.dat");
+            if (!opt.sramGiven) {
+                const char* file = (opt.cpu == 68030) ? "sram30.dat" : (opt.cpu == 68060) ? "sram060.dat" : "sram.dat";
+                if (opt.sramDir[0])
+                    snprintf(opt.sram, sizeof opt.sram, "%s/%s", opt.sramDir, file);
+                else
+                    snprintf(opt.sram, sizeof opt.sram, "%s/.cache/pix68k/%s", home ? home : ".", file);
+            }
             rc = runMachine(opt);
             opt.restarted = true;
         } while (rc == kRestart);

@@ -149,6 +149,8 @@ struct Settings {
     int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp、4 zuiki)
     int fixSramMemsize = 1;     // sram_memsize= (1 fix、0 keep)
     char sramBoot[PATH_SIZE] = {}; // sram_boot= (SRAM の起動装置の上書き。空か keep なら変えない。parseSramBoot())
+    char sram[PATH_SIZE] = {};    // sram= (SRAM の保存先のファイル。ホスト版だけ)
+    char sramDir[PATH_SIZE] = {}; // sram_dir= (SRAM の保存先のディレクトリ。ファイル名は CPU ごと。ホスト版だけ)
     int scsiEx = 0;             // scsi_ex= (外付け SCSI ボード)
     char scsiExRom[PATH_SIZE] = {}; // scsi_ex_rom= (外付け SCSI ボードの ROM。空なら SCSIEXROM.DAT)
     char sc[7][PATH_SIZE] = {}; // sc0= から sc6= (SCSI のハードディスクのイメージ)
@@ -378,6 +380,8 @@ static const SettingKey kSettingKeys[] = {
     {"render_core",  SettingKey::ONOFF,  PIX68K_OFF(renderCore),      0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sound_core",   SettingKey::ONOFF,  PIX68K_OFF(soundCore),       0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"sram_memsize", SettingKey::CHOICE, PIX68K_OFF(fixSramMemsize),  0, 0,   nullptr, settings_detail::kSramChoices, settings_detail::kSramValues,               true,  true},
+    {"sram",        SettingKey::PATH,   PIX68K_OFF(sram),               0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"sram_dir",    SettingKey::PATH,   PIX68K_OFF(sramDir),            0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"sram_boot",    SettingKey::PATH,   PIX68K_OFF(sramBoot),        0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
     {"hat",          SettingKey::CHOICE, PIX68K_OFF(hat),             0, 0,   nullptr, settings_detail::kHatChoices, settings_detail::kHatValues,                 true,  false},
     {"joy1",         SettingKey::CHOICE, PIX68K_OFF(joy[0]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},

@@ -177,6 +177,7 @@ inline bool isCommonSettingKey(const char* key) {
                                           "net_allow", "net_token", "wifi", "syslog",           "keyboard",   "cursor_numpad", "hat",       "pad_log",
                                           "video_filter", "video_scale", "scale_up", "scale_down", "osd",       "osd_bars",    "usb_audio",   "vsync_lock",  "hdmi_rate", "render_core", "sound_core",
                                           "midi_uart", "midi_uart_family", "midi_usb_device", "midi_usb_cable", "midi_sync", "midi_delay", "write_back", "boot_warn", "experimental_usb_fdd_write",
+                                          "sram",      "sram_dir",
                                           "profile_wait", "mdns", "bluetooth", "vnc",
                                           // 前の書き方 (v0.1.0 の scale= と scanline= は読み替え、crt= は知らせて無視する)。
                                           // pix68k.cfg に残っていても受け継ぐ
@@ -215,6 +216,10 @@ void readProfileSettings(const ConfigText& base, const ConfigText* profile, Sett
                 if (r != SettingResult::OK) warn(true, (const char*)e.key, (const char*)e.value, r);
             },
             [&](const char* line) { bad(true, line); });
+    // 組み合わせの sram_dir= は、pix68k.cfg の sram= より優先する (ファイル名のほうが勝つので、消しておく)
+    char value[Settings::PATH_SIZE];
+    if (profile != nullptr && profile->get("sram_dir", value, sizeof value) && !profile->get("sram", value, sizeof value))
+        s.sram[0] = 0;
     // 前の書き方は、2 つのファイルを重ねて読んだあとで読み替える (pix68k.cfg の scanline=on と組み合わせの scanline=off なら効果なし)
     resolveLegacySettings(s);
 }
