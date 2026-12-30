@@ -828,6 +828,13 @@ void testPadLayout() {
     CHECK_EQ(platform::remapPadButtons(*p, 1u << 8), 1u << 20); // SELECT (-)
     CHECK_EQ(platform::remapPadButtons(*p, 1u << 9), 1u << 19); // RUN (+)
     CHECK_EQ(platform::remapPadButtons(*p, (1u << 0) | (1u << 3) | (1u << 12)), 0u); // 使わないビット
+    // USB の DualSense (#737): PS (13 番目のボタン) でメニューが開く。くわしくは sony_pad_test.cpp
+    const platform::PadLayout* d = platform::findPadLayout(0x054c, 0x0ce6);
+    CHECK_EQ(d != nullptr, 1);
+    if (d != nullptr) {
+        platform::PadMenuInput dm;
+        CHECK_EQ(dm.update(true, platform::remapPadButtons(*d, 1u << 12), 0, false, out, ev, n), platform::PadMenuInput::OPEN);
+    }
     // 十字キーはハット (ログの値: 上 0、右 2、下 4、左 6。離すと 15 で、HatDecoder が 8 に直す)
     platform::GamePadInput pi;
     pi.known = true;

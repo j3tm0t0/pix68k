@@ -2,6 +2,7 @@
 #include "single_core.h"
 
 #include <circle/synchronize.h>
+#include <circle/sysconfig.h>
 
 #ifndef ARM_ALLOW_MULTI_CORE
 
@@ -11,8 +12,9 @@ unsigned g_Current = 0;
 u64 g_YieldAt = 0;
 
 namespace {
-// X68000 の文脈のスタック。Circle がほかの機種で 2 番目以降のコアに渡すスタック (KERNEL_STACK_SIZE = 128KB) の 2 倍
-constexpr unsigned STACK_BYTES = 256 * 1024;
+// X68000 の文脈のスタック。Circle がほかの機種で 2 番目以降のコアに渡すスタック (KERNEL_STACK_SIZE = 256KB) と同じ大きさ
+constexpr unsigned STACK_BYTES = KERNEL_STACK_SIZE;
+static_assert(KERNEL_STACK_SIZE == 256 * 1024, "tools/build_baremetal.sh の KERNEL_STACK_KB が Circle に渡っていない");
 alignas(8) u8 s_Stack[STACK_BYTES];
 void* s_MainSp = nullptr;  // 主ループの文脈を止めたときのスタックポインタ
 void* s_OtherSp = nullptr; // X68000 の文脈を止めたときのスタックポインタ (nullptr なら文脈がない)

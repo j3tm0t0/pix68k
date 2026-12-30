@@ -42,10 +42,17 @@ struct Rom {
     }
 };
 
+// --yac68k: 68030 を yac68k のコアで動かす
+bool gYac = false;
+Config withCore(Config c) {
+    if (gYac && c.cpuModel != m68k::CpuModel::M68000) c.setCpu32Core(Config::Cpu32Core::YAC);
+    return c;
+}
+
 struct Run {
     Machine* m;
     m68k::Registers r;
-    Run(const Config& config, std::initializer_list<uint16_t> program) : m(new Machine(config)) {
+    Run(const Config& config, std::initializer_list<uint16_t> program) : m(new Machine(withCore(config))) {
         CHECK_EQ(m->ok(), true);
         Rom* rom = new Rom;
         rom->code(program);
@@ -93,7 +100,7 @@ void testModels() {
         CHECK_EQ(run.fault(), false);
         CHECK_EQ(run.r.d[0], t.port);
         CHECK_EQ(run.m->cpuHz(), t.hz);
-        CHECK_EQ(run.m->cpu020() != nullptr, t.cpu == 68030);
+        CHECK_EQ(run.m->cpu020() != nullptr || run.m->yacCpu32() != nullptr, t.cpu == 68030);
     }
     // ない機種は選べず、設定も変わらない
     Config c = x68030();
@@ -157,7 +164,7 @@ void testMemorySizes() {
         CHECK_EQ(c.setCpu(s.cpu), true);
         c.highMemSize = s.high;
         c.localMemSize = s.local;
-        Machine* m = new Machine(c);
+        Machine* m = new Machine(withCore(c));
         CHECK_EQ(m->ok(), true);
         CHECK_EQ(m->config().highMemSize, s.wantHigh);
         CHECK_EQ(m->config().localMemSize, s.wantLocal);
@@ -441,9 +448,117 @@ void testTimeBase() {
     CHECK_EQ(frames[1] + 1 >= frames[0] && frames[1] <= frames[0] + 1, true);
 }
 
+#ifndef PIX68K_NO_CPU020
+// yac68k の 68030 の待ち。同じ読み (か書き) を続ける命令の時間を、待ちを 0 にしたときと比べる
+void startYac(Machine& m) {
+    static Rom rom;
+    CHECK_EQ(m.ok(), true);
+    m.setIplRom(rom.b, sizeof rom.b);
+    m.powerOn();
+}
+uint64_t accessTime(const Config& c, uint32_t addr, bool write, int speed) {
+    const int COUNT = 64;
+    Machine m(c); // withCore() は MFP の待ちを既定に戻すので使わない
+    startYac(m);
+    for (uint32_t i = 0; i < COUNT; i++) m.write16(0x4000 + 2 * i, write ? 0x1080 : 0x1010, m68k::FC_SUPER_DATA); // MOVE.B D0,(A0) / (A0),D0
+    m68k::Registers r;
+    m.getRegisters(r);
+    r.a[0] = addr;
+    r.d[0] = 0;
+    r.pc = 0x4000;
+    r.prefetch[0] = r.prefetch[1] = write ? 0x1080 : 0x1010;
+    r.sr = 0x2700;
+    m.setRegisters(r);
+    m.yacCpu32()->setSpeed(speed);
+    const uint64_t t = m.yacCpu32()->subCycles();
+    // 命令 1 つずつ進める。待ちの端数が次の命令に持ち越されなければ、合計が合わない
+    for (int i = 0; i < COUNT; i++) m.yacCpu32()->core().step();
+    m.getRegisters(r);
+    CHECK_EQ(r.pc, 0x4000u + 2 * COUNT);
+    return m.yacCpu32()->subCycles() - t;
+}
+void testYacWaits() {
+    printf("wait states of the yac68k core\n");
+    const uint64_t SUB = x68k::YacCpu32::SUB, COUNT = 64;
+    Config base;
+    CHECK_EQ(base.setCpu(68030), true);
+    base.setCpu32Core(Config::Cpu32Core::YAC);
+    CHECK_EQ(base.wait030[2], 6);
+    CHECK_EQ(base.wait030[3], 6);
+    Config none = base;
+    none.wait030[2] = none.wait030[3] = 0;
+    for (uint32_t addr : {0xc00000u, 0xe00000u}) {
+        for (int w = 0; w < 2; w++) {
+            const uint64_t t0 = accessTime(none, addr, w, 100);
+            CHECK_EQ(accessTime(base, addr, w, 100) - t0, 6 * COUNT * SUB);
+            // 読みと書きは別の値
+            Config one = none;
+            one.wait030[2 + w] = 5;
+            CHECK_EQ(accessTime(one, addr, w, 100) - t0, 5 * COUNT * SUB);
+            CHECK_EQ(accessTime(one, addr, !w, 100), accessTime(none, addr, !w, 100));
+        }
+    }
+    // MFP の待ちは ns で決まり、命令の速さによらない。速さが 300 のときは、1 回の待ちが CPU のサイクルの整数倍にならない
+    none = base;
+    x68k::Config::BusTiming zero;
+    none.busArea[Config::BUS_AREA_MFP].read = none.busArea[Config::BUS_AREA_MFP].write = zero;
+    const uint64_t wait = 25 * Config::MFP_WAIT030_NS * SUB / 1000; // 25MHz
+    for (int speed : {100, 300, 700}) {
+        CHECK_EQ(speed == 100 || wait % (SUB * 100 / speed) != 0, true);
+        for (int w = 0; w < 2; w++) {
+            const uint32_t reg = 0xe8802f; // MFP の UDR (USART のデータ)
+            CHECK_EQ(accessTime(base, reg, w, speed) - accessTime(none, reg, w, speed), wait * COUNT);
+            Config one = none;
+            (w ? one.busArea[Config::BUS_AREA_MFP].write : one.busArea[Config::BUS_AREA_MFP].read).pre = 400;
+            CHECK_EQ(accessTime(one, reg, w, speed) - accessTime(none, reg, w, speed), (uint64_t)10 * SUB * COUNT);
+            CHECK_EQ(accessTime(one, reg, !w, speed), accessTime(none, reg, !w, speed));
+        }
+    }
+    // Machine の時刻にも同じだけ入る
+    uint64_t cycles[2];
+    for (int i = 0; i < 2; i++) {
+        Machine m(i ? base : none);
+        startYac(m);
+        const uint64_t t = m.cycles();
+        uint8_t v = 0;
+        for (int k = 0; k < 4; k++) v |= m.read8(0xe8802f, m68k::FC_SUPER_DATA);
+        (void)v;
+        cycles[i] = m.cycles() - t;
+    }
+    CHECK_EQ(cycles[1] - cycles[0], 4 * wait / SUB);
+}
+// STOP の間は 4 クロックずつ進むので、指定した長さを最大 3 クロック超える (ずれは次の区切りで取り戻し、たまらない)
+void testYacStop() {
+    printf("time in STOP on the yac68k core\n");
+    Config c;
+    CHECK_EQ(c.setCpu(68030), true);
+    c.setCpu32Core(Config::Cpu32Core::YAC);
+    Machine m(c);
+    startYac(m);
+    m.write16(0x4000, 0x4e72, m68k::FC_SUPER_DATA); // STOP #$2700
+    m.write16(0x4002, 0x2700, m68k::FC_SUPER_DATA);
+    m68k::Registers r;
+    m.getRegisters(r);
+    r.pc = 0x4000;
+    r.prefetch[0] = 0x4e72;
+    r.prefetch[1] = 0x2700;
+    r.sr = 0x2700;
+    m.setRegisters(r);
+    m.run(100);
+    CHECK_EQ(m.yacCpu32()->core().stopped(), true);
+    for (int n = 1; n < 200; n++) {
+        const uint64_t t = m.cycles();
+        m.run(n);
+        const uint64_t ran = m.cycles() - t;
+        CHECK_EQ(ran >= (uint64_t)n && ran <= (uint64_t)n + 3, true);
+    }
+}
+#endif
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    gYac = argc > 1 && !strcmp(argv[1], "--yac68k");
 #ifdef PIX68K_NO_CPU020
     CHECK_EQ(Config::has020(), false);
     Config c;
@@ -466,6 +581,8 @@ int main() {
     testWordWriteOrder();
     testWordAcrossEnd();
     testTimeBase();
+    if (gYac) testYacWaits();
+    if (gYac) testYacStop();
     return finish();
 #endif
 }

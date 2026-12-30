@@ -28,15 +28,17 @@ Machine::Machine(const Config& config)
     config_.cpuModel = m68k::CpuModel::M68000;
 #else
     if (config_.cpuModel != m68k::CpuModel::M68000) {
-        cpu020_ = new m68k::Cpu020(this, config_.cpuModel);
-        if (cpu020_) {
-            cpu020_->fpuEnabled030_ = config_.fpu030;
-            if (!cpu020_->fpu()) { // FPU の作業域を確保できなかった
-                delete cpu020_;
-                cpu020_ = nullptr;
-            }
+        const bool is060 = config_.cpuModel == m68k::CpuModel::M68060;
+        bool yac = config_.cpu32Core == Config::Cpu32Core::YAC;
+        cpu020_.create(this, config_.cpuModel, yac, config_.fpu030, (size_t)config_.yac060BlockKB << 10);
+        if (cpu020_ && !cpu020_.ok()) { // 作業域を確保できなかった
+            cpu020_.destroy();
         }
-        if (config_.cpuModel == m68k::CpuModel::M68060) {
+        if (cpu020_ && yac && !is060) {
+            const uint8_t* w = config_.wait030;
+            cpu020_.yac()->setWaits(YacCpu32::Waits{w[0], w[1], w[2], w[3], w[4]});
+        }
+        if (is060) {
             config_.highMemSize = 0;
             if (config_.localMemSize > Config::LOCAL_MEM_MAX) config_.localMemSize = Config::LOCAL_MEM_MAX;
             config_.localMemSize &= ~0xfffffu;
@@ -45,13 +47,18 @@ Machine::Machine(const Config& config)
                 if (localMem_) memset(localMem_, 0, config_.localMemSize);
             }
             if (cpu020_) {
-                // $10000000-$1FFFFFFF のうち SIMM のないところは何もつながっていない (Cpu020::setNoMemory)
-                cpu020_->setNoMemory(Config::LOCAL_MEM_BASE, 0x10000000);
-                cpu020_->setBusWaitSub(config_.busWait060Sub);
-                cpu020_->setClock060(config_.cpuHz);
+                // $10000000-$1FFFFFFF のうち SIMM のないところは何もつながっていない (Cpu020::setNoMemory。yac68k も同じ)
+                if (m68k::Cpu020* prev = cpu020_.prev()) {
+                    prev->setNoMemory(Config::LOCAL_MEM_BASE, 0x10000000);
+                    prev->setBusWaitSub(config_.busWait060Sub);
+                    prev->setClock060(config_.cpuHz);
+                } else {
+                    cpu020_.yac()->setWaits060(yacWaits060());
+                    snoop060_ = true;
+                }
                 if (config_.speed060 < Config::SPEED060_MIN) config_.speed060 = Config::SPEED060_MIN;
                 if (config_.speed060 > SPEED_MAX) config_.speed060 = SPEED_MAX;
-                cpu020_->setSpeed(config_.speed060);
+                cpu020_.setSpeed(config_.speed060);
             }
         }
     }
@@ -79,6 +86,43 @@ Machine::Machine(const Config& config)
     mfpDiv_ = config_.cpuHz / a;
     setupBusWaits();
     updateFastPages();
+}
+
+#ifndef PIX68K_NO_CPU020
+// yac68k の 68060 の待ち。Config::Wait060 の、バスサイクル 1 回の長さ (ns) を、最短のバスサイクルに足すクロック数に直す。
+// 最短は、読みが 4 クロック、続けて書くときが 2 クロック、ラインの 2 本目からが 1 クロック
+YacCpu32::Waits060 Machine::yacWaits060() const {
+    const Config::Wait060& w = config_.wait060;
+    auto clocks = [&](int ns, int least) {
+        const int64_t n = ((int64_t)config_.cpuHz * ns + 500000000) / 1000000000 - least;
+        return (uint8_t)(n < 0 ? 0 : n > 254 ? 254 : n);
+    };
+    return YacCpu32::Waits060{clocks(w.mainRead, 4),  clocks(w.mainWrite, 2),  clocks(w.mainBurst, 1),
+                              clocks(w.localRead, 4), clocks(w.localWrite, 2), clocks(w.localBurst, 1),
+                              clocks(w.vram, 4),      config_.busWait060Sub};
+}
+#endif
+
+void Machine::snoopSlow(uint32_t addr, uint32_t n, bool write) {
+#ifndef PIX68K_NO_CPU020
+    if (write) cpu020_.yac()->snoopWrite(addr, n);
+    else cpu020_.yac()->snoopRead(addr, n);
+#else
+    (void)addr, (void)n, (void)write;
+#endif
+}
+
+void Machine::peekSlow(uint32_t addr, uint8_t* dst, uint32_t n) {
+#ifndef PIX68K_NO_CPU020
+    cpu020_.yac()->peekCache(addr, dst, n);
+#else
+    (void)addr, (void)dst, (void)n;
+#endif
+}
+
+void Machine::dropCpuCaches() {
+    cpuSnoopRead(0, 0xffffffffu);
+    cpuSnoopWrite(0, 0xffffffffu);
 }
 
 // 68000 の機種のバスのウェイト。CPU は読み書き 1 回を 4 クロックで数える (m68k::Bus) ので、それより延びる分を
@@ -192,7 +236,7 @@ void Machine::setFastPage(bool supervisor, int page, const uint8_t* read, uint8_
 #ifndef PIX68K_NO_CPU020
     if (use020()) {
         // 1 回の更新で何百回も呼ぶので、変換の表は 1 ページごとには消さない (updateFastPages() の終わりで 1 回消す)
-        cpu020_->setFastPage(supervisor, page, read, write, false);
+        cpu020_.setFastPage(supervisor, page, read, write);
         return;
     }
 #endif
@@ -203,10 +247,10 @@ void Machine::updateFastPages() {
     cpu_.clearFastPages();
 #ifndef PIX68K_NO_CPU020
     if (cpu020_) {
-        cpu020_->clearFastPages();
+        cpu020_.clearFastPages();
         // 拡張メモリは、機種によってどちらか 1 つだけある。ハイメモリは $01000000 から
-        if (highMem_) cpu020_->setExtMemory(0x01000000, config_.highMemSize, highMem_);
-        else if (localMem_) cpu020_->setExtMemory(Config::LOCAL_MEM_BASE, config_.localMemSize, localMem_);
+        if (highMem_) cpu020_.setExtMemory(0x01000000, config_.highMemSize, highMem_);
+        else if (localMem_) cpu020_.setExtMemory(Config::LOCAL_MEM_BASE, config_.localMemSize, localMem_);
     }
 #endif
     if (!ok()) return;
@@ -229,13 +273,13 @@ void Machine::updateFastPages() {
         for (uint32_t a = 0; a < IPL_SIZE; a += 0x10000) setFastPage(s, (int)((0xfe0000 + a) >> 16), ipl_ + a, nullptr);
     }
 #ifndef PIX68K_NO_CPU020
-    if (cpu020_) cpu020_->flushTlb(); // setFastPage() で変えた分をまとめて反映する
+    if (cpu020_) cpu020_.flushTlb(); // setFastPage() で変えた分をまとめて反映する
 #endif
 }
 
 Machine::~Machine() {
 #ifndef PIX68K_NO_CPU020
-    delete cpu020_;
+    cpu020_.destroy();
 #endif
     delete[] highMem_;
     delete[] localMem_;
@@ -254,6 +298,7 @@ Machine::~Machine() {
 
 bool Machine::setIplRom(const uint8_t* data, size_t size) {
     if (size != IPL_SIZE || !ipl_) return false;
+    dropCpuCaches(); // 前の ROM の値を残さない (下の 3 つも)
     memcpy(ipl_, data, size);
     if (config_.cpuModel == m68k::CpuModel::M68060) patchIplFor060();
     char hex[65];
@@ -329,7 +374,7 @@ void Machine::patchIplFor060() {
     static const uint8_t kRomver30[] = {0x20, 0x3c, 0x13, 0x92, 0x11, 0x27, 0x4e, 0x75};
     uint8_t* p = ipl_ + (0xff0030 - 0xfe0000);
     const bool rom13 = memcmp(p, kRomver30, sizeof kRomver30) == 0;
-    if (cpu020_) cpu020_->setUnimplementedAssist(rom13 ? m68k::Cpu020::ASSIST_ROM : m68k::Cpu020::ASSIST_OFF);
+    if (m68k::Cpu020* prev = cpu020()) prev->setUnimplementedAssist(rom13 ? m68k::Cpu020::ASSIST_ROM : m68k::Cpu020::ASSIST_OFF);
     if (!rom13) return;
     p[2] = 0x14;
     // [at, at + n) が want と同じなら with に書き換える (定数の memcpy を避けて 1 バイトずつ写す)
@@ -341,7 +386,68 @@ void Machine::patchIplFor060() {
     auto put = [this](uint32_t at, const uint8_t* with, int n) {
         for (int i = 0; i < n; i++) ipl_[at - 0xfe0000 + (uint32_t)i] = with[i];
     };
+    // MOVEP。68060 にはなく、ベクタ 61 の例外になる。前のコアは、ベクタが IPL ROM を指している間だけ、中で実行する (上の
+    // setUnimplementedAssist)。yac68k は例外を起こすだけなので、使っていないベクタの処理 ($FF0770: bsr.w *+4 / move.l (sp)+,d7) の
+    // 始めを、ROM の空き ($FFEFC0) に置いた次の処理への jmp にする: ベクタ 61 で、命令が MOVEP なら、1 バイトずつ読み書きして
+    // rte で次の命令に戻る。それ以外は、元の処理が d7 に入れる値を例外のフレームから作り、続き ($FF0776) に飛ぶ。d7 は
+    // 上位 8 ビット (ベクタの番号) だけが元と同じで、その下は元の $vvFF0774 に対して $vv000774 になる。続きはそこを使わない:
+    // $FF0776 は $CBC (MPU の種類) を見て、68000 でなければ $FF0762 に飛び、そこで d7 を 0 にしてから例外のフレームの
+    // ベクタを入れ直す。68000 のときの続きも、d7.w を 0 にして上位と下位を入れ替えてから使う (clr.w d7 / swap d7 / lsr.w #8,d7)。
+    // 060turbo.sys が 060SP を組み込んだ後は、060SP が実行する
+    // 読み書きは MOVES で、元の命令のモード (例外のフレームの SR) の空間に対してする。スーパーバイザとして読み書きすると、
+    // ユーザモードの命令が、本体が守っている RAM や I/O に届いてしまう (前のコアは、元のモードのまま実行する)。バスエラーに
+    // なったときは、例外のフレームの PC が ROM の中を指し、レジスタ (SFC と DFC も) は処理の途中の値 (前のコアでは、MOVEP を
+    // 指し、レジスタは変わらない)。
+    // SP のすぐ下に書く MOVEP でレジスタの退避場所を壊さないように、退避の前に SP を 128 バイト下げる。スーパーバイザモードの
+    // MOVEP が、SP の 1〜8 バイト下 (例外のフレーム) と、137〜200 バイト下 (退避場所) に書くと、戻れないか、レジスタが壊れる。
+    // そこを読むと、元のメモリの値でなく、例外のフレームか退避したレジスタの値になる。201〜204 バイト下 (bsr の戻り番地) に
+    // 書いた値は残らない。SP の下は割り込みでも壊れる所なので、これより先は守らない。
+    // 命令の語と変位も、データの空間から読む。MOVES で空間 2 と 6 (プログラム) を選んでも、yac68k では 1 と 5 (データ) として
+    // 読むので、違いはない。このため、命令キャッシュに残っている命令とメモリの内容が違うと (書き換えたあとキャッシュを消して
+    // いないとき)、メモリの内容のほうで動く
+    const bool yac = yacCpu32() != nullptr;
+    // [at, at + n) が ROM の空きか
+    auto blank = [this](uint32_t at, size_t n) {
+        for (uint32_t a = at; a < at + n; a++)
+            if (ipl_[a - 0xfe0000] != 0xff) return false;
+        return true;
+    };
+    static const uint8_t kMovep[] = {
+        0x0c, 0x6f, 0x00, 0xf4, 0x00, 0x06, 0x66, 0x00, 0x00, 0xa2, 0x4f, 0xef, 0xff, 0x80, 0x48, 0xe7,
+        0xff, 0xff, 0x72, 0x05, 0x43, 0xef, 0x00, 0xc8, 0x08, 0x2f, 0x00, 0x05, 0x00, 0xc0, 0x66, 0x04,
+        0x72, 0x01, 0x4e, 0x69, 0x2f, 0x49, 0x00, 0x3c, 0x4e, 0x7a, 0x30, 0x00, 0x4e, 0x7a, 0x40, 0x01,
+        0x4e, 0x7b, 0x10, 0x00, 0x4e, 0x7b, 0x10, 0x01, 0x20, 0x6f, 0x00, 0xc2, 0x0e, 0x50, 0x00, 0x00,
+        0x32, 0x00, 0x02, 0x41, 0xf1, 0x38, 0x0c, 0x41, 0x01, 0x08, 0x66, 0x58, 0x72, 0x07, 0xc2, 0x40,
+        0x22, 0x77, 0x1c, 0x20, 0x0e, 0x68, 0x20, 0x00, 0x00, 0x02, 0xd2, 0xc2, 0x72, 0x00, 0x32, 0x00,
+        0xe0, 0x49, 0xe2, 0x49, 0x02, 0x41, 0x00, 0x07, 0x45, 0xf7, 0x1c, 0x00, 0x72, 0x01, 0x08, 0x00,
+        0x00, 0x06, 0x67, 0x04, 0x72, 0x03, 0x55, 0x8a, 0x54, 0x8a, 0x4a, 0x00, 0x6b, 0x0e, 0x0e, 0x11,
+        0x20, 0x00, 0x14, 0xc2, 0x54, 0x89, 0x51, 0xc9, 0xff, 0xf6, 0x60, 0x0c, 0x14, 0x1a, 0x0e, 0x11,
+        0x28, 0x00, 0x54, 0x89, 0x51, 0xc9, 0xff, 0xf6, 0x58, 0xaf, 0x00, 0xc2, 0x61, 0x22, 0x4f, 0xef,
+        0x00, 0x80, 0x4e, 0x73, 0x61, 0x1a, 0x4f, 0xef, 0x00, 0x80, 0x3e, 0x2f, 0x00, 0x06, 0x02, 0x47,
+        0x0f, 0xfc, 0xed, 0x4f, 0x48, 0x47, 0x3e, 0x3c, 0x07, 0x74, 0x4e, 0xf9, 0x00, 0xff, 0x07, 0x76,
+        0x4e, 0x7b, 0x30, 0x00, 0x4e, 0x7b, 0x40, 0x01, 0x2f, 0x5f, 0x00, 0x3c, 0x4c, 0xdf, 0x7f, 0xff,
+        0x4e, 0x75,
+    };
+    static const uint8_t kUnusedOld[] = {0x61, 0x00, 0x00, 0x02, 0x2e, 0x1f};
+    [[maybe_unused]] static const uint8_t kUnusedNew[] = {0x4e, 0xf9, 0x00, 0xff, 0xef, 0xc0};
+    // キャッシュを消す所 ($FFC7A8: IOCS _SYS_STAT の d1 = 3、$FF828E: SCSI と DMA の IOCS): movec cacr,d0 / or.w #$0808,d0 /
+    // movec d0,cacr / and.w #$F7F7,d0 / movec d0,cacr。68060 の CACR の $0808 はキャッシュを消さない。yac68k は命令キャッシュの
+    // 中身を持つので、そのままだと、メモリに写したプログラムの代わりに、同じ番地にあった前の命令を実行する (Human68k が
+    // CONFIG.SYS のドライバを組み込む所でバスエラーになった)。or.w を cpusha bc / nop に替える (68060 でキャッシュを書き出して
+    // 消す命令。d0 は同じ値になる)。前のコアは命令キャッシュの中身を持たないので、変えない
+    static const uint8_t kFlushOld[] = {0x4e, 0x7a, 0x00, 0x02, 0x80, 0x7c, 0x08, 0x08, 0x4e, 0x7b, 0x00, 0x02};
+    [[maybe_unused]] static const uint8_t kFlushNew[] = {0xf4, 0xf8, 0x4e, 0x71};
+    static const uint32_t kFlushAt[] = {0xffc7a8, 0xff828e};
+    // yac68k の 68060 では、起動時に CACR を書く前に、TC の、変換しないときのキャッシュのモードも決める ($0200: DCO = データは
+    // キャッシュしない、precise。命令はキャッシュする)。TC がリセットのままの 0 だと、データはキャッシュに入るモードで、I/O を読むと 1 ライン (16 バイト) を
+    // まとめて読みに行き (68060 の決まり。キャッシュに入れない指示の信号があっても 4 回読む)、FDC などのレジスタを読み捨ててしまう。
+    // 060turbo.sys が書く TC も DCO は同じ値 ($C210)。060turbo の ROM がどうしているかは資料がない。このため、
+    // 060turbo.sys が MMU の表でページごとにモードを決めるまで、データキャッシュは使われない (前のコアは I/O だけを除いて使う)
+    //   boot060 ($FFEFA0): move.l d0,-(sp) / move.l #$0200,d0 / movec d0,tc / move.l (sp)+,d0 / jmp conv
     // $FF0124: tst.l d7 / smi (a0)+ (a0 = $CBE。d7 のビット 31 が MMU の有無) → tst.l d7 / st (a0)+
+    static const uint8_t kBoot060[] = {0x2f, 0x00, 0x20, 0x3c, 0x00, 0x00, 0x02, 0x00, 0x4e, 0x7b, 0x00, 0x03,
+                                       0x20, 0x1f, 0x4e, 0xf9, 0x00, 0xff, 0xee, 0x40};
+    [[maybe_unused]] static const uint8_t kJmpBoot060[] = {0x4e, 0xf9, 0x00, 0xff, 0xef, 0xa0};
     static const uint8_t kMmuOld[] = {0x4a, 0x87, 0x5b, 0xd8}, kMmuNew[] = {0x4a, 0x87, 0x50, 0xd8};
     if (same(0xff0124, kMmuOld, 4)) put(0xff0124, kMmuNew, 4);
     // IOCS のワークの $0CB8 (IPL ROM が起動時に測る、ROM の上の dbra のループの 1ms あたりの回数。IOCS の待ちのループと
@@ -431,11 +537,13 @@ void Machine::patchIplFor060() {
     static const uint8_t kDivOld[] = {0x84, 0xfc, 0x03, 0x42}; // divu.w #834,d2
     static const uint8_t kDivNew[] = {0x84, 0xfc, 0x02, 0x47}; // divu.w #583,d2
     bool cacrOk = same(0xff014a, kBootOld, 8) && same(0xffc7cc, kSetOld, 6) && same(0xffc78c, kGetOld, 4) &&
-                  same(0xffac80, kOntmOld, 6) && same(0xffac6e, kDivOld, 4) && same(0xffacda, kDivOld, 4);
-    for (uint32_t a = 0xffee40; a < 0xffee94 + sizeof kBoth; a++)
-        if (ipl_[a - 0xfe0000] != 0xff) cacrOk = false;
-    for (uint32_t a = 0xff083c; a < 0xff083c + sizeof kJmpConv; a++)
-        if (ipl_[a - 0xfe0000] != 0xff) cacrOk = false;
+                  same(0xffac80, kOntmOld, 6) && same(0xffac6e, kDivOld, 4) && same(0xffacda, kDivOld, 4) &&
+                  blank(0xffee40, 0xffee94 - 0xffee40 + sizeof kBoth) && blank(0xff083c, sizeof kJmpConv);
+    // yac68k の分 (MOVEP、キャッシュを消す所、起動時の TC) は、CACR の読み替えと一組にする。CACR だけを書き換えると、
+    // データキャッシュが有効になるのに TC が決まらず、I/O のレジスタを読み捨てる。1 つでも書けなければ、どれも書かない
+    if (yac && !(same(0xff0770, kUnusedOld, 6) && blank(0xffefc0, sizeof kMovep) && same(kFlushAt[0], kFlushOld, (int)sizeof kFlushOld) &&
+                 same(kFlushAt[1], kFlushOld, (int)sizeof kFlushOld) && blank(0xffefa0, sizeof kBoot060)))
+        cacrOk = false;
     if (cacrOk) {
         put(0xffee40, kConv, (int)sizeof kConv);
         put(0xffee60, kConvD1, (int)sizeof kConvD1);
@@ -448,6 +556,25 @@ void Machine::patchIplFor060() {
         put(0xffac80, kOntmNew, 6);
         put(0xffac6e, kDivNew, 4);
         put(0xffacda, kDivNew, 4);
+#ifndef PIX68K_NO_CPU020
+        if (yac) {
+            // 待ちのループ: 上の DCO のとおり、060turbo.sys の前と後でデータキャッシュの使われ方が変わるので、ループの間は
+            // 命令キャッシュだけ (EIC) にして、いつも同じ速さで回す (IPL ROM 1.6 も同じ)。1 周は 71.25 + 9 x (本体のメモリの
+            // 読みの待ち) クロック (tests/x68k/iocs_wait060.cpp で測った値。25MHz から 196MHz の 10 通りで合う)。1 単位が
+            // 1ms になる割る数は、583 = 約 35.0 クロック x 1000 / 60 と同じ計算で決める
+            static const uint8_t kInstOnly[] = {0x20, 0x3c, 0x00, 0x00}; // move.l #$00008000,d0 の始めの 4 バイト
+            put(0xffee94, kInstOnly, 4);
+            const uint32_t div = (7125 + 900 * (uint32_t)yacWaits060().mainRead) / 6;
+            const uint8_t kDivYac[] = {0x84, 0xfc, (uint8_t)(div >> 8), (uint8_t)div};
+            put(0xffac6e, kDivYac, 4);
+            put(0xffacda, kDivYac, 4);
+            put(0xffefa0, kBoot060, (int)sizeof kBoot060);
+            put(0xff083c, kJmpBoot060, (int)sizeof kJmpBoot060);
+            put(0xffefc0, kMovep, (int)sizeof kMovep);
+            put(0xff0770, kUnusedNew, 6);
+            for (uint32_t a : kFlushAt) put(a + 4, kFlushNew, (int)sizeof kFlushNew);
+        }
+#endif
     }
     // SCSI IOCS: _S_DATAIN ($FFD5C0) は $FFD5E8 で DMA の転送 ($FFDB76) を、_S_DATAOUT ($FFD578) は $FFD59C で
     // DMA の転送 ($FFDB20) を呼ぶ。_S_DATAINI / _S_DATAOUTI は同じ形で、ソフト転送 ($FFD260 / $FFD1AA) を呼ぶ。
@@ -494,6 +621,7 @@ void Machine::patchIplFor060() {
 
 bool Machine::setCgRom(const uint8_t* data, size_t size) {
     if (size != CG_SIZE || !cg_) return false;
+    dropCpuCaches();
     memcpy(cg_, data, size);
     return true;
 }
@@ -531,6 +659,7 @@ bool Machine::setScsiRom(const uint8_t* data, size_t size) {
     if (size == 0 || size > SCSI_ROM_SIZE) return false;
     if (!scsiRom_) scsiRom_ = new uint8_t[SCSI_ROM_SIZE];
     if (!scsiRom_) return false;
+    dropCpuCaches();
     memset(scsiRom_, 0xff, SCSI_ROM_SIZE);
     memcpy(scsiRom_, data, size);
     updateFastPages();
@@ -622,6 +751,7 @@ void Machine::resyncMidi(MidiOut* out, uint32_t request) {
 
 bool Machine::setScsiExRom(const uint8_t* data, size_t size) {
     if (size == 0 || size > SCSI_EX_ROM_SIZE) return false;
+    dropCpuCaches();
     if (!scsiExRom_) scsiExRom_ = new uint8_t[SCSI_EX_ROM_SIZE];
     if (!scsiExRom_) return false;
     memset(scsiExRom_, 0xff, SCSI_EX_ROM_SIZE);
@@ -809,11 +939,12 @@ void Machine::powerOn() {
     mfp_.setGpip(5, true);
     mfp_.setGpip(Mfp::GPIP_CIRQ, true);
     mfp_.setGpip(Mfp::GPIP_HSYNC, true);
+    dropCpuCaches(); // メモリの中身はリセットで変わらない
     // リセット直後は $FF0000 からの 8 バイト (SSP と PC) が $000000 に見える。
     // IPL ROM はすぐに RAM の先頭を書き換えるので、RAM に写しておけば足りる
     memcpy(ram_, ipl_ + 0x10000, 8);
 #ifndef PIX68K_NO_CPU020
-    if (use020()) cpu020_->reset();
+    if (use020()) cpu020_.reset();
     else
 #endif
         cpu_.reset();
@@ -1102,6 +1233,7 @@ uint32_t Machine::dmaMemAddr(int ch, uint32_t mar) {
 }
 
 bool Machine::dmaRead8(uint32_t addr, uint8_t& v, int fc) {
+    cpuSnoopRead(addr, 1);
     if (addr >= Config::LOCAL_MEM_BASE) { // dmaMemAddr() が返したローカルメモリの範囲のアドレス
         const uint32_t off = addr - Config::LOCAL_MEM_BASE;
         v = off < config_.localMemSize ? localMem_[off] : 0xff;
@@ -1114,6 +1246,7 @@ bool Machine::dmaRead8(uint32_t addr, uint8_t& v, int fc) {
 }
 
 bool Machine::dmaWrite8(uint32_t addr, uint8_t v, int fc) {
+    cpuSnoopWrite(addr, 1);
     if (addr >= Config::LOCAL_MEM_BASE) {
         const uint32_t off = addr - Config::LOCAL_MEM_BASE;
         if (off < config_.localMemSize) localMem_[off] = v;
@@ -1187,10 +1320,20 @@ int Machine::dmaBlockCopy(int ch, bool external, uint32_t dar, int dfc, uint32_t
         room = config_.ramSize - mar;
     }
     if ((uint32_t)n > room) n = (int)room;
+    // n バイト頼んでも、装置が渡すのは k バイト (k <= n) だけのことがある。始めに n バイトの範囲のキャッシュの値をメモリに出し、
+    // 写したあとで、書いた k バイトの範囲だけをキャッシュから消す。先に n バイトの範囲を消すと、書かれなかった所にあった
+    // CPU の書き込みがなくなる
+    auto copy = [&](auto&& read) {
+        if (n <= 0) return 0;
+        cpuSnoopRead(mar, (uint32_t)n);
+        const int k = read();
+        if (k > 0) cpuSnoopWrite(mar, (uint32_t)k);
+        return k;
+    };
     if (ch == 0) {
         // FDC は外部要求の転送だけ (IOCS の使い方。オートリクエストで Fdc::readData() が 1 バイトずつと同じになるかは確かめていない)
         if (!external || dar < 0xe94000 || dar >= 0xe96000 || (dar & 7) != 3) return 0;
-        return fuk_ ? fuk_->readData(dst, n) : fdc_.readData(dst, n);
+        return copy([&] { return fuk_ ? fuk_->readData(dst, n) : fdc_.readData(dst, n); });
     }
     // ioRead() の $E96000-$E97FFF と同じ分け方: $E96000-$E9601F が SASI、$E96020-$E9603F の奇数番地が SPC
     if (dar < 0xe96000 || dar >= 0xe96040) return 0;
@@ -1198,13 +1341,13 @@ int Machine::dmaBlockCopy(int ch, bool external, uint32_t dar, int dfc, uint32_t
         if ((dar & 7) != 1) return 0;
         // データインフェーズでデータが出ている間だけ写す。Sasi::read() がバイトを渡す条件と、SASI の dataReady() は、
         // データインフェーズでは同じ (外部要求でもオートリクエストでも、ここで止まったところからは 1 バイトずつに戻る)
-        return sasi_.readData(dst, n);
+        return copy([&] { return sasi_.readData(dst, n); });
     }
     if (!scsiRom_ || !(dar & 1) || (int)((dar & 0x1f) >> 1) != Spc::DREG) return 0;
     // 外部要求: チャネル 1 の要求は SASI と SPC の両方から来る (dmaReady())。SASI の要求で SPC の DREG を読む転送は、
     // 1 バイトずつに任せる
     if (external && sasi_.dataReady()) return 0;
-    return spc_.readData(dst, n, external);
+    return copy([&] { return spc_.readData(dst, n, external); });
 }
 
 void Machine::setFuk(Fuk* fuk) {
@@ -1284,7 +1427,7 @@ void Machine::run(int64_t cycles) {
 #ifndef PIX68K_NO_CPU020
         if (use020()) {
             waitCycles_ = 0;
-            cpu020_->run(slice);
+            cpu020_.run(slice);
         } else
 #endif
         if (speed000_ != 100) {
@@ -1327,14 +1470,14 @@ void Machine::runScaledSlice(uint64_t now, int64_t slice) {
 
 void Machine::setCpuSpeed(int percent) {
 #ifndef PIX68K_NO_CPU020
-    if (use020() && cpu020_->is060()) {
+    if (use020() && cpu020_.is060()) {
         // 060turbo: 下限は設定の速さ、上限は設定の上限 (どちらも実機の 68060 を 100 とした %)
         int hi = config_.maxSpeedLimit060 > 0 ? config_.maxSpeedLimit060 : SPEED_MAX;
         if (hi > SPEED_MAX) hi = SPEED_MAX;
         if (hi < config_.speed060) hi = config_.speed060;
         if (percent < config_.speed060) percent = config_.speed060;
         if (percent > hi) percent = hi;
-        cpu020_->setSpeed(percent);
+        cpu020_.setSpeed(percent);
         return;
     }
 #endif
@@ -1342,7 +1485,7 @@ void Machine::setCpuSpeed(int percent) {
     if (percent > SPEED_MAX) percent = SPEED_MAX;
 #ifndef PIX68K_NO_CPU020
     if (use020()) {
-        cpu020_->setSpeed(percent);
+        cpu020_.setSpeed(percent);
         return;
     }
 #endif
@@ -1353,7 +1496,7 @@ void Machine::setCpuSpeed(int percent) {
 
 int Machine::cpuSpeed() const {
 #ifndef PIX68K_NO_CPU020
-    if (use020()) return cpu020_->speed();
+    if (use020()) return cpu020_.speed();
 #endif
     return speed000_;
 }
@@ -1361,7 +1504,7 @@ int Machine::cpuSpeed() const {
 void Machine::getRegisters(m68k::Registers& r) const {
 #ifndef PIX68K_NO_CPU020
     if (use020()) {
-        cpu020_->getRegisters(r);
+        cpu020_.getRegisters(r);
         return;
     }
 #endif
@@ -1371,7 +1514,7 @@ void Machine::getRegisters(m68k::Registers& r) const {
 void Machine::setRegisters(const m68k::Registers& r) {
 #ifndef PIX68K_NO_CPU020
     if (use020()) {
-        cpu020_->setRegisters(r);
+        cpu020_.setRegisters(r);
         return;
     }
 #endif
@@ -1421,7 +1564,7 @@ void Machine::updateIrq() {
     if (scc_.irq()) level = 5;
     if (mfp_.irq()) level = 6;
 #ifndef PIX68K_NO_CPU020
-    if (cpu020_) cpu020_->setIPL(level);
+    if (cpu020_) cpu020_.setIPL(level);
 #endif
     cpu_.setIPL(level);
 }
@@ -1844,7 +1987,7 @@ bool Machine::ioWrite(uint32_t addr, uint8_t v) {
 // 8.2.2 のデータサイクルのフォールトアドレス) ので、CPU が出したまま渡す。68000 のアドレスバスは 24 ビット (MC68000UM の 3.1)
 void Machine::busError(uint32_t addr, bool write, int fc) {
 #ifndef PIX68K_NO_CPU020
-    if (use020()) cpu020_->busError(addr, write, fc);
+    if (use020()) cpu020_.busError(addr, write, fc);
 #endif
     cpu_.busError(addr & 0xffffff, write, fc);
 }
@@ -1912,6 +2055,12 @@ void Machine::write16(uint32_t full, uint16_t value, int fc) {
         return;
     }
     busWait(addr, true);
+    // グラフィック VRAM ($C00000-$DFFFFF)。ユーザモードからも書けて、バスエラーもないので、1 ワードをまとめて書く。
+    // 奇数番地は下の 1 バイトずつの処理に任せる
+    if (addr - 0xc00000 < 0x200000 && !(addr & 1)) {
+        video_->gvramWrite16(addr - 0xc00000, value);
+        return;
+    }
 #ifndef PIX68K_NO_FPU_BOARD
     if ((addr & ~(FPU_BOARD_SELECT | (FpuBoard::SIZE - 1))) == FpuBoard::BASE) {
         FpuBoard* b = fpuBoards_[(addr & FPU_BOARD_SELECT) ? 1 : 0];
@@ -1931,6 +2080,12 @@ void Machine::write16(uint32_t full, uint16_t value, int fc) {
 
 uint8_t Machine::peek8(uint32_t addr, bool& ok) {
     addr &= 0xffffff;
+    if (addr < config_.ramSize) {
+        uint8_t v;
+        peekRam(addr, &v, 1);
+        ok = true;
+        return v;
+    }
     // デバイスのレジスタは読むと状態が変わるものがあるので、メモリ (スプライト、SRAM、外付け SCSI の ROM) だけ読む
     if (addr >= 0xe80000 && addr < 0xf00000 && !(addr >= 0xeb0000 && addr < 0xec0000) &&
         !(addr >= 0xed0000 && addr < 0xed4000) &&
@@ -1941,6 +2096,36 @@ uint8_t Machine::peek8(uint32_t addr, bool& ok) {
     int v = readByte(addr, m68k::FC_SUPER_DATA);
     ok = v != BUS_ERROR;
     return ok ? (uint8_t)v : 0;
+}
+
+bool Machine::peekWord(uint32_t addr, int fc, uint16_t& value) {
+    uint8_t b[2];
+    for (uint32_t i = 0; i < 2; i++) {
+        const uint32_t a = addr + i;
+        if (!reachesBus24(a)) {
+            const uint32_t off = a - 0x01000000u;
+            if (!highMem_ || off >= config_.highMemSize) return false; // 060turbo のローカルメモリは、使う所がないので読まない
+            b[i] = highMem_[off];
+            continue;
+        }
+        if (userBlocked(a & 0xffffff, busFc(fc))) return false;
+        bool ok;
+        b[i] = peek8(a, ok);
+        if (!ok) return false;
+    }
+    value = (uint16_t)(b[0] << 8 | b[1]);
+    return true;
+}
+
+bool Machine::peek32(uint32_t addr, int, uint32_t& value) {
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        bool ok;
+        v = v << 8 | peek8(addr + i, ok);
+        if (!ok) return false;
+    }
+    value = v;
+    return true;
 }
 
 } // namespace x68k

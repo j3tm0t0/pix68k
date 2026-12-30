@@ -196,6 +196,74 @@ void testSettings() {
     x68k::Config noFpuConfig; s.toConfig(noFpuConfig);
     CHECK_EQ(noFpuConfig.fpu030, false);
     CHECK_EQ((int)applySetting(s, "fpu030", "on"), (int)SettingResult::OK);
+    CHECK_EQ(s.cpu32Core, 0);
+    CHECK_EQ((int)applySetting(s, "cpu32_core", "yac68k"), (int)SettingResult::OK);
+    x68k::Config yacConfig; s.toConfig(yacConfig);
+    CHECK_EQ(yacConfig.cpu32Core == x68k::Config::Cpu32Core::YAC, true);
+    CHECK_EQ(x68k::Config::yac060BlockKBFor(16384, 700ull << 20), 16384u);
+    CHECK_EQ(x68k::Config::yac060BlockKBFor(16384, 5u << 20), 4096u);
+    CHECK_EQ(x68k::Config::yac060BlockKBFor(4096, 256u << 10), 256u);
+    CHECK_EQ(x68k::Config::yac060BlockKBFor(4096, 255u << 10), 0u);
+    // MFP の待ちは、cpu32_core= のあとに読む設定 (bus_sync_sprite= など) がバスの表を作り直しても残る
+    // (68060 では、cpu060_wait= の VRAM の時間)
+    CHECK_EQ((int)applySetting(s, "cpu", "68030"), (int)SettingResult::OK);
+    const int mfp = x68k::Config::BUS_AREA_MFP;
+    for (int turn060 = 0; turn060 < 4; turn060++) {
+        const bool is060 = turn060 >= 2;
+        const char* const sprite = turn060 & 1 ? "on" : "off";
+        CHECK_EQ((int)applySetting(s, "cpu", is060 ? "68060" : "68030"), (int)SettingResult::OK);
+        CHECK_EQ((int)applySetting(s, "bus_sync_sprite", sprite), (int)SettingResult::OK);
+        x68k::Config yac030;
+        s.toConfig(yac030);
+        if (yac030.has020() && !is060) CHECK_EQ(yac030.busArea[mfp].read.pre, x68k::Config::MFP_WAIT030_NS);
+        if (yac030.has020() && !is060) CHECK_EQ(yac030.busArea[mfp].write.period, 0);
+        if (yac030.has020() && is060) {
+            for (int area : {(int)x68k::Config::BUS_AREA_GVRAM, (int)x68k::Config::BUS_AREA_TVRAM}) {
+                CHECK_EQ(yac030.busArea[area].read.pre, x68k::Config::WAIT060_ESTIMATE.vram - 120);
+                CHECK_EQ(yac030.busArea[area].write.pre, x68k::Config::WAIT060_ESTIMATE.vram - 120);
+            }
+        }
+        // 前のコアに戻すと、初めから前のコアだったときと同じ表になる。もう一度 yac68k にすれば、MFP の待ちも戻る
+        CHECK_EQ((int)applySetting(s, "cpu32_core", "prev"), (int)SettingResult::OK);
+        x68k::Config prev030;
+        s.toConfig(prev030);
+        CHECK_EQ((int)applySetting(s, "cpu32_core", "yac68k"), (int)SettingResult::OK);
+        x68k::Config back = yac030;
+        auto sameWait = [](const x68k::Config::BusTiming& a, const x68k::Config::BusTiming& b) { return a.pre == b.pre && a.period == b.period; };
+        for (int turn = 0; turn < 2; turn++) {
+            back.setCpu32Core(x68k::Config::Cpu32Core::PREV);
+            for (int i = 0; i < x68k::Config::BUS_AREAS; i++)
+                CHECK_EQ(sameWait(back.busArea[i].read, prev030.busArea[i].read) && sameWait(back.busArea[i].write, prev030.busArea[i].write), true);
+            back.setCpu32Core(x68k::Config::Cpu32Core::YAC);
+            for (int i = 0; i < x68k::Config::BUS_AREAS; i++)
+                CHECK_EQ(sameWait(back.busArea[i].read, yac030.busArea[i].read) && sameWait(back.busArea[i].write, yac030.busArea[i].write), true);
+        }
+    }
+    CHECK_EQ((int)applySetting(s, "bus_sync_sprite", "off"), (int)SettingResult::OK);
+    CHECK_EQ((int)applySetting(s, "cpu", "68000"), (int)SettingResult::OK);
+    // cpu060_wait=
+    {
+        auto is = [](const x68k::Config::Wait060& a, const x68k::Config::Wait060& b) {
+            return a.mainRead == b.mainRead && a.mainWrite == b.mainWrite && a.mainBurst == b.mainBurst && a.localRead == b.localRead &&
+                   a.localWrite == b.localWrite && a.localBurst == b.localBurst && a.vram == b.vram;
+        };
+        x68k::Config c;
+        s.toConfig(c);
+        CHECK_EQ(is(c.wait060, x68k::Config::WAIT060_ESTIMATE), true);
+        CHECK_EQ((int)applySetting(s, "cpu060_wait", "none"), (int)SettingResult::OK);
+        s.toConfig(c);
+        CHECK_EQ(is(c.wait060, x68k::Config::WAIT060_NONE), true);
+        CHECK_EQ((int)applySetting(s, "cpu060_wait", "1,2,3,40,500,2000,0"), (int)SettingResult::OK);
+        for (const char* bad : {"1,2,3,4,5,6", "1,2,3,4,5,6,7,8", "1,2,3,4,5,6,", "1,2,3,4,5,6,2001", "-1,2,3,4,5,6,7", "1 ,2,3,4,5,6,7", "fast"})
+            CHECK_EQ((int)applySetting(s, "cpu060_wait", bad), (int)SettingResult::BAD_VALUE);
+        s.toConfig(c);
+        CHECK_EQ(is(c.wait060, x68k::Config::Wait060{1, 2, 3, 40, 500, 2000, 0}), true);
+        CHECK_EQ((int)applySetting(s, "cpu060_wait", "estimate"), (int)SettingResult::OK);
+        s.toConfig(c);
+        CHECK_EQ(is(c.wait060, x68k::Config::WAIT060_ESTIMATE), true);
+    }
+    CHECK_EQ((int)applySetting(s, "cpu32_core", "68030"), (int)SettingResult::BAD_VALUE);
+    CHECK_EQ((int)applySetting(s, "cpu32_core", "prev"), (int)SettingResult::OK);
     CHECK_EQ((int)applySetting(s, "clock", "10"), (int)SettingResult::OK);
     CHECK_EQ(s.clockMHz, 10);
     CHECK_EQ((int)applySetting(s, "clock", "12"), (int)SettingResult::BAD_VALUE);
@@ -418,6 +486,8 @@ void testSettings() {
             {",scanline", CRT_SCANLINE, OK},
             {"scanline,,mask", CRT_GRILLE, OK},
             {"scanline,none", CRT_SCANLINE, OK},
+            {PIX68K_ARCADE_CRT_VALUE, CRT_ARCADE, OK},
+            {PIX68K_ARCADE_CRT_VALUE ",cz-600de", CRT_ARCADE | CRT_BEZEL_DE, OK},
             {"scanline,cz-600xx", CRT_SCANLINE, IGN},
             {"scanline,cz-600de", CRT_SCANLINE | CRT_BEZEL_DE, OK},
             {"cz-600db", CRT_BEZEL_DB, OK},
@@ -449,8 +519,9 @@ void testSettings() {
         CHECK_EQ(fk && sk && !fk->restart && fk->host && !sk->restart && sk->host, 1);
         if (fk && sk) {
             // 枠のビットも書いて読み戻す (書く形は効果のあとに枠の名前)
-            for (int i = 0; i < CRT_PRESET_COUNT * 3; i++) {
-                const int b = (i & CRT_EFFECT_BITS) | (i / CRT_PRESET_COUNT == 1 ? CRT_BEZEL_DE : i / CRT_PRESET_COUNT == 2 ? CRT_BEZEL_DB : 0);
+            for (int i = 0; i < CRT_PRESET_COUNT * 6; i++) {
+                const int bz = i / CRT_PRESET_COUNT % 3;
+                const int b = (i & CRT_EFFECT_BITS) | (bz == 1 ? CRT_BEZEL_DE : bz == 2 ? CRT_BEZEL_DB : 0) | (i >= CRT_PRESET_COUNT * 3 ? CRT_ARCADE : 0);
                 char out[40];
                 v.videoFilter = b;
                 CHECK_EQ(formatSetting(v, *fk, out, sizeof out), 1);
@@ -467,6 +538,8 @@ void testSettings() {
         CHECK_EQ(strcmp(videoFilterName(CRT_GRILLE), "scanline,mask"), 0);
         CHECK_EQ(strcmp(videoFilterName(CRT_FULL | CRT_BEZEL_DB), "scanline,curve,mask,cz-600db"), 0);
         CHECK_EQ(strcmp(videoFilterName(CRT_BEZEL_DE), "cz-600de"), 0);
+        CHECK_EQ(strcmp(videoFilterName(CRT_ARCADE), PIX68K_ARCADE_CRT_VALUE), 0);
+        CHECK_EQ(strcmp(videoFilterName(CRT_ARCADE | CRT_BEZEL_DB), "cz-600db," PIX68K_ARCADE_CRT_VALUE), 0);
         CHECK_EQ(strcmp(videoFilterName(CRT_BEZEL_BITS), "?"), 0);
         CHECK_EQ(videoBezel(CRT_SCANLINE | CRT_BEZEL_DB), 2);
         CHECK_EQ(videoBezelName(CRT_FULL) == nullptr, true);

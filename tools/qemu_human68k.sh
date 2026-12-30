@@ -54,6 +54,11 @@
 # それがコア 1 が動き出したログより後であることをログで確かめる。MIDI_SF2 と同時には使えない。
 # MIDI_SC55=1 を指定すると、pix68k.cfg に midi=on、midi_out=sc55 と midi_sc55=SC55 を書く。QEMU は Pi 3 なので、SC-55 の音源は
 # 使わない (遅すぎる) とログに出し、MIDI を鳴らさずに続けることを確かめる (ROM は要らない)。MIDI_SF2 などと同時には使えない。
+# CPU=68030 か CPU=68060 を指定すると、X68030 か 060turbo として起動する ($PIX68K_ROM_DIR に IPLROM30.DAT が要る)。
+# CPU32_CORE=prev か CPU32_CORE=yac68k を一緒に指定すると、pix68k.cfg に cpu32_core= を書く (なければ prev で動くはず)。
+# 起動のログの「X68000 CPU:」で、指定した CPU とコアで動いたことも確かめる。
+# 68060 は QEMU ではとても遅い (Mac で実時間の 4%) ので、TIMEOUT を長くする。
+# MENU=1 とは同時に使えない (MENU=1 は 68000 のクロックの並びで確かめるため)。
 # MENU=1 を指定すると、DIR のあとに設定メニュー (Scroll Lock) を開き、クロックを変えて設定を保存し、
 # ステートを保存して読み込み、閉じたあとにもう一度 DIR が打てることを確かめる。pix68k.cfg の注釈が残り、
 # clock=10 が足されたことも見る。MENU_SHOT=out.png ならメニューを開いた画面を保存する。
@@ -81,7 +86,26 @@ SCREENSHOT=${SCREENSHOT:-}
 BOOT=${BOOT:-fd}
 FB_SIZE=${FB_SIZE:-768x512}
 
-for f in "$ROM_DIR/IPLROM.DAT" "$ROM_DIR/CGROM.DAT" "$DISK"; do
+# CPU= と CPU32_CORE= から、起動のログに出るはずの CPU とコア、SRAM のファイルの名前を決める
+IPL30= SRAM_NAME=SRAM CPU_WANT='X68000 CPU: 68000, '
+case "${CPU:-}" in
+  '') ;;
+  68030) SRAM_NAME=SRAM30 ;;
+  68060) SRAM_NAME=SRAM060 ;;
+  *) echo "CPU=$CPU: use 68030 or 68060" >&2; exit 2 ;;
+esac
+case "${CPU32_CORE:-}" in
+  ''|prev|yac68k) ;;
+  *) echo "CPU32_CORE=$CPU32_CORE: use prev or yac68k" >&2; exit 2 ;;
+esac
+if [ -n "${CPU:-}" ]; then
+  if [ "${MENU:-}" = 1 ]; then echo "CPU= and MENU=1 cannot be used together" >&2; exit 2; fi
+  IPL30="$ROM_DIR/IPLROM30.DAT"
+  CPU_WANT="X68000 CPU: $CPU (${CPU32_CORE:-prev}), "
+elif [ -n "${CPU32_CORE:-}" ]; then
+  echo "CPU32_CORE= needs CPU=68030 or CPU=68060" >&2; exit 2
+fi
+for f in "$ROM_DIR/IPLROM.DAT" "$ROM_DIR/CGROM.DAT" ${IPL30:+"$IPL30"} "$DISK"; do
   if [ ! -f "$f" ]; then
     echo "SKIP: $f not found"
     exit 0
@@ -132,6 +156,11 @@ else
   ATTACHED='fd0: SD:/pix68k/HUMAN302.XDF'
   IMAGE_FILE=HUMAN302.XDF
   WRITTEN='fd0: image file replaced'
+fi
+if [ -n "${CPU:-}" ]; then
+  mcopy -i "$IMG" "$IPL30" ::/pix68k/IPLROM30.DAT
+  printf 'cpu = %s\n' "$CPU" >> "$WORK/pix68k.cfg"
+  if [ -n "${CPU32_CORE:-}" ]; then printf 'cpu32_core = %s\n' "$CPU32_CORE" >> "$WORK/pix68k.cfg"; fi
 fi
 if [ -n "${RENDER_CORE:-}" ]; then printf 'render_core = %s\n' "$RENDER_CORE" >> "$WORK/pix68k.cfg"; fi
 if [ -n "${SCALE:-}" ]; then printf 'scale = %s\n' "$SCALE" >> "$WORK/pix68k.cfg"; fi
@@ -564,15 +593,17 @@ print("%d pixels changed after clearing, %dx%d x%d" % (diff, w, h, k))
     keys scroll_lock
     wait_for 'menu: opened' "$MARK" || fail=1
     # 最初のページ: FD0 FD1 State Disks Input Display Sound System Save-settings Reset Restart Close。英字のキーは、その字で始まる
-    # 次の項目に動く。System のページで Clock を 10MHz にして (16 から左) Save settings
-    keys s s s ret down left esc end up up up ret
+    # 次の項目に動く。System のページで Clock を 10MHz にして (16 から左) Save settings。Save settings は保存先のページを
+    # 開き、はじめは「今のファイルに上書き」を指しているので、もう一度 ret を押す
+    keys s s s ret down left esc end up up up ret ret
     wait_for 'settings saved to' "$MARK" || fail=1
     if [ -n "${MENU_SHOT:-}" ]; then
       echo "screendump $WORK/menu.ppm" >&3 2>/dev/null || true
       for _ in 1 2 3 4 5; do [ -s "$WORK/menu.ppm" ] && break; sleep 1; done
       sleep 1
     fi
-    keys s ret ret # State のページの Save state
+    # 変更があると Restart の行は「Save and restart」になり、s で先に当たるので、いちばん上から探す
+    keys home s ret ret # State のページの Save state
     wait_for 'menu: state saved to' "$MARK" || fail=1
     keys down ret
     wait_for 'menu: state loaded from' "$MARK" || fail=1
@@ -608,7 +639,7 @@ print("%d pixels changed after clearing, %dx%d x%d" % (diff, w, h, k))
     wait_for 'menu: opened' "$MARK" || fail=1
     keys home ret home ret
     wait_for 'menu: fd0: ejected' "$MARK" || fail=1
-    keys end up up up ret
+    keys end up up up ret ret
     wait_for 'settings saved to' "$MARK" || fail=1
     keys down down ret
     wait_for 'restarting (requested in the settings menu)' "$MARK" || fail=1
@@ -687,7 +718,7 @@ elif [ -n "${FAIL_CORE:-}" ]; then
 else
   SOUND='sound synthesis on core 3'
 fi
-set -- "$SCREEN" "$SOUND"
+set -- "$CPU_WANT" "$SCREEN" "$SOUND"
 if [ -n "${FAIL_CORE:-}" ]; then set -- "$@" 'are treated as not started' 'not all secondary cores started'; fi
 if [ "${STREAM:-}" = 1 ]; then set -- "$@" 'read on demand'; fi
 if [ -n "${GPU_SCALE:-}" ]; then set -- "$@" 'by the GPU to'; fi
@@ -900,7 +931,7 @@ if [ "${WRITEBACK:-}" = 1 ]; then
 fi
 
 # 2 回目の起動: 1 回目に書き戻した SRAM (最後に書いた世代) を読むかを見る
-LAST=$(grep -aoE 'SRAM saved to SD:/pix68k/SRAM\.(DAT|BAK) \(generation [0-9]+\)' "$WORK/serial.txt" | tail -n 1 || true)
+LAST=$(grep -aoE "SRAM saved to SD:/pix68k/$SRAM_NAME\.(DAT|BAK) \(generation [0-9]+\)" "$WORK/serial.txt" | tail -n 1 || true)
 if [ -z "$LAST" ]; then
   echo "NG: SRAM was not saved"
   fail=1

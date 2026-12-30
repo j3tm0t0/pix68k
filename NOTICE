@@ -322,3 +322,21 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+----------------------------------------------------------------------
+baremetal/hdmi_rate.cpp の ReadPixelClockHz() と SyncHdmiAudio() (Pi 2 / Pi 3 で、HDMI のピクセルクロックを読み、
+音の時計を合わせる関数) は、Circle の lib/sound/hdmisoundbasedevice.cpp と、Linux の drivers/clk/bcm/clk-bcm2835.c を
+もとにしている。
+https://github.com/rsta2/circle
+https://github.com/raspberrypi/linux
+
+Circle - A C++ bare metal environment for Raspberry Pi
+Copyright (C) 2021-2024  R. Stange <rsta2@o2online.de>
+GNU General Public License version 3 or (at your option) any later version
+
+clk-bcm2835.c
+Copyright (C) 2010,2015 Broadcom
+Copyright (C) 2012 Stephen Warren
+SPDX-License-Identifier: GPL-2.0+
+
+GPLv3 の本文は LICENSE にある。

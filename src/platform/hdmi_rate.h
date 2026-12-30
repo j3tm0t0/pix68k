@@ -1,12 +1,10 @@
 // HDMI の周期を、動いている最中に X68000 の画面モードの周期に合わせて切り替える (pix68k.cfg の hdmi_rate=auto。
-// ベアメタル版の Pi 2〜5、#504、#503)。ファームウェアに頼む部分 (メールボックスのタグ) は baremetal/hdmi_rate.cpp にあり、
-// ここは計算だけ (ホストで試験する)。
+// ベアメタル版の Pi 2〜5)。ハードウェアとファームウェアに頼む部分は baremetal/hdmi_rate.cpp にあり、ここは計算だけ
+// (ホストで試験する)。
 //
-// 切り替え方: メールボックスの Set timing (0x00048017。Linux の vc4_firmware_kms.c が使うもの) に、解像度はそのままで
-// ピクセルクロックだけを変えた timings を渡す。ファームウェアがフレームバッファのレイヤーを外すので、続けて
-// Allocate buffer (0x00040001) を送って戻す (番地は変わらない)。Pi 4 で 150〜210ms かかった。
+// 切り替え方: 解像度はそのままで、ピクセルクロックだけを変える。Pi 2〜4 はファームウェアに timings を渡して頼む
+// (渡す値は hdmiPackTimingRequest())。Pi 5 は pix68k が自分で変える (baremetal/hdmi_period_pi5.h)。
 // ベアメタルでも使えるよう、例外、RTTI、STL は使わない (ヘッダだけ)。
-// Pi 5 (#503) は Set timing の代わりに HDMI の PLL のレジスタを書き換える (下の hdmiRmOffsetForPeriod())。
 #pragma once
 
 #include <stdint.h>
@@ -15,7 +13,7 @@ namespace platform {
 
 // HDMI の timings (config.txt の hdmi_timings と同じ並びの値)
 struct HdmiTimings {
-    uint32_t clockKHz = 0; // ピクセルクロック (kHz。Set timing が kHz で受け取る)
+    uint32_t clockKHz = 0; // ピクセルクロック (kHz。Pi 2〜4 のファームウェアが kHz で受け取る)
     uint16_t hActive = 0, hFrontPorch = 0, hSync = 0, hBackPorch = 0;
     uint16_t vActive = 0, vFrontPorch = 0, vSync = 0, vBackPorch = 0;
     bool hSyncPositive = true, vSyncPositive = true;
@@ -68,43 +66,43 @@ inline bool hdmiTimingsForPeriod(unsigned width, unsigned height, uint32_t frame
     return true;
 }
 
-// Set timing (0x00048017) の値 (36 バイト。Linux の vc4_firmware_kms.c の struct set_timings、リトルエンディアン)。
-// display は Get display ID (0x00040016) が返す口の ID (HDMI0 は 2)。VIC は付けず (0)、16:9、RGB はフルレンジ、HDMI
-// (config.txt の hdmi_group=2、hdmi_mode=87 と同じ扱い)。DVI のモニタにつないで起動していても、HDMI として送る
-static constexpr unsigned kHdmiSetTimingSize = 36;
-inline void hdmiPackSetTiming(const HdmiTimings& t, uint8_t display, uint8_t out[kHdmiSetTimingSize]) {
-    unsigned n = 0;
-    auto put16 = [&](uint32_t v) {
-        out[n++] = (uint8_t)v;
-        out[n++] = (uint8_t)(v >> 8);
+// Pi 2〜4: ファームウェアに timings を渡して頼むときの値 (kHdmiTimingRequestSize バイト) を作る。
+// 入力: t は切り替える先の timings、display は画面の口の ID (HDMI0 は 2、HDMI1 は 7)。out に書けたら true、書けなければ
+// (t のクロックが 0、縦横比が 16:9 でない、16 ビットに入らない数がある) false (呼んだ側は、ファームウェアに何も送らない)。
+// 並び (2 バイト以上の値は下のバイトから。挙げていないバイトは 0):
+//   0 口の ID、2 テレビ向けのモード番号 (使わないので 0)、4 ピクセルクロック (kHz、4 バイト)、
+//   8 / 10 / 12 / 14 横の 表示 / 同期の始まり / 同期の終わり / 全体、18 / 20 / 22 / 24 縦の同じもの、
+//   28 1 秒のフレーム数 (四捨五入)、32 bit 0 横の同期が正、bit 1 縦の同期が正、bit 4〜7 縦横比 (16:9 は 2)
+static constexpr unsigned kHdmiTimingRequestSize = 36;
+inline bool hdmiPackTimingRequest(const HdmiTimings& t, uint8_t display, uint8_t* out) {
+    const uint32_t hTotal = t.hTotal(), vTotal = t.vTotal();
+    if (t.clockKHz == 0 || t.hActive == 0 || t.vActive == 0 || hTotal > 0xffff || vTotal > 0xffff) return false;
+    if ((uint32_t)t.hActive * 9 != (uint32_t)t.vActive * 16) return false; // ほかの縦横比の番号は分からない
+    const uint64_t pixels = (uint64_t)hTotal * vTotal;
+    const uint64_t hz = ((uint64_t)t.clockKHz * 1000 + pixels / 2) / pixels;
+    if (hz > 0xffff) return false;
+    for (unsigned i = 0; i < kHdmiTimingRequestSize; i++) out[i] = 0;
+    const auto put = [out](unsigned at, uint32_t v, unsigned bytes) {
+        for (unsigned i = 0; i < bytes; i++) out[at + i] = (uint8_t)(v >> (i * 8));
     };
-    auto put32 = [&](uint32_t v) {
-        put16(v & 0xffff);
-        put16(v >> 16);
-    };
-    out[n++] = display;
-    out[n++] = 0;
-    put16(0); // video_id_code
-    put32(t.clockKHz);
-    put16(t.hActive);
-    put16((uint32_t)t.hActive + t.hFrontPorch);          // hsync_start
-    put16((uint32_t)t.hActive + t.hFrontPorch + t.hSync); // hsync_end
-    put16(t.hTotal());
-    put16(0); // hskew
-    put16(t.vActive);
-    put16((uint32_t)t.vActive + t.vFrontPorch);
-    put16((uint32_t)t.vActive + t.vFrontPorch + t.vSync);
-    put16(t.vTotal());
-    put16(0); // vscan
-    const uint32_t ns = t.periodNs();
-    put16(ns == 0 ? 0 : (1000000000u + ns / 2) / ns); // vrefresh (Hz)
-    put16(0);
-    put32((t.hSyncPositive ? 1u : 0u) | (t.vSyncPositive ? 2u : 0u) | 2u << 4); // 極性、16:9
+    put(0, display, 1);
+    put(4, t.clockKHz, 4);
+    put(8, t.hActive, 2);
+    put(10, (uint32_t)t.hActive + t.hFrontPorch, 2);
+    put(12, (uint32_t)t.hActive + t.hFrontPorch + t.hSync, 2);
+    put(14, hTotal, 2);
+    put(18, t.vActive, 2);
+    put(20, (uint32_t)t.vActive + t.vFrontPorch, 2);
+    put(22, (uint32_t)t.vActive + t.vFrontPorch + t.vSync, 2);
+    put(24, vTotal, 2);
+    put(28, (uint32_t)hz, 2);
+    put(32, (t.hSyncPositive ? 1u : 0u) | (t.vSyncPositive ? 2u : 0u) | 2u << 4, 4);
+    return true;
 }
 
 // ファームウェアの設定の一覧 (gencmd の「get_config int」の返事。「名前=値」が 1 行ずつ。Pi 4 は「hdmi_mode:0=87」のように
 // 口の番号が付く) に、hdmi_mode=87 (config.txt の hdmi_timings や hdmi_cvt で作ったモード) があるか。
-// このモードで起動していると、ファームウェアは Set timing を受け取っても何も変えない (Pi 4 で確かめた)
+// このモードで起動していると、ファームウェアは timings を受け取っても何も変えない (Pi 4 で確かめた)
 // hdmi_group は見ない (CEA に 87 番のモードはない)。使っていない口の hdmi_mode:1=87 でも true (切り替えないだけで害はない)
 inline bool hdmiConfigHasCustomMode(const char* text) {
     static const char kKey[] = "hdmi_mode";
@@ -132,25 +130,20 @@ inline bool hdmiConfigHasCustomMode(const char* text) {
     return false;
 }
 
-// Pi 5 (BCM2712、#503): ファームウェアが config.txt の hdmi_timings を読まないので、Set timing は使わず、HDMI の PLL の
-// レジスタ RM_OFFSET (HDMI0 は 0x107c702018) を pix68k が書き換える。値 (bit 30:0) は VCO / 108MHz を 2^22 倍したもので
-// (Linux の vc4_hdmi_phy.c の phy_get_rm_offset())、VCO はピクセルクロックの整数倍なので、周期は値に反比例する。
-// 起動時の値 baseOffset と、そのときの周期 basePeriodNs から、周期を wantPeriodNs にする値を作る (四捨五入)。
-// VCO が 8〜12GHz (Linux が使う範囲) を外れるか、引数が 0 なら false
-static constexpr uint32_t kHdmiRmOffsetMin = (uint32_t)((8000ull << 22) / 108);  // VCO 8GHz
-static constexpr uint32_t kHdmiRmOffsetMax = (uint32_t)((12000ull << 22) / 108); // VCO 12GHz
-inline bool hdmiRmOffsetForPeriod(uint32_t baseOffset, uint32_t basePeriodNs, uint32_t wantPeriodNs, uint32_t& offset) {
-    if (baseOffset == 0 || basePeriodNs == 0 || wantPeriodNs == 0) return false;
-    const uint64_t v = ((uint64_t)baseOffset * basePeriodNs + wantPeriodNs / 2) / wantPeriodNs;
-    if (v < kHdmiRmOffsetMin || v > kHdmiRmOffsetMax) return false;
-    offset = (uint32_t)v;
-    return true;
+// Pi 5: 周期を basePeriodNs から periodNs に変えるときの、ピクセルクロックの倍率 (2 の 20 乗を 1 とした 29 ビットの数) を作る。
+// ピクセルクロック = 倍率 x 13.5MHz / (5 x 分周) (2026-12-28 に Pi 5 で 38 のモードを読んで決めた式)。分周は変えないので、
+// 周期に反比例させるだけでよい。倍率 x 13.5MHz が、そのとき見た範囲 (4000〜5940MHz) を外れるなら 0 (書かない)
+inline uint32_t hdmiClockFactorFor(uint32_t baseFactor, uint32_t basePeriodNs, uint32_t periodNs) {
+    if (baseFactor == 0 || baseFactor >= 1u << 29 || basePeriodNs == 0 || periodNs == 0) return 0;
+    const uint64_t f = ((uint64_t)baseFactor * basePeriodNs + periodNs / 2) / periodNs;
+    // f / 2^20 x 13.5 が 4000 以上 5940 以下
+    if (f * 27 < (uint64_t)8000 << 20 || f * 27 > (uint64_t)11880 << 20) return 0;
+    return (uint32_t)f;
 }
 
 // Pi 5: HDMI の音の CTS (モニタが音のクロックを作り直すのに使う値)。モニタが作り直す音の速さは
-// TMDS のクロック x N / (128 x CTS) なので、CTS = TMDS のクロック x N / (128 x サンプリング周波数) (HDMI の規格の式。
-// Linux の vc4_hdmi_set_n_cts() と同じ)。TMDS のクロックは、1 フレームの画素の数 (帰線を含む) / 周期 (8 ビットの色)。
-// Circle は Pi 4 / Pi 5 では別のクロック (BVB) から計算した値を書くので、実際のクロックの値に書き直す。
+// TMDS のクロック x N / (128 x CTS) なので、CTS = TMDS のクロック x N / (128 x サンプリング周波数) (HDMI の規格の式)。
+// TMDS のクロックは、1 フレームの画素の数 (帰線を含む) / 周期 (8 ビットの色)。
 // 引数が 0 なら 0 (書かない)
 inline uint32_t hdmiCtsFor(uint32_t totalPixels, uint32_t periodNs, uint32_t n, uint32_t sampleRate) {
     if (totalPixels == 0 || periodNs == 0 || n == 0 || sampleRate == 0) return 0;
@@ -158,24 +151,6 @@ inline uint32_t hdmiCtsFor(uint32_t totalPixels, uint32_t periodNs, uint32_t n, 
     const uint64_t den = (uint64_t)128 * sampleRate;
     const uint64_t v = (clockHz * n + den / 2) / den;
     return v > 0xffffffffu ? 0xffffffffu : (uint32_t)v;
-}
-
-// Pi 5: ピクセルバルブのレジスタ (Linux の vc4_regs.h の PV_HORZA = HBP << 16 | HSYNC、PV_HORZB = HFP << 16 | HACTIVE、
-// PV_VERTA = VBP << 16 | VSYNC、PV_VERTB = VFP << 16 | VACTIVE) から、1 フレームの画素の数 (帰線を含む) を出す。
-// 横の単位は HACTIVE から決める (画面の幅と同じなら 1 画素、半分なら 2 画素。実機 (D0、1080p60) は 960 で 2 画素だった)。
-// 幅か高さが合わなければ 0 (読み方が違うとみて、CTS を書かない)
-inline uint32_t hdmiPvTotalPixels(uint32_t horzA, uint32_t horzB, uint32_t vertA, uint32_t vertB, unsigned width, unsigned height) {
-    const uint32_t hActive = horzB & 0xffff, vActive = vertB & 0xffff;
-    if (width == 0 || height == 0 || vActive != height) return 0;
-    uint32_t unit;
-    if (hActive == width) unit = 1;
-    else if (hActive * 2 == width) unit = 2;
-    else return 0;
-    const uint32_t hTotal = unit * ((horzA >> 16) + (horzA & 0xffff) + (horzB >> 16) + hActive);
-    const uint32_t vTotal = (vertA >> 16) + (vertA & 0xffff) + (vertB >> 16) + vActive;
-    // 帰線が画面より長いことはない
-    if (hTotal >= 2 * width || vTotal >= 2 * height) return 0;
-    return hTotal * vTotal;
 }
 
 // 測った周期が、ふつうの HDMI のモードの周期 (60Hz、59.94Hz、50Hz) に 30ppm 以内なら、その値にする (起動時の周期を
@@ -200,6 +175,39 @@ inline bool hdmiPeriodWithin(uint32_t a, uint32_t b, uint32_t ppm) {
 // 切り替わった直後にもう 1 度切り替えようとしないようにする
 static constexpr uint32_t kHdmiSwitchedPpm = 200;
 
+// 同じ値を 2 回目から見分ける (断ったことを、同じ周期で何度もログに出さないため)。覚えるのは kMax 個まで
+class HdmiSeenPeriods {
+public:
+    static constexpr unsigned kMax = 32; // 画面モードの周期の種類はこれより少ない。あふれたら、もう出さない
+    bool first(uint32_t ns) {            // 初めて見る値なら true
+        for (unsigned i = 0; i < count_; i++)
+            if (seen_[i] == ns) return false;
+        if (count_ == kMax) return false;
+        seen_[count_++] = ns;
+        return true;
+    }
+
+private:
+    uint32_t seen_[kMax] = {};
+    unsigned count_ = 0;
+};
+
+// hdmi_rate の動きの状態。切り替えるのをやめたあとも、設定がほかから変えられていないかは見張り続ける (Pi 5):
+// vsync_lock と音の時計は、やめたあとも、最後に測った周期と最後に書いたクロックに合わせてあるので、変えられたら
+// 合わなくなる。変えられていなければ、映像の設定には何も書かず、音の時計だけを合わせ続ける (hdmi_pi5::watch())
+class HdmiRateState {
+public:
+    void start() { on_ = watch_ = true; }               // 起動時に、切り替えられると分かった
+    void giveUp() { on_ = false; }                      // 失敗が続いた: もう切り替えない
+    void lose() { on_ = watch_ = false, lost_ = true; } // 設定がほかから変えられた: 何もしない (再起動まで)
+    bool switching() const { return on_; }              // 切り替える
+    bool watching() const { return watch_; }            // 設定を見張る
+    bool settingLost() const { return lost_; }
+
+private:
+    bool on_ = false, watch_ = false, lost_ = false;
+};
+
 // いつ切り替えるかを決める (コア 0 の主ループが呼ぶ)。
 //   - X68000 の画面モードの周期 (CRTC の設定から決まる値。Machine::framePeriodNs()) が kSettleUs の間変わらず、
 //     今の HDMI の周期と kKeepPpm より離れていたら切り替える (CRTC を書き換えている途中や、短い間だけのモードでは切り替えない)
@@ -207,9 +215,11 @@ static constexpr uint32_t kHdmiSwitchedPpm = 200;
 //     合わせられる差では切り替えない (切り替えるたびにモニタが同期を取り直して、1〜2 秒映らない)
 //   - 前の切り替えから kMinIntervalUs は切り替えない
 //   - 切り替えに失敗した周期は、別の周期の画面モードを見るまで頼まない。kMaxFailures 回続けて失敗したら、もう頼まない
-//     (gaveUp()。ファームウェアが Set timing を知らないときなどに、画面モードが変わるたびに試し続けない)
+//     (gaveUp()。ファームウェアが timings の頼みを知らないときなどに、画面モードが変わるたびに試し続けない)
 //   - X68000 を止めている間は呼ばず、動かし始めたら restart() を呼ぶ (止めていた時間を落ち着いた時間に数えない)。
 //     主ループが長く戻らなかったあとと、X68000 をリセットしたあとも restart() を呼ぶ (baremetal/hdmi_rate.cpp)
+//   - HDMI の側で作れない周期 (step() の reach が false) は、失敗に数えない。その画面モードの間は今の周期のままにして、
+//     ほかの画面モードでは切り替える
 class HdmiRateDecider {
 public:
     static constexpr uint32_t kKeepPpm = 300;
@@ -237,6 +247,25 @@ public:
         if (tried_ && nowUs - lastTry_ < kMinIntervalUs) return false;
         return true;
     }
+    enum class Step {
+        WAIT,    // 何もしない
+        SWITCH,  // 切り替える (update() の true と同じ)
+        REFUSED, // 範囲の外なので切り替えない (同じ周期では、起動してから 1 回だけ返す。ログに出すため)
+    };
+    // update() に、作れる周期かの確かめを足したもの。reach(frameNs) は、HDMI の側でその周期を作れるか
+    template <class Reach> Step step(uint64_t nowUs, uint32_t frameNs, uint32_t hdmiNs, Reach&& reach) {
+        if (frameNs != 0 && frameNs != skipped_) skipped_ = 0;
+        const bool want = update(nowUs, frameNs, hdmiNs);
+        if (gaveUp() || frameNs == 0 || frameNs == skipped_) return Step::WAIT;
+        if (want) {
+            if (reach(frameNs)) return Step::SWITCH;
+        } else {
+            const bool inside = frameNs >= kHdmiRateMinFrameNs && frameNs <= kHdmiRateMaxFrameNs;
+            if (inside || nowUs - since_ < kSettleUs) return Step::WAIT;
+        }
+        skipped_ = frameNs;
+        return refused_.first(frameNs) ? Step::REFUSED : Step::WAIT;
+    }
     // 落ち着いた時間を数え直す (X68000 を止めていたあと)
     void restart() { restart_ = true; }
     // 切り替えを試みたあとに呼ぶ。ok でなければ、同じ周期は画面モードが変わるまで頼まない
@@ -262,6 +291,8 @@ private:
     uint32_t candidate_ = 0; // 最後に見た周期
     uint64_t since_ = 0;     // その周期になった時刻
     uint32_t failed_ = 0;    // 切り替えに失敗した周期
+    uint32_t skipped_ = 0;   // 作れないので見送っている周期
+    HdmiSeenPeriods refused_; // REFUSED を返した周期
     bool restart_ = false;
     bool tried_ = false;
     uint64_t lastTry_ = 0;

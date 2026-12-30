@@ -123,7 +123,7 @@ jobs:
         run: tools/build_baremetal.sh 5
 
   host-windows:
-    # Windows (MSYS2 の UCRT64) でホスト版 (pix68k.exe) と試験をビルドする。手元でビルドする人向けの確かめで、
+    # Windows (MSYS2 の UCRT64) でホスト版 (pix68k.exe)、libretro コア、試験をビルドする。手元でビルドする人向けの確かめで、
     # リリースには載せない。SingleStepTests と Musashi は取らないので、それが要る試験は飛ばされる。
     runs-on: windows-latest
     timeout-minutes: 45
@@ -154,9 +154,10 @@ jobs:
         run: git submodule update --init --depth 1
       - name: ビルド
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPIX68K_REQUIRE_SDL2=ON
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPIX68K_REQUIRE_SDL2=ON -DPIX68K_LIBRETRO=ON
           cmake --build build
           test -f build/pix68k.exe
+          test -f build/pix68k_libretro.dll
       - name: テスト
         run: |
           cd build

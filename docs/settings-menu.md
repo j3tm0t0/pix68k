@@ -24,7 +24,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   | State | Save state、Load state、State slot |
   | Disks / SCSI | HD0、CD-ROM、SCSI board、SC0〜SC6、Save FD0 image / Save FD1 image、Write XDF |
   | Input | Joystick 1 / 2、Cyber Stick の設定、Cursor keys as numpad、Gamepad setup |
-  | Display | Scale、Scale up / down、Scanlines、Curve、Mask、Bezel、OSD、OSD bars |
+  | Display | Scale、Scale up / down、Scanlines、Curve、Mask、Arcade CRT、Bezel、OSD、OSD bars |
   | Sound | Sound mixer、USB audio、MIDI board、MIDI out、MIDI device |
   | System | Boot profile、CPU、Clock、RAM、High memory、Local memory、Max speed、Boards (FPU board、Mercury Unit、Neptune-X、Sprite RAM)、Wi-Fi、Bluetooth、Check for update、Update、Roll back、Restart |
 
@@ -35,8 +35,8 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
 - 字: 英数字は M PLUS 1p、日本語のファイル名は CGROM の字を大きさに合わせて伸ばしたもの。縦が 400 本より少ない出力 (15kHz の 240 本など) では、にじまないように、アイコンを
   出さずにドットの字 (英数字は Spleen 8x16) だけで描き、ブラウン管で端が切れないよう上下と左右を空ける。メモリが足りないときもドットの字になる
 - ゲームパッド: Home (PS ボタン、Xbox のガイドボタン、Switch Pro の Home) か、Select を押しながら上で開く / 閉じる (Home のないゲームパッド向け。
-  Switch Pro は - か Capture を押しながら上。Start + Select はリセットなので使わない)。開けるのは、ベアメタル版では Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S と PCEngine PAD。[baremetal.md](baremetal.md)) か、`pads.txt` に Home、または Select を割り当てたゲームパッド ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。
-  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc、L1 / R1 が PageUp / PageDown になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock など) では、○ が Enter、× が Esc になる。
+  Switch Pro は - か Capture を押しながら上。Start + Select はリセットなので使わない)。開けるのは、ベアメタル版では Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S、PCEngine PAD、USB の DualSense。[baremetal.md](baremetal.md)) か、`pads.txt` に Home、または Select を割り当てたゲームパッド ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。
+  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc、L1 / R1 が PageUp / PageDown になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock、DualSense など) では、○ が Enter、× が Esc になる。
   上下左右は押し続けると繰り返す。Select + 上は Select を先に押す (上を先に押すと、開くまでの間だけ上が X68000 に届く)。配置の分からないゲームパッドでも、キーボードで開いたメニューの中ではハット、軸、ボタン 1 / 2 で操作できる。
   ホスト版は SDL のゲームコントローラの Guide と Back で同じように動く
 - 項目:
@@ -87,6 +87,8 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     - Scanlines、Curve、Mask: ブラウン管のように見せる効果 (`video_filter` の `scanline`、`curve`、`mask`) の on / off。自由に組み合わせられる。
       その機種で選べない組み合わせ (Raspberry Pi 3 の Curve など) は選ばない。Scale はその値を飛ばし、効果は変えずに
       「not available on this machine」と出す (README の「画面の出し方」)
+    - Arcade CRT: 光の点と、まわりに広がる光 (`video_filter` の `arcade_crt`)。on にすると Scanlines、Curve、Mask は off になり、そのどれかを on にすると off になる。
+      Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) のホスト版だけに出す
     - Bezel: モニタの枠 (`video_filter` の `cz-600de` / `cz-600db`)。off、cz-600de (グレー)、cz-600db (黒) の順に替える。ベアメタル版だけに出す。
       初めて選んだときに起動したドライブの `/pix68k/bezel-cz-600de.bin` などを読み、読めなければ選ばない。枠があるときは、主のページの Display は
       「cz-600de + scanline,curve,mask」のように、拡大の代わりに枠の名前を出す (枠はガラスの部分に写し、Scale を使わない)
@@ -199,7 +201,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     Pi 400 (英語キーボード、SD カードから起動) で、設定メニューの「No」では何も起きず、「Yes」と、起動の組み合わせのメニューでは前の版に戻ることを確かめた。ほかの機種と、断るときの表示は、まだ確かめていない。書き換えている最中に電源が切れると、config.txt が壊れることがある。起動の組み合わせのメニューが出るときは、その一番下にも出る
     (「Roll back pix68k to v0.2.4」のように出す。Enter のあと、はじめは No。↑↓ で選んで Enter。待ち時間で選ばれることはない。
     戻せなければ理由を出してメニューに戻る。組み合わせがなければ起動のメニューは出ないので、設定メニューから戻す)。画面もキーボードも動かない版からは、この方法では戻せない
-  - Boot profile (ベアメタル版で、起動の組み合わせ `/pix68k/pix68k-<名前>.cfg` が 1 つでもあるときだけ出る。#696): 組み合わせを選んで再起動する。
+  - Boot profile (起動の組み合わせ `pix68k-<名前>.cfg` が 1 つでもあるときだけ出る。ベアメタル版は `/pix68k`、ホスト版は `--config` のディレクトリを見る。ホスト版の切り替え方は [option.md](option.md)。以下の保存と書き戻しの説明はベアメタル版。#696): 組み合わせを選んで再起動する。
     項目の横に、いま動いている組み合わせの名前が出る (組み合わせなしなら `pix68k.cfg`)。最初のページの見出しの右にも同じ名前が出る。
     Enter を押すと、起動時のメニューと同じ順で名前と題の一覧が出る。先頭は `pix68k.cfg` (組み合わせなし) で、カーソルはいま動いているものから始まる。
     PageUp / PageDown は 10 行ずつ、英数字のキーはその字で始まる次の名前に動く。
@@ -275,7 +277,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
 - ベアメタル版で `net=on` なら、ブラウザで `http://pix68k/mixer.html` を開いても変えられる (変えるには `net_token=` が要る。[network-api.md](network-api.md))。
   音量は画面と同じ 1 組で、後から変えたほうの値になる。画面のミキサーを開いている間も変えられ、キーの操作は取り合わない。設定メニューを開いている間は変えられない
 - ホスト版で違うところ: マウスを捕まえていれば、開いている間も捕まえたままで、動きとボタンを X68000 に送らない (中ボタンのクリックか、Ctrl と Alt で放せる)。
-  捕まえていないときに左クリックしても、開いている間は捕まえない。Save は `--config` のファイル (`--profile` があれば組み合わせのファイル) に書き、`--config` がなければ cannot write と出す。
+  捕まえていないときに左クリックしても、開いている間は捕まえない。Save は `--config` のファイル (起動の組み合わせを使っていれば、組み合わせのファイル) に書き、`--config` がなければ cannot write と出す。
   コマンドラインの `--type` は、閉じるまで待つ
 
 ## ステート
@@ -295,6 +297,7 @@ IPL ROM と SCSI ROM の CRC32、拡張ボードの有無) と中身の CRC32 �
 2 枚のステートは 1 枚の X68000 では読まず、その逆も読まない (ボードの組み合わせが違う)。
 版 13 で、ADPCM (MSM6258) の状態の並びを変えた。版 12 までのファイルも読むが、ADPCM は「再生中か」だけを引き継ぐ
 (再生の途中で保存したファイルは、波形を中心に戻して、続きのデータから再生する。止まっていたファイルは止まったまま)。
+版 36 で、68030 / 68060 のステートに、どちらのコアで保存したかを入れた ([yac68k-cpu32.md](yac68k-cpu32.md))。
 版 35 で、グラフィックの高速クリアを、表示に合わせて 1 ラスタずつ消すようにした (消し方を見分ける 1 バイトと、いまのラスタで消す範囲の 8 バイトを足した)。版 34 までのファイルも読む (高速クリアの途中で保存したものは、すでに全部を消してあるので、終わるのを待つだけにする)。
 版 34 で、空の SRAM を IPL ROM が初期化している途中かどうかの記録を変えた。
 版 33 で、`internal_scsi` の設定による見え方の違いを記録するようにした ([option.md](option.md) を参照。並びは版 31 と同じ)。

@@ -22,7 +22,7 @@
 
 namespace platform {
 
-// HVS の行の番号 (SCALER_DISPSTATx の bit 11:0) から、フレームバッファに写し始めてよいかを決める。
+// 画面の今の行の番号から、フレームバッファに写し始めてよいかを決める。
 // endLine 以上 (画面の終わりの近くと、そのあとの帰線の間) か、topLines 未満 (次のフレームの読み始め。ふつうは 0) なら開いている。
 // 写すのは上の行からで、HVS が読むより速いので (1080 行を 3〜9ms。HVS は 16ms ほど)、帰線の間に写し始めれば追い越されない
 struct VsyncWindow {
@@ -63,13 +63,31 @@ public:
     static constexpr int32_t kLeadLateStepNs = 20000; // 遅れたとき (待ち時間が負) に延ばす量の上限 (20us)
     static constexpr unsigned kPullFrames = 8; // 上限までずらすフレームがこれだけ続いたら、位相を寄せている途中とみる
 
+    // フレームバッファが 2 枚 (vsyncFlipWaitNs())。setHdmiPeriod() の前に呼ぶ。
+    // 窓に合わせて書く必要はないので、lead は半周期のまま変えない: 帰線から半周期たったところでフレームを終える。
+    //   - 合成と写しが半周期までに終われば、次の帰線で出る。前の切り替えはもう効いているので、待たない
+    //   - それより重いフレームが来ると、前の絵を 1 回だけ 2 度出し、そのあとは 1 つ後の帰線で出す状態になる。この状態では
+    //     合成に 1 周期まで使えるので、重いフレームがまた来ても遅れない
+    // 待ち時間に合わせて lead を変えることもできる (Pi 5、3840x1600、軽い画面で 11 分、置き換わるフレームは増えなかった) が、
+    // 待ち時間の見積もりが外れると lead も外れるので、変えない
+    void setTwoBuffers(bool on) { two_ = on; }
+    // フレームバッファが 2 枚のときに correction() に渡す時間。untilWindowNs はフレームを終えたときの、次の窓までの時間、aheadNs は
+    // そのときから次のフレームを始める予定の時刻 (基準の時刻から決まる) までの時間 (予定を過ぎていれば負)。
+    // フレームを終える時刻は、合成と写しが重いと、コア 1 がコア 2 を待って、写し終わる時刻に引きずられる。それで合わせると、
+    // 基準をいくらずらしても差が縮まず、基準だけが先へ進み続ける (Pi 5、3840x1600 の scanline,curve,mask で 7 分に 0.16 秒進み、
+    // 絵が 8 枚、出ずに置き換わった。2026-12-28)。予定の時刻は、ずらした分だけ必ず動くので、これで合わせる。
+    // 予定は、フレームを終えてほしい時刻 (窓の lead() 前) の 1/4 周期前に置く (X68000 の 1 フレームの処理にかかる分。Pi 5 で 2〜4ms)
+    int32_t scheduleUntil(int32_t untilWindowNs, int64_t aheadNs) const {
+        return two_ ? (int32_t)(untilWindowNs - aheadNs - (int64_t)(hdmiNs_ / 4)) : untilWindowNs;
+    }
+
     // HDMI の周期 (ns)。0 なら合わせない
     void setHdmiPeriod(uint32_t ns) {
         hdmiNs_ = ns;
         engaged_ = false;
         avgNs16_ = 0;
         samples_ = 0;
-        lead_ = kInitialLeadNs;
+        lead_ = two_ ? (int32_t)(ns / 2) : kInitialLeadNs;
         resetPull();
         if (ns != 0 && lead_ > maxLead()) lead_ = maxLead();
     }
@@ -136,7 +154,7 @@ public:
     // 位相を寄せている途中 (pulling()) は変えない: 寄せる間に窓をまたいで遅れたフレームで lead を延ばすと、寄せ終えたあとに
     // 長すぎる lead を少しずつ縮めることになり、合わせ終えるのが遅れる (Pi 4 で lead が 8.5ms まで延びた)
     void adaptLead(int32_t waitNs) {
-        if (hdmiNs_ == 0 || pulling_) return;
+        if (hdmiNs_ == 0 || pulling_ || two_) return;
         // 待ち時間は ±半周期に収まっていて、正なら早い、負なら遅いと決まっているので、折り返さずに目標との差を使う
         int64_t d = ((int64_t)waitNs - kTargetWaitNs) / (1 << kLeadGainShift);
         if (d > kLeadStepNs) d = kLeadStepNs;
@@ -162,6 +180,7 @@ private:
         while (e < -period / 2) e += period;
         return e;
     }
+    bool two_ = false; // setTwoBuffers()
     uint32_t hdmiNs_ = 0;
     uint64_t avgNs16_ = 0; // 1 フレームの時間の平均の 16 倍
     unsigned samples_ = 0;
@@ -187,6 +206,20 @@ inline int32_t vsyncUntilWindowNs(unsigned line, unsigned maxLine, uint32_t line
 // 待たずに写す (ティアリングが出うる)。待つと、窓を待つ間に次のフレームの合成が遅れ、どのフレームも 1 つ後の窓で写す状態に
 // 落ち着いて、そこから抜けない (Pi 4 で起きた)。位相が合っていれば、写すコアは窓の kTargetWaitNs 前に着く
 inline bool vsyncShouldWait(int32_t untilWindowNs, uint32_t periodNs) { return untilWindowNs <= (int32_t)(periodNs / 2); }
+
+// フレームバッファが 2 枚のとき (hdmi_mode=) に、コア 1 に返す待ち時間 (VsyncPhaseLock::adaptLead())。
+// 裏に書き終えてから切り替えるので、窓に遅れても絵はずれない。1 つ後の帰線で出るだけなので、半周期より長く待っても遅れとは
+// みなさない (みなすと lead が上限まで延び、前の切り替えが効くのをいつも待つことになって、表示がさらに遅れる)。
+// 遅れは、前の絵を 2 回以上出したとき (repeated) だけ。
+// untilWindowNs: 書き終えてから次の帰線まで。blockedNs: 書く前に、前の切り替えが効くのを待った時間
+inline int32_t vsyncFlipWaitNs(int32_t untilWindowNs, int64_t blockedNs, uint32_t periodNs, bool repeated) {
+    if (repeated) {
+        const int32_t late = (int32_t)periodNs - untilWindowNs; // 見落とした帰線からの時間
+        return late > 0 ? -late : -1;
+    }
+    const int64_t ns = untilWindowNs + blockedNs;
+    return ns > (int64_t)periodNs * 2 ? (int32_t)(periodNs * 2) : (int32_t)ns;
+}
 
 // ns の端数を持ち越して、us の刻みに直す (コア 1 が baseTicks をずらすのに使う)
 class NsAccumulator {

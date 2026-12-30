@@ -322,8 +322,7 @@ void CBtPads::btLinkState(int link, const platform::BtAddr& addr, platform::BtLi
     if (state == platform::BT_LINK_READY) {
         m_LinkUp[link] = true;
         m_LinkAddr[link] = addr;
-        m_PadValid[link] = false;
-        m_Pad[link] = platform::Ds4State();
+        m_Pad[link].reset();
         m_OutputKind[link] = platform::BT_PAD_UNKNOWN;
         m_Ds5Seq[link] = 0;
         m_Ds5SetupSent[link] = false;
@@ -334,8 +333,8 @@ void CBtPads::btLinkState(int link, const platform::BtAddr& addr, platform::BtLi
         if (link == m_PairLink) m_Pairing = false;
     } else if (state == platform::BT_LINK_CLOSED) {
         m_LinkUp[link] = false;
-        if (m_PadValid[link] && m_pPadHandler != nullptr) (*m_pPadHandler)(m_pPadContext, link, nullptr);
-        m_PadValid[link] = false;
+        if (m_Pad[link].valid() && m_pPadHandler != nullptr) (*m_pPadHandler)(m_pPadContext, link, nullptr);
+        m_Pad[link].drop();
         if (link == m_PairLink) {
             m_Pairing = false;
             m_PairLink = -1;
@@ -345,9 +344,9 @@ void CBtPads::btLinkState(int link, const platform::BtAddr& addr, platform::BtLi
 
 void CBtPads::btHidInput(int link, const uint8_t* data, size_t size) {
     if (link < 0 || link >= platform::BtHost::MAX_LINKS) return;
-    platform::Ds4State s = m_Pad[link]; // タッチパッドの記録が無いレポートでは、前の位置が残る
+    platform::Ds4State s = m_Pad[link].last(); // タッチパッドの記録が無いレポートでは、前の位置が残る
     if (!platform::btPadParse(data, size, s)) return;
-    if (s.kind != m_Pad[link].kind)
+    if (s.kind != m_Pad[link].last().kind)
         m_pLogger->Write(FromBt, LogNotice, "Bluetooth: pad %d is a %s", link + 1, s.kind == platform::BT_PAD_DUALSENSE ? "DualSense" : "DualShock 4");
     if (!m_FeatureSent[link]) RequestFullReports(link); // 待ち行列が埋まっていて送れなかった
     if (s.kind != platform::BT_PAD_UNKNOWN) {
@@ -360,10 +359,8 @@ void CBtPads::btHidInput(int link, const uint8_t* data, size_t size) {
     }
     // 送っている最中にチップとのやりとりが止まると (btFault())、リンクはもう無い。このレポートは使わない
     if (!m_LinkUp[link]) return;
-    if (m_PadValid[link] && s == m_Pad[link]) return;
-    m_Pad[link] = s;
-    m_PadValid[link] = true;
-    if (m_pPadHandler != nullptr) (*m_pPadHandler)(m_pPadContext, link, &m_Pad[link]);
+    if (!m_Pad[link].update(s)) return;
+    if (m_pPadHandler != nullptr) (*m_pPadHandler)(m_pPadContext, link, &m_Pad[link].last());
 }
 
 // フィーチャーレポート 0x05 を読み、全部入りのレポートに切り替えさせる。送れたら、その時刻から OUTPUT_FALLBACK_MS を数える
@@ -400,10 +397,14 @@ void CBtPads::SendPadOutput(int link, platform::BtPadKind kind) {
 
 void CBtPads::btHidControl(int, const uint8_t*, size_t) {}
 
+void CBtPads::WaitForReport(int link) {
+    if (link >= 0 && link < platform::BtHost::MAX_LINKS) m_Pad[link].waitForReport();
+}
+
 void CBtPads::ResendPads() {
     if (m_pPadHandler == nullptr) return;
     for (int link = 0; link < platform::BtHost::MAX_LINKS; link++)
-        if (m_PadValid[link]) (*m_pPadHandler)(m_pPadContext, link, &m_Pad[link]);
+        if (m_Pad[link].current()) (*m_pPadHandler)(m_pPadContext, link, &m_Pad[link].last());
 }
 
 // UART の受信を取りこぼした。HCI のパケットの区切りがずれて、ボタンを離した知らせや切断の知らせを失っているかも
@@ -411,8 +412,8 @@ void CBtPads::ResendPads() {
 // PS ボタンでつなぎ直せる)。何度も続くなら、やめる
 void CBtPads::Restart(const char* why) {
     for (int link = 0; link < platform::BtHost::MAX_LINKS; link++) {
-        if (m_PadValid[link] && m_pPadHandler != nullptr) (*m_pPadHandler)(m_pPadContext, link, nullptr);
-        m_PadValid[link] = false;
+        if (m_Pad[link].valid() && m_pPadHandler != nullptr) (*m_pPadHandler)(m_pPadContext, link, nullptr);
+        m_Pad[link].drop();
         m_LinkUp[link] = false;
     }
     m_Pairing = false;
@@ -441,8 +442,8 @@ void CBtPads::btFault(const char* what, uint32_t value) {
     m_pLogger->Write(FromBt, LogWarning, "Bluetooth: stopped: %s (%x)", what, (unsigned)value);
     // つながっていたパッドは、もう使えない
     for (int link = 0; link < platform::BtHost::MAX_LINKS; link++) {
-        if (m_PadValid[link] && m_pPadHandler != nullptr) (*m_pPadHandler)(m_pPadContext, link, nullptr);
-        m_PadValid[link] = false;
+        if (m_Pad[link].valid() && m_pPadHandler != nullptr) (*m_pPadHandler)(m_pPadContext, link, nullptr);
+        m_Pad[link].drop();
         m_LinkUp[link] = false;
     }
     m_Pairing = false;

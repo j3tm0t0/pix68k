@@ -13,6 +13,8 @@
 #include <circle/memorymap.h>
 #include <circle/string.h>
 #include <circle/synchronize.h>
+#include <circle/usb/usbgamepadps4.h>
+#include <circle/usb/usbhid.h>
 #include <circle/util.h>
 
 #include "bench/bench_program.h"
@@ -173,6 +175,9 @@ void CKernel::ScanUsb(bool serviceMachine) {
     g_pPix68kXHCIWaitHook = &CKernel::RealFloppyWaitHook;
 #endif
     KeepAlive();
+    // DualShock 4 のタッチパッドを、Circle がマウスにしないようにする: DualSense や Bluetooth と同じに、pix68k で扱う
+    // (UpdatePadTouch())。mouse1 を取られて、USB マウスが使えなくなることもなくなる
+    CUSBGamePadPS4Device::DisableTouchpad();
     auto scan = [this] {
         m_UsbOk = m_USBHCI.Initialize();
         if (!m_UsbOk) m_Logger.Write(FromKernel, LogError, "USB: initialize failed");
@@ -459,17 +464,15 @@ void CKernel::LogOverscan() {
                    tag.top, tag.bottom, tag.left, tag.right);
 }
 
-// #494: HDMI の実際の周期を測る。frames 枚分ほど (55.5Hz なら frames x 18ms) 起動が止まる。
+// HDMI の実際の周期を測る。frames 枚分ほど (55.5Hz なら frames x 18ms) 起動が止まる。
 // cmdline の pix68k_vsync_measure=<フレーム数> (1〜3000) で長く測ってログに詳しく出す (Run())。vsync_lock=on なら、
 // X68000 を動かす前に短く (kVsyncLockFrames) 測る (SetupVsyncLock())。
-// Pi 2〜4 は HVS (画面を合成するハードウェア、ARM_IO_BASE + 0x400000) の SCALER_DISPSTAT0〜2 (0x48、0x58、0x68) を読み続け、
-// 行の番号 (bit 11:0) が減ったところをフレームの境目として数える。HDMI0 は DISPSTAT1 だった (Pi 4)。行の番号が動いている
-// チャンネル (境目の間隔が 8〜50ms) が 1 つだけなら、それを vsync_lock=on に使う (m_Vsync)。行の番号の最大と、
+// 画面の今の行の番号を読み続け、番号が減ったところをフレームの境目として数える。
+// Pi 2〜4 は、画面を読み出す回路の 3 つのチャンネルを読む。行の番号が動いているチャンネル (境目の間隔が 8〜50ms) が
+// 1 つだけなら、それを vsync_lock=on に使う (m_Vsync。Pi 4 の HDMI0 はチャンネル 1 だった)。行の番号の最大と、
 // 最大のまま止まっている時間 (帰線) も測る (写し始めてよい区間を決める。platform::vsyncWindowFor())。
-// verbose なら、フレームの数 (bit 17:12) などほかのビットの変わる間隔も出す (HVS の世代でビットの意味が違うため)。
-// Pi 5 (BCM2712、#503) は HVS が 0x107c580000 にあり、チャンネルごとの DISPx_STATUS の bit 12:0 が行の番号 (Linux の vc4 の
-// SCALER6_DISPX_STATUS)。番地は SoC の版で違う (HVS + 0 の下位 8 ビットが 0x54 以上なら D0 で 0x118、0x158、0x198。
-// C0 は 0x44、0x64、0x84)。値の動き方は Pi 4 と同じ (最後の行で 120us 止まる)。HDMI0 はチャンネル 0、HDMI1 はチャンネル 1。
+// verbose なら、同じレジスタのほかのビットの変わる間隔も出す。
+// Pi 5 は、画面の口ごとに ScanLinePi5() (hdmi_rate.cpp) で読む (チャンネル 0 が HDMI0、1 が HDMI1)。
 // Pi 5 のファームウェアは何もつないでいない HDMI も 640x480 で動かしているので、動いているチャンネルの数では決めず、
 // 画面を出している口 (s_Display) のチャンネルを使う。
 // Pi Zero / Pi 1 は、メールボックスの「Wait for vsync」(Circle の PROPTAG_WAIT_FOR_VSYNC、0x0004800e) で測るだけ
@@ -514,37 +517,49 @@ void CKernel::MeasureVsync(unsigned frames, bool verbose) {
     };
 #if RASPPI >= 2
 #if RASPPI >= 5
-    constexpr uintptr hvs = 0x107c580000UL;
-    static const unsigned kStatC0[3] = {0x44, 0x64, 0x84}, kStatD0[3] = {0x118, 0x158, 0x198};
-    const u32 hvsVersion = read32(hvs) & 0xff;
-    const unsigned* const kStat = hvsVersion >= 0x54 ? kStatD0 : kStatC0;
-    static const unsigned kShift[4] = {0, 16, 13, 22};
-    static const u32 kMask[4] = {kHvsLineMask, 0x3f, 0x3, 0x1};
-    static const char* const kField[4] = {"line 12:0 wrap", "bits 21:16", "bits 14:13", "bit 22"};
-    static const char kStatName[] = "DISP%u_STATUS";
+    constexpr unsigned kChannels = 2, kFields = 1;
+    // 画面を出している口 (ChooseDisplay() が選んだ画面の口の ID。2 が HDMI0 でチャンネル 0、7 が HDMI1 でチャンネル 1) を決める。
+    // 動いているチャンネルの数では決めない (ファームウェアは何もつないでいない HDMI も動かしている)。画面が 2 つあるとき、口が
+    // 分からないか HDMI でないとき、行の番号の読み方を確かめていない口か版のチップのときは、使わない。
+    // 使わない口のレジスタは読まない (動いているか分からないため)
+    const char* pi5Why = nullptr;
+    int want = -1;
+    {
+        const DisplayChoice& dc = s_Display;
+        const platform::DisplayInfo* di = dc.index < platform::MAX_DISPLAYS ? &dc.info[dc.index] : nullptr;
+        if (dc.n > 1) pi5Why = "more than one display";
+        else if (di == nullptr || !di->idKnown) pi5Why = "the display port is not known";
+        else if (di->id != 2 && di->id != 7) pi5Why = "the display is not HDMI";
+        else if (ScanLinePi5(di->id == 2 ? 0 : 1) < 0) pi5Why = "this HDMI port or this revision of the BCM2712 is not supported";
+        else want = di->id == 2 ? 0 : 1;
+    }
+    auto readLine = [want](unsigned ch) { return (int)ch == want ? readScanLine(ch + 1) : 0u; };
+    static const unsigned kShift[4] = {0, 0, 0, 0};
+    static const u32 kMask[4] = {~0u, 0, 0, 0};
+    static const char* const kField[4] = {"line wrap", "", "", ""};
 #else
-    constexpr uintptr hvs = ARM_IO_BASE + 0x400000;
+    constexpr unsigned kChannels = 3, kFields = 1;
+    constexpr uintptr lineBase = ARM_IO_BASE + 0x400000;
     static const unsigned kStat[3] = {0x48, 0x58, 0x68};
-    static const unsigned kShift[4] = {0, 12, 18, 24};
-    static const u32 kMask[4] = {kHvsLineMask, 0x3f, 0x3f, 0x3f};
-    static const char* const kField[4] = {"line 11:0 wrap", "bits 17:12", "bits 23:18", "bits 29:24"};
-    static const char kStatName[] = "DISPSTAT%u";
+    auto readLine = [](unsigned ch) { return read32(lineBase + kStat[ch]); };
+    static const unsigned kShift[4] = {0, 0, 0, 0};
+    static const u32 kMask[4] = {kScanLineMask, 0, 0, 0};
+    static const char* const kField[4] = {"line wrap", "", "", ""};
 #endif
+    static const char kChannelName[] = "channel %u";
     VsyncCounter c[3][4];
     u32 prev[3][4];
     u32 maxLine[3] = {0, 0, 0};
     u64 idleUs[3] = {0, 0, 0}; // 最初の境目のあと、行の番号が最大のまま止まっていた時間
-    for (unsigned ch = 0; ch < 3; ch++) {
-        const u32 raw = read32(hvs + kStat[ch]);
-        for (unsigned f = 0; f < 4; f++) prev[ch][f] = (raw >> kShift[f]) & kMask[f];
+    for (unsigned ch = 0; ch < kChannels; ch++) {
+        const u32 raw = readLine(ch);
+        for (unsigned f = 0; f < kFields; f++) prev[ch][f] = (raw >> kShift[f]) & kMask[f];
     }
+#if RASPPI <= 4
     if (verbose)
-#if RASPPI >= 5
-        m_Logger.Write(FromKernel, LogNotice, "vsync: HVS version %02X, DISP0..2_STATUS %08X %08X %08X", hvsVersion,
-#else
-        m_Logger.Write(FromKernel, LogNotice, "vsync: HVS DISPCTRL %08X, DISPSTAT0..2 %08X %08X %08X", read32(hvs),
+        m_Logger.Write(FromKernel, LogNotice, "vsync: display control %08X, line registers %08X %08X %08X", read32(lineBase),
+                       readLine(0), readLine(1), readLine(2));
 #endif
-                       read32(hvs + kStat[0]), read32(hvs + kStat[1]), read32(hvs + kStat[2]));
     // 速く変わるビットで早く終わらないよう、時間で区切る (55.5Hz なら約 frames 枚分の frames x 18ms)
     const u64 start = CTimer::GetClockTicks64();
     const u64 limit = start + (u64)frames * 18000;
@@ -552,12 +567,12 @@ void CKernel::MeasureVsync(unsigned frames, bool verbose) {
     for (;;) {
         const u64 now = CTimer::GetClockTicks64();
         if (now >= limit) break;
-        for (unsigned ch = 0; ch < 3; ch++) {
-            const u32 raw = read32(hvs + kStat[ch]);
-            const u32 line = raw & kHvsLineMask;
+        for (unsigned ch = 0; ch < kChannels; ch++) {
+            const u32 raw = readLine(ch);
+            const u32 line = raw & kMask[0];
             if (c[ch][0].events != 0 && line == maxLine[ch] && prev[ch][0] == line) idleUs[ch] += now - prevNow;
             if (line > maxLine[ch]) maxLine[ch] = line;
-            for (unsigned f = 0; f < 4; f++) {
+            for (unsigned f = 0; f < kFields; f++) {
                 const u32 v = (raw >> kShift[f]) & kMask[f];
                 const bool edge = f == 0 ? v < prev[ch][f] : v != prev[ch][f];
                 prev[ch][f] = v;
@@ -572,7 +587,7 @@ void CKernel::MeasureVsync(unsigned frames, bool verbose) {
     }
     // 行の番号が戻る間隔が 8〜50ms で、そろっている (最大と最小の差が周期の 1/8 未満) チャンネルを探す
     int found = -1, active = 0;
-    for (unsigned ch = 0; ch < 3; ch++) {
+    for (unsigned ch = 0; ch < kChannels; ch++) {
         const VsyncCounter& v = c[ch][0];
         const u32 p = v.periodNs();
         if (v.events < 3 || p < 8000000 || p > 50000000 || (v.maxUs - v.minUs) * 1000 * 8 >= p) continue;
@@ -580,25 +595,13 @@ void CKernel::MeasureVsync(unsigned frames, bool verbose) {
         found = (int)ch;
     }
 #if RASPPI >= 5
-    // Pi 5: ファームウェアは何もつないでいない HDMI も 640x480 で動かしているので、動いているチャンネルの数では決めない。
-    // 画面を出している口 (ChooseDisplay() が選んだ画面の口の ID。2 が HDMI0 でチャンネル 0、7 が HDMI1 でチャンネル 1) の
-    // チャンネルを使う。画面が 2 つあるとき、口が分からないか HDMI でないとき、そのチャンネルの周期がそろっていない
-    // ときは使わない
-    const char* pi5Why = nullptr;
+    // Pi 5: 画面を出している口のチャンネルだけを見る (上で選んだ want)。周期がそろっていなければ使わない
     {
-        const DisplayChoice& dc = s_Display;
-        const platform::DisplayInfo* di = dc.index < platform::MAX_DISPLAYS ? &dc.info[dc.index] : nullptr;
-        int want = -1;
-        if (dc.n > 1) pi5Why = "more than one display";
-        else if (di == nullptr || !di->idKnown) pi5Why = "the display port is not known";
-        else if (di->id == 2) want = 0;
-        else if (di->id == 7) want = 1;
-        else pi5Why = "the display is not HDMI";
-        if (want >= 0) {
+        if (pi5Why == nullptr) {
             const VsyncCounter& v = c[want][0];
             const u32 p = v.periodNs();
             if (v.events < 3 || p < 8000000 || p > 50000000 || (v.maxUs - v.minUs) * 1000 * 8 >= p)
-                pi5Why = "the HVS channel of the display has no steady frame rate";
+                pi5Why = "the channel of the display has no steady frame rate";
         }
         active = pi5Why == nullptr ? 1 : 0;
         found = want;
@@ -606,7 +609,11 @@ void CKernel::MeasureVsync(unsigned frames, bool verbose) {
 #endif
     if (active == 1) {
         const VsyncCounter& v = c[found][0];
-        m_Vsync.reg = hvs + kStat[found];
+#if RASPPI >= 5
+        m_Vsync.reg = (uintptr)found + 1; // readScanLine() に渡す値
+#else
+        m_Vsync.reg = lineBase + kStat[found];
+#endif
         m_Vsync.channel = (unsigned)found;
         m_Vsync.periodNs = v.periodNs();
         m_Vsync.maxLine = maxLine[found];
@@ -615,34 +622,34 @@ void CKernel::MeasureVsync(unsigned frames, bool verbose) {
         const u32 activeNs = m_Vsync.periodNs > m_Vsync.idleNs ? m_Vsync.periodNs - m_Vsync.idleNs : m_Vsync.periodNs;
         m_Vsync.lineNs = activeNs / (m_Vsync.maxLine + 1);
         const u64 hz1e4 = ((u64)10000000000000ull + m_Vsync.periodNs / 2) / m_Vsync.periodNs;
-        CString statName;
-        statName.Format(kStatName, (unsigned)found);
+        CString channelName;
+        channelName.Format(kChannelName, (unsigned)found);
         m_Logger.Write(FromKernel, LogNotice,
-                       "vsync: HDMI %u.%04u Hz (period %u.%03u us, %u frames; HVS %s, lines 0..%u, at line %u for %u us "
+                       "vsync: HDMI %u.%04u Hz (period %u.%03u us, %u frames; %s, lines 0..%u, at line %u for %u us "
                        "per frame; copying from line %u)",
                        (unsigned)(hz1e4 / 10000), (unsigned)(hz1e4 % 10000), m_Vsync.periodNs / 1000,
-                       m_Vsync.periodNs % 1000, v.events - 1, (const char*)statName, m_Vsync.maxLine, m_Vsync.maxLine,
+                       m_Vsync.periodNs % 1000, v.events - 1, (const char*)channelName, m_Vsync.maxLine, m_Vsync.maxLine,
                        m_Vsync.idleNs / 1000, m_Vsync.window.endLine);
     } else {
 #if RASPPI >= 5
         m_Logger.Write(FromKernel, LogWarning, "vsync: %s", pi5Why);
 #else
-        m_Logger.Write(FromKernel, LogWarning, "vsync: %s", active == 0 ? "no HVS channel with a steady frame rate"
-                                                                         : "more than one HVS channel active");
+        m_Logger.Write(FromKernel, LogWarning, "vsync: %s", active == 0 ? "no display channel with a steady frame rate"
+                                                                         : "more than one display channel active");
 #endif
     }
     if (verbose) {
-        for (unsigned ch = 0; ch < 3; ch++) {
-            for (unsigned f = 0; f < 4; f++) {
+        for (unsigned ch = 0; ch < kChannels; ch++) {
+            for (unsigned f = 0; f < kFields; f++) {
                 if (c[ch][f].events < 2) continue;
                 CString name, what;
-                name.Format(kStatName, ch);
-                what.Format("HVS %s %s", (const char*)name, kField[f]);
+                name.Format(kChannelName, ch);
+                what.Format("%s %s", (const char*)name, kField[f]);
                 report(what, c[ch][f]);
             }
 #if RASPPI >= 5
             if (c[ch][0].events >= 2)
-                m_Logger.Write(FromKernel, LogNotice, "vsync: HVS channel %u: lines 0..%u, at the last line for %u us per frame", ch,
+                m_Logger.Write(FromKernel, LogNotice, "vsync: channel %u: lines 0..%u, at the last line for %u us per frame", ch,
                                maxLine[ch], (unsigned)(idleUs[ch] / (c[ch][0].events - 1)));
 #endif
         }
@@ -979,9 +986,20 @@ void CCoreRunner::IPIHandler(unsigned core, unsigned ipi) {
 void CCoreRunner::Run(unsigned core) {
     if (failFrom != 0 && core >= failFrom) return; // 起動しなかったことにする (startedMask にも残さない)
     __atomic_fetch_or(&startedMask, 1u << core, __ATOMIC_SEQ_CST);
+#if RASPPI >= 5
+    if (g_Pix68kFrameBuffer[0] != 0) SetFrameBufferAttr(); // hdmi_mode= のフレームバッファに書けるようにする (hdmi_mode.cpp)
+#endif
     if (core == 2 && emulator != nullptr) emulator->runRender(); // 合成をコア 2 で行うなら戻らない
     if (core == 3 && emulator != nullptr) emulator->runSound(); // 音の合成をコア 3 で行うなら戻らない
     if (core != 1) return;
+#ifdef ARM_ALLOW_MULTI_CORE
+    // スタックの上端は Circle の lib/startup*.S が決める番地。今のスタックポインタの少し下から、いちばん下までを埋める。
+    // 32 ビットの fp は枠の上のほうを指し、この関数の枠には m68k::Cpu が入るので、main() と同じくスタックポインタを読む
+    uintptr sp;
+    asm volatile("mov %0, sp" : "=r"(sp));
+    const uintptr top = MEM_KERNEL_STACK + (uintptr)KERNEL_STACK_SIZE;
+    stackWatch.fill(top - KERNEL_STACK_SIZE, (sp & ~(uintptr)7) - 1024, KERNEL_STACK_SIZE);
+#endif
     if (emulator != nullptr) emulator->run(); // 戻らない
     if (s_benchMemory == nullptr) return;
     memset(s_benchMemory->m, 0, sizeof s_benchMemory->m);
@@ -1073,6 +1091,7 @@ void CKernel::ListBootDrive() {
 // deploy_pi.sh から起動されたとき: ログを boot パーティションの /pix68k/log.txt に書く (このあと再起動する)。
 // timeUp は決めた秒数がたったとき (false は Ctrl + Alt + Delete のとき)
 void CKernel::FinishDeploy(bool timeUp) {
+    EndHdmiGuard(); // アンマウントする前に
     if (timeUp)
         m_Logger.Write(FromKernel, LogNotice, "deploy: %u seconds passed, saving log and rebooting", m_DeploySeconds);
     else
@@ -1214,6 +1233,32 @@ void CKernel::ControlFan() {
     // 段階は、10 秒ごとの cpu: の行 (ReportCpu()) に出る
     m_Fan.SetTemperature(ReadMilliC());
 #endif
+}
+
+platform::StackWatch g_MainStackWatch;
+
+// コア 0 (main()) とコア 1 (X68000) のスタックの使用量 (platform/stack_watch.h)。1 秒ごとに下の 16KB だけを見て、10 秒ごとに
+// 全体を見る。ログに出すのは、使用量が前より増えたときと、残りが 16KB より少なくなったとき (コアごとに 1 回だけ)
+void CKernel::WatchStack() {
+    const u64 now = CTimer::GetClockTicks64();
+    if (now - m_StackTicks < CLOCKHZ) return;
+    m_StackTicks = now;
+    const bool all = ++m_StackSeconds >= 10;
+    if (all) m_StackSeconds = 0;
+    for (unsigned core = 0; core < 2; core++) {
+        const platform::StackWatch& w = core == 0 ? g_MainStackWatch : m_Cores.stackWatch;
+        auto& seen = m_StackSeen[core];
+        if (!seen.low && w.low()) {
+            seen.low = true;
+            m_Logger.Write(FromKernel, LogError, "stack: core %u has used %u of %u bytes; the rest is almost gone", core,
+                           (unsigned)w.used(), (unsigned)w.size());
+        }
+        if (!all) continue;
+        const unsigned used = (unsigned)w.used();
+        if (used <= seen.used) continue;
+        seen.used = used;
+        m_Logger.Write(FromKernel, LogNotice, "stack: core %u has used %u of %u bytes", core, used, (unsigned)w.size());
+    }
 }
 
 // メモリとヒープの大きさ。Circle のヒープ (CHeapAllocator) は、まだ切り出していない残りを先頭から切り出し、解放した
@@ -1433,10 +1478,14 @@ TShutdownMode CKernel::Run() {
     LogOverscan();
     LogGpuScale();
     {
-        // #494: pix68k_vsync_measure=<フレーム数> で HDMI の周期を測ってログに出す (試験用)
+        // pix68k_vsync_measure=<フレーム数> で HDMI の周期を測ってログに出す (試験用)
         const unsigned n = m_Options.GetAppOptionDecimal("pix68k_vsync_measure", 0);
         if (n != 0 && n != (unsigned)-1) MeasureVsync(n, true);
     }
+
+#if RASPPI >= 5
+    SetupHdmiMode(m_Options.GetAppOptionString("pix68k_hdmi_mode", nullptr), false);
+#endif
 
     LogBootTime(BootKernel, "kernel started");
     LogBootTime(BootDevices, "screen, serial and timer ready");
@@ -1493,12 +1542,18 @@ TShutdownMode CKernel::RunM0() {
             return ShutdownReboot;
         }
         if (WatchdogOn() && count % 100 == 0) KeepAlive();
+        if (count >= 300 && m_HdmiGuard.on()) PollHdmiGuard(CTimer::GetClockTicks64()); // PollHdmiMode() と同じ
         if (m_DeploySeconds != 0) {
             if (count >= deployTicks) {
                 CancelProfileChoice();
                 FinishDeploy();
                 return ShutdownReboot;
             }
+        }
+        if (m_HdmiRevert.due(CTimer::GetClockTicks64()) && !RestartMustWait()) { // hdmi_mode= が映っていない (RunMachine() と同じ)
+            m_Logger.Write(FromKernel, LogWarning, "hdmi_mode: not confirmed in time; restarting");
+            PrepareRestart();
+            return ShutdownReboot;
         }
         if (!RestartMustWait() && NetRebootDue()) {
             m_Logger.Write(FromKernel, LogNotice, "restarting (requested over the network)");
@@ -1581,29 +1636,40 @@ void CKernel::UpdateUsbDevices() {
                            (const char*)name, (unsigned)pad->GetInterfaceNumber());
             continue;
         }
-        int slot = PadSlotFree(0) ? 0 : PadSlotFree(1) ? 1 : -1;
-        if (slot < 0) break;
+        // 同じパッドを Bluetooth で使っていたら、そのスロットを引き継ぐ (#736)
+        platform::BtAddr addr;
+        const bool hasAddr = ReadPadAddress(pad, n, addr);
+        const platform::PadPorts::Result port = m_PadPorts.attachUsb(hasAddr ? &addr : nullptr);
+        const int slot = port.port;
+        if (slot < 0) continue; // 空きがない。あとの番号に、Bluetooth で使っているパッドがあるかもしれない
+        if (port.link >= 0) {
+            ReleasePadSlot(slot, true);
+            m_BtOnUsbLogged[port.link] = true;
+            m_Logger.Write(FromKernel, LogNotice, "joystick %d: the same gamepad is on USB and Bluetooth; using USB", slot + 1);
+        }
         m_PadIndex[slot] = n - 1;
         m_PadKnown[slot] = (pad->GetProperties() & GamePadPropertyIsKnown) != 0;
         m_PadCyberUsb[slot] = platform::isCyberUsb((uint16_t)vid, (uint16_t)pid); // USB の CYBER STICK (#591)
         m_CyberUsbDropped[slot] = 0; // 捨てたレポートの数は、つないだ機器ごとに数える
         m_CyberUsbDropLogTicks[slot] = 0;
-        m_PadSony[slot] = vid == 0x054c && m_PadKnown[slot]; // ソニー (DualShock 3 / 4 など): ○ が決定、× が戻る
-        // 任天堂 (Switch の Pro コントローラ) と、pix68k の表にある Switch 互換のゲームパッド: 上が X、左が Y
-        m_PadNintendo[slot] = (vid == 0x057e && m_PadKnown[slot]) || platform::findPadLayout((uint16_t)vid, (uint16_t)pid) != nullptr;
         // 状態の通知 (USB の割り込み) が読むので、登録する前に決める
         const platform::PadMap* saved = m_PadMaps.find((uint16_t)vid, (uint16_t)pid, pad->GetInterfaceNumber());
         const platform::PadLayout* builtin = platform::findPadLayout((uint16_t)vid, (uint16_t)pid);
         const platform::PadMapping mapping = platform::choosePadMapping(saved, m_PadKnown[slot], builtin);
         m_PadMap[slot] = mapping == platform::PadMapping::SAVED ? saved : nullptr;
         m_PadLayout[slot] = mapping == platform::PadMapping::BUILTIN ? builtin : nullptr;
+        if (port.link >= 0 && m_PadMap[slot] != nullptr) StartPadSwap(slot);
+        const platform::PadTraits traits = platform::padTraits((uint16_t)vid, m_PadKnown[slot], m_PadLayout[slot]);
+        m_PadSony[slot] = traits.sony;
+        m_PadNintendo[slot] = traits.nintendo;
+        m_PadSticks[slot] = traits.sticks;
+        m_UsbSony[slot] = platform::sonyUsbKind((uint16_t)vid, (uint16_t)pid);
+        m_UsbSonyState[slot] = platform::Ds4State();
         m_LastPadButtons[slot] = 0;
         m_LastPadHat[slot] = -2;
         m_PadWant[slot] = 0;
         m_PadSent[slot] = -1;
         m_PadHat[slot].reset(HatBase(pad, m_PadKnown[slot]));
-        m_PadReset[slot].reset();
-        m_PadMenu[slot].reset();
         m_pGamePad[slot] = pad;
         m_PadAttachTicks[slot] = CTimer::GetClockTicks64();
         m_PadDirection[slot] = false;
@@ -1620,6 +1686,7 @@ void CKernel::UpdateUsbDevices() {
                        : mapping == platform::PadMapping::BUILTIN ? ", layout "
                                                                   : ", unknown layout",
                        m_PadLayout[slot] ? m_PadLayout[slot]->name : "");
+        if (hasAddr) LogPadPair();
     }
 }
 
@@ -1712,6 +1779,55 @@ int CKernel::HatBase(CUSBGamePadDevice* pad, bool known) {
     return base;
 }
 
+// upad<n> がソニーのゲームパッドなら、フィーチャーレポートでパッドの Bluetooth のアドレスを読む (platform/sony_pad.h)。
+// Bluetooth を使っていなければ読まない (要らないので)。長さはレポート記述子のとおりに頼む (HatBase() と同じ理由)。
+// 記述子にそのレポートがなければ、頼まない。アドレスはログに出さない。
+// 読むのもログに出すのも、つないでいる間に 1 回だけ (読めなかったときも。platform::PadAddressCache)
+bool CKernel::ReadPadAddress(CUSBGamePadDevice* pad, unsigned n, platform::BtAddr& addr) {
+    if (m_Bt.GetState() == CBtPads::State::OFF || m_Bt.GetState() == CBtPads::State::FAILED) return false;
+    CUSBDevice* dev = pad->GetDevice();
+    const TUSBDeviceDescriptor* id = dev ? dev->GetDeviceDescriptor() : nullptr;
+    const uint8_t report = id != nullptr ? platform::sonyPadAddressReport(id->idVendor, id->idProduct) : 0;
+    if (report == 0) return false;
+    if (const platform::PadAddressCache::Entry* e = m_PadAddresses.find(pad)) {
+        if (e->ok) addr = e->addr;
+        return e->ok;
+    }
+    const TUSBConfigurationDescriptor* config = dev->GetConfigurationDescriptor();
+    const u8 iface = pad->GetInterfaceNumber();
+    uint8_t type = 0;
+    unsigned length = 0, size = 0;
+    bool ok = false;
+    if (config != nullptr && platform::hidReportDescriptorInfo((const uint8_t*)config, config->wTotalLength, iface, type, length)) {
+        u8* desc = new u8[length];
+        if (desc != nullptr && pad->GetHost()->GetDescriptor(pad->GetEndpoint0(), type, DESCRIPTOR_INDEX_DEFAULT, desc, length,
+                                                             REQUEST_IN | REQUEST_TO_INTERFACE, iface) == (int)length)
+            size = platform::hidFeatureReportSize(desc, length, report);
+        delete[] desc;
+    }
+    if (size >= 7 && size <= 64) {
+        constexpr u16 FEATURE = 3; // HID 1.11 の 7.2.1
+        u8* buf = new u8[size];
+        ok = buf != nullptr &&
+             pad->GetHost()->ControlMessage(pad->GetEndpoint0(), REQUEST_IN | REQUEST_CLASS | REQUEST_TO_INTERFACE, GET_REPORT,
+                                            (u16)(FEATURE << 8 | report), iface, buf, (u16)size) == (int)size &&
+             platform::sonyPadAddress(buf, size, report, addr);
+        delete[] buf;
+    }
+    if (ok)
+        m_Logger.Write(FromKernel, LogNotice, "upad%u: Bluetooth address read over USB", n);
+    else
+        m_Logger.Write(FromKernel, LogWarning, "upad%u: cannot read the Bluetooth address over USB (report %02x, %u bytes); "
+                       "if it is also connected over Bluetooth, it counts as two gamepads", n, (unsigned)report, size);
+    if (m_PadAddresses.store(pad, ok ? &addr : nullptr)) pad->RegisterRemovedHandler(PadAddressRemovedHandler);
+    return ok;
+}
+
+// アドレスを読んだ USB のパッドが外れた (ポートに入れなかったものも)。GamePadRemovedHandler() とは別に登録する
+void CKernel::PadAddressRemovedHandler(CDevice* device, void*) {
+    s_pThis->m_PadAddresses.forget((CUSBGamePadDevice*)device);
+}
+
 // USB キーボードのレポート (USB の割り込み)。arg はキーボードの枠の番号 + 1 (nullptr か範囲外なら捨てる)
 void CKernel::KeyStatusHandlerRaw(unsigned char modifiers, const unsigned char rawKeys[6], void* arg) {
     const int slot = (int)(uintptr)arg - 1;
@@ -1755,11 +1871,11 @@ void CKernel::KeyboardRemovedHandler(CDevice* device, void* context) {
 // キューが満杯で送れなかった分は m_Mouse が溜めていて、コア 0 の主ループで送り直す
 void CKernel::MouseStatusHandler(unsigned buttons, int dx, int dy, int wheel) {
     if (s_pThis->m_pEmulator != nullptr) {
-        const bool toMenu = s_pThis->InputToMenu();
+        const bool toMenu = s_pThis->InputToMenu() || s_pThis->m_MouseClosing;
         const u8 send = s_pThis->m_MouseMask.report((u8)(buttons & 7), toMenu);
-        if (toMenu) return; // 設定メニューかミキサーを開いている間は送らない
+        if (toMenu) return; // 設定メニューかミキサーを開いている間と、入力を捨て始めるところでは送らない
         Emulator* emu = s_pThis->m_pEmulator;
-        s_pThis->m_Mouse.report(dx, dy, send,
+        s_pThis->m_Mouse.report(dx, dy, s_pThis->m_MouseButtons.set(platform::MouseButtons::USB, send),
                                 [emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
         return;
     }
@@ -1773,7 +1889,8 @@ void CKernel::MouseRemovedHandler(CDevice*, void*) {
         Emulator* emu = s_pThis->m_pEmulator;
         EnterCritical();
         s_pThis->m_MouseMask.reset();
-        s_pThis->m_Mouse.releaseAll([emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
+        s_pThis->m_Mouse.report(0, 0, s_pThis->m_MouseButtons.set(platform::MouseButtons::USB, 0),
+                                [emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
         LeaveCritical();
     }
     s_pThis->m_pMouse = nullptr;
@@ -1787,8 +1904,47 @@ void CKernel::GamePadStatusHandler(unsigned index, const TGamePadState* state) {
     for (int s = 0; s < 2; s++)
         if (k->m_pGamePad[s] != nullptr && k->m_PadIndex[s] == index) slot = s;
     if (slot < 0) return;
+    // タッチパッドは TGamePadState に入らないので、レポートをそのまま読む (tools/circle_gamepad_patch.sh)
+    if (k->m_UsbSony[slot] != platform::BT_PAD_UNKNOWN) {
+        const CUSBGamePadDevice* pad = k->m_pGamePad[slot];
+        if (platform::sonyUsbParse(k->m_UsbSony[slot], pad->GetRawReport(), pad->GetRawReportSize(), k->m_UsbSonyState[slot]))
+            k->UpdatePadTouch(slot, k->m_UsbSonyState[slot]);
+    }
     k->HandlePadState(slot, index, state);
 }
+
+// タッチパッド: サイバースティックにしたポートではスロットル、ほかでは X68000 のマウス (#757)。
+// USB (割り込み) と Bluetooth (主ループ。割り込みを止めて呼ぶ) の両方が通る
+void CKernel::UpdatePadTouch(int slot, const platform::Ds4State& state) {
+    // X68000 を動かす前と、設定メニューやミキサーを開いている間と、FUK の読み出しなどで入力を捨てている間は動かさない
+    const bool blocked = m_pEmulator == nullptr || InputToMenu() || m_MouseClosing || m_pEmulator->discardingInput();
+    const bool cyber = m_Settings.joy[slot] != 0;
+    platform::sonyTouchThrottle(m_CyberTouch[slot], state, blocked || !cyber);
+    const platform::PadMap* map = m_PadMap[slot];
+    const bool click = (state.buttons & platform::DS4_TOUCHPAD) != 0 && !(map != nullptr && platform::padMapUsesTouchClick(*map, state.kind));
+    const platform::TouchMouse::Move move = platform::sonyTouchMouse(m_TouchMouse[slot], state, click, blocked || cyber);
+    // blocked の間は送らない (止めるときに ReleaseMouse() で離してある)
+    if (blocked) return;
+    m_TouchPacer.take(slot, move, blocked);
+    PumpTouchMouse();
+}
+
+struct CKernel::TouchPort {
+    CKernel* k;
+    bool full() const { return k->m_Mouse.pending(); }
+    uint16_t queued() const { return k->m_pEmulator->mouseQueued(); }
+    bool taken(uint16_t seq) const { return k->m_pEmulator->mouseTaken(seq); }
+    bool reading() const { return k->m_pEmulator->mouseReading(); }
+    void report(int dx, int dy, uint8_t buttons) const {
+        Emulator* emu = k->m_pEmulator;
+        k->m_Mouse.report(dx, dy, k->m_MouseButtons.set(platform::MouseButtons::TOUCH, buttons),
+                          [emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
+    }
+};
+
+// タッチパッドのためた動きとボタンのうち、いま送れる分を送る (USB の割り込みか、割り込みを止めたコア 0 から呼ぶ)
+void CKernel::PumpTouchMouse() { m_TouchLink.pump(m_TouchPacer, TouchPort{this}); }
+bool CKernel::TouchMouseReady() const { return m_TouchLink.ready(m_TouchPacer, TouchPort{const_cast<CKernel*>(this)}); }
 
 // USB の CYBER STICK (#591) の生の値 (Circle の CUSBGamePadStandardDevice が、レポート記述子のとおりに並べたもの)
 static platform::CyberUsbReport CyberUsbReportOf(const platform::PadRaw& raw, int hat) {
@@ -1830,7 +1986,7 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     const platform::PadLayout* layout = k->m_PadLayout[slot];
     platform::GamePadInput in;
     const platform::PadMap* map = k->m_PadMap[slot];
-    const int hat0 = state->nhats > 0 ? k->m_PadHat[slot].decode(state->hats[0]) : 8;
+    int hat0 = state->nhats > 0 ? k->m_PadHat[slot].decode(state->hats[0]) : 8;
     platform::PadRaw raw;
     {
         raw.buttons = state->buttons;
@@ -1845,18 +2001,21 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     k->m_PadRawValid[slot] = true;
     // サイバースティックに使えるゲームパッドか (joy1= / joy2= が cyber で、Circle が配置を知っていて、pads.txt の割り当てが
     // ない)。レポートのたびに決める: 設定メニューを開いている間につないだゲームパッドも、閉じたときに見直せるように
-    // USB の CYBER STICK (#591) は、pads.txt の割り当てがあっても、軸とボタンをそのまま渡す
+    // USB の CYBER STICK (#591) は、pads.txt の割り当てがあっても、軸とボタンをそのまま渡す。
+    // USB の DualSense (#737) は Circle が配置を知らないが、軸の並びが分かっているので使える (m_PadSticks)
     k->m_CyberEligible[slot] =
-        k->m_Settings.joy[slot] && ((k->m_PadKnown[slot] && map == nullptr) || k->m_PadCyberUsb[slot]);
-    // タッチパッドを押し込むと、スロットルを中央に戻す (Circle の GamePadButtonTouchpad。DualShock 4)。押し込んだ瞬間だけ
+        k->m_Settings.joy[slot] && ((k->m_PadSticks[slot] && map == nullptr) || k->m_PadCyberUsb[slot]);
+    // タッチパッドを押し込むと、スロットルを中央に戻す (Circle の GamePadButtonTouchpad)。押し込んだ瞬間だけ
     // 見る: 設定メニューやミキサーを開いている間や、入力を捨てている間に押し込んだまま戻ってきても、中央に戻さない
     {
-        const bool click = (raw.buttons & GamePadButtonTouchpad) != 0;
+        const bool click = (platform::standardPadButtons(layout, raw.buttons, hat0) & GamePadButtonTouchpad) != 0;
         if (click && !k->m_CyberClick[slot] && k->m_pEmulator != nullptr && !k->InputToMenu() &&
             !k->m_pEmulator->discardingInput())
             k->m_CyberTouch[slot].center();
         k->m_CyberClick[slot] = click;
     }
+    // USB と Bluetooth が入れ替わって割り当てが変わったとき、押し続けているものを取り除く (上の生の値とサイバースティックは別に見る)
+    k->m_PadSwap[slot].apply(raw, hat0);
     if (map != nullptr) {
         // pads.txt にあるゲームパッド: ボタン、ハット、軸の生の値から、割り当てたものだけを拾う
         in = platform::applyPadMap(*map, raw, hat0);
@@ -1866,15 +2025,14 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     } else {
         in.known = k->m_PadKnown[slot] || layout != nullptr;
         in.sony = k->m_PadSony[slot]; // ○ が決定 (トリガ A)、× が戻る (トリガ B)
-        in.buttons = platform::padButtonsByPosition(
-            layout != nullptr ? platform::remapPadButtons(*layout, state->buttons) : state->buttons, k->m_PadNintendo[slot]);
-        in.nhats = state->nhats;
+        in.buttons = platform::padButtonsByPosition(platform::standardPadButtons(layout, raw.buttons, hat0), k->m_PadNintendo[slot]);
+        in.nhats = raw.nhats;
         in.hat = hat0;
-        in.naxes = state->naxes;
-        for (int a = 0; a < 2 && a < state->naxes; a++) {
-            in.value[a] = state->axes[a].value;
-            in.minimum[a] = state->axes[a].minimum;
-            in.maximum[a] = state->axes[a].maximum;
+        in.naxes = raw.naxes;
+        for (int a = 0; a < 2 && a < raw.naxes; a++) {
+            in.value[a] = raw.axes[a].value;
+            in.minimum[a] = raw.axes[a].minimum;
+            in.maximum[a] = raw.axes[a].maximum;
         }
     }
     // Start + Select (X68000 のリセット)。X68000 を動かす前と、設定メニューかミキサーを開いている間は扱わない。その間も状態は見ておき、
@@ -1971,7 +2129,10 @@ void CKernel::UpdateCyberStick(int slot, bool learn) {
     else m_CyberCenter[slot].assign(axes, n);
     uint16_t turbo = 0;
     bool busy = false;
-    platform::InputSink::AnalogStick st = platform::cyberStickFromPad(platform::padButtonsByPosition(raw.buttons, m_PadNintendo[slot]), n, axes, m_CyberTouch[slot].value(), flags, &turbo, &busy);
+    const int hat = m_PadLayout[slot] != nullptr && raw.nhats > 0 ? m_PadHat[slot].decode(raw.hats[0]) : 8;
+    const unsigned buttons =
+        platform::padButtonsByPosition(platform::standardPadButtons(m_PadLayout[slot], raw.buttons, hat), m_PadNintendo[slot]);
+    platform::InputSink::AnalogStick st = platform::cyberStickFromPad(buttons, n, axes, m_CyberTouch[slot].value(), flags, &turbo, &busy);
     // 連射のボタンも、押している間は押したものとして抑えの判定に入れる
     const uint16_t plain = st.buttons;
     st.buttons |= turbo;
@@ -2008,47 +2169,120 @@ void CKernel::GamePadRemovedHandler(CDevice* device, void*) {
     for (int s = 0; s < 2; s++) {
         if (k->m_pGamePad[s] != (CUSBGamePadDevice*)device) continue;
         k->m_pGamePad[s] = nullptr;
-        k->ReleasePadSlot(s);
+        // 同じパッドが Bluetooth でもつながっていれば、このスロットを引き継ぐ (#736)。次の Bluetooth のレポートから使う
+        const platform::PadPorts::Result port = k->m_PadPorts.detachUsb(s);
+        k->ReleasePadSlot(s, port.link >= 0);
+        if (port.link >= 0) {
+            if (k->m_PadMap[s] != nullptr) k->StartPadSwap(s);
+            k->SetupBtSlot(s, port.link);
+            k->m_Bt.WaitForReport(port.link); // USB で使う前の状態で、押したままにしない
+        }
         k->m_BtResendWanted = true; // スロットを取れずにいた Bluetooth のパッドがあれば、入れる (主ループから)
     }
 }
 
-// ゲームパッドが外れたスロットを片付ける
-void CKernel::ReleasePadSlot(int s) {
+// ゲームパッドが外れたスロットを片付ける。samePad なら、同じパッドの USB と Bluetooth が入れ替わるだけ (押していた記録などを
+// 残す。platform::changePad())。次のパッドを入れるときは、ここで片付けたままの状態から始める
+void CKernel::ReleasePadSlot(int s, bool samePad) {
+    m_UsbSony[s] = platform::BT_PAD_UNKNOWN;
     m_PadCyberUsb[s] = false;
     m_PadRawValid[s] = false;
     m_CyberUsbDropped[s] = 0;
     m_CyberUsbDropLogTicks[s] = 0;
-    m_PadReset[s].reset();
-    m_PadMenu[s].reset();
+    m_PadSwap[s].reset();
+    // タッチパッドを押し込んだまま切れたら、マウスのボタンを離す。同じパッドに入れ替わるなら、押し直すまで押したことにしない
+    EnterCritical();
+    if (samePad) m_TouchMouse[s].release();
+    else m_TouchMouse[s].reset();
+    if (m_pEmulator != nullptr) {
+        m_TouchPacer.disconnect(s);
+        PumpTouchMouse();
+    }
+    LeaveCritical();
+    // X68000 を動かす前 (起動の組み合わせのメニューの間) に外したときも片付ける
+    EnterCritical();
+    platform::changePad(samePad, m_PadMenu[s], m_PadReset[s], m_CyberHold[s], m_CyberCenter[s], m_CyberTouch[s], m_CyberClick[s]);
+    m_CyberLive[s] = false;
+    m_CyberEligible[s] = false;
+    LeaveCritical();
     m_BootPadBits[s] = 0; // 起動の組み合わせのメニューで、離したことにする
     if (m_pEmulator != nullptr) {
         // ジョイスティックを離したことにする
         EnterCritical();
         m_PadWant[s] = 0;
         SendGamePad(s);
-        m_CyberLive[s] = false;
-        m_CyberEligible[s] = false;
-        m_CyberClick[s] = false;
-        m_CyberHold[s].reset();
-        m_CyberCenter[s].forget();
-        m_CyberTouch[s].reset();
-        m_pEmulator->setAnalogStick(s, platform::InputSink::AnalogStick(), 0, true); // スティックは中央、ボタンは離す
+        platform::InputSink::AnalogStick released; // スティックは中央、ボタンは離す
+        released.ch[2] = (uint8_t)m_CyberTouch[s].value(); // 残していなければ中央
+        m_pEmulator->setAnalogStick(s, released, 0, true);
         LeaveCritical();
     }
 }
 
+// 同じパッドの USB と Bluetooth が入れ替わり、ボタンの割り当てが変わる (USB に pads.txt の割り当てがある)。押し続けているものを、
+// 離すまで渡さない (platform::PadSwapFilter。サイバースティックは CyberStickHold)
+void CKernel::StartPadSwap(int slot) {
+    EnterCritical();
+    m_PadSwap[slot].start();
+    m_CyberHold[slot].hold();
+    m_CyberClick[slot] = true; // 押し込んだままなら、スロットルを中央に戻さない
+    LeaveCritical();
+}
+
+// platform::pad_bit は Circle の TGamePadButton の写し
+static_assert(platform::pad_bit::HOME == GamePadButtonPS && platform::pad_bit::LT == GamePadButtonL2 &&
+              platform::pad_bit::RT == GamePadButtonR2 && platform::pad_bit::LB == GamePadButtonL1 &&
+              platform::pad_bit::RB == GamePadButtonR1 && platform::pad_bit::Y == GamePadButtonTriangle &&
+              platform::pad_bit::B == GamePadButtonCircle && platform::pad_bit::A == GamePadButtonCross &&
+              platform::pad_bit::X == GamePadButtonSquare && platform::pad_bit::SELECT == GamePadButtonShare &&
+              platform::pad_bit::L3 == GamePadButtonL3 && platform::pad_bit::R3 == GamePadButtonR3 &&
+              platform::pad_bit::START == GamePadButtonOptions && platform::pad_bit::UP == GamePadButtonUp &&
+              platform::pad_bit::RIGHT == GamePadButtonRight && platform::pad_bit::DOWN == GamePadButtonDown &&
+              platform::pad_bit::LEFT == GamePadButtonLeft && platform::pad_bit::PLUS == GamePadButtonPlus &&
+              platform::pad_bit::MINUS == GamePadButtonMinus && platform::pad_bit::TOUCHPAD == GamePadButtonTouchpad);
+
+// USB と Bluetooth のパッドを 1 台ずつ使い始めたとき、アドレスを比べた結果をログに出す (アドレスは出さない)
+void CKernel::LogPadPair() {
+    const platform::PadPorts::Pair pair = m_PadPorts.pair();
+    if (pair == platform::PadPorts::Pair::NONE) return;
+    m_Logger.Write(FromKernel, LogNotice, "the USB gamepad and the Bluetooth gamepad are not the same one%s",
+                   pair == platform::PadPorts::Pair::REVERSED ? " (their addresses match in reverse byte order)" : "");
+}
+
+// Bluetooth のパッド (リンク link) をスロットに入れる
+void CKernel::SetupBtSlot(int slot, int link) {
+    m_PadIndex[slot] = 0;
+    m_PadKnown[slot] = true;
+    m_PadCyberUsb[slot] = false;
+    m_PadSony[slot] = true; // DualShock 4 か DualSense
+    m_PadNintendo[slot] = false;
+    m_PadSticks[slot] = true;
+    m_PadMap[slot] = nullptr;
+    m_PadLayout[slot] = nullptr;
+    m_LastPadButtons[slot] = 0;
+    m_LastPadHat[slot] = -2;
+    m_PadWant[slot] = 0;
+    m_PadSent[slot] = -1;
+    m_PadHat[slot].reset(0);
+    m_PadAttachTicks[slot] = CTimer::GetClockTicks64();
+    m_PadDirection[slot] = false;
+    m_PadRawValid[slot] = false;
+    m_BootPadBits[slot] = 0;
+    m_BootPadReports[slot] = 0;
+    m_BtOnUsbLogged[link] = false;
+    m_Logger.Write(FromKernel, LogNotice, "Bluetooth gamepad attached (joystick %d)", slot + 1);
+}
+
 // Bluetooth のゲームパッド (DualShock 4 と DualSense) の入力 (#525、#548)。主ループの m_Bt.Service() から呼ばれる。state が nullptr なら切れた。
 // 有線の DualShock 4 (Circle の CUSBGamePadPS4Device) と同じ並びの TGamePadState に直して、USB のゲームパッドと同じ処理に渡す。
-// DualSense も同じ並び (ソニーの配置。CREATE は SHARE と同じ扱い、マイクのミュートは使わない)
+// DualSense も同じ並び (ソニーの配置。CREATE は SHARE と同じ扱い、マイクのミュートは使わない)。
+// 同じパッドを USB でも使っている間は、スロットを取らずに待つ (platform::PadPorts。#736)
 void CKernel::BtPadHandler(void* context, int link, const platform::Ds4State* state) {
     CKernel* k = static_cast<CKernel*>(context);
-    if (link < 0 || link >= 2) return;
-    int slot = k->m_BtPadSlot[link];
+    if (link < 0 || link >= platform::PadPorts::LINKS) return;
     if (state == nullptr) {
+        k->m_BtOnUsbLogged[link] = false;
+        const int slot = k->m_PadPorts.detachBt(link);
         if (slot < 0) return;
-        k->m_BtPadSlot[link] = -1;
-        k->m_BtSlot[slot] = false;
         k->ReleasePadSlot(slot);
         // スロットを取れずにいたゲームパッドがあれば入れる (USB は UpdateUsbDevices()、Bluetooth は主ループの ResendPads())
         k->m_UsbDevicesPending = true;
@@ -2056,31 +2290,20 @@ void CKernel::BtPadHandler(void* context, int link, const platform::Ds4State* st
         k->m_Logger.Write(FromKernel, LogNotice, "Bluetooth gamepad removed (joystick %d)", slot + 1);
         return;
     }
-    if (slot < 0) {
-        slot = k->PadSlotFree(0) ? 0 : k->PadSlotFree(1) ? 1 : -1;
-        if (slot < 0) return; // USB のゲームパッドで埋まっている
-        k->m_PadIndex[slot] = 0;
-        k->m_PadKnown[slot] = true;
-        k->m_PadCyberUsb[slot] = false;
-        k->m_PadSony[slot] = true; // DualShock 4 か DualSense
-        k->m_PadNintendo[slot] = false;
-        k->m_PadMap[slot] = nullptr;
-        k->m_PadLayout[slot] = nullptr;
-        k->m_LastPadButtons[slot] = 0;
-        k->m_LastPadHat[slot] = -2;
-        k->m_PadWant[slot] = 0;
-        k->m_PadSent[slot] = -1;
-        k->m_PadHat[slot].reset(0);
-        k->m_PadReset[slot].reset();
-        k->m_PadMenu[slot].reset();
-        k->m_PadAttachTicks[slot] = CTimer::GetClockTicks64();
-        k->m_PadDirection[slot] = false;
-        k->m_PadRawValid[slot] = false;
-        k->m_BootPadBits[slot] = 0;
-        k->m_BootPadReports[slot] = 0;
-        k->m_BtSlot[slot] = true;
-        k->m_BtPadSlot[link] = slot;
-        k->m_Logger.Write(FromKernel, LogNotice, "Bluetooth gamepad attached (joystick %d)", slot + 1);
+    const platform::BtAddr& addr = k->m_Bt.LinkAddress(link);
+    const bool attached = k->m_PadPorts.btPort(link) >= 0;
+    const int slot = k->m_PadPorts.attachBt(link, addr);
+    if (slot < 0) { // 同じパッドを USB で使っているか、ほかのゲームパッドで埋まっている
+        const int usb = k->m_PadPorts.usbPort(addr);
+        if (usb >= 0 && !k->m_BtOnUsbLogged[link]) {
+            k->m_BtOnUsbLogged[link] = true;
+            k->m_Logger.Write(FromKernel, LogNotice, "joystick %d: the same gamepad is on USB and Bluetooth; using USB", usb + 1);
+        }
+        return;
+    }
+    if (!attached) {
+        k->SetupBtSlot(slot, link);
+        k->LogPadPair();
     }
     TGamePadState st;
     memset(&st, 0, sizeof st);
@@ -2093,34 +2316,11 @@ void CKernel::BtPadHandler(void* context, int link, const platform::Ds4State* st
     }
     st.nhats = 1;
     st.hats[0] = state->hat;
-    static const u32 kHat[9] = {GamePadButtonUp, GamePadButtonUp | GamePadButtonRight, GamePadButtonRight,
-                                GamePadButtonRight | GamePadButtonDown, GamePadButtonDown, GamePadButtonDown | GamePadButtonLeft,
-                                GamePadButtonLeft, GamePadButtonLeft | GamePadButtonUp, 0};
-    static const struct {
-        u32 from, to;
-    } kButtons[] = {
-        {platform::DS4_SQUARE, GamePadButtonSquare},   {platform::DS4_CROSS, GamePadButtonCross},
-        {platform::DS4_CIRCLE, GamePadButtonCircle},   {platform::DS4_TRIANGLE, GamePadButtonTriangle},
-        {platform::DS4_L1, GamePadButtonL1},           {platform::DS4_R1, GamePadButtonR1},
-        {platform::DS4_L2, GamePadButtonL2},           {platform::DS4_R2, GamePadButtonR2},
-        {platform::DS4_SHARE, GamePadButtonShare},     {platform::DS4_OPTIONS, GamePadButtonOptions},
-        {platform::DS4_L3, GamePadButtonL3},           {platform::DS4_R3, GamePadButtonR3},
-        {platform::DS4_PS, GamePadButtonPS},           {platform::DS4_TOUCHPAD, GamePadButtonTouchpad},
-    };
-    st.nbuttons = 22;
-    st.buttons = kHat[state->hat <= 8 ? state->hat : 8];
-    for (const auto& b : kButtons)
-        if (state->buttons & b.from) st.buttons |= b.to;
+    st.nbuttons = GAMEPAD_BUTTONS_WITH_TOUCHPAD;
+    st.buttons = platform::ds4PadButtons(*state);
     // USB のゲームパッドの知らせは割り込みから来る。同じ処理を主ループから呼ぶので、その間は割り込みを止める
     EnterCritical();
-    // タッチパッドのスロットル (#526): 1 本目の指を前後に動かした分だけ動かす。値が入るのは全部入りのレポートのときだけ
-    // 設定メニューやミキサーを開いている間は動かさない (触れていても、離したものとして扱う)
-    if (state->full) {
-        // FUK の読み出しなどで入力を捨てている間も同じ
-        const bool discard = k->m_pEmulator != nullptr && k->m_pEmulator->discardingInput();
-        if (state->touch[0].down && !k->InputToMenu() && !discard) k->m_CyberTouch[slot].touch(state->touch[0].y, state->touchHeight());
-        else k->m_CyberTouch[slot].release();
-    }
+    k->UpdatePadTouch(slot, *state);
     k->HandlePadState(slot, 0, &st);
     LeaveCritical();
 }

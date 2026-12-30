@@ -102,7 +102,21 @@ uint32_t peek32(uint32_t a) {
     return v;
 }
 
+uint32_t cacr() {
+#ifndef PIX68K_NO_CPU020
+    if (x68k::YacCpu32* y = gm->yacCpu32()) {
+        m68k::ControlRegisters c;
+        y->core().getControlRegisters(c);
+        return c.cacr;
+    }
+    return gm->cpu020()->cacr_;
+#else
+    return 0;
+#endif
+}
+
 void poke16(uint32_t a, uint16_t v) {
+    gm->cpuSnoopWrite(a, 2);
     gm->write8(a, (uint8_t)(v >> 8), m68k::FC_SUPER_DATA);
     gm->write8(a + 1, (uint8_t)v, m68k::FC_SUPER_DATA);
 }
@@ -117,6 +131,7 @@ void check(bool ok, const char* what, uint32_t value) {
 } // namespace
 
 int main(int argc, char** argv) {
+    bool yac = false; // --yac68k: yac68k のコアで動かす (#723)
     const char* iplPath = nullptr;
     double minMs = -1, maxMs = -1;
     int clockMHz = 50;
@@ -130,6 +145,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--max") && i + 1 < argc) maxMs = atof(argv[++i]);
         else if (!strcmp(argv[i], "--clock") && i + 1 < argc) clockMHz = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--any-rom")) anyRom = true;
+        else if (!strcmp(argv[i], "--yac68k")) yac = true;
         else if (!strcmp(argv[i], "--loop-cacr") && i + 1 < argc) {
             wantLoopCacr = true;
             loopCacrWant = (uint32_t)strtoul(argv[++i], nullptr, 16);
@@ -156,6 +172,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     x68k::Config config;
+    if (yac) config.setCpu32Core(x68k::Config::Cpu32Core::YAC);
     if (!config.setCpu(68060)) {
         fprintf(stderr, "no 68060 core in this build; skipped\n");
         return 77;
@@ -187,7 +204,7 @@ int main(int argc, char** argv) {
     uint32_t firstCacr = 0;
     for (int i = 0; i < 200000 && !firstCacr; i++) {
         m.run(200);
-        firstCacr = m.cpu020()->cacr_;
+        firstCacr = cacr();
     }
     if (!anyRom)
         check(firstCacr == 0x80008000, "the first CACR written at boot ($2101 of the 68030) is EIC + EDC", firstCacr);
@@ -195,7 +212,7 @@ int main(int argc, char** argv) {
 
     m68k::Registers r;
     for (int i = 0; i < 200; i++) {
-        m.cpu020()->getRegisters(r);
+        m.getRegisters(r);
         if ((r.sr & 0x0700) == 0) break;
         m.run(100);
     }
@@ -213,30 +230,31 @@ int main(int argc, char** argv) {
     r.pc = kCode;
     r.sr = 0x2000;
     r.ssp = kStack;
-    m.cpu020()->setRegisters(r);
+    m.setRegisters(r);
     // 細かく進めて、始めと終わりのサイクル数を取る (1 回に 2000 サイクル = 50MHz で 40 マイクロ秒、75MHz で 27 マイクロ秒、100MHz で 20 マイクロ秒)。
     // 待ちのループ ($FFAC86 から $FFACE8 の手前まで) を実行している間の CACR も見る
     uint64_t start = 0, end = 0;
     int inLoop = 0, wrong = 0;
+    const uint32_t loopWant = yac ? 0x00008000 : 0x80008000;
     uint32_t wrongCacr = 0, loopCacr = 0, otherCacr = 0;
     int cacrOther = 0; // --loop-cacr: 最初に見た値と違う CACR を見た回数
     for (int i = 0; i < 2000000 && !end; i++) {
         m.run(2000);
-        const uint64_t now = m.cpu020()->cycles();
+        const uint64_t now = m.cycles();
         if (!start && peek32(kResult) == 1) start = now;
         if (peek32(kResult + 8) == 1) end = now;
         if (start && !end) {
-            m.cpu020()->getRegisters(r);
+            m.getRegisters(r);
             if (r.pc >= 0xffac86 && r.pc < 0xfface8) {
                 inLoop++;
-                if (inLoop > 1 && m.cpu020()->cacr_ != loopCacr) {
+                if (inLoop > 1 && cacr() != loopCacr) {
                     cacrOther++;
-                    otherCacr = m.cpu020()->cacr_;
+                    otherCacr = cacr();
                 }
-                loopCacr = m.cpu020()->cacr_;
-                if (m.cpu020()->cacr_ != 0x80008000) {
+                loopCacr = cacr();
+                if (cacr() != loopWant) {
                     wrong++;
-                    wrongCacr = m.cpu020()->cacr_;
+                    wrongCacr = cacr();
                 }
             }
         }
@@ -270,7 +288,8 @@ int main(int argc, char** argv) {
         check(peek32(kResult + 0x40) == 3, "_SYS_STAT get with CACR = $A0808000 returns 3", peek32(kResult + 0x40));
         check(peek32(kResult + 0x44) == 0, "_SYS_STAT get with CACR = $20800000 returns 0", peek32(kResult + 0x44));
         check(inLoop > 100, "samples taken inside the wait loop", (uint32_t)inLoop);
-        check(wrong == 0, "CACR inside the wait loop is $80008000 (EIC + EDC)", wrong ? wrongCacr : 0x80008000);
+        check(wrong == 0, yac ? "CACR inside the wait loop is $00008000 (EIC)" : "CACR inside the wait loop is $80008000 (EIC + EDC)",
+              wrong ? wrongCacr : loopWant);
         check(peek32(kResult + 12) == kCacrBeforeWait, "CACR before _MS_ONTM", peek32(kResult + 12));
         check(peek32(kResult + 16) == kCacrBeforeWait, "CACR after _MS_ONTM is restored", peek32(kResult + 16));
     }

@@ -124,7 +124,7 @@ void CKernel::OpenMenu() {
     // (止めたあとはコア 1 がキューを読まないので、送れなかった解放はステートに残ってしまう)
     const u64 t0 = CTimer::GetClockTicks64();
     EnterCritical();
-    m_Mouse.releaseAll([emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
+    ReleaseMouse();
     LeaveCritical();
     for (;;) {
         EnterCritical();
@@ -177,6 +177,7 @@ void CKernel::OpenMenu() {
     m_UpdateCheckShown = m_pHostNet != nullptr && m_pHostNet->IPv4() != 0 && m_DeploySeconds == 0;
 #endif
     m_Menu.open(m_Settings, m_FileSettings);
+    ConfirmHdmiMode(); // 画面が見えている
     m_MenuLastKey = 0;
     m_MenuRepeat.update(0, 0);
     DrawMenu();
@@ -201,7 +202,7 @@ void CKernel::CloseMenu() {
     // 更新を書き終えたのに再起動しない: 試すはずだった更新はやめる
     if (m_Menu.restartRequested()) DropTrybootWanted("menu restart cancelled");
     // メニューを消す (X68000 の画面の外にも描いたので、全体を描き直す)
-    m_ShownWidth = -1;
+    RepaintAll();
     // X68000 が止まっていれば次のフレームは来ないので、効果の表は最後まで作る (ShowFrame())。
     // 画面を共有する TS-6BGA を出している間は、主ループの ShowTsFrame() が写し直す (#476)
     // 画面を共有するときは、止まっていれば最後に合成したフレーム (PausedMainFrame())
@@ -245,7 +246,7 @@ void CKernel::DrawMenu() {
     if (fb == nullptr || fb->GetDepth() != 32) return;
     const unsigned pitch = fb->GetPitch();
     const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
-    u8* const shown = (u8*)(uintptr)fb->GetBuffer();
+    u8* shown = FrontBuffer();
     // 下書きは、最後の X68000 の画面があるときだけ使う (ないときは描き直す下の画面がないので、フレームバッファに重ねる)
     const Emulator::Frame* const main = PausedMainFrame(); // 画面を共有するときは、最後に合成したフレーム (#476)
     u8* const canvas = main != nullptr ? MenuCanvas() : nullptr;
@@ -253,11 +254,14 @@ void CKernel::DrawMenu() {
     // (画面には出ないが、ネットワークの口の /screen.ppm では見える)
     const bool lost = ScreenLost();
     if (lost && canvas == nullptr) return;
-    u8* const base = canvas != nullptr ? canvas : shown;
+    u8* base = canvas != nullptr ? canvas : shown;
     // 下書きには前のメニューが残っているので、X68000 の画面はすべての行を写す
     if (canvas != nullptr) m_RowCache.valid = false;
     // X68000 が止まっていれば次のフレームは来ないので、効果の表は最後まで作る (ShowFrame())
     if (main != nullptr) ShowFrame(*main, m_pEmulator->paused(), canvas);
+    // フレームバッファが 2 枚 (hdmi_mode=) で下書きがなければ、いま写したほうに描く
+    shown = FrontBuffer();
+    if (canvas == nullptr) base = shown;
     // メニューの枠は X68000 の画面の外にもはみ出すので、前に描いた枠が残らないよう外側も塗り直す
     // 枠を写しているときは、枠の外を枠の絵にする (platform/bezel.h)
     if (main != nullptr && m_BezelShown != 0)
@@ -318,7 +322,7 @@ bool CKernel::DrawMenuMoved() {
     const platform::MenuPainter::Rect p = m_MenuPainter.panelRect();
     const int pw = p.x1 - p.x0, ph = p.y1 - p.y0;
     const bool lost = ScreenLost(); // DrawMenu() と同じ
-    u8* const shown = (u8*)(uintptr)fb->GetBuffer();
+    u8* const shown = FrontBuffer();
     for (int i = 0; i < n; i++) {
         const platform::MenuPainter::Rect& r = rects[i];
         for (int e = 0; e < eyes; e++) {
@@ -559,6 +563,12 @@ const char* CKernel::SavePadMap(const platform::PadMap& map, int slot) {
         const platform::PadMap* found = m_PadMaps.find(desc->idVendor, desc->idProduct, pad->GetInterfaceNumber());
         if (found == nullptr || (s != slot && found == m_PadMap[s] && !found->sameKey(map))) continue;
         m_PadMap[s] = found;
+        if (m_PadLayout[s] != nullptr) { // 表の並びはもう使わない
+            const platform::PadTraits traits = platform::padTraits(desc->idVendor, m_PadKnown[s], nullptr);
+            m_PadSony[s] = traits.sony;
+            m_PadNintendo[s] = traits.nintendo;
+            m_PadSticks[s] = traits.sticks;
+        }
         m_PadLayout[s] = nullptr;
         // pads.txt の割り当てがあるゲームパッドは、サイバースティックに使わない。次のレポートで決め直すまで、
         // 前の判定でアナログの値を渡さないようにする (メニューを閉じたときの ResumeCyberStick())。

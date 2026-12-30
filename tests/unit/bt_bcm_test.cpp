@@ -68,7 +68,7 @@ const Bytes kFirmware = {0x4C, 0xFC, 5, 1, 2, 3, 4, 5, 0x4C, 0xFC, 0, 0x4E, 0xFC
 
 void testNormal() {
     Env e;
-    const BtAddr addr = {{0x48, 0xB9, 0x10, 0x67, 0xCF, 0x2C}};
+    const BtAddr addr = {{0x0C, 0x0B, 0x0A, 0x00, 0x00, 0x02}};
     e.now = 1000;
     e.s.start(1000, 3000000, &addr);
     e.expect(0x0C03);
@@ -328,18 +328,17 @@ void testFailures() {
 
 // Pi 3 系のアドレスと、ファームウェアのファイル名 (#553)
 void testPi3Helpers() {
-    // raspi3b (3B): 有線 b8:27:eb:d2:a8:9c、Linux の hci0 は B8:27:EB:78:02:36
+    // 下 3 バイトだけが 0xAA との XOR になる。アドレスは作ったもの
     {
-        const uint8_t mac[6] = {0xb8, 0x27, 0xeb, 0xd2, 0xa8, 0x9c};
+        const uint8_t mac[6] = {0x02, 0x11, 0x22, 0x00, 0x00, 0x01};
         char text[18];
         btPi3AddressFromMac(mac).format(text);
-        CHECK_EQ(strcmp(text, "B8:27:EB:78:02:36"), 0);
+        CHECK_EQ(strcmp(text, "02:11:22:AA:AA:AB"), 0);
     }
-    // raspi3 (3B+): 有線 b8:27:eb:b0:c2:3f、hci0 は B8:27:EB:1A:68:95
     {
-        const uint8_t mac[6] = {0xb8, 0x27, 0xeb, 0xb0, 0xc2, 0x3f};
+        const uint8_t mac[6] = {0x02, 0x00, 0x00, 0x12, 0x34, 0x56};
         const BtAddr a = btPi3AddressFromMac(mac);
-        const uint8_t want[6] = {0x95, 0x68, 0x1a, 0xeb, 0x27, 0xb8};
+        const uint8_t want[6] = {0xFC, 0x9E, 0xB8, 0x00, 0x00, 0x02}; // 下位のバイトが先
         CHECK_EQ(memcmp(a.b, want, 6), 0);
     }
     char name[64];

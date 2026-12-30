@@ -5,11 +5,13 @@
 #include "host_nat.h"
 #include "test_check.h"
 
+#ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <string.h>
 #include <sys/socket.h>
+#endif
+#include <string.h>
 #include <unistd.h>
 #include <algorithm>
 
@@ -17,6 +19,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include "host_nat_test_win.h"
+#else
+using Sock = int;
+constexpr Sock kNoSock = -1;
+#endif
 
 namespace {
 
@@ -205,26 +213,26 @@ Seg waitData(HostNat& nat, uint32_t seq) {
 }
 
 // 127.0.0.1 の空いているポートに開いたソケット (type は SOCK_DGRAM か SOCK_STREAM)。port にポートを返す
-int localSocket(int type, unsigned& port) {
-    const int fd = socket(AF_INET, type, 0);
+Sock localSocket(int type, unsigned& port) {
+    const Sock fd = socket(AF_INET, type, 0);
     sockaddr_in a = {};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socklen_t l = sizeof a;
-    if (fd < 0 || bind(fd, (sockaddr*)&a, sizeof a) < 0 || getsockname(fd, (sockaddr*)&a, &l) < 0) return -1;
-    if (type == SOCK_STREAM && listen(fd, 4) < 0) return -1;
+    if (fd == kNoSock || bind(fd, (sockaddr*)&a, sizeof a) < 0 || getsockname(fd, (sockaddr*)&a, &l) < 0) return kNoSock;
+    if (type == SOCK_STREAM && listen(fd, 4) < 0) return kNoSock;
     port = ntohs(a.sin_port);
     return fd;
 }
-bool readable(int fd, int ms = 3000) {
+bool readable(Sock fd, int ms = 3000) {
     pollfd p = {fd, POLLIN, 0};
     return poll(&p, 1, ms) > 0;
 }
 // 待ち受けに来た接続のうち、ホストの側のポートが hostPort のもの (NAT の接続) を受け取る。待ち受けの列に知らない
 // 接続が先に並んでいても、取り違えない (取り違えると、試験がホストの側で閉じたり送ったりする相手がずれる。CI の
 // 機械で起きた)。知らない接続は、相手のポートを stderr に出して閉じる
-int acceptPort(int listener, unsigned hostPort) {
-    auto peerPort = [](int fd) -> unsigned {
+Sock acceptPort(Sock listener, unsigned hostPort) {
+    auto peerPort = [](Sock fd) -> unsigned {
         sockaddr_in a = {};
         socklen_t l = sizeof a;
         return getpeername(fd, (sockaddr*)&a, &l) == 0 ? ntohs(a.sin_port) : 0;
@@ -233,8 +241,8 @@ int acceptPort(int listener, unsigned hostPort) {
     for (;;) {
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - Clock::now()).count();
         if (left <= 0 || !readable(listener, (int)left)) break;
-        const int fd = accept(listener, nullptr, nullptr);
-        if (fd < 0) break;
+        const Sock fd = accept(listener, nullptr, nullptr);
+        if (fd == kNoSock) break;
         const unsigned peer = peerPort(fd);
         if (peer == hostPort) return fd;
         fprintf(stderr, "  acceptPort: ホストのポート %u の接続より先に、ポート %u からの接続が来た (閉じる)\n", hostPort,
@@ -243,16 +251,16 @@ int acceptPort(int listener, unsigned hostPort) {
     }
     const bool arrived = false; // 3 秒待っても、NAT の接続が待ち受けに来なかった
     CHECK_EQ(arrived, true);
-    return -1;
+    return kNoSock;
 }
 // NAT が X68000 のポート guestPort のためにつないだ接続を受け取る
-int acceptFor(HostNat& nat, int listener, unsigned guestPort) {
+Sock acceptFor(HostNat& nat, Sock listener, unsigned guestPort) {
     const unsigned hostPort = nat.hostPortForTest(guestPort);
     CHECK_EQ(hostPort != 0, true); // NAT の接続が生きているときに呼ぶ
     return acceptPort(listener, hostPort);
 }
 // NAT を動かしながら、fd から n バイト読む (届かなくなって 3 秒たてば、そこまでを返す)。相手が閉じたら eof を true にする
-std::string readHost(HostNat& nat, int fd, size_t n, bool* eof = nullptr, std::vector<Bytes>* seen = nullptr) {
+std::string readHost(HostNat& nat, Sock fd, size_t n, bool* eof = nullptr, std::vector<Bytes>* seen = nullptr) {
     std::string got;
     uint8_t dummy[2048];
     auto last = Clock::now();
@@ -660,9 +668,9 @@ void testDhcp() {
 
 void testUdp() {
     unsigned dnsPort = 0, echoPort = 0;
-    const int dnsFd = localSocket(SOCK_DGRAM, dnsPort);   // DNS サーバの代わり
-    const int echoFd = localSocket(SOCK_DGRAM, echoPort); // ホストの 127.0.0.1 で待つ UDP のサービス
-    CHECK_EQ(dnsFd >= 0 && echoFd >= 0, true);
+    const Sock dnsFd = localSocket(SOCK_DGRAM, dnsPort);   // DNS サーバの代わり
+    const Sock echoFd = localSocket(SOCK_DGRAM, echoPort); // ホストの 127.0.0.1 で待つ UDP のサービス
+    CHECK_EQ(dnsFd != kNoSock && echoFd != kNoSock, true);
     HostNat::Config cfg;
     cfg.dnsAddr = INADDR_LOOPBACK;
     cfg.dnsPort = (uint16_t)dnsPort;
@@ -670,7 +678,7 @@ void testUdp() {
     CHECK_EQ(nat.dnsAddr(), INADDR_LOOPBACK);
 
     struct Case {
-        int fd;
+        Sock fd;
         uint32_t dst;
         unsigned dport;
     } cases[] = {{dnsFd, kDns, 53}, {echoFd, kGw, echoPort}};
@@ -733,7 +741,7 @@ struct Guest {
         seq += (uint32_t)data.size() + ((flags & (SYN | FIN)) ? 1 : 0);
     }
     // SYN を送り、SYN+ACK を受け取って ACK を返す。ホストの側のソケットを返す
-    int open(int listener, int mss) {
+    Sock open(Sock listener, int mss) {
         const unsigned connects = nat.tcpConnectsForTest();
         send(SYN, "", mss);
         CHECK_EQ(nat.tcpConnectsForTest(), connects + 1); // SYN 1 つで、ホストの側へつなぎに行くのは 1 回
@@ -765,12 +773,12 @@ void finishGuest(Guest& g) {
 
 void testTcp() {
     unsigned port = 0;
-    const int listener = localSocket(SOCK_STREAM, port);
-    CHECK_EQ(listener >= 0, true);
+    const Sock listener = localSocket(SOCK_STREAM, port);
+    CHECK_EQ(listener != kNoSock, true);
     HostNat nat;
     Guest g = {nat, 50000, port, 1000, 0, 4096};
-    const int fd = g.open(listener, 1000);
-    CHECK_EQ(fd >= 0, true);
+    const Sock fd = g.open(listener, 1000);
+    CHECK_EQ(fd != kNoSock, true);
     CHECK_EQ(nat.tcpCount(), 1);
     CHECK_EQ(noFrame(nat, 50), true); // ACK には何も返さない
 
@@ -858,7 +866,7 @@ void testTcp() {
 
     // X68000 が先に閉じる: ホストが読み終わり (EOF) を見て、残りを送ってから閉じる
     Guest h = {nat, 50001, port, 7000, 0, 4096};
-    const int fd2 = h.open(listener, 0);
+    const Sock fd2 = h.open(listener, 0);
     h.send(FIN | ACK | PSH, "bye");
     s = waitTcp(nat);
     CHECK_EQ(s.ack, h.seq); // データと FIN の両方を受け取った
@@ -888,7 +896,7 @@ void testTcp() {
 
     // X68000 が RST を送ると、ホストの側も切れる
     Guest r = {nat, 50002, port, 9000, 0, 4096};
-    const int fd3 = r.open(listener, 0);
+    const Sock fd3 = r.open(listener, 0);
     CHECK_EQ(nat.tcpCount(), 1);
     r.send(RST);
     CHECK_EQ(nat.tcpCount(), 0);
@@ -900,7 +908,7 @@ void testTcp() {
     // ホストの相手が RST で切ると、X68000 にも RST を送る。X68000 がまだ ACK していないデータがあるときは、
     // ACK が来た所 (sndUna) と、送ったデータの先 (sndMax) の 2 つの番号で送る
     Guest q = {nat, 50003, port, 9500, 0, 4096};
-    const int fd4 = q.open(listener, 0);
+    const Sock fd4 = q.open(listener, 0);
     CHECK_EQ(::send(fd4, "0123456789", 10, 0), 10);
     s = waitData(nat, q.ack);
     CHECK_EQ(s.data == "0123456789", true); // ACK は返さない
@@ -927,7 +935,7 @@ void testTcp() {
     slowCfg.rtoMs = 5000;
     HostNat slow(slowCfg);
     Guest w = {slow, 50004, port, 9700, 0, 100};
-    const int fd5 = w.open(listener, 0);
+    const Sock fd5 = w.open(listener, 0);
     const std::string hundred(100, 'w');
     CHECK_EQ(::send(fd5, hundred.data(), 100, 0), 100);
     shutdown(fd5, SHUT_WR);
@@ -950,7 +958,7 @@ void testTcp() {
 
     // X68000 が小さい MSS (32) を知らせたら、それより大きいセグメントは送らない
     Guest m = {nat, 50005, port, 9900, 0, 4096};
-    const int fd6 = m.open(listener, 32);
+    const Sock fd6 = m.open(listener, 32);
     const std::string text(100, 'm');
     CHECK_EQ(::send(fd6, text.data(), 100, 0), 100);
     std::string gotM;
@@ -969,7 +977,7 @@ void testTcp() {
     // X68000 のウィンドウが 0 の間は、1 秒ごとに 1 バイトだけ送って確かめる。その 1 バイトを ACK せずにウィンドウを
     // 開くと、ACK された所から送り直す (2 バイト目からにはしない)
     Guest z = {slow, 50006, port, 9950, 0, 4096}; // 送り直しの RTO (5 秒) より前に送り直すことを見る
-    const int fd7 = z.open(listener, 0);
+    const Sock fd7 = z.open(listener, 0);
     z.wnd = 0;
     z.send(ACK);
     CHECK_EQ(::send(fd7, "abcdefghij", 10, 0), 10);
@@ -1022,7 +1030,7 @@ void testTcp() {
     // X68000 が確かめの 1 バイトを受け取った (ウィンドウが開いた知らせが届かなかった): その ACK を受け付け、次の確かめは
     // 2 バイト目から。データが尽きてホストの相手が閉じたら、FIN で確かめ、その ACK で閉じる
     Guest y = {slow, 50010, port, 9960, 0, 4096};
-    const int fd11 = y.open(listener, 0);
+    const Sock fd11 = y.open(listener, 0);
     y.wnd = 0;
     y.send(ACK);
     CHECK_EQ(::send(fd11, "ab", 2, 0), 2);
@@ -1050,7 +1058,7 @@ void testTcp() {
 
     // ホストの相手が、長くやり取りのなかった接続を閉じる: 片方が閉じたあとの期限はそこから数えるので、RST ではなく FIN
     Guest e = {nat, 50007, port, 9990, 0, 4096};
-    const int fd8 = e.open(listener, 0);
+    const Sock fd8 = e.open(listener, 0);
     CHECK_EQ(noFrame(nat, 50), true);
     nat.ageTcpForTest(3 * 60 * 1000); // 3 分やり取りがなかったことにする
     shutdown(fd8, SHUT_WR);
@@ -1064,7 +1072,7 @@ void testTcp() {
 
     // ホストの相手が閉じたあと、X68000 が 120 秒やり取りしなければ RST で切る
     Guest hc = {nat, 50009, port, 9998, 0, 4096};
-    const int fd10 = hc.open(listener, 0);
+    const Sock fd10 = hc.open(listener, 0);
     shutdown(fd10, SHUT_WR);
     s = waitData(nat, hc.ack);
     CHECK_EQ(s.flags, FIN | ACK);
@@ -1079,7 +1087,7 @@ void testTcp() {
 
     // ホストの相手への書き込みが進んでいる間は、やり取りがあると数える (X68000 が FIN まで送り終えて黙っていても切らない)
     Guest w2 = {nat, 50011, port, 9996, 0, 4096};
-    const int fd12 = w2.open(listener, 0);
+    const Sock fd12 = w2.open(listener, 0);
     CHECK_EQ(noFrame(nat, 50), true);
     nat.holdHostWrites(true);
     w2.send(ACK | PSH | FIN, "slow");
@@ -1101,7 +1109,7 @@ void testTcp() {
 
     // X68000 の keepalive (次の番号の 1 つ前の、データのない ACK) には ACK を返し、やり取りのない期限 (2 時間) を数え直す
     Guest k = {nat, 50008, port, 9995, 0, 4096};
-    const int fd9 = k.open(listener, 0);
+    const Sock fd9 = k.open(listener, 0);
     CHECK_EQ(noFrame(nat, 50), true);
     nat.ageTcpForTest(2 * 60 * 60 * 1000 - 10 * 1000); // 2 時間の 10 秒前
     sendFrame(nat, tcpFrame(kGw, k.sport, k.dport, k.seq - 1, k.ack, ACK, 4096, ""));
@@ -1119,7 +1127,7 @@ void testTcp() {
 // ACK を返さなければ、同じセグメントを送り直す (待つ時間を短くした NAT で確かめる)
 void testTcpRetransmit() {
     unsigned port = 0;
-    const int listener = localSocket(SOCK_STREAM, port);
+    const Sock listener = localSocket(SOCK_STREAM, port);
     HostNat::Config cfg;
     cfg.rtoMs = 100;
     HostNat nat(cfg);
@@ -1134,7 +1142,7 @@ void testTcpRetransmit() {
     CHECK_EQ(s.seq, iss);
     g.ack = iss + 1;
     g.send(ACK);
-    const int fd = acceptFor(nat, listener, g.sport);
+    const Sock fd = acceptFor(nat, listener, g.sport);
     // データに ACK を返さない: 同じ順序番号で 2 度、3 度と届く
     CHECK_EQ(::send(fd, "retx", 4, 0), 4);
     for (int i = 0; i < 3; i++) {
@@ -1166,12 +1174,12 @@ void testTcpRetransmit() {
 // 列は ARP の答えで詰まらせる (send() はすぐ答えを列に入れ、receive() は 1 つずつ取り出す)
 void testTcpRetransmitQueueFull() {
     unsigned port = 0;
-    const int listener = localSocket(SOCK_STREAM, port);
+    const Sock listener = localSocket(SOCK_STREAM, port);
     HostNat::Config cfg;
     cfg.rtoMs = 1; // 回数を数えていれば、2 秒ほどで 10 回を超えて切れる
     HostNat nat(cfg);
     Guest g = {nat, 50031, port, 3100, 0, 4096};
-    const int fd = g.open(listener, 1460);
+    const Sock fd = g.open(listener, 1460);
     CHECK_EQ(::send(fd, "full", 4, 0), 4);
     Seg s = waitData(nat, g.ack);
     CHECK_EQ(s.data == "full", true);
@@ -1205,10 +1213,10 @@ void testTcpRetransmitQueueFull() {
 // X68000 が RST で切った接続の、X68000 に渡す前のデータは渡さない
 void testTcpGuestRstDropsQueued() {
     unsigned port = 0;
-    const int listener = localSocket(SOCK_STREAM, port);
+    const Sock listener = localSocket(SOCK_STREAM, port);
     HostNat nat;
     Guest g = {nat, 50032, port, 3200, 0, 65535};
-    const int fd = g.open(listener, 1460);
+    const Sock fd = g.open(listener, 1460);
     CHECK_EQ(noFrame(nat, 50), true);
     const std::string big(4000, 'r');
     CHECK_EQ(::send(fd, big.data(), big.size(), 0), (ssize_t)big.size());
@@ -1243,7 +1251,7 @@ void testTcpRefused() {
     // 10.0.2.3 の 53 番のほか (DNS の転送先を 127.0.0.1 にして、そこで待ち受けていても、つながない)
     {
         unsigned open = 0;
-        const int listener = localSocket(SOCK_STREAM, open);
+        const Sock listener = localSocket(SOCK_STREAM, open);
         HostNat::Config cfg;
         cfg.dnsAddr = INADDR_LOOPBACK;
         HostNat dnsNat(cfg);
@@ -1268,10 +1276,10 @@ void testTcpRefused() {
 // 相手が読み始めたら、ウィンドウが開いたことを知らせ、全部が順に届く
 void testTcpBackPressure() {
     unsigned port = 0;
-    const int listener = localSocket(SOCK_STREAM, port);
+    const Sock listener = localSocket(SOCK_STREAM, port);
     HostNat nat;
     Guest g = {nat, 50020, port, 100, 0, 4096};
-    const int fd = g.open(listener, 1460);
+    const Sock fd = g.open(listener, 1460);
     std::string sent;
     unsigned wnd = 65535;
     const std::string chunk(1000, 'x');
@@ -1303,7 +1311,7 @@ void testTcpBackPressure() {
 }
 
 // fd に ms ミリ秒の間、何も届かないことを確かめる (NAT も動かす)
-bool hostSilent(HostNat& nat, int fd, int ms = 60) {
+bool hostSilent(HostNat& nat, Sock fd, int ms = 60) {
     uint8_t dummy[2048];
     const auto end = Clock::now() + std::chrono::milliseconds(ms);
     while (Clock::now() < end) {
@@ -1316,13 +1324,13 @@ bool hostSilent(HostNat& nat, int fd, int ms = 60) {
 // つながった接続に、古い SYN の複製、ウィンドウの外のセグメント、範囲の外の ACK が来ても、状態が変わらない
 void testTcpBadSegments() {
     unsigned port = 0;
-    const int listener = localSocket(SOCK_STREAM, port);
+    const Sock listener = localSocket(SOCK_STREAM, port);
     HostNat::Config cfg;
     cfg.rtoMs = 100;
     HostNat nat(cfg);
     Guest g = {nat, 50040, port, 20000, 0, 4096};
     const uint32_t isn = g.seq;
-    const int fd = g.open(listener, 1460);
+    const Sock fd = g.open(listener, 1460);
     g.send(ACK | PSH, "one");
     Seg s = waitTcp(nat);
     CHECK_EQ(s.ack, g.seq);
@@ -1398,7 +1406,7 @@ void testTcpBadSegments() {
     Seg r = waitTcp(nat);
     CHECK_EQ(r.flags, RST);
     CHECK_EQ(r.seq, s.seq + 77);
-    const int fd2 = acceptPort(listener, hHostPort);
+    const Sock fd2 = acceptPort(listener, hHostPort);
     CHECK_EQ(hostSilent(nat, fd2), true);
     close(fd2);
     close(listener);
@@ -1407,8 +1415,8 @@ void testTcpBadSegments() {
 // 1 バイト壊れたフレーム (チェックサムが合わない) は捨てる: 答えも返さず、ホストにも渡さず、接続も作らない
 void testChecksum() {
     unsigned udpPort = 0, tcpPort = 0;
-    const int udpFd = localSocket(SOCK_DGRAM, udpPort);
-    const int listener = localSocket(SOCK_STREAM, tcpPort);
+    const Sock udpFd = localSocket(SOCK_DGRAM, udpPort);
+    const Sock listener = localSocket(SOCK_STREAM, tcpPort);
     HostNat nat;
     auto corrupt = [](Bytes f, size_t at) {
         f[at] ^= 0x04;
@@ -1453,7 +1461,7 @@ void testChecksum() {
     CHECK_EQ(nat.tcpConnectsForTest(), connectsBefore); // つなぎに行っていない
     // つながった接続の壊れたデータ、壊れた RST: ACK も返さず、ホストにも渡さず、切れない
     Guest g = {nat, 50051, tcpPort, 41000, 0, 4096};
-    const int fd = g.open(listener, 1460);
+    const Sock fd = g.open(listener, 1460);
     sendFrame(nat, corrupt(tcpFrame(kGw, g.sport, g.dport, g.seq, g.ack, ACK | PSH, 4096, "hello"), 34 + 20 + 2));
     sendFrame(nat, corrupt(tcpFrame(kGw, g.sport, g.dport, g.seq, g.ack, RST, 4096, ""), 34 + 15));
     CHECK_EQ(noFrame(nat, 30), true);
@@ -1470,7 +1478,7 @@ void testChecksum() {
 // 範囲の外を読まず (ASan で見る)、答えも接続も作らない
 void testMalformed() {
     unsigned port = 0;
-    const int listener = localSocket(SOCK_STREAM, port);
+    const Sock listener = localSocket(SOCK_STREAM, port);
     HostNat nat;
     const Bytes syn = tcpFrame(kGw, 50060, port, 50000, 0, SYN, 4096, "", 1460);
     // 途中で切ったフレーム (イーサネットのヘッダだけ、IP のヘッダの途中、TCP のヘッダの途中) と、長すぎるフレーム
@@ -1576,8 +1584,8 @@ void testMalformed() {
 // 使わないまま時間がたったものは閉じる (TCP は X68000 に RST を送る)
 void testLimits() {
     unsigned udpPort = 0, tcpPort = 0;
-    const int udpFd = localSocket(SOCK_DGRAM, udpPort);
-    const int listener = localSocket(SOCK_STREAM, tcpPort);
+    const Sock udpFd = localSocket(SOCK_DGRAM, udpPort);
+    const Sock listener = localSocket(SOCK_STREAM, tcpPort);
     {
         HostNat nat;
         // 1 つ送るごとにホストの側で読む (まとめて送ると、OS の受信バッファで落ちることがある)
@@ -1601,7 +1609,7 @@ void testLimits() {
         // 追い出した組の、X68000 に渡す前の答えも捨てる
         {
             unsigned p3 = 0;
-            const int udp3 = localSocket(SOCK_DGRAM, p3);
+            const Sock udp3 = localSocket(SOCK_DGRAM, p3);
             HostNat n3;
             sendFrame(n3, udpFrame(HostNat::GATEWAY_MAC, kGuest, 41000, kGw, p3, Bytes(1, 1)));
             sockaddr_in f3 = {};
@@ -1621,7 +1629,7 @@ void testLimits() {
         }
 
         // TCP: 65 個目をつなぐと、いちばん古い接続に RST が届く
-        std::vector<int> fds;
+        std::vector<Sock> fds;
         std::vector<Guest> guests;
         for (unsigned i = 0; i < 64; i++) {
             guests.push_back(Guest{nat, 51000 + i, tcpPort, 1000 * (i + 1), 0, 4096});
@@ -1651,8 +1659,8 @@ void testLimits() {
         CHECK_EQ(staleData, 0);
         CHECK_EQ(sawSynAck, true);
         CHECK_EQ(nat.tcpCount(), 64);
-        for (int fd : fds) close(fd);
-        const int fdExtra = acceptFor(nat, listener, extra.sport);
+        for (Sock fd : fds) close(fd);
+        const Sock fdExtra = acceptFor(nat, listener, extra.sport);
         close(fdExtra);
     }
     {
@@ -1663,7 +1671,7 @@ void testLimits() {
         sendFrame(nat, udpFrame(HostNat::GATEWAY_MAC, kGuest, 43000, kGw, udpPort, Bytes(1, 7)));
         CHECK_EQ(nat.udpCount(), 1);
         Guest g = {nat, 52000, tcpPort, 5000, 0, 4096};
-        const int fd = g.open(listener, 1460);
+        const Sock fd = g.open(listener, 1460);
         const Seg s = waitTcp(nat); // 期限が来て RST が届く
         CHECK_EQ(s.flags, RST | ACK);
         CHECK_EQ(s.seq, g.ack);
@@ -1679,7 +1687,7 @@ void testLimits() {
         // X68000 を止めている間 (pump() が呼ばれない) に期限が過ぎた組は、そのあと届いた答えを X68000 に渡さずに閉じる。
         // X68000 が同じ組で送り直しても、古い組は使わない (新しいソケットから出る)
         unsigned port2 = 0;
-        const int udp2 = localSocket(SOCK_DGRAM, port2); // 前の試験の残りを読まないよう、別のソケット
+        const Sock udp2 = localSocket(SOCK_DGRAM, port2); // 前の試験の残りを読まないよう、別のソケット
         HostNat::Config cfg;
         cfg.udpIdleMs = 300;
         HostNat nat(cfg);
@@ -1719,7 +1727,7 @@ void testLimits() {
         // TCP も同じ: 期限の過ぎた接続に届いたものは渡さず、RST で閉じる (ホストから届いたとき、X68000 から届いたとき)
         HostNat nat;
         Guest a = {nat, 52100, tcpPort, 5100, 0, 4096};
-        const int fdA = a.open(listener, 1460);
+        const Sock fdA = a.open(listener, 1460);
         CHECK_EQ(noFrame(nat, 50), true);
         nat.ageTcpForTest(3 * 60 * 60 * 1000); // pump() を呼ばずに 3 時間たった
         CHECK_EQ(::send(fdA, "late", 4, 0), 4);
@@ -1731,7 +1739,7 @@ void testLimits() {
         close(fdA);
 
         Guest b = {nat, 52101, tcpPort, 5200, 0, 4096};
-        const int fdB = b.open(listener, 1460);
+        const Sock fdB = b.open(listener, 1460);
         CHECK_EQ(noFrame(nat, 50), true);
         nat.ageTcpForTest(3 * 60 * 60 * 1000);
         b.send(ACK | PSH, "late"); // pump() より先に X68000 から届く
@@ -1747,7 +1755,7 @@ void testLimits() {
 
         // 期限が過ぎる前に受け取って、X68000 に渡す前だったフレームも捨てる
         Guest q = {nat, 52102, tcpPort, 5300, 0, 65535};
-        const int fdQ = q.open(listener, 1460);
+        const Sock fdQ = q.open(listener, 1460);
         CHECK_EQ(noFrame(nat, 50), true);
         const std::string big(4000, 'q');
         CHECK_EQ(::send(fdQ, big.data(), big.size(), 0), (ssize_t)big.size());
@@ -1775,12 +1783,12 @@ void testLimits() {
 // reset() (ステートを読んだあと): 接続をすべて閉じる。X68000 が古い接続の続きを送ると RST を返し、新しい接続はつなげる
 void testReset() {
     unsigned udpPort = 0, tcpPort = 0;
-    const int udpFd = localSocket(SOCK_DGRAM, udpPort);
-    const int listener = localSocket(SOCK_STREAM, tcpPort);
+    const Sock udpFd = localSocket(SOCK_DGRAM, udpPort);
+    const Sock listener = localSocket(SOCK_STREAM, tcpPort);
     HostNat nat;
     sendFrame(nat, udpFrame(HostNat::GATEWAY_MAC, kGuest, 44000, kGw, udpPort, Bytes(1, 7)));
     Guest g = {nat, 53000, tcpPort, 5000, 0, 4096};
-    const int fd = g.open(listener, 1460);
+    const Sock fd = g.open(listener, 1460);
     CHECK_EQ(::send(fd, "queued", 6, 0), 6);
     Seg s = waitData(nat, g.ack); // 1 つ受け取り、ACK は返さない (送り直しが待っている状態)
     CHECK_EQ(s.data == "queued", true);
@@ -1813,7 +1821,7 @@ void testReset() {
     CHECK_EQ(s.seq, g.ack);
     // 同じポートから、新しくつなげる
     Guest h = {nat, 53000, tcpPort, 900000, 0, 4096};
-    const int fd2 = h.open(listener, 1460);
+    const Sock fd2 = h.open(listener, 1460);
     h.send(ACK | PSH, "fresh");
     CHECK_EQ(readHost(nat, fd2, 5) == "fresh", true);
     close(fd2);
@@ -1825,10 +1833,10 @@ void testReset() {
 // データがウィンドウの残りをちょうど埋めたときの FIN と、ウィンドウが 0 のときの FIN は、ACK しない
 void testTcpFinWindow() {
     unsigned port = 0;
-    const int listener = localSocket(SOCK_STREAM, port);
+    const Sock listener = localSocket(SOCK_STREAM, port);
     HostNat nat;
     Guest g = {nat, 50070, port, 100, 0, 4096};
-    const int fd = g.open(listener, 1460);
+    const Sock fd = g.open(listener, 1460);
     // NAT がホストのソケットに書くのを止めて送り、NAT のバッファ (32768 バイト) を残り 768 バイトまで埋める
     nat.holdHostWrites(true);
     std::string sent;
@@ -1890,12 +1898,12 @@ void testTcpFinWindow() {
 // ウィンドウの判定の計算があふれないこと (次のシーケンス番号から 0x7fffffff 先のデータ)
 void testTcpSeqWrap() {
     unsigned port = 0;
-    const int listener = localSocket(SOCK_STREAM, port);
+    const Sock listener = localSocket(SOCK_STREAM, port);
     HostNat::Config cfg;
     cfg.firstIss = 0xfffffff8;
     HostNat nat(cfg);
     Guest g = {nat, 50080, port, 0xfffffffa, 0, 4096};
-    const int fd = g.open(listener, 1460);
+    const Sock fd = g.open(listener, 1460);
     CHECK_EQ(g.ack, 0xfffffff9);
     CHECK_EQ(g.seq, 0xfffffffb);
     // X68000 -> ホスト: 10 バイトで 0 をまたぐ
@@ -1949,7 +1957,7 @@ void testTcpSeqWrap() {
 
     // X68000 の FIN が 0xffffffff にあるとき (FIN の次が 0)
     Guest h = {nat, 50081, port, 0xfffffffb, 0, 4096};
-    const int fd2 = h.open(listener, 1460);
+    const Sock fd2 = h.open(listener, 1460);
     h.send(ACK | PSH | FIN, "abc"); // データ 0xfffffffc-0xfffffffe、FIN 0xffffffff
     CHECK_EQ(h.seq, 0);
     s = waitTcp(nat);

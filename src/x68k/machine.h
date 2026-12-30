@@ -45,6 +45,7 @@
 #include <stdint.h>
 
 #include "m68k/cpu020.h"
+#include "x68k/cpu32.h"
 #include "platform/hdmi_rate.h"
 #include "yac68k/m68k.h"
 #include "x68k/devices.h"
@@ -71,6 +72,8 @@
 #include "x68k/video.h"
 
 namespace x68k {
+
+class YacCpu32;
 
 class StateIO;
 
@@ -120,6 +123,65 @@ struct Config {
 
     // CPU。M68030 なら X68030 (68030 と 68882)
     m68k::CpuModel cpuModel = m68k::CpuModel::M68000;
+    // 68030 のコア。前のコア (m68k/cpu020.h) か yac68k (x68k/yac_cpu32.h。#723)。比べ終わるまで選べるようにしておく
+    enum class Cpu32Core : uint8_t { PREV, YAC };
+    Cpu32Core cpu32Core = Cpu32Core::PREV;
+    // yac68k の 68030 で足す待ち (68030 のクロック数): 32 ビットのメモリの読み、書き、VRAM (16 ビットのバス 1 回) の読み、書き、
+    // 68882 のレジスタの読み書き 1 回。X68030 Compact の実機で命令の時間を測った結果 (#709) から決めた値で、資料の値ではない:
+    // - VRAM の 6 は、GVRAM の読み書き .W (12.3、10.2 クロック) から (測定)
+    // - 68882 の 6 は、1 回ずつは測れないので、FNOP、FMOVE などの命令の時間の合計の差が小さくなる値 (推定)
+    // - メモリの 0 は、続いた番地の読み書きから (測定)。離れた 2 か所を交互に使うと、実機はもう 4 クロックほど長い (DRAM の行の
+    //   切り替えとみられる)。固定の待ちでは両方に合わないので、入れていない
+    uint8_t wait030[5] = {0, 0, 6, 6, 6};
+    // yac68k の 68060 で、バスサイクル 1 回にかける時間 (ns)。実機の 060turbo で測った値ではない (下の ESTIMATE)。最短のバスサイクル
+    // より短い値は、最短になる。書きは続けて書くときの 1 回、burst はラインの 2 本目から 4 本目の 1 本、vram は 16 ビット 1 回
+    struct Wait060 {
+        int mainRead, mainWrite, mainBurst;    // 本体のメモリと ROM
+        int localRead, localWrite, localBurst; // ローカルメモリ
+        int vram;                              // グラフィック VRAM とテキスト VRAM (busWait060 の分を含む)
+    };
+    // 推定の値。本体の読みは si.r の、キャッシュを切ったときの速さが 060turbo の実機の表示に近くなる値、書きと VRAM は
+    // X68030 の実機で測った時間、ローカルメモリと burst は根拠になる測定がない
+    static constexpr Wait060 WAIT060_ESTIMATE = {190, 180, 80, 120, 120, 40, 290};
+    // どこも最短のバスサイクルで終わる (比べるときのため)
+    static constexpr Wait060 WAIT060_NONE = {0, 0, 0, 0, 0, 0, 0};
+    Wait060 wait060 = WAIT060_ESTIMATE;
+    // yac68k の 68060 が、読み終えた命令を置くメモリ (KB)。256 より小さければ使わない。結果は変わらず、速さだけが変わる
+    uint32_t yac060BlockKB = 16384;
+    // 使えるメモリが room バイトのときに yac060BlockKB に入れる値。want から半分ずつ減らし、256 より小さくなれば 0
+    static constexpr uint32_t yac060BlockKBFor(uint32_t want, uint64_t room) {
+        while (want >= 256 && (uint64_t)want * 1024 > room) want /= 2;
+        return want >= 256 ? want : 0;
+    }
+    // MFP の読み書き 1 回に足す時間 (ns)。読みの .B が 25.1 クロックになる値 (測定)。書きは測っていないので、読みと同じにした (推定)
+    static constexpr int MFP_WAIT030_NS = 760;
+    // 68030 / 68060 のコアを選ぶ。busArea の値も変える (68030 は MFP、68060 は VRAM) ので、busArea を書き換える前に呼ぶ
+    void setCpu32Core(Cpu32Core core) {
+        // yac68k から戻すときは、setBusSync() が決めた値に戻す (MFP だけの値はなく、RTC と同じ。VRAM は既定では待たせない)
+        if (cpu32Core == Cpu32Core::YAC && core != cpu32Core && cpuModel == m68k::CpuModel::M68030) busArea[BUS_AREA_MFP] = busArea[BUS_AREA_RTC];
+        if (cpu32Core == Cpu32Core::YAC && core != cpu32Core && cpuModel == m68k::CpuModel::M68060) busArea[BUS_AREA_GVRAM] = busArea[BUS_AREA_TVRAM] = BusAreaTiming();
+        cpu32Core = core;
+        setMfpWait030();
+        setVramWait060();
+    }
+    void setWait060(const Wait060& w) { // setCpu() と setCpu32Core() の前でも後でもよい。busArea を書き換える前に呼ぶ
+        wait060 = w;
+        setVramWait060();
+    }
+    // setBusSync() が表を作り直したあとにも呼ぶ。yac68k の 68060 の、VRAM の読み書き 1 回に足す時間。前のコアの表は変えない (setBusSync() が決めた値のまま)
+    void setVramWait060() {
+        if (cpuModel != m68k::CpuModel::M68060 || cpu32Core != Cpu32Core::YAC) return;
+        BusTiming t;
+        t.pre = wait060.vram > 120 ? wait060.vram - 120 : 0; // busWait060 (120ns) が先に入る
+        busArea[BUS_AREA_GVRAM].read = busArea[BUS_AREA_GVRAM].write = t;
+        busArea[BUS_AREA_TVRAM].read = busArea[BUS_AREA_TVRAM].write = t;
+    }
+    void setMfpWait030() { // setBusSync() が表を作り直したあとにも呼ぶ
+        if (cpu32Core != Cpu32Core::YAC || cpuModel != m68k::CpuModel::M68030) return;
+        BusTiming t;
+        t.pre = MFP_WAIT030_NS;
+        busArea[BUS_AREA_MFP].read = busArea[BUS_AREA_MFP].write = t;
+    }
     bool fpu030 = true; // X68030 に 68882 があるか。false なら FPU の命令は F ライン例外になる (MMU はそのまま)
     // X68030 のハイメモリ (TS-6BE16 相当。$01000000 から。0 ならなし)。1MB 単位、最大 16MB。
     // 68000 (アドレスが 24 ビット) と 060turbo では使わない (Machine が 0 にする)
@@ -309,7 +371,9 @@ struct Config {
             // 060turbo では、この前に busWait060 (最短のバスサイクルの 120ns) が入るので、その分を引く
             opm.pre = OPM_ACCESS_NS - (cpuModel == m68k::CpuModel::M68030 ? 0 : 120);
             busArea[BUS_AREA_OPM].read = busArea[BUS_AREA_OPM].write = opm;
+            setMfpWait030();
         }
+        if (ns <= 0 || !(areas & BUS_SYNC_VRAM)) setVramWait060();
     }
     // スプライト ($EB0000-$EBFFFF) の読み書きも I/O と同じ 1.6 マイクロ秒ごとの区切りにそろえるか (既定はそろえない)。
     // 表を既定の値に作り直すので、setCpu() のあと、busArea を書き換える前に呼ぶ。68000 では何もしない
@@ -452,7 +516,7 @@ public:
         // 拡張メモリの大きさは、その機種にないものをコンストラクタが 0 にしている
         if (config_.highMemSize != 0 && highMem_ == nullptr) return false;
         if (config_.localMemSize != 0 && localMem_ == nullptr) return false;
-        return cpu020_ != nullptr || config_.cpuModel == m68k::CpuModel::M68000;
+        return cpu020_ || config_.cpuModel == m68k::CpuModel::M68000;
     }
 
     // ROM を渡す。大きさが違えば false
@@ -594,12 +658,18 @@ public:
 
     // 68000 のコア。X68030 のときは動いていないので、下の cycles() などを使う
     m68k::Cpu& cpu() { return cpu_; }
-    m68k::Cpu020* cpu020() { return cpu020_; } // 68030 / 68060 のコア。68000 の機種では nullptr
+#ifndef PIX68K_NO_CPU020
+    m68k::Cpu020* cpu020() { return cpu020_ ? cpu020_.prev() : nullptr; } // 68030 / 68060 の前のコア。使っていなければ nullptr
+    YacCpu32* yacCpu32() { return cpu020_ ? cpu020_.yac() : nullptr; }    // yac68k の 68030。使っていなければ nullptr
+#else
+    m68k::Cpu020* cpu020() { return nullptr; }
+    YacCpu32* yacCpu32() { return nullptr; }
+#endif
     // 今の時刻 (動いている CPU のサイクル数)
     // (68000 を速さ 100 以外で動かしている間は、CPU が進めたサイクル数を X68000 のクロックに直した値。scaledCycles())
     uint64_t cycles() const {
 #ifndef PIX68K_NO_CPU020
-        if (use020()) return cpu020_->cycles();
+        if (use020()) return cpu020_.cycles();
 #endif
         return inScaledSlice_ ? scaledCycles() : cpu_.cycles();
     }
@@ -607,7 +677,7 @@ public:
     void setRegisters(const m68k::Registers& r);
     bool halted() const {
 #ifndef PIX68K_NO_CPU020
-        if (use020()) return cpu020_->halted();
+        if (use020()) return cpu020_.halted();
 #endif
         return cpu_.halted();
     }
@@ -717,10 +787,40 @@ public:
     int interruptAck(int level) override;
     void resetDevices() override;
 
+    // yac68k の 68060 のデータキャッシュは、書いた値をメモリに出さずに持っていることがある。ほかの CPU では、下のどれも
+    // メモリをそのまま読み書きするのと同じ。
+    // cpuSnoopRead(): DMAC が物理番地 addr から n バイトを読む前に呼ぶ (キャッシュの値をメモリに出す)。
+    // cpuSnoopWrite(): CPU のほか (DMAC、ホスト) が書く前に呼ぶ (キャッシュから消す)。
+    // ホストが見るだけのときは peekRam() か peek8() を使う。キャッシュの新しい値を返し、キャッシュの状態は変えない
+    void cpuSnoopRead(uint32_t addr, uint32_t n) {
+        if (snoop060_) snoopSlow(addr, n, false);
+    }
+    void cpuSnoopWrite(uint32_t addr, uint32_t n) {
+        if (snoop060_) snoopSlow(addr, n, true);
+    }
+
+    // 本体の RAM の addr から n バイトを dst に写す。addr + n は RAM の大きさまで
+    void peekRam(uint32_t addr, uint8_t* dst, uint32_t n) {
+        memcpy(dst, ram_ + addr, n);
+        if (snoop060_) peekSlow(addr, dst, n);
+    }
+
     // バスエラーを起こさずに読む (デバッガ、テスト用)。読めない場所は ok = false
     uint8_t peek8(uint32_t addr, bool& ok);
+    // 68030 (yac68k) の変換の表が、直接読み書きするページの外 (SRAM など) にあるとき、Cpu::translate() が読む
+    bool peek32(uint32_t addr, int fc, uint32_t& value) override;
+    // CPU がファンクションコード fc で物理番地 addr の 1 語を読むときの値を、バスエラーを起こさずに読む。ハイメモリと、本体の
+    // スーパーバイザ保護も見る。CPU が読むとバスエラーになる番地と、デバイスのレジスタは false
+    bool peekWord(uint32_t addr, int fc, uint16_t& value);
 
 private:
+    bool snoop060_ = false; // yac68k の 68060 を使っている
+    void snoopSlow(uint32_t addr, uint32_t n, bool write);
+    void peekSlow(uint32_t addr, uint8_t* dst, uint32_t n);
+    void dropCpuCaches(); // キャッシュの中身をメモリに出してから、空にする
+#ifndef PIX68K_NO_CPU020
+    YacCpu32::Waits060 yacWaits060() const;
+#endif
     // 読み書きの結果。BUS_ERROR ならバスエラー
     static constexpr int BUS_ERROR = -1;
     int readByte(uint32_t addr, int fc);
@@ -749,7 +849,7 @@ private:
     }
     // 68030 / 68060 のコアが動いている機種か。機種ではなくポインタを見る (確保に失敗したときに nullptr を使わないように)。
     // コアのないビルドでは定数の false になり、コンパイラが 68030 の側を消せる
-    bool use020() const { return Config::has020() && cpu020_ != nullptr; }
+    bool use020() const { return Config::has020() && cpu020_; }
     [[noreturn]] void busError(uint32_t addr, bool write, int fc);
     void setFastPage(bool supervisor, int page, const uint8_t* read, uint8_t* write);
     void patchIplFor060();
@@ -770,11 +870,11 @@ private:
                 const BusWaitSub& w = busWaitSub_[area][write];
                 uint64_t add = w.pre;
                 if (w.period) {
-                    const uint64_t r = (cpu020_->subCycles() + add) % w.period;
+                    const uint64_t r = (cpu020_.subCycles() + add) % w.period;
                     if (r) add += w.period - r;
                 }
                 add += w.post;
-                if (add) cpu020_->addSubCycles(add);
+                if (add) cpu020_.addSubCycles(add);
             }
 #endif
             return;
@@ -822,7 +922,7 @@ private:
     // タイマの設定が変わった: 走っている CPU を今の命令で止め、周辺機器を次に進める時刻を決め直す (68030 / 68060 だけ)
     void timersChanged() {
 #ifndef PIX68K_NO_CPU020
-        if (cpu020_) cpu020_->endRun();
+        if (cpu020_) cpu020_.endRun();
 #endif
     }
     void syncMidi(uint64_t now); // MIDI ボードを now まで進め、送り終えたバイトを Sound に渡す
@@ -945,7 +1045,7 @@ private:
     // ここから下のメンバは、68000 の機種の基本の構成では使わないか、使っても回数が少ないものなので最後に置く。
     // 前に置くと、68000 の機種で頻繁に使う上のメンバの位置 (キャッシュラインとの重なり方) が変わり、速さが変わることがある。
     // 68030 / 68060 のコアと、CPU が直接読み書きする拡張メモリ
-    m68k::Cpu020* cpu020_ = nullptr;
+    Cpu32 cpu020_;
     uint8_t* highMem_ = nullptr;
     uint8_t* localMem_ = nullptr; // 060turbo のローカルメモリ
 

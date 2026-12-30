@@ -26,6 +26,7 @@ if(PIX68K_BUILD_CPU020)
   target_sources(m68k PRIVATE ${PIX68K_CORE_ROOT}/src/m68k/cpu020.cpp ${PIX68K_CORE_ROOT}/src/m68k/fpu.cpp
     ${PIX68K_CORE_ROOT}/src/m68k/fpu_core.cpp ${PIX68K_CORE_ROOT}/src/m68k/fpu_xfloat.cpp
     ${PIX68K_CORE_ROOT}/src/m68k/fpu_trans.cpp ${PIX68K_CORE_ROOT}/src/m68k/fpu_decimal.cpp)
+  target_compile_definitions(m68k PUBLIC YAC68K_WITH_68030 YAC68K_WITH_68060)
 else()
   target_compile_definitions(m68k PUBLIC PIX68K_NO_CPU020)
 endif()
@@ -41,9 +42,21 @@ add_library(x68k STATIC ${PIX68K_CORE_ROOT}/src/x68k/machine.cpp ${PIX68K_CORE_R
 # 数値演算プロセッサボードの MC68881 は yac68k のもの (yac68k/mc68881.h)。m68k ライブラリには同じ名前の fpu.cpp があるので、
 # ボードと同じライブラリに入れる
 if(PIX68K_BUILD_FPU_BOARD)
-  target_sources(x68k PRIVATE ${PIX68K_CORE_ROOT}/src/x68k/fpu_board.cpp ${YAC68K_MC68881_SOURCES})
+  target_sources(x68k PRIVATE ${PIX68K_CORE_ROOT}/src/x68k/fpu_board.cpp)
 else()
   target_compile_definitions(x68k PUBLIC PIX68K_NO_FPU_BOARD)
+endif()
+# yac68k の 68030 (#723) の 68882 も同じクラス
+if(PIX68K_BUILD_CPU020)
+  target_sources(x68k PRIVATE ${PIX68K_CORE_ROOT}/src/x68k/yac_cpu32.cpp ${PIX68K_CORE_ROOT}/src/x68k/yac_cpu32_state.cpp)
+endif()
+if(PIX68K_BUILD_CPU020 OR PIX68K_BUILD_FPU_BOARD)
+  set(PIX68K_YAC_FPU ${YAC68K_MC68881_SOURCES})
+  if(PIX68K_BUILD_CPU020) # 68060 の内蔵 FPU。68881 と同じファイルがある
+    list(APPEND PIX68K_YAC_FPU ${YAC68K_FPU_060_SOURCES})
+    list(REMOVE_DUPLICATES PIX68K_YAC_FPU)
+  endif()
+  target_sources(x68k PRIVATE ${PIX68K_YAC_FPU})
 endif()
 target_include_directories(x68k PUBLIC "${PIX68K_CORE_ROOT}/src")
 # -fcheck-new: new が 0 を返す環境 (Circle) で、確保の失敗を Machine::ok() で返すため

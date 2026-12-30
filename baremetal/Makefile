@@ -6,11 +6,12 @@ PIX68K_SRC ?= ../src
 
 # 数値演算プロセッサボード (x68k/fpu_board.h)。MC68881 は yac68k のもの。PIX68K_FPU_BOARD=0 のときは、ボードごと入れない
 # (Pi 1 と Pi 2 版。tools/build_baremetal.sh がそう呼ぶ)
+YAC68K_FPU_OBJS = yac68k_fpu.o yac68k_fpu_arith.o yac68k_fpu_clocks.o yac68k_fpu_decimal.o \
+	yac68k_fpu_functions.o yac68k_fpu_registers.o yac68k_mc68881.o
 ifeq ($(strip $(PIX68K_FPU_BOARD)),0)
 DEFINE	+= -DPIX68K_NO_FPU_BOARD
 else
-FPU_BOARD_OBJS = x68k_fpu_board.o yac68k_fpu.o yac68k_fpu_arith.o yac68k_fpu_clocks.o yac68k_fpu_decimal.o \
-	yac68k_fpu_functions.o yac68k_fpu_registers.o yac68k_mc68881.o
+FPU_BOARD_OBJS = x68k_fpu_board.o $(YAC68K_FPU_OBJS)
 endif
 
 # X68000 本体 (src/x68k)
@@ -19,7 +20,7 @@ X68K_OBJS = x68k_machine.o x68k_mfp.o x68k_rtc.o x68k_video.o x68k_devices.o x68
 	x68k_scc.o x68k_mouse.o x68k_ppi.o x68k_sasi.o x68k_spc.o x68k_scsi_disk.o x68k_cd_drive.o x68k_opm.o x68k_adpcm.o x68k_sound.o x68k_video_replay.o x68k_sound_replay.o x68k_state.o \
 	x68k_ts6bga.o $(FPU_BOARD_OBJS) x68k_mercury.o x68k_opn3.o x68k_neptune.o x68k_ym3802.o
 
-OBJS	= main.o mem_fast.o single_core.o kernel.o emulator.o machine_run.o hdmi_rate.o machine_menu.o boot_menu.o update_menu.o wifi_menu.o config_switch.o bt_pads.o bt_menu.o bt_uart_pl011.o bt_uart_2712.o net_bridge.o host_net.o mdns_task.o fuk_usb.o usb_removing.o usb_midi_out.o usb_audio.o pi5_fan.o m68k.o yac68k_m68k_state.o $(X68K_OBJS) \
+OBJS	= main.o mem_fast.o single_core.o kernel.o emulator.o machine_run.o hdmi_rate.o hdmi_mode.o hdmi_signal.o machine_menu.o boot_menu.o update_menu.o wifi_menu.o config_switch.o bt_pads.o bt_menu.o bt_uart_pl011.o bt_uart_2712.o net_bridge.o host_net.o mdns_task.o fuk_usb.o usb_removing.o usb_midi_out.o usb_audio.o pi5_fan.o m68k.o yac68k_m68k_state.o $(X68K_OBJS) \
 	platform_sf2_synth.o platform_mt32_synth.o munt_libc.o $(MUNT_OBJS) platform_sc55_synth.o $(NUKED_OBJS)
 
 # MT-32 の音源 Munt (external/munt、LGPL 2.1 以降)。ソースは変えずに、C++ の標準ライブラリと libm のかわりに
@@ -45,6 +46,12 @@ NUKED_INCLUDE = -I $(NUKED_DIR) -I $(PIX68K_SRC)/platform/sc55_shim -I shim_sc55
 # 68030 / 68060 のコアと FPU (X68030、060turbo)。PIX68K_CPU020=1 のときだけ入れる (tools/build_baremetal.sh は既定で入れる。PIX68K_CPU020=0 なら入れず、68000 だけになる)
 ifeq ($(strip $(PIX68K_CPU020)),1)
 OBJS	+= m68k_cpu020.o m68k_fpu.o m68k_fpu_core.o m68k_fpu_xfloat.o m68k_fpu_trans.o m68k_fpu_decimal.o
+# yac68k の 68030 と 68882、68060 (cpu32_core=yac68k)。68882 は数値演算プロセッサボードと同じもの
+DEFINE	+= -DYAC68K_WITH_68030 -DYAC68K_WITH_68060
+OBJS	+= x68k_yac_cpu32.o x68k_yac_cpu32_state.o yac68k_fpu_060.o yac68k_m68060_fpu.o
+ifeq ($(strip $(PIX68K_FPU_BOARD)),0)
+OBJS	+= $(YAC68K_FPU_OBJS)
+endif
 else
 DEFINE	+= -DPIX68K_NO_CPU020
 endif

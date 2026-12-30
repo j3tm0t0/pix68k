@@ -45,7 +45,7 @@ class Machine;
 class Sound;
 class Video;
 
-static constexpr uint32_t STATE_VERSION = 35; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
+static constexpr uint32_t STATE_VERSION = 36; // 3: 拡張ボード (+60 と、中身の最後のボードの状態) を足した
                                              // 4: SPC の、TEMP に入れるバイトの読み込みを待っているか (Spc::tempPending_)
                                              // 5: 68000 の速さを変えて動かしたときの時間の端数 (Machine::speedFrac_)
                                              // 6: 68000 のバスのウェイトと DRAM リフレッシュの端数 (Machine の TIME の最後)
@@ -67,6 +67,8 @@ static constexpr uint32_t STATE_VERSION = 35; // 3: 拡張ボード (+60 と、�
                                              //     1/12800 サイクル (Cpu020::SUB) になった。14 までは読むときに 16 倍する
                                              // 16: 2 枚目の数値演算プロセッサボード ($E9E080)。+60 の bit4 と、中身の "FPU2"
                                              //     (1 枚目の "FPUB" の次。2 枚目があるときだけ)。0 枚か 1 枚なら並びは 15 と同じ
+// 36: 68030 / 68060 の状態の前に、どちらのコアのステートか (1 バイト。0 前のコア、1 yac68k。#723)。1 のときの並びは
+//     yac_cpu32_state.cpp。35 までと 0 は、yac68k の 68030 でも読める (キャッシュと ATC は空で始める)。1 は前のコアでは読めない
 // 35: グラフィックの高速クリアで、全部を消してあるか (1 バイト) と、今のラスタで消す範囲 (8 バイト) を、"VID" の残りの垂直表示期間の数の
 //     次に足した (Video::state())。34 までは始まりで全部を消していたので、実行中のものを読んだら「消してある」にし、もう消さずに
 //     終わりを待つ
@@ -110,6 +112,7 @@ static constexpr uint32_t STATE_VERSION = 35; // 3: 拡張ボード (+60 と、�
 //     18 までを読んだら、YMF288 はリセットしたときの状態にする
 // 18: TS-6BGA の BitBLT host 転送の途中の入力位置とDWORD FIFO。
 // 17: TS-6BGA の VRAM とレジスタ、+60 の bit5 (接続) と bit6 ($EF0000)。
+static constexpr uint32_t STATE_CPU32_YAC = 36; // 68030 / 68060: どちらのコアのステートか
 static constexpr uint32_t STATE_REWRITTEN_SCSI = 12;
 static constexpr uint32_t STATE_CONTRAST = 22;
 static constexpr uint32_t STATE_SPRITE_RAM = 23;
@@ -229,6 +232,12 @@ public:
     bool applying() const { return mode_ == LOAD; }
     bool ok() const { return ok_; }
     size_t pos() const { return pos_; }
+    // 同じファイルを at から LOAD で読むもの。CHECK の間に、Machine の外に作ったものへ読んで、使えるかを確かめるため
+    StateIO loadFrom(size_t at) const {
+        StateIO s(LOAD, buf_, cap_, version_);
+        s.pos_ = at;
+        return s;
+    }
     void countFullMemory() { fullMemory_ = true; }
     void fail() { ok_ = false; }
     // 理由を付けて読むのをやめる (loadState() のエラーの文になる。最初の理由だけを残す)

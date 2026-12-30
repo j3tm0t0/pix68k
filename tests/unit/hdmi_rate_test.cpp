@@ -1,9 +1,7 @@
-// src/platform/hdmi_rate.h のテスト: 画面モードの周期から timings を作る計算、Set timing の値の並び、切り替えるかの判定
+// src/platform/hdmi_rate.h のテスト: 画面モードの周期から timings を作る計算、切り替えるかの判定
 #include "platform/hdmi_rate.h"
 #include "platform/vsync_lock.h"
 #include "test_check.h"
-
-#include <string.h>
 
 namespace {
 
@@ -71,40 +69,62 @@ void testTimings() {
     CHECK_EQ(z.periodNs(), 0u);
 }
 
+// Pi 2〜4 のファームウェアに渡す 36 バイト (並びは docs の表。期待する値は手で計算した)
 void testPack() {
-    printf("pack\n");
-    // Pi 4 の実機で 60Hz → 55.46Hz に切り替えられた値 (#504 の段階 1)
-    static const uint8_t kTim137[platform::kHdmiSetTimingSize] = {
-        0x02, 0x00, 0x00, 0x00, 0x2a, 0x18, 0x02, 0x00, 0x80, 0x07, 0xd8, 0x07, 0x04, 0x08, 0x98, 0x08, 0x00, 0x00,
-        0x38, 0x04, 0x3c, 0x04, 0x41, 0x04, 0x65, 0x04, 0x00, 0x00, 0x37, 0x00, 0x00, 0x00, 0x23, 0x00, 0x00, 0x00};
+    printf("timing request\n");
+    static_assert(platform::kHdmiTimingRequestSize == 36, "the firmware expects 36 bytes");
+    uint8_t out[38];
+    auto same = [&](const uint8_t* want) {
+        bool ok = out[0] == 0xa5 && out[37] == 0xa5; // 前と後ろを書かない
+        for (unsigned i = 0; i < 36; i++) ok = ok && out[1 + i] == want[i];
+        return ok;
+    };
+    auto pack = [&](const HdmiTimings& t, uint8_t display) {
+        for (uint8_t& b : out) b = 0xa5;
+        return platform::hdmiPackTimingRequest(t, display, out + 1);
+    };
     HdmiTimings t;
     CHECK_EQ(platform::hdmiTimingsForPeriod(1920, 1080, k31k, t), true);
-    uint8_t out[platform::kHdmiSetTimingSize];
-    memset(out, 0xee, sizeof out);
-    platform::hdmiPackSetTiming(t, 2, out);
-    CHECK_EQ(memcmp(out, kTim137, sizeof out), 0);
-    // 60Hz: クロック 148500 (0x00024414)、vrefresh 60
-    CHECK_EQ(platform::hdmiTimingsForPeriod(1920, 1080, 16666667, t), true);
-    platform::hdmiPackSetTiming(t, 7, out);
-    CHECK_EQ(out[0], 7);
-    CHECK_EQ(out[4], 0x14);
-    CHECK_EQ(out[5], 0x44);
-    CHECK_EQ(out[6], 0x02);
-    CHECK_EQ(out[28], 60);
-    // vrefresh は四捨五入: 61.46Hz は 61、55.46Hz は 55、49.6Hz は 50
-    CHECK_EQ(platform::hdmiTimingsForPeriod(1920, 1080, k15k, t), true);
-    platform::hdmiPackSetTiming(t, 2, out);
-    CHECK_EQ(out[28], 61);
-    CHECK_EQ(platform::hdmiTimingsForPeriod(1920, 1080, 20161290, t), true);
-    platform::hdmiPackSetTiming(t, 2, out);
-    CHECK_EQ(out[28], 50);
-    // 極性
+    // 137258kHz = 0x2182a。横 1920 / 2008 / 2052 / 2200、縦 1080 / 1084 / 1089 / 1125、55Hz
+    static const uint8_t k1080[36] = {2,    0,    0,    0,    0x2a, 0x18, 0x02, 0x00, 0x80, 0x07, 0xd8, 0x07,
+                                      0x04, 0x08, 0x98, 0x08, 0,    0,    0x38, 0x04, 0x3c, 0x04, 0x41, 0x04,
+                                      0x65, 0x04, 0,    0,    55,   0,    0,    0,    0x23, 0,    0,    0};
+    CHECK_EQ(pack(t, 2), true);
+    CHECK_EQ(same(k1080), true);
+    CHECK_EQ(platform::hdmiTimingsForPeriod(1280, 720, k15k, t), true);
+    // 76060kHz = 0x1291c。横 1280 / 1390 / 1430 / 1650、縦 720 / 725 / 730 / 750、61Hz (61.46)
+    static const uint8_t k720[36] = {7,    0,    0,    0,    0x1c, 0x29, 0x01, 0x00, 0x00, 0x05, 0x6e, 0x05,
+                                     0x96, 0x05, 0x72, 0x06, 0,    0,    0xd0, 0x02, 0xd5, 0x02, 0xda, 0x02,
+                                     0xee, 0x02, 0,    0,    61,   0,    0,    0,    0x23, 0,    0,    0};
+    CHECK_EQ(t.clockKHz, 76060u);
+    CHECK_EQ(pack(t, 7), true);
+    CHECK_EQ(same(k720), true);
+    // 同期の向き。フレーム数の四捨五入 (59.94 は 60、55.5 は 56)
     t.hSyncPositive = false;
-    platform::hdmiPackSetTiming(t, 2, out);
-    CHECK_EQ(out[32], 0x22);
-    t.vSyncPositive = false;
-    platform::hdmiPackSetTiming(t, 2, out);
-    CHECK_EQ(out[32], 0x20);
+    CHECK_EQ(pack(t, 2), true);
+    CHECK_EQ((int)out[33], 0x22);
+    t.hSyncPositive = true, t.vSyncPositive = false;
+    CHECK_EQ(pack(t, 2), true);
+    CHECK_EQ((int)out[33], 0x21);
+    t.clockKHz = 74176;
+    CHECK_EQ(pack(t, 2), true);
+    CHECK_EQ((int)out[29], 60);
+    t.clockKHz = 68682; // 55.501Hz
+    CHECK_EQ(pack(t, 2), true);
+    CHECK_EQ((int)out[29], 56);
+    // 作れないもの: 何も書かない
+    HdmiTimings bad = t;
+    bad.clockKHz = 0;
+    CHECK_EQ(pack(bad, 2), false);
+    CHECK_EQ((int)out[1], 0xa5);
+    CHECK_EQ(pack(HdmiTimings(), 2), false);
+    bad = t;
+    bad.hActive = 1024, bad.vActive = 768; // 4:3
+    CHECK_EQ(pack(bad, 2), false);
+    bad = t;
+    bad.hBackPorch = 65000; // 横の全体が 16 ビットに入らない
+    CHECK_EQ(pack(bad, 2), false);
+    CHECK_EQ((int)out[1], 0xa5);
 }
 
 void testWithin() {
@@ -213,28 +233,9 @@ void testDecider() {
     }
 }
 
-// Pi 5 の RM_OFFSET (#503): 実機で見た値 (148.5MHz の 1080p60 で 0x18100000) から作る
-void testRmOffset() {
-    uint32_t off = 0;
-    // 同じ周期なら同じ値
-    CHECK_EQ(platform::hdmiRmOffsetForPeriod(0x18100000, 16666667, 16666667, off), true);
-    CHECK_EQ(off, 0x18100000u);
-    // 55.4578Hz (137.258MHz / 2200 / 1125 = 18031.736us): 実機で 55.4578Hz になった 0x163DAA49 との差は 3ppm 以内
-    CHECK_EQ(platform::hdmiRmOffsetForPeriod(0x18100000, 16666667, 18031736, off), true);
-    CHECK_EQ(platform::hdmiPeriodWithin(off, 0x163DAA49, 3), true);
-    // 61.46Hz (15kHz のモード)
-    CHECK_EQ(platform::hdmiRmOffsetForPeriod(0x18100000, 16666667, 16270000, off), true);
-    CHECK_EQ(off > 0x18100000u, true);
-    // 切り替える範囲 (48.8〜62.5Hz) は、1080p60 からなら全部 VCO の範囲に入る
-    for (uint32_t ns = platform::kHdmiRateMinFrameNs; ns <= platform::kHdmiRateMaxFrameNs; ns += 9973)
-        CHECK_EQ(platform::hdmiRmOffsetForPeriod(0x18100000, 16666667, ns, off), true);
-    // VCO が 8GHz を下回る、12GHz を超える
-    CHECK_EQ(platform::hdmiRmOffsetForPeriod(0x18100000, 16666667, 22000000, off), false);
-    CHECK_EQ(platform::hdmiRmOffsetForPeriod(0x18100000, 16666667, 14000000, off), false);
-    // 0 は受け付けない
-    CHECK_EQ(platform::hdmiRmOffsetForPeriod(0, 16666667, 18031736, off), false);
-    CHECK_EQ(platform::hdmiRmOffsetForPeriod(0x18100000, 0, 18031736, off), false);
-    CHECK_EQ(platform::hdmiRmOffsetForPeriod(0x18100000, 16666667, 0, off), false);
+// 測った周期のそろえ方と、音の CTS の計算
+void testSnapAndCts() {
+    printf("snap and CTS\n");
     // 測った周期を、ふつうのモードの周期にそろえる
     CHECK_EQ(platform::hdmiSnapPeriodNs(16666666), 16666667u);
     CHECK_EQ(platform::hdmiSnapPeriodNs(16666700), 16666667u);
@@ -250,18 +251,42 @@ void testRmOffset() {
     CHECK_EQ(platform::hdmiCtsFor(0, 16666667, 6144, 48000), 0u);
     CHECK_EQ(platform::hdmiCtsFor(2200 * 1125, 0, 6144, 48000), 0u);
     CHECK_EQ(platform::hdmiCtsFor(2200 * 1125, 16666667, 0, 48000), 0u);
-    // ピクセルバルブのレジスタから総画素数: 実機 (Pi 5 の D0、1080p60) の値は横が 2 画素単位
-    CHECK_EQ(platform::hdmiPvTotalPixels(0x004A0016, 0x002C03C0, 0x00240005, 0x00040438, 1920, 1080), 2200u * 1125u);
-    // 同じタイミングが 1 画素単位で入っていても同じ答え
-    CHECK_EQ(platform::hdmiPvTotalPixels(0x0094002C, 0x00580780, 0x00240005, 0x00040438, 1920, 1080), 2200u * 1125u);
-    // 720p60 (1650 x 750)
-    CHECK_EQ(platform::hdmiPvTotalPixels(0x00DC0028, 0x006E0500, 0x00140005, 0x000502D0, 1280, 720), 1650u * 750u);
-    // 幅や高さが合わない、帰線が長すぎる: 0
-    CHECK_EQ(platform::hdmiPvTotalPixels(0x004A0016, 0x002C03C0, 0x00240005, 0x00040438, 1280, 1080), 0u);
-    CHECK_EQ(platform::hdmiPvTotalPixels(0x004A0016, 0x002C03C0, 0x00240005, 0x00040438, 1920, 720), 0u);
-    CHECK_EQ(platform::hdmiPvTotalPixels(0x004A0016, 0x002C03C0, 0x00240005, 0x00040438, 0, 0), 0u);
-    CHECK_EQ(platform::hdmiPvTotalPixels(0x08000016, 0x002C03C0, 0x00240005, 0x00040438, 1920, 1080), 0u);
-    CHECK_EQ(platform::hdmiPvTotalPixels(0, 0, 0, 0, 1920, 1080), 0u);
+}
+
+// Pi 5 のクロックの倍率
+void testClockFactor() {
+    printf("clock factor\n");
+    using platform::hdmiClockFactorFor;
+    const uint32_t k1080p = 385u << 20; // 148.5MHz (分周は 7)
+    CHECK_EQ(hdmiClockFactorFor(k1080p, 16666667, 16666667), k1080p);
+    CHECK_EQ(hdmiClockFactorFor(k1080p, 16666667, 18031736), 373140046u); // 355.857 (137.258MHz)
+    // 実際に頼む周期で、断らず、いちばん近い整数の倍率になること: 倍率 x 周期と、基準の倍率 x 基準の周期との差が、周期の半分まで。
+    // 式は周期に反比例するだけで途中に折れ目がないので、間を刻んで回さず、範囲の両端とその 1ns 内側、ふつうの HDMI の周期、
+    // RATECHK で出る X68000 の周期 (61.46、55.46、53.12、50.00Hz) を見る
+    const uint32_t periods[] = {platform::kHdmiRateMinFrameNs, platform::kHdmiRateMinFrameNs + 1, 16270070, 16666667, 16683333,
+                                18031746, 18826777, 20000000, platform::kHdmiRateMaxFrameNs - 1, platform::kHdmiRateMaxFrameNs};
+    for (const uint32_t ns : periods) {
+        const uint64_t f = hdmiClockFactorFor(k1080p, 16666667, ns);
+        const uint64_t want = (uint64_t)k1080p * 16666667, got = f * ns;
+        CHECK_EQ(f != 0 && (got > want ? got - want : want - got) <= ns / 2, true);
+    }
+    // 丸めの境目: 基準の周期 / 頼む周期を、倍率の端数がちょうど 0.25、0.5、0.75 になるように選ぶ (385 x 2^20 x (2^22 + n) / 2^22)
+    CHECK_EQ(hdmiClockFactorFor(k1080p, (1u << 22) + 1, 1u << 22), 403701856u); // .25 は切り捨て
+    CHECK_EQ(hdmiClockFactorFor(k1080p, (1u << 22) + 2, 1u << 22), 403701953u); // .5 は切り上げ
+    CHECK_EQ(hdmiClockFactorFor(k1080p, (1u << 22) + 3, 1u << 22), 403702049u); // .75 は切り上げ
+    // 720p60 (74.25MHz、分周 13) は基準の倍率が小さく、遅い端が 4000MHz を下回る。X68000 の 50Hz は頼めて、48.78Hz は断る
+    const uint32_t k720p = 0x16580000;
+    CHECK_EQ(hdmiClockFactorFor(k720p, 16666667, 20000000) != 0, true);
+    CHECK_EQ(hdmiClockFactorFor(k720p, 16666667, platform::kHdmiRateMaxFrameNs), 0u);
+    // 4000MHz と 5940MHz の端
+    CHECK_EQ(hdmiClockFactorFor(440u << 20, 1000, 1000), 440u << 20); // 5940MHz ちょうど
+    CHECK_EQ(hdmiClockFactorFor((440u << 20) + 1, 1000, 1000), 0u);
+    CHECK_EQ(hdmiClockFactorFor(296u << 20, 1000, 1000), 0u); // 3996MHz
+    CHECK_EQ(hdmiClockFactorFor(297u << 20, 1000, 1000), 297u << 20);
+    CHECK_EQ(hdmiClockFactorFor(0, 16666667, 16666667), 0u);
+    CHECK_EQ(hdmiClockFactorFor(k1080p, 0, 16666667), 0u);
+    CHECK_EQ(hdmiClockFactorFor(k1080p, 16666667, 0), 0u);
+    CHECK_EQ(hdmiClockFactorFor(1u << 29, 16666667, 16666667), 0u);
 }
 
 void testDeciderMore() {
@@ -385,16 +410,85 @@ void testDeciderMore() {
     }
 }
 
+
+void testStep() {
+    printf("decider: periods the HDMI cannot make\n");
+    using Step = HdmiRateDecider::Step;
+    constexpr uint32_t k60 = 16666667;
+    HdmiRateDecider d;
+    uint64_t now = 0;
+    uint32_t hdmi = k60;
+    unsigned refused = 0, switches = 0, reached = 0;
+    const uint32_t kOut = platform::kHdmiRateMinFrameNs - 1;
+    // 1 つの画面モードに 10 秒いる。15kHz は作れないことにする
+    const auto stay = [&](uint32_t frameNs) {
+        for (unsigned i = 0; i < 1000; i++, now += 10000) {
+            const Step s = d.step(now, frameNs, hdmi, [&](uint32_t ns) { reached++; return ns != k15k; });
+            if (s == Step::REFUSED) refused++;
+            if (s == Step::SWITCH) switches++, hdmi = frameNs, d.switched(now, true);
+        }
+    };
+    for (unsigned i = 0; i < 10; i++) {
+        stay(k15k);
+        CHECK_EQ(refused, 1); // ログは 1 回だけ
+        CHECK_EQ(d.gaveUp(), false);
+        CHECK_EQ(reached, i + (i == 0 ? 1 : 2)); // 同じ画面モードの間は、1 回しか調べない
+        stay(k31k); // ほかの画面モードでは切り替える
+        CHECK_EQ(switches, 1);
+        CHECK_EQ(hdmi, k31k);
+    }
+    // いつでも使えない周期 (kHdmiRateMinFrameNs の外) も、値ごとに 1 回
+    for (unsigned i = 0; i < 3; i++) stay(kOut), stay(k31k);
+    CHECK_EQ(refused, 2);
+    // 作れない周期は、続けて失敗した数を増やさず、0 にも戻さない
+    HdmiRateDecider f;
+    now = 0;
+    const auto until = [&](uint32_t frameNs) {
+        for (unsigned i = 0; i < 1000; i++, now += 10000) {
+            const Step s = f.step(now, frameNs, 20000000, [](uint32_t ns) { return ns != k15k; });
+            if (s == Step::SWITCH) f.switched(now, false);
+        }
+    };
+    until(k31k), until(k15k), until(18800000), until(k15k);
+    CHECK_EQ(f.gaveUp(), false);
+    until(k31k);
+    CHECK_EQ(f.gaveUp(), true);
+    until(kOut);
+    CHECK_EQ(f.step(now, kOut, k60, [](uint32_t) { return true; }) == Step::WAIT, true); // やめたあとは何も言わない
+
+    platform::HdmiSeenPeriods seen;
+    for (uint32_t i = 0; i < 100; i++) CHECK_EQ(seen.first(1000 + i), i < platform::HdmiSeenPeriods::kMax);
+    CHECK_EQ(seen.first(1000), false);
+}
+
+void testState() {
+    printf("state: keep watching after giving up\n");
+    platform::HdmiRateState s;
+    CHECK_EQ(s.switching() || s.watching() || s.settingLost(), false);
+    s.start();
+    CHECK_EQ(s.switching() && s.watching(), true);
+    s.giveUp();
+    CHECK_EQ(s.switching(), false);
+    CHECK_EQ(s.watching(), true);
+    CHECK_EQ(s.settingLost(), false);
+    s.lose();
+    CHECK_EQ(s.switching() || s.watching(), false);
+    CHECK_EQ(s.settingLost(), true);
+}
+
 } // namespace
 
 int main() {
-    testRmOffset();
+    testSnapAndCts();
+    testClockFactor();
     testFramePeriod();
     testTimings();
     testPack();
     testWithin();
     testDecider();
     testDeciderMore();
+    testStep();
+    testState();
     testConfig();
     return finish();
 }

@@ -62,6 +62,11 @@ __attribute__((noinline)) void* operator new(size_t n) {
     gFill = (uint8_t)(gFill * 5 + 0x4b);
     return p;
 }
+// 失敗を nullptr で返す確保 (YacCpu32 のブロック用のメモリ)。0 でなければ、これより大きいものを失敗させる
+static size_t gNothrowLimit = 0;
+__attribute__((noinline)) void* operator new[](size_t n, const std::nothrow_t&) noexcept {
+    return gNothrowLimit && n > gNothrowLimit ? nullptr : malloc(n ? n : 1);
+}
 __attribute__((noinline)) void operator delete(void* p) noexcept { free(p); }
 __attribute__((noinline)) void operator delete(void* p, size_t) noexcept { free(p); }
 
@@ -101,12 +106,26 @@ uint32_t fnv(uint32_t h, const uint8_t* p, size_t n) {
 }
 
 // Machine と、それに付けた Renderer の画面
+// true なら、68030 / 68060 の Machine を yac68k のコアで作る (#723)
+bool gYac = false;
+x68k::Config withCore(x68k::Config c) {
+    if (gYac && c.cpuModel != m68k::CpuModel::M68000) c.setCpu32Core(x68k::Config::Cpu32Core::YAC);
+    return c;
+}
+[[maybe_unused]] bool isStopped(x68k::Machine& m) {
+#ifndef PIX68K_NO_CPU020
+    if (m.yacCpu32()) return m.yacCpu32()->core().stopped();
+    if (m.cpu020()) return m.cpu020()->stopped();
+#endif
+    return m.cpu().stopped();
+}
+
 struct Box {
     x68k::Machine* m;
     x68k::Renderer* r;
     uint32_t* pixels;
     explicit Box(const x68k::Config& c) {
-        m = new x68k::Machine(c);
+        m = new x68k::Machine(withCore(c));
         pixels = new uint32_t[(size_t)x68k::Renderer::MAX_WIDTH * x68k::Renderer::MAX_HEIGHT]();
         r = new x68k::Renderer(m->video());
         r->setTarget(pixels, x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_WIDTH, x68k::Renderer::MAX_HEIGHT);
@@ -441,6 +460,7 @@ void fpuOldState() {
     };
     static Rom rom;
     for (const Old& o : olds) {
+        if (gYac && o.cpu != 68030) continue;
         std::vector<uint8_t> state;
         for (size_t i = 0; i + 1 < o.size; i += 2) state.insert(state.end(), o.data[i], o.data[i + 1]);
         for (uint8_t version : {30, 29}) {
@@ -465,7 +485,10 @@ void fpuOldState() {
             CHECK_EQ(peek32(*b.m, 0x310004), 1u);
             CHECK_EQ(peek32(*b.m, 0x310008), 1u); // 例外は 1 回だけ
             CHECK_EQ(peek32(*b.m, 0x310140) >> 16, o.vector);
-            for (uint32_t i = 0; i < 15; i++) CHECK_EQ(peek32(*b.m, 0x310100 + 4 * i), o.frame[i]);
+            for (uint32_t i = 0; i < 15; i++) {
+                if (gYac && i == 1) continue; // コマンドの語: yac68k は、例外を知らせた FNOP の語が入る
+                CHECK_EQ(peek32(*b.m, 0x310100 + 4 * i), o.frame[i]);
+            }
             for (uint32_t r = 0; r < 8; r++)
                 for (uint32_t i = 0; i < 3; i++)
                     CHECK_EQ(peek32(*b.m, 0x310200 + 12 * r + 4 * i), r == 3 ? o.fp3[i] : fpRegs[r][i]);
@@ -860,6 +883,7 @@ void mmu060() {
             CHECK_EQ(peek32(m, 0x335000), 0u); // ページ 5 は RAM に書いていない
             CHECK_EQ(peek32(m, 0x334000), 2u);
         });
+    if (gYac) return; // yac68k のステートは版 36 から
     // 版 6、7、8 の並び (TLB と ATC がない。版 8 は CD-ROM 装置の状態がある) で書いたものも読める。TLB と ATC は
     // 空から始まるので、表を引き直す (サイクル数は保存しなかったときと変わる)。プログラムは最後まで進み、ページ 3 は
     // 書き換えたあとの割り当てで書く
@@ -959,7 +983,7 @@ void loadStoppedCpu(int cpu) {
     for (uint32_t i = 0; i < 4; i++) scene::poke8(*a.m, 0x310000 + i, 0);
     CHECK_EQ(scene::jumpTo(*a.m, prog, sizeof prog / 2), true);
     a.frames(1);
-    CHECK_EQ(a.m->cpu020()->stopped(), true);
+    CHECK_EQ(isStopped(*a.m), true);
     Blob saved;
     if (!save(*a.m, saved)) return;
 
@@ -970,11 +994,11 @@ void loadStoppedCpu(int cpu) {
     CHECK_EQ(scene::jumpTo(*b.m, scene::kCpuLoop, sizeof scene::kCpuLoop / 2), true);
     b.frames(1);
     b.m->run(1000);
-    CHECK_EQ(b.m->cpu020()->attn_ & m68k::Cpu020::ATTN_CHECK, 0); // 検査を省いている
+    if (b.m->cpu020()) CHECK_EQ(b.m->cpu020()->attn_ & m68k::Cpu020::ATTN_CHECK, 0); // 検査を省いている
     const char* err = nullptr;
     CHECK_EQ(x68k::loadState(*b.m, saved.data, saved.size, err), true);
     b.frames(2);
-    CHECK_EQ(b.m->cpu020()->stopped(), true);
+    CHECK_EQ(isStopped(*b.m), true);
     CHECK_EQ(peek32(*b.m, 0x310000), 0u);
 }
 #endif
@@ -983,8 +1007,9 @@ void loadStoppedCpu(int cpu) {
 // 68030 / 68060 のコアは、STOP で止まっている間、区間の終わりまで 1 回で進める (Cpu020::stopUntil())。
 // MFP のタイマ D (ディレイモード) の割り込みで STOP から起きるプログラムを、STOP の途中を含む所で保存し、読み込んだ
 // 機械が、保存した機械と 1/SUB サイクルまで同じ時刻に起き、同じ所まで進むことを確かめる
-void stopTimerWake(int cpu) {
-    printf("%d: STOP woken by MFP timer D, saved and loaded while stopped\n", cpu);
+// cross なら、前のコアで保存したものを yac68k で読む。時間の数え方が違うので、同じ時刻になることは見ない
+void stopTimerWake(int cpu, bool cross = false) {
+    printf("%d: STOP woken by MFP timer D, saved and loaded while stopped%s\n", cpu, cross ? " (previous core to yac68k)" : "");
     static Rom rom;
     x68k::Config config;
     config.setCpu(cpu);
@@ -1013,20 +1038,31 @@ void stopTimerWake(int cpu) {
     a.frames(2);
     // 止まっている途中で保存する (区間の途中で終わる長さで進め、止まっているところで止める)
     a.m->run(37);
-    for (int i = 0; i < 1000 && !a.m->cpu020()->stopped(); i++) a.m->run(37);
-    CHECK_EQ(a.m->cpu020()->stopped(), true);
+    for (int i = 0; i < 1000 && !isStopped(*a.m); i++) a.m->run(37);
+    CHECK_EQ(isStopped(*a.m), true);
     Blob saved;
     if (!save(*a.m, saved)) return;
     a.m->run(12345);
     a.frames(3);
 
+    if (cross) gYac = true;
     Box b(config);
     start(b);
     const char* err = nullptr;
     CHECK_EQ(x68k::loadState(*b.m, saved.data, saved.size, err), true);
     b.m->run(12345);
     b.frames(3);
-    CHECK_EQ(b.m->cpu020()->sub_, a.m->cpu020()->sub_);
+    if (cross) { // STOP の次の命令から続き、割り込み 1 回にループを 1 回まわる
+        gYac = false;
+        for (int i = 0; i < 1000 && !isStopped(*b.m); i++) b.m->run(37);
+        const uint32_t loops = peek32(*b.m, 0x310000), irqs = peek32(*b.m, 0x310004);
+        CHECK_EQ(loops, irqs); // PC がずれていれば、読んだあとの最初の 1 回が合わない
+        const uint32_t want = peek32(*a.m, 0x310004);
+        CHECK_EQ(irqs + 2 >= want && irqs <= want + 2, true);
+        return;
+    }
+    CHECK_EQ(b.m->cycles(), a.m->cycles());
+    if (b.m->cpu020()) CHECK_EQ(b.m->cpu020()->sub_, a.m->cpu020()->sub_);
     CHECK_EQ(b.checksum(), a.checksum());
     CHECK_EQ(peek32(*b.m, 0x310000), peek32(*a.m, 0x310000));
     CHECK_EQ(peek32(*b.m, 0x310004), peek32(*a.m, 0x310004));
@@ -2442,7 +2478,7 @@ void corrupted(const char* name, const x68k::Config& config, bool midi, bool boa
     // findTag() は 4 文字を逆の順で探す。CPU と FPU の区切り ("6000"、"6030"、"6882") は、ファイルの中でこの順に並ぶ値で
     // 書いてあるので、逆に書く ("0006"、"0306"、"2886")
     static const char* const kTags[] = {"MACH", "0006", "0306", "2886", "VID\0", "KEYB", "FDC ", "SND ", "SCC ", "MOUS",
-                                        "SASI", "SPC ", "MIDI", "TIME", "TLB ", "6881", "MERC", "CD  "};
+                                        "SASI", "SPC ", "MIDI", "TIME", "TLB ", "6881", "MERC", "CD  ", "03CY", "06CY", "06FY"};
     std::vector<size_t> tagAt;
     for (const char* t : kTags) {
         for (size_t at = findTag(good, t); at; at = findTag(good, t, at + 4)) tagAt.push_back(at);
@@ -2451,7 +2487,9 @@ void corrupted(const char* name, const x68k::Config& config, bool midi, bool boa
     {
         const bool cpu020 = config.cpuModel != m68k::CpuModel::M68000;
         std::vector<const char*> need = {"MACH", "0006", "VID\0", "KEYB", "FDC ", "SND ", "SCC ", "MOUS", "SASI", "SPC ", "TIME"};
-        if (cpu020) need.insert(need.end(), {"0306", "2886", "TLB "});
+        if (cpu020 && gYac && config.cpuModel == m68k::CpuModel::M68060) need.insert(need.end(), {"06CY", "06FY"});
+        else if (cpu020 && gYac) need.insert(need.end(), {"03CY", "2886"});
+        else if (cpu020) need.insert(need.end(), {"0306", "2886", "TLB "});
         if (midi) need.push_back("MIDI");
         if (fpu) need.push_back("6881");
         if (mercury) need.push_back("MERC");
@@ -2850,27 +2888,28 @@ bool hasTlb(const Blob& b) {
     return at && at + 4 < b.size && b.data[at + 4] == 1;
 }
 
+uint32_t get32(const uint8_t* p) {
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+// 書き換えたものを読ませる。want が nullptr なら読めること、そうでなければその理由で断ること
+bool tryLoad(const char* what, Env& e, const std::vector<uint8_t>& data, const char* want) {
+    std::vector<uint8_t> bad(data);
+    fixHeader(bad.data(), bad.size());
+    const char* err = nullptr;
+    const bool ok = x68k::loadState(*e.box.m, bad.data(), bad.size(), err);
+    if (ok != (want == nullptr) || (want && (!err || strcmp(err, want) != 0))) {
+        printf("  %s: loaded=%d error=%s\n", what, ok, err ? err : "(none)");
+        failures++;
+    }
+    return ok;
+}
+
 // 乱数の試験では当たらなかった、決め打ちの壊れたステート (レビューで見つかったもの)。
 // どれも、直す前は ASan / UBSan のビルドで止まる
 void craftedStates() {
     printf("crafted states (SPC not connected, mouse, FPU board, uninitialized ATC)\n");
     x68k::Config config;
-    auto get32 = [](const uint8_t* p) {
-        return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
-    };
     const char* const kLayout = "state file layout does not match";
-    // 書き換えたものを読ませる。want が nullptr なら読めること、そうでなければその理由で断ること
-    auto tryLoad = [&](const char* what, Env& e, const std::vector<uint8_t>& data, const char* want) {
-        std::vector<uint8_t> bad(data);
-        fixHeader(bad.data(), bad.size());
-        const char* err = nullptr;
-        const bool ok = x68k::loadState(*e.box.m, bad.data(), bad.size(), err);
-        if (ok != (want == nullptr) || (want && (!err || strcmp(err, want) != 0))) {
-            printf("  %s: loaded=%d error=%s\n", what, ok, err ? err : "(none)");
-            failures++;
-        }
-        return ok;
-    };
     // SPC の部分の並び (x68k/state.cpp の Spc::state()): 区切り 4、BDID から TEMP の 7、FIFO の数 1、あとで出す割り込み 1、
     // FIFO 8、転送カウンタ 4、結合中 / ハード転送 / FIFO の向き / パディング / ACK / ACK が有効 / ATN / SEL (1 ずつ)、
     // ターゲット 1、フェーズ 1、論理ユニット 1、コマンド 12、コマンドのバイト数 1、… (8 バイト)、データの長さ 4、位置 4
@@ -3662,6 +3701,13 @@ void craftedStates() {
             CHECK_EQ(rounds < 40 || loaded > rounds / 4, true);
         }
     }
+}
+
+#ifndef PIX68K_NO_CPU020
+uint64_t subCyclesOf(x68k::Machine& m) { return m.yacCpu32() ? m.yacCpu32()->subCycles() : m.cpu020()->subCycles(); }
+#endif
+
+void cpuTimeLimit() {
     // CPU の時刻 (サイクル数) が 64 ビットの上限に近い。68030 / 68060 は、進める先の時刻の足し算があふれて CPU が
     // 進まなくなり、Machine::run() が戻らない。68000 は Machine の側の足し算があふれて、進まずに戻る。
     // 上限 (STATE_CPU_CYCLES_MAX、STATE_CPU020_CYCLES_MAX) を超える時刻は、読むときに小さい値に直す
@@ -3671,6 +3717,7 @@ void craftedStates() {
 #ifdef PIX68K_NO_CPU020
         if (cpu != 68000) continue;
 #endif
+        if (gYac && cpu == 68000) continue;
         x68k::Config c;
         c.setCpu(cpu);
         Env e(c, true, false); // MIDI ボードつき
@@ -3684,10 +3731,10 @@ void craftedStates() {
         const uint64_t unit = 1;
 #endif
         auto timeAt = [&](const Blob& b, uint64_t cycles) -> size_t {
-            const size_t tag = findTag(b, cpu == 68000 ? "0006" : "0306");
+            const size_t tag = findTag(b, cpu == 68000 ? "0006" : !gYac ? "0306" : cpu == 68060 ? "06CY" : "03CY");
             size_t at = 0;
             int found = 0;
-            for (size_t i = tag + 4; tag && i < tag + 400 && i + 8 <= b.size; i++) {
+            for (size_t i = tag + 4; tag && i < tag + (!gYac ? 400 : cpu == 68060 ? 24000 : 2000) && i + 8 <= b.size; i++) {
                 if (get64(b.data + i) / unit == cycles) {
                     if (!found) at = i;
                     found++;
@@ -3707,7 +3754,7 @@ void craftedStates() {
         const uint64_t max = cpu == 68000 ? x68k::STATE_CPU_CYCLES_MAX : x68k::STATE_CPU020_CYCLES_MAX;
         const uint64_t limit = max * unit;
 #ifndef PIX68K_NO_CPU020
-        if (cpu != 68000) {
+        if (cpu != 68000 && !gYac) {
             // 版 14 までは 1/800 サイクルの単位 (STATE_CPU020_SUB_OLD) で書く。読むと今の単位 (Cpu020::SUB) に直り、
             // 既定の速さの時刻 (端数が 16 の倍数) はそのまま戻る。古い上限 (2^53 サイクル) も今の上限 (2^49 サイクル) も
             // 超える時刻は、今の上限で直り、端数は 16 倍になる
@@ -3929,12 +3976,12 @@ void craftedStates() {
 #endif
             for (int i = 0; i < 40; i++) {
 #ifndef PIX68K_NO_CPU020
-                if (cpu != 68000 && e.box.m->cpu020()) {
+                if (cpu != 68000) {
                     // runFrame() の初めと同じ rebaseTime() を先に呼び、戻ったフレームで余りを比べる
-                    const uint64_t before = e.box.m->cpu020()->subCycles(), shifted = e.box.m->timeShifted();
+                    const uint64_t before = subCyclesOf(*e.box.m), shifted = e.box.m->timeShifted();
                     e.box.m->rebaseTime();
                     if (e.box.m->timeShifted() != shifted) {
-                        const uint64_t after = e.box.m->cpu020()->subCycles();
+                        const uint64_t after = subCyclesOf(*e.box.m);
                         CHECK_EQ(after < before, true);
                         CHECK_EQ(after % phaseUnit, before % phaseUnit);
                         // 周期は 68030 の 25MHz で 40 サイクル、68060 の 50MHz で 80 サイクル、75MHz で 120 サイクル (100MHz の 160 サイクルも含めて、どれも 480 の約数)
@@ -4372,6 +4419,898 @@ static void testVersion32Files() {
     }
 }
 
+#ifndef PIX68K_NO_CPU020
+// 前のコアのステートを yac68k の 68030 で読む。逆は、理由を出して断る
+void crossCore() {
+    printf("68030: a state of the previous core on the yac68k core, and back\n");
+    static Rom rom;
+    static const uint16_t prog[] = {
+        0x203c, 0x1234, 0x5678,                 //         MOVE.L #$12345678,D0
+        0xf23c, 0x4000, 0x0000, 0x0003,         //         FMOVE.L #3,FP0
+        0x7a00,                                 //         MOVEQ #0,D5
+        0x5285,                                 // loop:   ADDQ.L #1,D5
+        0x4ab9, 0x0031, 0x0000,                 //         TST.L $310000
+        0x67f6,                                 //         BEQ.S loop
+        0x23c0, 0x0031, 0x0100,                 //         MOVE.L D0,$310100
+        0x23c5, 0x0031, 0x0104,                 //         MOVE.L D5,$310104
+        0xf239, 0x6000, 0x0031, 0x0108,         //         FMOVE.L FP0,$310108
+        0x40f9, 0x0031, 0x010c,                 //         MOVE.W SR,$31010C
+        0x60fe,                                 // done:   BRA.S done
+    };
+    x68k::Config config;
+    config.setCpu(68030);
+    auto start = [&](Box& b) {
+        b.m->setIplRom(rom.b, sizeof rom.b);
+        b.m->powerOn();
+        b.frames(2);
+    };
+    // 変換なし、変換の表がメインメモリにあるとき、直接読み書きするページの外 (SRAM) にあるとき
+    for (uint32_t table : {0u, 0x320000u, 0xed2000u}) {
+        gYac = false;
+        Box a(config);
+        start(a);
+        CHECK_EQ(scene::jumpTo(*a.m, prog, sizeof prog / 2), true);
+        if (table) { // 先頭の 32MB を、そのままの番地に写す早期終了の記述子。TC は PS = 4KB、TIA = 7、TIB = 13
+            scene::poke8(*a.m, 0xe8e00d, 0x31); // SRAM への書き込みを許す
+            poke32(*a.m, table, 0x00000001);
+            CHECK_EQ(peek32(*a.m, table), 1u);
+            auto* c = a.m->cpu020();
+            c->crp030_ = (uint64_t(0x7fff0002) << 32) | table;
+            c->tc030_ = 0x80c07d00;
+            c->updateMmu();
+        }
+        a.frames(3);
+        Blob saved;
+        if (!save(*a.m, saved)) return;
+        const uint64_t cycles = a.m->cycles();
+        m68k::Registers ra;
+        a.m->getRegisters(ra);
+
+        gYac = true;
+        Box b(config);
+        start(b);
+        startScene(b, false);
+        b.frames(3);
+        const char* err = nullptr;
+        CHECK_EQ(x68k::loadState(*b.m, saved.data, saved.size, err), true);
+        if (err) printf("  %s\n", err);
+        CHECK_EQ(b.m->cycles(), cycles);
+        m68k::Registers rb;
+        b.m->getRegisters(rb);
+        CHECK_EQ(memcmp(ra.d, rb.d, sizeof ra.d) == 0 && memcmp(ra.a, rb.a, sizeof ra.a) == 0, true);
+        CHECK_EQ(rb.pc, ra.pc);
+        CHECK_EQ(rb.sr, ra.sr);
+        b.frames(1);
+        scene::poke8(*b.m, 0x310003, 1);
+        b.frames(3);
+        CHECK_EQ(peek32(*b.m, 0x310100), 0x12345678u);
+        CHECK_EQ(peek32(*b.m, 0x310104) > ra.d[5], true);
+        CHECK_EQ(peek32(*b.m, 0x310108), 3u);
+
+        Blob back;
+        if (!save(*b.m, back)) return;
+        const uint32_t before = a.checksum();
+        CHECK_EQ(x68k::loadState(*a.m, back.data, back.size, err), false);
+        CHECK_EQ(err && strstr(err, "yac68k") != nullptr, true);
+        CHECK_EQ(a.checksum(), before); // 断ったときは何も変わらない
+        std::vector<uint8_t> buf(back.size + 4096);
+        size_t n = 0;
+        CHECK_EQ(x68k::saveState(*b.m, buf.data(), buf.size(), n, x68k::STATE_CPU32_YAC - 1), false);
+    }
+    // STOP で止まっているもの、移せない MMU のレジスタ (TC の合計が 32 にならない)
+    for (bool bad : {false, true}) {
+        static const uint16_t stopProg[] = {0x4e72, 0x2700, 0x52b9, 0x0031, 0x0000, 0x60f8};
+        gYac = false;
+        Box a(config);
+        start(a);
+        for (uint32_t i = 0; i < 4; i++) scene::poke8(*a.m, 0x310000 + i, 0);
+        CHECK_EQ(scene::jumpTo(*a.m, stopProg, sizeof stopProg / 2), true);
+        a.frames(1);
+        CHECK_EQ(isStopped(*a.m), true);
+        if (bad) a.m->cpu020()->tc030_ = 0x80c07c00;
+        Blob saved;
+        if (!save(*a.m, saved)) return;
+        gYac = true;
+        Box b(config);
+        start(b);
+        startScene(b, false);
+        b.frames(2);
+        const uint32_t before = b.checksum();
+        const char* err = nullptr;
+        CHECK_EQ(x68k::loadState(*b.m, saved.data, saved.size, err), !bad);
+        if (bad) {
+            CHECK_EQ(err && strstr(err, "MMU") != nullptr, true);
+            CHECK_EQ(b.checksum(), before);
+            continue;
+        }
+        b.frames(2);
+        CHECK_EQ(isStopped(*b.m), true);
+        CHECK_EQ(peek32(*b.m, 0x310000), 0u);
+    }
+    gYac = false;
+}
+
+// 前のコアのステートを読むときの、PC の 2 語の先読み。CPU が読むのと同じ所から読み、読めない番地なら使うときにバスエラーになる
+void crossCoreFetch() {
+    printf("68030: the prefetched words when a state of the previous core is loaded on the yac68k core\n");
+    static Rom rom;
+    auto start = [&](Box& b) {
+        b.m->setIplRom(rom.b, sizeof rom.b);
+        b.m->powerOn();
+        b.frames(2);
+    };
+    auto cross = [&](Box& a, const x68k::Config& config, const std::function<void(Box&)>& check) {
+        Blob saved;
+        if (!save(*a.m, saved)) return;
+        gYac = true;
+        Box b(config);
+        start(b);
+        const char* err = nullptr;
+        CHECK_EQ(x68k::loadState(*b.m, saved.data, saved.size, err), true);
+        if (err) printf("  %s\n", err);
+        check(b);
+        gYac = false;
+    };
+    // ハイメモリの命令。下の 24 ビットが同じ番地の本体の RAM には、別の命令を置く。mapped なら、アドレス変換で論理番地
+    // $02000000 からの 32MB を物理番地 $00000000 からに写し、$03004000 で同じ命令を実行している途中にする
+    for (bool mapped : {false, true}) {
+        static const uint16_t prog[] = {
+            0x23fc, 0x5243, 0x60fc, 0x0100, 0x4000, // MOVE.L #$524360FC,$01004000 (loop: ADDQ.W #1,D3 / BRA.S loop)
+            0x23fc, 0x5244, 0x5244, 0x0000, 0x4000, // MOVE.L #$52445244,$00004000 (ADDQ.W #1,D4 を 2 つ)
+            0x7600, 0x7800,                         // MOVEQ #0,D3 / MOVEQ #0,D4
+            0x4ef9, 0x0100, 0x4000,                 // JMP $01004000
+        };
+        x68k::Config config;
+        config.setCpu(68030);
+        config.highMemSize = 1u << 20;
+        gYac = false;
+        Box a(config);
+        start(a);
+        CHECK_EQ(scene::jumpTo(*a.m, prog, sizeof prog / 2), true);
+        a.frames(1);
+        m68k::Registers ra;
+        if (mapped) { // 早期終了の記述子 2 つ (32MB ずつ)。どちらも物理番地 0 から
+            poke32(*a.m, 0x320000, 1);
+            poke32(*a.m, 0x320004, 1);
+            auto* c = a.m->cpu020();
+            c->crp030_ = (uint64_t(0x7fff0002) << 32) | 0x320000;
+            c->tc030_ = 0x80c07d00;
+            c->updateMmu();
+            a.m->getRegisters(ra);
+            ra.pc += 0x02000000;
+            a.m->setRegisters(ra);
+            a.m->run(100);
+        }
+        a.m->getRegisters(ra);
+        CHECK_EQ(ra.pc & ~3u, mapped ? 0x03004000u : 0x01004000u);
+        cross(a, config, [&](Box& b) {
+            m68k::Registers r;
+            b.m->getRegisters(r);
+            CHECK_EQ(r.pc, ra.pc);
+            CHECK_EQ(r.prefetch[0], (ra.pc & 2) ? 0x60fcu : 0x5243u);
+            b.m->run(100);
+            b.m->getRegisters(r);
+            CHECK_EQ(r.d[4] & 0xffff, 0);
+            CHECK_EQ((r.d[3] & 0xffff) != (ra.d[3] & 0xffff), true);
+        });
+    }
+    // ユーザモードで、エリアセットで保護された RAM ($0-$1FFF) を指す PC、その最後の語、2 語目だけが保護された番地 (テキスト VRAM の
+    // 終わりと I/O の先頭)。FC2 ピンをカットした本体では読める
+    struct Place {
+        uint32_t pc;
+        bool cut;
+        uint32_t ran, faults;
+    };
+    for (const Place& p : {Place{0x1800, false, 0, 1}, Place{0x1ffc, false, 0, 1}, Place{0x1ffe, false, 0, 1}, Place{0xe7fffe, false, 1, 1},
+                           Place{0x1800, true, 1, 0}}) {
+        static const uint16_t handler[] = {0x5286, 0x60fe}; // ADDQ.L #1,D6 / BRA.S *
+        x68k::Config config;
+        config.setCpu(68030);
+        config.setCutFc2Pin(p.cut);
+        gYac = false;
+        Box a(config);
+        start(a);
+        CHECK_EQ(scene::jumpTo(*a.m, handler, 2), true);
+        poke32(*a.m, 8, scene::kCode); // バスエラー
+        scene::poke16(*a.m, p.pc, 0x5283); // ADDQ.L #1,D3 / BRA.S *
+        if (p.pc < 0x2000) scene::poke16(*a.m, p.pc + 2, 0x60fe);
+        m68k::Registers r;
+        a.m->getRegisters(r);
+        r.pc = p.pc;
+        r.sr = 0;
+        r.usp = scene::kStack - 0x1000;
+        r.d[3] = r.d[6] = 0;
+        r.prefetch[0] = 0x5283;
+        r.prefetch[1] = 0x60fe;
+        a.m->setRegisters(r);
+        cross(a, config, [&](Box& b) {
+            b.m->run(2000);
+            b.m->getRegisters(r);
+            CHECK_EQ(r.d[3], p.ran);
+            CHECK_EQ(r.d[6], p.faults);
+        });
+    }
+}
+
+// 時刻の端数は 1 サイクル (SUB) 未満。それ以上の値のステートは、保存では作られないので断る
+// 68060 は、速さを SPEED060_MIN % まで下げられるので、そのときの 1 命令クロック (SUB * 100 / SPEED060_MIN) 未満
+void timeFraction(int cpu) {
+    printf("%d on the yac68k core: the fraction of a cycle in the state\n", cpu);
+    x68k::Config c;
+    c.setCpu(cpu);
+    Env e(c, false, false);
+    Blob good;
+    if (!save(*e.box.m, good)) return;
+    // 端数は、FPU の部分のあとの時刻 (8 バイト) の次
+    const uint64_t sub = e.box.m->yacCpu32()->subCycles();
+    size_t at = 0;
+    int found = 0;
+    for (size_t i = findTag(good, cpu == 68060 ? "06FY" : "2886"), end = i + 2000; i && i < end && i + 12 <= good.size; i++) {
+        if (((uint64_t)get32(good.data + i) | (uint64_t)get32(good.data + i + 4) << 32) == sub) at = i + 8, found++;
+    }
+    CHECK_EQ(found, 1);
+    if (found != 1) return;
+    const uint32_t SUB = x68k::YacCpu32::SUB * (cpu == 68060 ? 100u / x68k::YacCpu32::SPEED060_MIN : 1u);
+    for (uint32_t v : {SUB - 1, SUB, 0xffffffffu}) {
+        std::vector<uint8_t> bad(good.data, good.data + good.size);
+        put32le(bad.data() + at, v);
+        fixHeader(bad.data(), bad.size());
+        const uint32_t before = e.box.checksum();
+        const char* err = nullptr;
+        CHECK_EQ(x68k::loadState(*e.box.m, bad.data(), bad.size(), err), v < SUB);
+        if (v >= SUB) CHECK_EQ(e.box.checksum(), before);
+    }
+}
+
+// DMAC が書いた RAM は、CPU がデータキャッシュを消すまで古い値に見える。間にステートの保存と読み込みを挟んでも同じ
+void dmaAndDataCache() {
+    printf("68030 on the yac68k core: DMA and the data cache\n");
+    static Rom rom;
+    static const uint16_t prog[] = {
+        0x4e7b, 0x7002,                 //         MOVEC D7,CACR
+        0x2239, 0x0031, 0x0000,         // loop:   MOVE.L $310000,D1
+        0x5285,                         //         ADDQ.L #1,D5
+        0x4a79, 0x00eb, 0x8000,         //         TST.W $EB8000 (PCG。キャッシュに入らない)
+        0x67f0,                         //         BEQ.S loop
+        0x08c7, 0x000b,                 //         BSET #11,D7 (CD: データキャッシュを消す)
+        0x4e7b, 0x7002,                 //         MOVEC D7,CACR
+        0x2439, 0x0031, 0x0000,         //         MOVE.L $310000,D2
+        0x60fe,                         //         BRA.S *
+    };
+    x68k::Config config;
+    config.setCpu(68030);
+    auto start = [&](Box& b) {
+        b.m->setIplRom(rom.b, sizeof rom.b);
+        b.m->powerOn();
+        b.frames(2);
+    };
+    const uint32_t before = 0x11223344, after = 0x55667788;
+    for (bool cache : {false, true}) {
+        for (int stateAt = 0; stateAt < 3; stateAt++) { // 1 なら DMA の前、2 なら DMA のあとにステートを挟む
+            Box a(config);
+            Box other(config);
+            start(a);
+            start(other);
+            Box* b = &a;
+            auto swap = [&] {
+                Blob saved;
+                if (!save(*a.m, saved)) return;
+                const char* err = nullptr;
+                CHECK_EQ(x68k::loadState(*other.m, saved.data, saved.size, err), true);
+                b = &other;
+            };
+            poke32(*a.m, 0x310000, before);
+            poke32(*a.m, 0x320000, after);
+            scene::poke16(*a.m, 0xeb8000, 0);
+            m68k::Registers r;
+            a.m->getRegisters(r);
+            r.d[7] = cache ? 0x0100 : 0; // ED
+            a.m->setRegisters(r);
+            CHECK_EQ(scene::jumpTo(*a.m, prog, sizeof prog / 2), true);
+            a.m->run(2000);
+            if (stateAt == 1) swap();
+            // チャネル 2 で $320000 から $310000 へ 4 バイト写す (メモリからメモリ、開始を書いた中で終わる)
+            const int sd = m68k::FC_SUPER_DATA;
+            const uint32_t dma = 0xe84080;
+            b->m->write16(dma + 0x04, 0x0811, sd); // DCR: 16 ビットのポート、OCR: メモリ → デバイス、ワード、最大速度
+            b->m->write16(dma + 0x0a, 2, sd);
+            poke32(*b->m, dma + 0x0c, 0x320000);
+            poke32(*b->m, dma + 0x14, 0x310000);
+            b->m->write8(dma + 0x29, (uint8_t)sd, sd);
+            b->m->write8(dma + 0x31, (uint8_t)sd, sd);
+            b->m->write16(dma + 0x06, 0x0580, sd);
+            CHECK_EQ(peek32(*b->m, 0x310000), after);
+            if (stateAt == 2) swap();
+            b->m->getRegisters(r);
+            const uint32_t loops = r.d[5];
+            b->m->run(2000);
+            b->m->getRegisters(r);
+            CHECK_EQ(r.d[5] > loops + 2, true);
+            CHECK_EQ(r.d[1], cache ? before : after);
+            scene::poke16(*b->m, 0xeb8000, 1);
+            b->m->run(2000);
+            b->m->getRegisters(r);
+            CHECK_EQ(r.d[1], cache ? before : after);
+            CHECK_EQ(r.d[2], after);
+        }
+    }
+}
+
+// 68060 のデータキャッシュはコピーバック: CPU が書いた値はキャッシュだけにあり、メモリは古いまま。DMAC が読む前には
+// メモリに出し、DMAC が書いた所はキャッシュから消す (Machine::cpuSnoopRead() / cpuSnoopWrite())。間にステートを挟んでも同じ
+void copyback060() {
+    printf("68060 on the yac68k core: DMA and the copyback data cache\n");
+    static Rom rom;
+    static const uint16_t prog[] = {
+        0x4e7b, 0x0003,                                 //       MOVEC D0,TC (変換なし。データはコピーバック)
+        0x4e7b, 0x7002,                                 //       MOVEC D7,CACR (EDC)
+        0x23fc, 0x5566, 0x7788, 0x0031, 0x0000,         //       MOVE.L #$55667788,$310000
+        0x5285,                                         // loop: ADDQ.L #1,D5
+        0x2239, 0x0032, 0x0000,                         //       MOVE.L $320000,D1
+        0x60f6,                                         //       BRA.S loop
+    };
+    x68k::Config config;
+    config.setCpu(68060);
+    const uint32_t before = 0x11223344, after = 0x55667788;
+    auto raw = [](Box& b, uint32_t a) { return get32(b.m->mainRam() + a); }; // キャッシュを見ない
+    const uint32_t rawBefore = 0x44332211, rawAfter = 0x88776655;            // get32() はリトルエンディアン
+    for (int stateAt = 0; stateAt < 3; stateAt++) { // 1 なら DMA の前、2 なら DMA のあとにステートを挟む
+        Box a(config), other(config);
+        for (Box* b : {&a, &other}) {
+            b->m->setIplRom(rom.b, sizeof rom.b);
+            b->m->powerOn();
+            b->frames(2);
+        }
+        Box* b = &a;
+        auto swap = [&] {
+            Blob saved;
+            if (!save(*a.m, saved)) return;
+            const char* err = nullptr;
+            CHECK_EQ(x68k::loadState(*other.m, saved.data, saved.size, err), true);
+            b = &other;
+        };
+        poke32(*a.m, 0x310000, before);
+        poke32(*a.m, 0x320000, before);
+        m68k::Registers r;
+        a.m->getRegisters(r);
+        r.d[0] = 0x0100;
+        r.d[7] = 0x80000000;
+        a.m->setRegisters(r);
+        CHECK_EQ(scene::jumpTo(*a.m, prog, sizeof prog / 2), true);
+        a.m->run(4000);
+        if (stateAt == 1) swap();
+        CHECK_EQ(b->m->yacCpu32()->core().hasDirtyCacheLines(), true);
+        CHECK_EQ(raw(*b, 0x310000), rawBefore);
+        { // ホストが見ると新しい値が見え、キャッシュとメモリは変わらない (見る前と後のステートが同じ)
+            Blob seen, unseen;
+            if (!save(*b->m, unseen)) return;
+            CHECK_EQ(peek32(*b->m, 0x310000), after);
+            uint8_t part[8] = {};
+            b->m->peekRam(0x30fffe, part, sizeof part); // 行の境目をまたぐ
+            CHECK_EQ(part[2] == 0x55 && part[3] == 0x66 && part[4] == 0x77 && part[5] == 0x88, true);
+            CHECK_EQ(part[0] == b->m->mainRam()[0x30fffe] && part[7] == b->m->mainRam()[0x310005], true);
+            CHECK_EQ(b->m->yacCpu32()->core().hasDirtyCacheLines(), true);
+            CHECK_EQ(raw(*b, 0x310000), rawBefore);
+            if (!save(*b->m, seen)) return;
+            CHECK_EQ(seen.size == unseen.size && !memcmp(seen.data, unseen.data, seen.size), true);
+        }
+        b->m->getRegisters(r);
+        CHECK_EQ(r.d[1], before);
+        const int sd = m68k::FC_SUPER_DATA;
+        const uint32_t dma = 0xe84080; // チャネル 2 で $310000 から $320000 へ 4 バイト写す
+        b->m->write16(dma + 0x04, 0x0811, sd);
+        b->m->write16(dma + 0x0a, 2, sd);
+        poke32(*b->m, dma + 0x0c, 0x310000);
+        poke32(*b->m, dma + 0x14, 0x320000);
+        b->m->write8(dma + 0x29, (uint8_t)sd, sd);
+        b->m->write8(dma + 0x31, (uint8_t)sd, sd);
+        b->m->write16(dma + 0x06, 0x0580, sd);
+        CHECK_EQ(raw(*b, 0x310000), rawAfter);
+        CHECK_EQ(raw(*b, 0x320000), rawAfter);
+        if (stateAt == 2) swap();
+        b->m->getRegisters(r);
+        const uint32_t loops = r.d[5];
+        b->m->run(4000);
+        b->m->getRegisters(r);
+        CHECK_EQ(r.d[5] > loops + 2, true);
+        CHECK_EQ(r.d[1], after);
+        CHECK_EQ(peek32(*b->m, 0x310000), after);
+    }
+}
+
+// 頼んだバイト数より短く終わる DMA (SCSI の INQUIRY は 36 バイト、FDC はトラックの終わりのエラー): 装置が渡さなかった所の、
+// キャッシュだけにあった CPU の書き込み (0 で埋めた値) が残る。まとめて転送する経路でも、1 バイトずつでも、前のコアでも同じ
+void copybackShortDma060() {
+    printf("68060: a DMA that ends early keeps what the CPU wrote behind it\n");
+    static Rom rom;
+    static const uint16_t prog[] = {
+        0x4e7b, 0x0003,         //       MOVEC D0,TC (変換なし。データはコピーバック)
+        0x4e7b, 0x7002,         //       MOVEC D7,CACR (EDC)
+        0x41f9, 0x0031, 0x0000, //       LEA $310000,A0
+        0x363c, 0x03ff,         //       MOVE.W #1023,D3
+        0x4298,                 // loop: CLR.L (A0)+
+        0x51cb, 0xfffc,         //       DBRA D3,loop
+        0x2239, 0x0031, 0x0008, // read: MOVE.L $310008,D1 (装置が書く所。キャッシュに残った前の値を読まないこと)
+        0x60f8,                 //       BRA.S read
+    };
+    static uint8_t scsiRom[0x100], hd[1 << 20], fd[1261568];
+    memset(scsiRom, 0xff, sizeof scsiRom);
+    for (size_t i = 0; i < sizeof fd; i++) fd[i] = (uint8_t)(i * 7 + (i >> 8) + 1) | 1; // 0 はない
+    x68k::Config config;
+    config.setCpu(68060);
+    const int sd = m68k::FC_SUPER_DATA;
+    const bool outer = gYac;
+    for (bool yac : {true, false}) {
+        for (bool block : {true, false}) {
+            for (bool scsi : {true, false}) {
+                x68k::HardDiskImage hdImg;
+                x68k::FloppyImage fdImg;
+                CHECK_EQ(hdImg.load(hd, sizeof hd, 512), true);
+                CHECK_EQ(fdImg.load(fd, sizeof fd, false), true);
+                gYac = yac;
+                Box box(config);
+                gYac = outer;
+                x68k::Machine& m = *box.m;
+                CHECK_EQ(m.yacCpu32() != nullptr, yac);
+                m.setIplRom(rom.b, sizeof rom.b);
+                CHECK_EQ(m.setScsiRom(scsiRom, sizeof scsiRom), true);
+                m.setDmaBlock(block);
+                x68k::Profile prof;
+                prof.clock = []() -> uint64_t { return 0; };
+                m.setProfile(&prof);
+                m.powerOn();
+                m.attachScsi(0, &hdImg);
+                m.insertDisk(0, &fdImg);
+                box.frames(2);
+                const uint32_t buf = 0x310000, at = buf + 6; // 行の途中から
+                for (uint32_t i = 0; i < 0x1000; i++) scene::poke8(m, buf + i, 0xee);
+                m68k::Registers r;
+                m.getRegisters(r);
+                r.d[0] = 0x0100;
+                r.d[7] = 0x80000000;
+                m.setRegisters(r);
+                CHECK_EQ(scene::jumpTo(m, prog, sizeof prog / 2), true);
+                m.run(100000);
+                bool ok;
+                for (uint32_t i = 0; i < 0x1000; i += 0x7f) CHECK_EQ(m.peek8(buf + i, ok), 0);
+                if (yac) CHECK_EQ(m.mainRam()[at + 0x100], 0xee); // キャッシュだけにある
+                const int ch = scsi ? 1 : 0;
+                const uint32_t count = scsi ? 255 : 2048, got = scsi ? 36 : 1024;
+                auto dma = [&](uint32_t dar) {
+                    const uint32_t b = 0xe84000 + 0x40 * (uint32_t)ch;
+                    m.write8(b + 0x00, 0xff, sd);
+                    m.write8(b + 0x04, 0x80, sd);
+                    m.write8(b + 0x05, 0xb2, sd); // デバイス → メモリ、8 ビット、外部要求
+                    m.write8(b + 0x06, 0x04, sd);
+                    m.write16(b + 0x0a, (uint16_t)count, sd);
+                    poke32(m, b + 0x0c, at);
+                    poke32(m, b + 0x14, dar);
+                    m.write8(b + 0x29, (uint8_t)sd, sd);
+                    m.write8(b + 0x31, (uint8_t)sd, sd);
+                    m.write8(b + 0x07, 0x80, sd);
+                };
+                if (scsi) {
+                    using x68k::Spc;
+                    auto wr = [&](int reg, uint8_t v) { m.write8(0xe96021 + 2 * (uint32_t)reg, v, sd); };
+                    wr(Spc::SCTL, Spc::SCTL_RESET);
+                    wr(Spc::BDID, 7);
+                    wr(Spc::SCTL, Spc::SCTL_ARBITRATION);
+                    wr(Spc::PCTL, 0);
+                    wr(Spc::TEMP, 0x81);
+                    wr(Spc::TCH, 0x0f);
+                    wr(Spc::SCMD, Spc::CMD_SELECT);
+                    wr(Spc::INTS, 0xff);
+                    wr(Spc::PCTL, Spc::PH_COMMAND);
+                    wr(Spc::TCH, 0);
+                    wr(Spc::TCM, 0);
+                    wr(Spc::TCL, 6);
+                    wr(Spc::SCMD, Spc::CMD_TRANSFER | Spc::SCMD_PT);
+                    for (uint8_t c : {0x12, 0, 0, 0, 255, 0}) wr(Spc::DREG, c); // INQUIRY
+                    wr(Spc::INTS, 0xff);
+                    wr(Spc::PCTL, Spc::PH_DATA_IN);
+                    wr(Spc::TCL, 255);
+                    wr(Spc::SCMD, Spc::CMD_TRANSFER);
+                    dma(0xe96021 + 2 * Spc::DREG);
+                } else {
+                    m.write8(0xe94007, 0x80, sd); // ドライブ 0 のモータ
+                    box.frames(120);
+                    dma(0xe94003);
+                    // READ DATA: シリンダ 0、ヘッド 0、最後のセクタ (8) から。1 セクタでトラックの終わりのエラーになる
+                    for (uint8_t c : {0x46, 0, 0, 0, 8, 3, 8, 0x35, 0xff}) {
+                        for (int i = 0; i < 1000 && !(m.read8(0xe94001, sd) & 0x80); i++) m.run(100);
+                        m.write8(0xe94003, c, sd);
+                    }
+                }
+                box.frames(60);
+                CHECK_EQ(prof.dmaBlockBytes > 0, block);
+                m.setProfile(nullptr);
+                uint32_t data = 0, zero = 0, before = 0;
+                for (uint32_t i = 0; i < 6; i++) before += m.peek8(buf + i, ok) == 0;
+                for (uint32_t i = 0; i < got; i++) {
+                    static const uint8_t inquiry[5] = {0x00, 0x00, 0x02, 0x02, 0x1f};
+                    data += scsi ? i >= 5 || m.peek8(at + i, ok) == inquiry[i] : m.peek8(at + i, ok) == fd[7 * 1024 + i];
+                }
+                for (uint32_t i = got; i < count + 32; i++) zero += m.peek8(at + i, ok) == 0;
+                CHECK_EQ(before, 6);
+                CHECK_EQ(data, got);
+                m.getRegisters(r);
+                CHECK_EQ(r.d[1], peek32(m, buf + 8));
+                CHECK_EQ(r.d[1] != 0, true);
+                CHECK_EQ(zero, count + 32 - got);
+                CHECK_EQ(m.read16(0xe8400a + 0x40 * (uint32_t)ch, sd), count - got); // MTC: 残りは転送されていない
+                m.attachScsi(0, nullptr);
+            }
+        }
+    }
+}
+
+// ローカルメモリを積んでいない所は、コピーバックのデータキャッシュが有効でも、書いた値が残らない。積んである所は残る
+void openLocal060() {
+    printf("68060: writes to unmounted local memory are lost, also with the data cache on\n");
+    static Rom rom;
+    static const uint16_t prog[] = {
+        0x4e7b, 0x0003,                         // MOVEC D0,TC (変換なし。データはコピーバック)
+        0x4e7b, 0x7002,                         // MOVEC D7,CACR (EDC)
+        0x23fc, 0x5566, 0x7788, 0x10ff, 0xfff0, // MOVE.L #$55667788,$10FFFFF0 (16MB の終わり)
+        0x23fc, 0x5566, 0x7788, 0x1100, 0x0000, // MOVE.L #$55667788,$11000000 (積んでいない)
+        0x2239, 0x10ff, 0xfff0,                 // MOVE.L $10FFFFF0,D1
+        0x2439, 0x1100, 0x0000,                 // MOVE.L $11000000,D2
+        0x60fe,                                 // BRA.S *
+    };
+    const bool outer = gYac;
+    for (bool yac : {true, false}) {
+        x68k::Config config;
+        config.setCpu(68060);
+        config.localMemSize = 16u << 20;
+        gYac = yac;
+        Box b(config);
+        gYac = outer;
+        CHECK_EQ(b.m->yacCpu32() != nullptr, yac);
+        b.m->setIplRom(rom.b, sizeof rom.b);
+        b.m->powerOn();
+        b.frames(2);
+        m68k::Registers r;
+        b.m->getRegisters(r);
+        r.d[0] = 0x0100;
+        r.d[7] = 0x80000000;
+        b.m->setRegisters(r);
+        CHECK_EQ(scene::jumpTo(*b.m, prog, sizeof prog / 2), true);
+        b.m->run(4000);
+        b.m->getRegisters(r);
+        CHECK_EQ(r.d[1], 0x55667788);
+        CHECK_EQ(r.d[2], 0xffffffff);
+    }
+}
+
+// IPL ROM 1.3 の書き換え (Machine::patchIplFor060()) を、書き換える所の元の命令だけを置いた ROM で見る
+struct PatchRom : Rom {
+    PatchRom() {
+        auto at = [this](uint32_t a, std::initializer_list<uint16_t> w) {
+            for (uint16_t v : w) put16(a - 0xfe0000, v), a += 2;
+        };
+        at(0xff0030, {0x203c, 0x1392, 0x1127, 0x4e75});                   // _ROMVER
+        at(0xff014a, {0x303c, 0x2101, 0x4e7b, 0x0002});                   // 起動時の CACR
+        at(0xff0770, {0x6100, 0x0002, 0x2e1f, 0x60fe});                   // 使っていないベクタ
+        at(0xff828e, {0x4e7a, 0x0002, 0x807c, 0x0808, 0x4e7b, 0x0002});   // キャッシュを消す所
+        at(0xffc7a8, {0x4e7a, 0x0002, 0x807c, 0x0808, 0x4e7b, 0x0002});
+        at(0xffac6e, {0x84fc, 0x0342});                                   // 待ちのループ
+        at(0xffac80, {0x7001, 0x4e7b, 0x0002});
+        at(0xffacda, {0x84fc, 0x0342});
+        at(0xffc78c, {0x4e7a, 0x1002});                                   // CACR の取得と設定
+        at(0xffc7cc, {0x4e7b, 0x1002, 0x4e75});
+    }
+};
+
+// yac68k の書き換えは、全部できるときだけする。MOVEP は、ユーザモードのプログラムのものならユーザモードとして読み書きする
+void romPatch060() {
+    printf("68060: patches of the IPL ROM 1.3, and MOVEP in user and supervisor mode\n");
+    x68k::Config config;
+    config.setCpu(68060);
+    const bool outer = gYac;
+    // 書き換える所を 1 つずつ使えなくする: 0 は全部できるとき、ほかは 1 バイトを変える番地
+    static const uint32_t kUsed[] = {0, 0xffefa0, 0xffefb3, 0xffefc0, 0xfff091, 0xffee40, 0xff083c, 0xff0775, 0xff8293, 0xffc7ad, 0xffacdd};
+    for (uint32_t used : kUsed) {
+        static PatchRom rom, plain;
+        rom = plain;
+        if (used) rom.b[used - 0xfe0000] ^= 0x01;
+        gYac = true;
+        Box b(config);
+        gYac = outer;
+        CHECK_EQ(b.m->setIplRom(rom.b, sizeof rom.b), true);
+        for (uint32_t a : {0xff014eu, 0xff0770u, 0xff8292u, 0xffac6eu, 0xffac82u, 0xffacdau, 0xffc78cu, 0xffc7acu, 0xffc7ccu, 0xffefa0u, 0xffefc0u}) {
+            bool ok, changed = false;
+            for (uint32_t i = 0; i < 4; i++) changed |= b.m->peek8(a + i, ok) != rom.b[a + i - 0xfe0000];
+            CHECK_EQ(changed, used == 0);
+        }
+    }
+    static PatchRom rom;
+    static const uint16_t prog[] = {
+        0x203c, 0x1122, 0x3344, // MOVE.L #$11223344,D0
+        0x41f9, 0x0033, 0x0000, // LEA $330000,A0
+        0x01c8, 0x0001,         // MOVEP.L D0,1(A0)
+        0x0348, 0x0001,         // MOVEP.L 1(A0),D1
+        0x0708, 0x0003,         // MOVEP.W 3(A0),D3
+        0x018f, 0x0010,         // MOVEP.W D0,16(A7)
+        0x018f, 0xfff0,         // MOVEP.W D0,-16(A7) (yac68k の処理がレジスタを退避する所に近い)
+        0x018f, 0xff78,         // MOVEP.W D0,-136(A7) (守る範囲の終わり)
+        0x48f9, 0xffff, 0x0031, 0x0040, // MOVEM.L D0-A7,$310040 (バスエラーのあとは、yac68k では処理の途中の値になる)
+        0x41f9, 0x001f, 0x0000, // LEA $1F0000,A0 (エリアセットで守った RAM)
+        0x01c8, 0x0000,         // MOVEP.L D0,0(A0)
+        0x0b48, 0x0000,         // MOVEP.L 0(A0),D5
+        0x5287,                 // ADDQ.L #1,D7
+        0x60fe,                 // BRA.S *
+    };
+    for (bool yac : {true, false}) {
+        for (bool user : {true, false}) {
+            gYac = yac;
+            Box b(config);
+            gYac = outer;
+            x68k::Machine& m = *b.m;
+            m.setIplRom(rom.b, sizeof rom.b);
+            m.powerOn();
+            b.frames(2);
+            poke32(m, 61 * 4, 0x3dff0770);
+            poke32(m, 2 * 4, 0x311000); // バスエラー: ADDQ.L #1,$310000 / BRA.S *
+            poke32(m, 0x310000, 0);
+            const uint16_t handler[] = {0x52b9, 0x0031, 0x0000, 0x60fe};
+            for (uint32_t i = 0; i < 4; i++) scene::poke16(m, 0x311000 + 2 * i, handler[i]);
+            for (uint32_t i = 0; i < 8; i++) scene::poke8(m, 0x330000 + i, 0xee), scene::poke8(m, 0x1f0000 + i, 0xee);
+            scene::poke8(m, 0xe86001, 0xff); // $000000-$1FFFFF を守る
+            m68k::Registers r;
+            m.getRegisters(r);
+            for (int i = 0; i < 8; i++) r.d[i] = 0xd0d0d0d0 + 0x01010101 * (uint32_t)i;
+            for (int i = 0; i < 7; i++) r.a[i] = 0xa0a0a0a0 + 0x01010101 * (uint32_t)i;
+            r.d[5] = r.d[7] = 0;
+            m.setRegisters(r);
+            CHECK_EQ(scene::jumpTo(m, prog, sizeof prog / 2, user), true);
+            m68k::ControlRegisters c;
+            if (yac) { // SFC と DFC も元のまま
+                m.yacCpu32()->core().getControlRegisters(c);
+                c.sfc = 3, c.dfc = 4;
+                CHECK_EQ(m.yacCpu32()->core().setControlRegisters(c), true);
+            }
+            m.run(20000);
+            if (yac && !user) {
+                m.yacCpu32()->core().getControlRegisters(c);
+                CHECK_EQ(c.sfc == 3 && c.dfc == 4, true);
+            }
+            m.getRegisters(r);
+            CHECK_EQ(peek32(m, 0x330000), 0xee11ee22);
+            CHECK_EQ(peek32(m, 0x330004), 0xee33ee44);
+            const uint32_t stack = user ? scene::kStack - 0x1000 : scene::kStack;
+            bool ok;
+            for (uint32_t at : {stack + 16, stack - 16, stack - 136}) {
+                CHECK_EQ(m.peek8(at, ok), 0x33);
+                CHECK_EQ(m.peek8(at + 2, ok), 0x44);
+            }
+            // 読んだ先 (D1、D3) と、MOVE.L と LEA で決めた D0、A0 のほかは、どのレジスタも元のまま
+            for (uint32_t i = 0; i < 16; i++) {
+                const uint32_t want = i == 0   ? 0x11223344
+                                      : i == 1 ? 0x11223344
+                                      : i == 3 ? 0xd3d32233
+                                      : i == 5 || i == 7 ? 0
+                                      : i == 8           ? 0x330000
+                                      : i == 15          ? stack
+                                      : i < 8            ? 0xd0d0d0d0 + 0x01010101 * i
+                                                         : 0xa0a0a0a0 + 0x01010101 * (i - 8);
+                CHECK_EQ(peek32(m, 0x310040 + 4 * i), want);
+            }
+            CHECK_EQ(peek32(m, 0x1f0000), user ? 0xeeeeeeee : 0x11ee22ee);
+            CHECK_EQ(peek32(m, 0x310000), user ? 1 : 0);
+            CHECK_EQ(r.d[5], user ? 0 : 0x11223344);
+            CHECK_EQ(r.d[7], user ? 0 : 1);
+        }
+    }
+}
+
+// 読み終えた命令を置くメモリ (yac060BlockKB) の有無で、結果も時刻も変わらない。古い命令を実行しやすい所を順に通し、
+// 段ごとにステートの全バイト (レジスタ、キャッシュ、メモリ、時刻) を比べる
+void blocks060() {
+    printf("68060 on the yac68k core: the same with and without the memory for decoded instructions\n");
+    static Rom rom, rom2;
+    // $FE2000: ADDQ.L #1,D2 / RTS。差し替えたあとは ADDQ.L #2,D2 / RTS
+    rom.put16(0x2000, 0x5282), rom.put16(0x2002, 0x4e75);
+    rom2.put16(0x2000, 0x5482), rom2.put16(0x2002, 0x4e75);
+    static const uint16_t prog[] = {
+        0x4e7b, 0x0003,         //       MOVEC D0,TC (変換なし)
+        0x4e7b, 0x7002,         //       MOVEC D7,CACR (EDC、ESB、EBC、EIC)
+        0x4e7a, 0x4808,         //       MOVEC PCR,D4
+        0x08c4, 0x0000,         //       BSET #0,D4 (ESS)
+        0x4e7b, 0x4808,         //       MOVEC D4,PCR
+        0x7a3f,                 // loop: MOVEQ #63,D5
+        0x4eb9, 0x0032, 0x0000, // in:   JSR $320000 (DMA で書き換える)
+        0x4eb9, 0x00fe, 0x2000, //       JSR $FE2000 (ROM。差し替える)
+        0x23c1, 0x0033, 0x0000, //       MOVE.L D1,$330000
+        0xd6b9, 0x0033, 0x0000, //       ADD.L $330000,D3
+        0x51cd, 0xffe6,         //       DBRA D5,in
+        0x4e72, 0x2000,         //       STOP #$2000 (タイマ D で起きる)
+        0x60dc,                 //       BRA.S loop
+    };
+    static const uint16_t sub[] = {0x5281, 0x4e75}, sub2[] = {0x5881, 0x4e75}; // ADDQ.L #1,D1 / ADDQ.L #4,D1
+    static const uint16_t handler[] = {0x52b9, 0x0031, 0x0004, 0x4e73};       // ADDQ.L #1,$310004 / RTE
+    x68k::Config config;
+    config.setCpu(68060);
+    config.localMemSize = 16u << 20;
+    config.setCpu32Core(x68k::Config::Cpu32Core::YAC);
+    x68k::Config none = config;
+    none.yac060BlockKB = 0;
+    // 確保できなければ半分ずつ減らし、それでもだめなら使わない
+    for (auto [limit, want] : {std::pair<size_t, size_t>{0, 16u << 20}, {5u << 20, 4u << 20}, {300u << 10, 256u << 10}, {1000, 0}}) {
+        gNothrowLimit = limit;
+        x68k::Machine* m = new x68k::Machine(config);
+        gNothrowLimit = 0;
+        CHECK_EQ(m->ok() && m->yacCpu32(), true);
+        CHECK_EQ(m->yacCpu32()->blockBytes(), want);
+        delete m;
+    }
+    Box a(config), b(none), c(config), d(none);
+    const int sd = m68k::FC_SUPER_DATA;
+    for (Box* x : {&a, &b, &c, &d}) {
+        x68k::Machine& m = *x->m;
+        CHECK_EQ(m.yacCpu32()->blockBytes() != 0, x == &a || x == &c);
+        m.setIplRom(rom.b, sizeof rom.b);
+        m.powerOn();
+        x->frames(2);
+        for (uint32_t i = 0; i < 2; i++) {
+            scene::poke16(m, 0x320000 + 2 * i, sub[i]);
+            scene::poke16(m, 0x321000 + 2 * i, sub2[i]);
+        }
+        for (uint32_t i = 0; i < 4; i++) scene::poke16(m, 0x311000 + 2 * i, handler[i]);
+        poke32(m, 0x310004, 0);
+        poke32(m, 0x44 * 4, 0x311000);
+        for (auto [at, v] : {std::pair<uint32_t, uint8_t>{0xe88017, 0x40}, {0xe88007, 0}, {0xe88013, 0}, {0xe88009, 0x10},
+                             {0xe88015, 0x10}, {0xe88025, 250}, {0xe8801d, 0x01}})
+            scene::poke8(m, at, v); // MFP のタイマ D だけ (約 250us ごと)
+        m68k::Registers r;
+        m.getRegisters(r);
+        r.d[0] = 0x0100;
+        r.d[1] = r.d[2] = r.d[3] = 0;
+        r.d[7] = 0xa0808000;
+        m.setRegisters(r);
+    }
+    for (Box* x : {&a, &b}) CHECK_EQ(scene::jumpTo(*x->m, prog, sizeof prog / 2), true);
+    m68k::Registers was, r;
+    auto compare = [&](Box& x, Box& y) {
+        Blob p, q;
+        if (!save(*x.m, p) || !save(*y.m, q)) return;
+        CHECK_EQ(same(p, q), true);
+        if (!same(p, q)) reportDiff(p, q);
+        CHECK_EQ(x.m->cycles(), y.m->cycles());
+    };
+    // 端数のある長さで進めて、ブロックの途中でも止める
+    auto go = [&](Box& x, Box& y) {
+        for (int64_t n : {1, 7, 101, 3333, 50000, 12345}) {
+            x.m->run(n);
+            y.m->run(n);
+            compare(x, y);
+        }
+    };
+    // 前の段から、D1 (JSR $320000) と D2 (JSR $FE2000) が 1 回あたりいくつ増えたか
+    auto steps = [&](Box& x, uint32_t d1, uint32_t d2) {
+        x.m->getRegisters(was);
+        x.m->run(50000);
+        x.m->getRegisters(r);
+        const uint32_t n = (r.d[2] - was.d[2]) / d2;
+        CHECK_EQ(n > 100, true);
+        const uint32_t m = (r.d[1] - was.d[1]) / d1;
+        CHECK_EQ(m + 1 >= n && m <= n + 1, true);
+    };
+    auto both = [&](Box& x, Box& y, uint32_t d1, uint32_t d2) {
+        go(x, y);
+        steps(x, d1, d2);
+        steps(y, d1, d2);
+        compare(x, y);
+    };
+    both(a, b, 1, 1);
+    for (Box* x : {&a, &b}) { // 実行しているコードを、チャネル 2 の DMA で書き換える
+        x68k::Machine& m = *x->m;
+        const uint32_t dma = 0xe84080;
+        m.write16(dma + 0x04, 0x0811, sd);
+        m.write16(dma + 0x0a, 2, sd);
+        poke32(m, dma + 0x0c, 0x321000);
+        poke32(m, dma + 0x14, 0x320000);
+        m.write8(dma + 0x29, (uint8_t)sd, sd);
+        m.write8(dma + 0x31, (uint8_t)sd, sd);
+        m.write16(dma + 0x06, 0x0580, sd);
+    }
+    both(a, b, 4, 1);
+    for (Box* x : {&a, &b}) CHECK_EQ(x->m->setIplRom(rom2.b, sizeof rom2.b), true); // 実行している ROM を差し替える
+    both(a, b, 4, 2);
+    // STOP で止まっている途中で保存し、ブロックのある機械とない機械の、それぞれへ読む。先の 2 つは別のコードを実行していた
+    for (int i = 0; i < 2000 && !isStopped(*a.m); i++) a.m->run(37), b.m->run(37);
+    CHECK_EQ(isStopped(*a.m), true);
+    compare(a, b);
+    static const uint16_t other[] = {0x5283, 0x5284, 0x4eb9, 0x0032, 0x0000, 0x60f4};
+    Blob saved;
+    if (!save(*a.m, saved)) return;
+    for (Box* x : {&c, &d}) {
+        CHECK_EQ(scene::jumpTo(*x->m, other, sizeof other / 2), true);
+        x->m->run(50000);
+        CHECK_EQ(x->m->setIplRom(rom2.b, sizeof rom2.b), true);
+        const char* err = nullptr;
+        CHECK_EQ(x68k::loadState(*x->m, saved.data, saved.size, err), true);
+    }
+    both(c, d, 4, 2);
+    both(a, b, 4, 2);
+    compare(a, c);
+    CHECK_EQ(peek32(*a.m, 0x310004) > 10, true); // タイマ D で起きている
+}
+
+// 68060 のステートは、同じコアどうしでだけ読める。もう一方のコアでは、理由を出して断り、Machine は変わらない
+void crossCore060() {
+    printf("68060: a state of the other core is rejected\n");
+    x68k::Config config;
+    config.setCpu(68060);
+    for (bool yac : {false, true}) {
+        gYac = yac;
+        Env a(config, false, false);
+        gYac = !yac;
+        Env b(config, false, false);
+        gYac = false;
+        CHECK_EQ(a.box.m->yacCpu32() != nullptr, yac);
+        CHECK_EQ(b.box.m->yacCpu32() != nullptr, !yac);
+        Blob saved;
+        if (!save(*a.box.m, saved)) return;
+        const uint32_t before = b.box.checksum();
+        Blob was, now; // ステートに入るもの (MMU、FPU、キャッシュ、ローカルメモリ、割り込みの保留など) が全部同じか
+        if (!save(*b.box.m, was)) return;
+        const char* err = nullptr;
+        CHECK_EQ(x68k::loadState(*b.box.m, saved.data, saved.size, err), false);
+        if (!save(*b.box.m, now)) return;
+        CHECK_EQ(same(was, now), true);
+        CHECK_EQ(err && strstr(err, yac ? "set cpu32_core=yac68k" : "set cpu32_core=prev") != nullptr, true);
+        CHECK_EQ(b.box.checksum(), before);
+    }
+}
+
+void yacCore() {
+    printf("---- 68030 on the yac68k core\n");
+    gYac = true;
+    x68k::Config c030;
+    c030.setCpu(68030);
+    c030.highMemSize = 2u << 20;
+    roundTrip("68030 (gfx scene, 2MB high memory)", c030);
+    fpuPending();
+    fpuOldState();
+    loadStoppedCpu(68030);
+    stopTimerWake(68030);
+    mmu030();
+    c030.highMemSize = 1u << 20;
+    corrupted("corrupted state (68030)", c030, false, false,
+              [](Env& e) { CHECK_EQ(scene::jumpTo(*e.box.m, scene::kCpuLoop, sizeof scene::kCpuLoop / 2), true); }, 68030);
+    cpuTimeLimit();
+    timeFraction(68030);
+    dmaAndDataCache();
+    printf("---- 68060 on the yac68k core\n");
+    x68k::Config c060;
+    c060.setCpu(68060);
+    c060.localMemSize = 16u << 20;
+    roundTrip("68060 (gfx scene, 16MB local memory)", c060);
+    fpuPending060();
+    loadStoppedCpu(68060);
+    stopTimerWake(68060);
+    mmu060();
+    c060.localMemSize = 1u << 20;
+    corrupted("corrupted state (68060, MMU enabled)", c060, false, false,
+              [](Env& e) {
+                  startMmu060(*e.box.m);
+                  e.box.frames(2);
+              },
+              68060);
+    timeFraction(68060);
+    copyback060();
+    copybackShortDma060();
+    openLocal060();
+    romPatch060();
+    blocks060();
+    gYac = false;
+    crossCore060();
+    crossCore();
+    crossCoreFetch();
+    stopTimerWake(68030, true);
+}
+#endif
+
 int main(int argc, char** argv) {
     const char* romDir = nullptr;
     const char* disk = nullptr;
@@ -4382,6 +5321,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "-0")) disk = argv[i + 1];
         else if (!strcmp(argv[i], "--ipl")) ipl = argv[i + 1];
         else if (!strcmp(argv[i], "--cpu")) cpu = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--core")) gYac = !strcmp(argv[i + 1], "yac68k");
     }
     if (disk) {
         char def[1100];
@@ -4397,9 +5337,16 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && !strcmp(argv[1], "--corrupted")) { // 壊れたステートの試験だけ (STATE_TEST_ROUNDS で回数を増やして回す)
         craftedStates();
+        cpuTimeLimit();
         corruptedAll();
         return finish();
     }
+#ifndef PIX68K_NO_CPU020
+    if (argc == 2 && !strcmp(argv[1], "--yac68k")) { // yac68k の 68030 の試験だけ
+        yacCore();
+        return finish();
+    }
+#endif
     x68k::Config c68000;
     roundTrip("68000 (gfx scene)", c68000);
     x68k::Config c10;
@@ -4428,6 +5375,7 @@ int main(int argc, char** argv) {
     mmu030Atc(true);
     mmu030OldVersion();
     mmu060();
+    yacCore();
 #endif
     graphicClear();
     rejects();
@@ -4443,6 +5391,7 @@ int main(int argc, char** argv) {
     scsiScript();
     corruptedAll();
     craftedStates();
+    cpuTimeLimit();
     soundCopy();
     opmBusyCopy();
     opmBusyState();

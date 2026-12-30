@@ -15,6 +15,8 @@ enum CrtPreset : int {
     // モニタの枠 (#230。platform/bezel.h)。どちらか 1 つ。効果のビットとは別に、その上のビットに置く
     CRT_BEZEL_DE = 8,  // cz-600de (グレー)
     CRT_BEZEL_DB = 16, // cz-600db (黒)
+    // 光の点と、まわりに広がる光 (platform/crt_arcade.h)。ほかの 3 つの効果とは一緒に掛けない (両方あれば arcade_crt だけ)
+    CRT_ARCADE = 32,
     CRT_EFFECT_BITS = CRT_SCANLINE | CRT_CURVE | CRT_MASK,
     CRT_BEZEL_BITS = CRT_BEZEL_DE | CRT_BEZEL_DB,
     // #229 の crt= の組み合わせ (crt= はもう読まない。試験と説明で使う)
@@ -23,11 +25,16 @@ enum CrtPreset : int {
     CRT_FULL = CRT_SCANLINE | CRT_CURVE | CRT_MASK,
 };
 
+// CRT_ARCADE の名前。設定ファイルに書く値と、設定メニューに出す名前は、ここだけを変えればどこも変わる
+// (文書 (README.md、docs/) は別に直す)
+#define PIX68K_ARCADE_CRT_VALUE "arcade_crt"
+#define PIX68K_ARCADE_CRT_LABEL "Arcade CRT"
+
 // video_filter= に書ける名前と、そのビット (platform/settings.h の video_filter= の項目が使う)。
 // 名前を増やすときは、ここに足す。知らない名前は読むときに飛ばし、ログで知らせる。
 // 枠の 2 つ (kVideoFilterExclusive) はどちらか 1 つで、両方を書いたらあとに書いたほうを使う (ログで知らせる)
-static const char* const kVideoFilterNames[] = {"scanline", "curve", "mask", "cz-600de", "cz-600db", nullptr};
-static const int kVideoFilterBits[] = {CRT_SCANLINE, CRT_CURVE, CRT_MASK, CRT_BEZEL_DE, CRT_BEZEL_DB};
+static const char* const kVideoFilterNames[] = {"scanline", "curve", "mask", "cz-600de", "cz-600db", PIX68K_ARCADE_CRT_VALUE, nullptr};
+static const int kVideoFilterBits[] = {CRT_SCANLINE, CRT_CURVE, CRT_MASK, CRT_BEZEL_DE, CRT_BEZEL_DB, CRT_ARCADE};
 static constexpr int kVideoFilterExclusive = CRT_BEZEL_BITS;
 
 // 枠の番号 (0 なら枠なし、1 は cz-600de、2 は cz-600db)
@@ -97,20 +104,32 @@ inline bool videoAllowedPi3(int scale, int filter) {
 
 // video_filter= に書く形 (「scanline,curve,mask」の順に , でつなぐ。どれもなければ「none」)。ログ用。
 // 保存するときは platform/settings.h の formatSetting() が kVideoFilterNames から作る
-// 枠があれば、効果のあとに枠の名前を足す (「scanline,curve,cz-600de」。枠だけなら「cz-600de」)
+// 枠があれば、効果のあとに枠の名前を足す (「scanline,curve,cz-600de」。枠だけなら「cz-600de」)。arcade_crt は最後
 inline const char* videoFilterName(int filter) {
-    static const char* const names[3][CRT_PRESET_COUNT] = {
+    // 効果のあとに付ける名前 (t) ごとの 8 つ
+#define PIX68K_FILTER_NAMES(t) \
+    {t, "scanline," t, "curve," t, "scanline,curve," t, "mask," t, "scanline,mask," t, "curve,mask," t, "scanline,curve,mask," t}
+    static const char* const names[6][CRT_PRESET_COUNT] = {
         {"none", "scanline", "curve", "scanline,curve", "mask", "scanline,mask", "curve,mask", "scanline,curve,mask"},
-        {"cz-600de", "scanline,cz-600de", "curve,cz-600de", "scanline,curve,cz-600de", "mask,cz-600de",
-         "scanline,mask,cz-600de", "curve,mask,cz-600de", "scanline,curve,mask,cz-600de"},
-        {"cz-600db", "scanline,cz-600db", "curve,cz-600db", "scanline,curve,cz-600db", "mask,cz-600db",
-         "scanline,mask,cz-600db", "curve,mask,cz-600db", "scanline,curve,mask,cz-600db"},
+        PIX68K_FILTER_NAMES("cz-600de"),
+        PIX68K_FILTER_NAMES("cz-600db"),
+        PIX68K_FILTER_NAMES(PIX68K_ARCADE_CRT_VALUE),
+        PIX68K_FILTER_NAMES("cz-600de," PIX68K_ARCADE_CRT_VALUE),
+        PIX68K_FILTER_NAMES("cz-600db," PIX68K_ARCADE_CRT_VALUE),
     };
-    if (filter < 0 || (filter & ~(CRT_EFFECT_BITS | CRT_BEZEL_BITS)) != 0 ||
+#undef PIX68K_FILTER_NAMES
+    if (filter < 0 || (filter & ~(CRT_EFFECT_BITS | CRT_BEZEL_BITS | CRT_ARCADE)) != 0 ||
         (filter & CRT_BEZEL_BITS) == CRT_BEZEL_BITS)
         return "?";
-    return names[videoBezel(filter)][filter & CRT_EFFECT_BITS];
+    return names[videoBezel(filter) + ((filter & CRT_ARCADE) != 0 ? 3 : 0)][filter & CRT_EFFECT_BITS];
 }
+
+// 起動時に、設定の filter を drawn にして写すことにした (この機種で選べない、メモリが足りない) とき、動いている設定に入れる値。
+// CRT_ARCADE は、写すときには外しても残す (メニューでほかの項目を保存しても、設定ファイルの arcade_crt が消えないように)
+inline int videoFilterKept(int filter, int drawn) { return drawn | (filter & CRT_ARCADE); }
+
+// 設定の filter のうち、写すときに使うもの。arcade は CRT_ARCADE を選べる環境か (選べなければ、設定にあっても使わない)
+inline int videoFilterDrawn(int filter, bool arcade) { return arcade ? filter : filter & ~CRT_ARCADE; }
 
 // video_scale= に書く名前
 inline const char* videoScaleName(int scale) {

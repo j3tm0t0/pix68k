@@ -22,6 +22,7 @@
 
 namespace x68k {
 class StateIO;
+struct PrevFpuAccess;
 }
 
 namespace m68k {
@@ -51,6 +52,7 @@ public:
     uint8_t excp060_ = 0;
 
 private:
+    friend struct x68k::PrevFpuAccess; // 前のコアのステートを yac68k に移すとき (x68k/yac_cpu32_state.cpp)
     Cpu020* cpu_;
     // NULL の状態 (881UM 6.4.2.1、060UM 6.7)。リセットと NULL のフレームの FRESTORE のあと、まだ命令を実行していない。
     bool nullState_ = true;

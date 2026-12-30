@@ -75,4 +75,17 @@ void Video::gvramWrite(uint32_t offset, uint8_t v) {
     d = (uint16_t)((d & ~(w.mask << w.shift)) | ((v & w.mask) << w.shift));
 }
 
+void Video::gvramWrite16(uint32_t offset, uint16_t v) {
+    if (journal_) {
+        journal_->push(VideoJournal::make(VideoJournal::OP_GVRAM, offset, v >> 8));
+        journal_->push(VideoJournal::make(VideoJournal::OP_GVRAM, offset + 1, v));
+    }
+    // 偶数番地と次の奇数番地は、どのモードでも同じワードに当たる。16 色と 256 色では上位バイトは捨てられ、
+    // 65536 色とバッファ用では mask が 0xffff、shift が 0 なので、どのモードも同じ式で書ける
+    const Where w = locate(crtc_[20], offset);
+    if (w.word == 0xffffffff) return;
+    uint16_t& d = gvram_[w.word];
+    d = (uint16_t)((d & ~(w.mask << w.shift)) | ((v & w.mask) << w.shift));
+}
+
 } // namespace x68k

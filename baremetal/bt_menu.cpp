@@ -32,7 +32,10 @@ int CBtMenu::btMenuPads(platform::BtMenuPad* out, int max) {
         p = platform::BtMenuPad();
         addr.format(p.address);
         p.connected = link >= 0;
-        if (link >= 0 && link < 2 && m_Kernel.m_BtPadSlot[link] >= 0) p.joystick = m_Kernel.m_BtPadSlot[link] + 1;
+        if (link < 0 || link >= platform::PadPorts::LINKS) continue;
+        const int usb = m_Kernel.m_PadPorts.usbPort(addr);
+        p.usb = usb >= 0;
+        p.joystick = (p.usb ? usb : m_Kernel.m_PadPorts.btPort(link)) + 1;
     }
     return count;
 }

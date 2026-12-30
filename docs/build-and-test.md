@@ -75,7 +75,7 @@ libgcc と libstdc++ は静的にリンクするが、`build/pix68k.exe` を動�
 設定ファイル (`pix68k.cfg` など) に日本語を含むパスを書くときは、ファイルを UTF-8 で保存する (Shift_JIS で保存するとパスが合わない)。
 先頭の BOM はあってもなくてもよい。
 
-Windows 版でも、RS-232C の TCP (`--rs232c`)、FUK (`--fuk`)、Neptune-X の `pcap:IF` を使える。Windows 11 で試験 (下の 5 つ) は通したが、
+Windows 版でも、RS-232C の TCP (`--rs232c`)、FUK (`--fuk`)、Neptune-X の `pcap:IF` と `nat` を使える。Windows 11 で試験 (下の 5 つ) は通したが、
 FUK を実物の COM ポートでつないだことと、Npcap を入れて `pcap:IF` を使ったことはまだない。
 FUK は `--fuk COM3,COM4` のように 2 本の COM ポートの名前を書く (`on` でポートを探すのは Linux だけ)。
 `pcap:IF` は [Npcap](https://npcap.com/) の `wpcap.dll` を起動したあとに読み込む (ビルドに Npcap の SDK は要らない)。Npcap が入っていなければ、
@@ -85,7 +85,7 @@ Windows でビルドする。
 `state_test` は Windows でも動くが、`alarm()` がないので、1 回ごとの 60 秒の打ち切りはせず、ctest の 600 秒の時間切れだけで止める。
 
 Linux の上で MinGW-w64 を使って `pix68k.exe` をクロスビルドすることもできる (手順は `cmake/mingw-w64-x86_64.cmake` の先頭。試験は動かせない)。
-開発用のリポジトリの CI の `mingw` の job は、この手順でビルドだけを確かめる。
+開発用のリポジトリの CI の `mingw` の job は、この手順でホスト版と libretro のコアのビルドだけを確かめる。
 
 CI は `.github/workflows/ci.yml`。開発用の非公開リポジトリでは持ち主の機械の self-hosted runner で動かし、公開リポジトリ (j3tm0t0/pix68k) に
 書き出すときに、`ci.yml` を GitHub のホストの runner の設定に差し替える。公開リポジトリの CI の job は 5 つある。
@@ -93,7 +93,7 @@ IPL ROM、CGROM、ディスクのイメージは置いていないので、そ�
 
 - `host-linux` (Ubuntu、GCC): ホスト版のビルドと ctest、`pico_kbd` のホストの試験
 - `host-macos` (macOS、clang): ホスト版のビルドと ctest
-- `host-windows` (Windows、MSYS2 の UCRT64 の GCC): ホスト版のビルドと ctest
+- `host-windows` (Windows、MSYS2 の UCRT64 の GCC): ホスト版と libretro のコアのビルドと ctest
 - `pix68kcli` (Ubuntu、Go): HTTP の口を操作するコマンド (`tools/pix68kcli`) の go vet、go test、macOS / Linux / Windows 向けのクロスビルド
 - `baremetal` (Ubuntu、`aarch64-linux-gnu-gcc`): ベアメタル版 (QEMU 用の Raspberry Pi 3、Raspberry Pi 3 の 68000 だけの版、Raspberry Pi 3、Raspberry Pi 4、Raspberry Pi 5) のビルドと、
   ROM の要らない QEMU での起動の確認 (`tools/qemu_smoke.sh`)。ベアメタル版は `PREFIX64=aarch64-linux-gnu-` でビルドする。
@@ -129,6 +129,10 @@ OPM の合成の速さは `./build/opm_bench` で測る (Raspberry Pi 3 Model B+
 - Alt + Enter (Mac は option + return): 枠なしのフルスクリーンに切り替える。`--fullscreen` で起動すれば、はじめからフルスクリーンになる
 - マウス: ウィンドウの中を左クリックすると、ホストのマウスを X68000 のマウスにする (カーソルが消え、ウィンドウから出なくなる)。
   中ボタンのクリックか、Ctrl と Alt (Mac は control と option) を同時に押すと元に戻る。フォーカスが外れたときも戻る
+- タッチパッド: DualShock 4 と DualSense のタッチパッドも X68000 のマウスになる (ホストのマウスを取り込んでいなくても使える。SDL 2.0.14 以降)。
+  動きはベアメタル版と同じ ([baremetal.md](baremetal.md) の「タッチパッドのマウス」)。`--joy1 cyber` / `--joy2 cyber` のポートではスロットルになる。
+  同じパッドを USB と Bluetooth の両方でつないだとき、1 台として見えるか 2 台に見えるかは SDL と OS による (pix68k は見分けない。確かめていない)。
+  2 台に見えるときは、どちらか一方だけをつなぐ
 - ジョイスティック: SDL のゲームコントローラ (つないだ順にジョイスティック 1、2)。十字キーと左スティックが上下左右、A がトリガ A、B がトリガ B、Y (上のボタン、△) がトリガ A の連射、X (左のボタン、□) がトリガ B の連射 (2 フレーム押して 2 フレーム離す。SDL が Switch の Pro コントローラと見分けたものは、上の X が A の連射、左の Y が B の連射)。ソニーのゲームコントローラ (SDL が PS3 / PS4 / PS5 と見分けたもの) は、○ がトリガ A (メニューでは決定)、× がトリガ B (戻る)。
   `--joy1 cyber` / `--joy2 cyber` で、そのポートをサイバースティックのアナログモードにする (右スティックがスティック、左スティックの上下とタッチパッドがスロットル。[cyberstick.md](cyberstick.md))
   Start と Back (Select) を同時に押すと X68000 をリセットする (ベアメタル版と同じ。メニューを開いている間は扱わない)。

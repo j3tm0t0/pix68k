@@ -101,12 +101,21 @@ bool loadRom(x68k::Machine& machine, const std::string& dir, bool cg) {
 int64_t localSeconds() {
     const time_t now = std::time(nullptr);
     struct tm local;
+#ifdef _WIN32
+    if(localtime_s(&local, &now) != 0) return 1700000000;
+#else
     if (!localtime_r(&now, &local)) return 1700000000;
-#ifndef PIX68K_VITA
+#endif
+#if !defined(PIX68K_VITA) && !defined(_WIN32)
     return (int64_t)now + local.tm_gmtoff;
 #else
+    // tm_gmtoff がない環境では、UTC の時刻を地方時として読み直して差を出す
     struct tm utc;
+#ifdef _WIN32
+    if(gmtime_s(&utc, &now) != 0) return 1700000000;
+#else
     if (!gmtime_r(&now, &utc)) return 1700000000;
+#endif
     utc.tm_isdst = local.tm_isdst;
     const time_t interpreted = std::mktime(&utc);
     if (interpreted == (time_t)-1) return (int64_t)now;

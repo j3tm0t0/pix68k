@@ -19,7 +19,7 @@ namespace {
 
 using Bytes = std::vector<uint8_t>;
 
-const BtAddr kLocal = {{0x48, 0xB9, 0x10, 0x67, 0xCF, 0x2C}};
+const BtAddr kLocal = {{0x0C, 0x0B, 0x0A, 0x00, 0x00, 0x02}};
 const BtAddr kPad = {{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}};
 const BtAddr kOther = {{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}};
 const uint16_t kHandle = 0x000B;
@@ -166,7 +166,7 @@ struct Env {
         expectNothing();
         h.tick(now += BtHost::RESET_SETTLE_MS);
         expectCommand(0x1009);
-        complete(0x1009, {0, 0x48, 0xB9, 0x10, 0x67, 0xCF, 0x2C});
+        complete(0x1009, {0, 0x0C, 0x0B, 0x0A, 0x00, 0x00, 0x02});
         expectCommand(0x1005);
         complete(0x1005, {0, (uint8_t)aclMtu, (uint8_t)(aclMtu >> 8), 64, (uint8_t)aclPackets, (uint8_t)(aclPackets >> 8), 1, 0});
         CHECK_EQ(expectCommand(0x0C01).size(), 8);
@@ -289,12 +289,12 @@ void testInit() {
     CHECK_EQ(e.h.localAddr() == kLocal, true);
     char text[18];
     kLocal.format(text);
-    CHECK_EQ(strcmp(text, "2C:CF:67:10:B9:48"), 0);
+    CHECK_EQ(strcmp(text, "02:00:00:0A:0B:0C"), 0);
     BtAddr parsed;
-    CHECK_EQ(BtAddr::parse("2c:cf:67:10:b9:48", parsed) && parsed == kLocal, true);
-    CHECK_EQ(BtAddr::parse("2c:cf:67:10:b9", parsed), false);
-    CHECK_EQ(BtAddr::parse("2c:cf:67:10:b9:4g", parsed), false);
-    CHECK_EQ(BtAddr::parse("2c:cf:67:10:b9:48:", parsed), false);
+    CHECK_EQ(BtAddr::parse("02:00:00:0a:0b:0c", parsed) && parsed == kLocal, true);
+    CHECK_EQ(BtAddr::parse("02:00:00:0a:0b", parsed), false);
+    CHECK_EQ(BtAddr::parse("02:00:00:0a:0b:0g", parsed), false);
+    CHECK_EQ(BtAddr::parse("02:00:00:0a:0b:0c:", parsed), false);
 
     // Simple Pairing と拡張の探索を持たないコントローラでも、初期化は終わる
     Env old;
@@ -302,7 +302,7 @@ void testInit() {
     old.expectCommand(0x0C03);
     old.resetDone();
     old.expectCommand(0x1009);
-    old.complete(0x1009, {0, 0x48, 0xB9, 0x10, 0x67, 0xCF, 0x2C});
+    old.complete(0x1009, {0, 0x0C, 0x0B, 0x0A, 0x00, 0x00, 0x02});
     old.expectCommand(0x1005);
     old.complete(0x1005, {0, 0x36, 0x01, 64, 4, 0, 1, 0});
     old.expectCommand(0x0C01);
@@ -318,7 +318,7 @@ void testInit() {
     Env st;
     st.h.start(0);
     st.resetDone();
-    st.complete(0x1009, {0, 0x48, 0xB9, 0x10, 0x67, 0xCF, 0x2C});
+    st.complete(0x1009, {0, 0x0C, 0x0B, 0x0A, 0x00, 0x00, 0x02});
     st.complete(0x1005, {0, 0x36, 0x01, 64, 4, 0, 1, 0});
     st.complete(0x0C01);
     st.status(0x0C56, 0x01);

@@ -176,7 +176,8 @@ void StateIO::memory(uint8_t* p, size_t n) {
 // 68000 のコア (external/yac68k) の状態。並びと型は yac68k に分ける前の m68k::Cpu::state() と同じ
 // (版 28 までのファイルと同じバイト列)。読むときは CpuState に読んでから Cpu に写す。
 // ファイルに入れない CpuState の値は、cpu.saveState() が入れた今の値のまま (version と model のほかは 68010 と 68020 だけが
-// 使うもので、68000 では 0)。CpuState の版が変わったら、下の static_assert で気づいて、増えた値がファイルに要るかを確かめる。
+// 使うもので、68000 では 0。版 6 で増えた failedFetch などは 68020 からあとの値で、68000 は 0 のまま)。CpuState の版が
+// 変わったら、下の static_assert で気づいて、増えた値がファイルに要るかを確かめる。
 //
 // STOP で止まっているときの ird と irc は、版 28 までは STOP の次の 2 語 (pc と pc + 2 の語)、版 29 からは STOP の
 // 命令の 2 語 (0x4E72 と即値。pc - 4 と pc - 2 の語) (yac68k の CpuState の版 1 と版 2 の違い)。pc はどちらも STOP の
@@ -188,7 +189,7 @@ void StateIO::memory(uint8_t* p, size_t n) {
 // - 版 28 までの並びで書くとき (試験用): pc と pc + 2 の語をメモリから読む。peek8() なので I/O は読まない
 //   (読めない番地なら 0)
 static void stateCpu68000(Machine& m, StateIO& s) {
-    static_assert(m68k::CpuState::VERSION == 5, "CpuState changed; check which fields the 68000 needs in the state");
+    static_assert(m68k::CpuState::VERSION == 6, "CpuState changed; check which fields the 68000 needs in the state");
     m68k::Cpu& cpu = m.cpu();
     m68k::CpuState c;
     cpu.saveState(c);
@@ -1428,7 +1429,30 @@ void Machine::state(StateIO& s) {
     s.tag(0x4d414348); // "MACH"
     stateCpu68000(*this, s);
 #ifndef PIX68K_NO_CPU020
-    if (cpu020_) cpu020_->state(s);
+    m68k::Cpu020* prev = cpu020_ ? cpu020_.prev() : nullptr; // 読み書きする前のコア
+    m68k::Cpu020* import = nullptr;                           // 前のコアのステートを yac68k に移すときの、読む先
+    if (cpu020_) {
+        // 版 36 から、どちらのコアのステートか (0 前のコア、1 yac68k)
+        uint8_t yac = cpu020_.yac() != nullptr;
+        if (s.version() >= STATE_CPU32_YAC) s.loc(yac);
+        else if (s.saving() && yac) s.fail("a yac68k 68030 / 68060 state requires version 36");
+        else yac = 0;
+        if (yac > 1) s.fail();
+        else if (yac && !cpu020_.yac()) s.fail("saved with cpu32_core=yac68k: set cpu32_core=yac68k, restart and load it again");
+        else if (yac) cpu020_.yac()->state(s);
+        else if (cpu020_.yac() && cpu020_.is060()) s.fail("68060 state saved with cpu32_core=prev: set cpu32_core=prev, restart and load it again");
+        else if (cpu020_.yac() && s.mode() != StateIO::SHIFT) {
+            prev = import = new m68k::Cpu020(this, config_.cpuModel);
+            if (!import || !import->fpu()) s.fail("no memory to read the state");
+        }
+        const size_t at = s.pos();
+        if (prev && s.ok()) prev->state(s);
+        if (import && s.mode() == StateIO::CHECK && s.ok()) { // 移せるかを、Machine を変える前に確かめる (下で続き)
+            StateIO r = s.loadFrom(at);
+            import->state(r);
+        }
+        if (import && s.applying() && s.ok()) cpu020_.yac()->importPrevTime(import->subCycles());
+    }
 #endif
     s.tag(0x4d454d20); // "MEM "
     s.memory(ram_, config_.ramSize);
@@ -1537,11 +1561,28 @@ void Machine::state(StateIO& s) {
     if (s.applying()) video_->setContrast(sysPort_.contrast());
     if (s.applying()) video_->setStereo(sysPort_.stereo()); // 立体視端子のシャッターも同じ
 #ifndef PIX68K_NO_CPU020
+    const size_t atMmu = s.pos();
     // 68060 の MMU が有効な間の TLB と ATC (版 9 から。版 8 までは空から始める)。fast page を決め直したあとに読む
-    if (cpu020_ && s.version() >= 9) cpu020_->stateTlb(s);
+    if (prev && s.version() >= 9 && s.ok()) prev->stateTlb(s);
     // 68060 のサイクル数の数え方の状態 (版 10 から。版 9 までは、Cpu020::state() が空にしたまま)
-    if (cpu020_ && s.version() >= 10) cpu020_->stateTiming060(s);
-    if (cpu020_ && !cpu020_->is060() && s.version() >= STATE_MMU030) cpu020_->stateMmu030(s);
+    if (prev && s.version() >= 10 && s.ok()) prev->stateTiming060(s);
+    if (prev && !prev->is060() && s.version() >= STATE_MMU030 && s.ok()) prev->stateMmu030(s);
+    if (import && s.ok()) {
+        const char* why = nullptr;
+        if (s.applying()) {
+            why = cpu020_.yac()->importPrev(*import, this);
+        } else {
+            StateIO r = s.loadFrom(atMmu);
+            if (s.version() >= 9) import->stateTlb(r);
+            if (s.version() >= 10) import->stateTiming060(r);
+            if (s.version() >= STATE_MMU030) import->stateMmu030(r);
+            YacCpu32* trial = new YacCpu32(this, config_.fpu030);
+            why = trial && trial->ok() ? trial->importPrev(*import, nullptr) : "no memory to read the state";
+            delete trial;
+        }
+        if (why) s.fail(why);
+    }
+    delete import;
 #endif
     s.tag(0x454e4421); // "END!"
     if (s.applying()) {
@@ -1597,7 +1638,7 @@ void Machine::state(StateIO& s) {
 void Machine::shiftTime(uint64_t cycles) {
     if (!cycles || cycles > this->cycles()) return;
 #ifndef PIX68K_NO_CPU020
-    if (use020()) cpu020_->shiftTime(cycles);
+    if (use020()) cpu020_.shiftTime(cycles);
     else
 #endif
         cpu_.setCycles(cpu_.cycles() - cycles);

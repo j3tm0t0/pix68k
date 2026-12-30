@@ -1,8 +1,9 @@
 // Human68k の実行ファイル (.X) を、CPU のコアと最小限の DOS コールだけで動かす (CPU の試験用)。
 //
-//   run_x [--cpu 68000|68030|68060] [--limit 命令数] [--expect 文字列]... file.x [引数...]
+//   run_x [--cpu 68000|68030|68060|yac68030] [--limit 命令数] [--expect 文字列]... file.x [引数...]
 //
 // Human68k や IPL ROM は使わない。68060 の未実装整数命令は、060SP の代わりにその場で実行する。
+// yac68030 は yac68k の 68030 と 68882 (x68k/yac_cpu32.h)。
 // 16MB の RAM にプログラムを読み込み、ユーザモードで実行する。
 // DOS コール ($FFxx) は命令を実行する前に見つけて、ここで処理する (_EXIT, _WRITE, _PRINT, _PUTCHAR, _SUPER,
 // _INTVCS, _INTVCG, _SETBLOCK, _GETDATE, _GETTIM2 など。ファイルは扱わない)。
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "m68k/cpu020.h"
+#include "x68k/yac_cpu32.h"
 #include "yac68k/m68k.h"
 
 namespace {
@@ -70,6 +72,16 @@ uint32_t nextPc(const m68k::Cpu& cpu) {
     return cpu.stopped() ? r.pc + 4 : r.pc; // STOP で止まっている間の r.pc は STOP 自身の番地
 }
 uint32_t nextPc(const m68k::Cpu020& cpu) { return cpu.pc_; }
+
+struct YacRun {
+    x68k::YacCpu32 cpu;
+    explicit YacRun(m68k::Bus* bus) : cpu(bus, true) {}
+    void step() { cpu.run(1); }
+    bool halted() const { return cpu.halted(); }
+    void getRegisters(m68k::Registers& r) const { cpu.getRegisters(r); }
+    void setRegisters(const m68k::Registers& r) { cpu.setRegisters(r); }
+};
+uint32_t nextPc(YacRun& cpu) { return nextPc(cpu.cpu.core()); }
 
 template <class C> struct Runner {
     C& cpu;
@@ -341,11 +353,16 @@ bool loadX(FlatBus& bus, const char* path, const std::vector<std::string>& args,
 
 int main(int argc, char** argv) {
     int cpuType = 68030;
+    bool yac = false;
     uint64_t limit = 20000000000ull;
     std::vector<std::string> expects;
     int i = 1;
     for (; i < argc; i++) {
-        if (!strcmp(argv[i], "--cpu") && i + 1 < argc) cpuType = atoi(argv[++i]);
+        if (!strcmp(argv[i], "--cpu") && i + 1 < argc) {
+            const char* name = argv[++i];
+            yac = !strncmp(name, "yac", 3);
+            cpuType = atoi(yac ? name + 3 : name);
+        }
         else if (!strcmp(argv[i], "--limit") && i + 1 < argc) limit = strtoull(argv[++i], nullptr, 0);
         else if (!strcmp(argv[i], "--expect") && i + 1 < argc) expects.push_back(argv[++i]);
         else break;
@@ -375,6 +392,16 @@ int main(int argc, char** argv) {
         for (int p = 0; p < 256; p++) cpu.setFastPage(true, p, bus.ram + p * 65536, bus.ram + p * 65536),
                                      cpu.setFastPage(false, p, bus.ram + p * 65536, bus.ram + p * 65536);
         Runner<m68k::Cpu> run(cpu, bus);
+        run.textEnd = g_textEnd;
+        run.setRegs(r);
+        n = run.run(limit);
+        code = run.exitCode;
+        if (!run.exited) code = 3;
+    } else if (yac && cpuType == 68030) {
+        YacRun cpu(&bus);
+        for (uint32_t p = 0; p < 256; p++) cpu.cpu.setFastPage(true, (int)p, bus.ram + p * 65536, bus.ram + p * 65536),
+                                          cpu.cpu.setFastPage(false, (int)p, bus.ram + p * 65536, bus.ram + p * 65536);
+        Runner<YacRun> run(cpu, bus);
         run.textEnd = g_textEnd;
         run.setRegs(r);
         n = run.run(limit);

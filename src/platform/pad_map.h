@@ -377,4 +377,46 @@ inline GamePadInput applyPadMap(const PadMap& m, const PadRaw& raw, int hat0) {
     return in;
 }
 
+// 同じパッドの USB と Bluetooth が入れ替わり、ボタンの割り当ても変わるとき (pads.txt は USB だけに使う。#736)。
+// 押していた記録 (PadMenuInput の mask_ など) は割り当てたあとのボタンで持っているので、そのままでは合わない。入れ替わって
+// 最初のレポートで押していたものを、割り当てる前の入力元 (ボタン、ハットの上下左右、軸の向き) ごとに、離すまで取り除く。
+// ほかの入力元はすぐに使える。最初のレポートからは何も残らないので、割り当てたあとの記録もそこで「離した」になる。
+// ソニーのパッドだけに使うので、ハットは最初の 1 つだけを見る
+class PadSwapFilter {
+public:
+    void reset() { *this = PadSwapFilter(); }
+    // 入れ替わった。次のレポートで押しているものを、離すまで取り除く
+    void start() { buttons_ = hat_ = axes_[0] = axes_[1] = ~0u; }
+    // レポートから、離していないものを取り除く。hat0 は HatDecoder で直した最初のハット
+    void apply(PadRaw& raw, int& hat0) {
+        buttons_ &= raw.buttons;
+        raw.buttons &= ~buttons_;
+
+        const unsigned dirs = padHatButtons(hat0);
+        hat_ &= dirs;
+        if (hat_) {
+            int left = 0; // 残った向き。なければ 8 (離している)
+            while (left < 8 && padHatButtons(left) != (dirs & ~hat_)) left++;
+            // 生の値は、上が 0 の機種でも 1 の機種でも合うよう、差で直す。15 はどちらでも、離している
+            raw.hats[0] = left < 8 ? raw.hats[0] + left - hat0 : 15;
+            hat0 = left;
+        }
+
+        for (int dir = 0; dir < 2; dir++) {
+            uint32_t active = 0;
+            for (int i = 0; i < PadRaw::AXIS_COUNT; i++)
+                if (padSourceActive({PadSource::AXIS, (uint8_t)i, (uint8_t)dir}, -1, raw, 8)) active |= 1u << i;
+            axes_[dir] &= active;
+        }
+        for (int i = 0; i < raw.naxes; i++) {
+            PadRaw::Axis& a = raw.axes[i];
+            if ((axes_[0] | axes_[1]) >> i & 1u) a.value = (int)(a.minimum + ((int64_t)a.maximum - a.minimum) / 2);
+        }
+    }
+
+private:
+    // 入れ替わってから、まだ離していないもの。hat_ は padHatButtons() のビット、axes_ は PadSource::dir ごとに軸の番号のビット
+    uint32_t buttons_ = 0, hat_ = 0, axes_[2] = {0, 0};
+};
+
 } // namespace platform

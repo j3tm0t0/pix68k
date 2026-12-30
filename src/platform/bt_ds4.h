@@ -58,6 +58,7 @@ constexpr int DS4_TOUCH_WIDTH = 1920, DS4_TOUCH_HEIGHT = 942;
 struct Ds4Touch {
     bool down = false;    // 触れている
     uint16_t x = 0, y = 0; // 触れているときの位置 (離したあとは、最後の位置のまま)
+    uint8_t id = 0;       // 指の番号 (7 ビット。触れるたびに変わる)
 };
 
 struct Ds4State {
@@ -71,7 +72,8 @@ struct Ds4State {
 
     bool operator==(const Ds4State& o) const {
         for (int i = 0; i < 2; i++)
-            if (touch[i].down != o.touch[i].down || (touch[i].down && (touch[i].x != o.touch[i].x || touch[i].y != o.touch[i].y))) return false;
+            if (touch[i].down != o.touch[i].down || (touch[i].down && (touch[i].x != o.touch[i].x || touch[i].y != o.touch[i].y || touch[i].id != o.touch[i].id)))
+                return false;
         return lx == o.lx && ly == o.ly && rx == o.rx && ry == o.ry && l2 == o.l2 && r2 == o.r2 && hat == o.hat && buttons == o.buttons &&
                full == o.full && kind == o.kind;
     }
@@ -93,23 +95,9 @@ inline uint32_t btCrc32(uint32_t crc, const uint8_t* data, size_t size) {
 // 先頭に seed の 1 バイト (入力 0xA1、出力 0xA2) を付けて計算した CRC32
 inline uint32_t ds4Crc(uint8_t seed, const uint8_t* report, size_t size) { return btCrc32(btCrc32(0, &seed, 1), report, size); }
 
-// 入力レポート (0xA1 を除いたもの。data[0] がレポートの番号) を読む。読めたら true。
-// 知らない番号、長さの足りないもの、CRC の合わない 0x11 は false (out は変えない)
-inline bool ds4Parse(const uint8_t* data, size_t size, Ds4State& out) {
-    const uint8_t* p;
-    bool full;
-    if (size >= DS4_REPORT_FULL_SIZE && data[0] == DS4_REPORT_FULL) {
-        const size_t n = DS4_REPORT_FULL_SIZE - 4;
-        const uint32_t want = (uint32_t)data[n] | (uint32_t)data[n + 1] << 8 | (uint32_t)data[n + 2] << 16 | (uint32_t)data[n + 3] << 24;
-        if (ds4Crc(0xA1, data, n) != want) return false;
-        p = data + 3;
-        full = true;
-    } else if (size >= DS4_REPORT_SHORT_SIZE && data[0] == DS4_REPORT_SHORT) {
-        p = data + 1;
-        full = false;
-    } else {
-        return false;
-    }
+// レポートの本体 (左スティック X から) を読む。records はタッチパッドの記録がいくつ入る形か (USB は 3、Bluetooth の 0x11 は 4)。
+// 0 なら短い 0x01 で、記録は無い
+inline void ds4ReadBody(const uint8_t* p, unsigned records, Ds4State& out) {
     Ds4State s;
     s.lx = p[0];
     s.ly = p[1];
@@ -119,17 +107,18 @@ inline bool ds4Parse(const uint8_t* data, size_t size, Ds4State& out) {
     s.buttons = (uint32_t)(p[4] >> 4) | (uint32_t)p[5] << 4 | (uint32_t)(p[6] & 0x03) << 12;
     s.l2 = p[7];
     s.r2 = p[8];
-    s.full = full;
-    s.kind = full ? BT_PAD_DS4 : out.kind;
+    s.full = records != 0;
+    s.kind = s.full ? BT_PAD_DS4 : out.kind;
     s.touch[0] = out.touch[0]; // 記録が無いレポートでは、前の位置を残す
     s.touch[1] = out.touch[1];
-    if (full) {
-        const unsigned count = data[35] > 4 ? 4 : data[35];
+    if (s.full) {
+        const unsigned count = p[32] > records ? records : p[32];
         if (count) {
-            const uint8_t* t = data + 36 + (count - 1) * 9 + 1; // いちばん新しい記録
+            const uint8_t* t = p + 33 + (count - 1) * 9 + 1; // いちばん新しい記録
             for (int i = 0; i < 2; i++, t += 4) {
                 s.touch[i].down = !(t[0] & 0x80);
                 if (!s.touch[i].down) continue;
+                s.touch[i].id = t[0] & 0x7F;
                 s.touch[i].x = (uint16_t)(t[1] | (t[2] & 0x0F) << 8);
                 s.touch[i].y = (uint16_t)(t[2] >> 4 | t[3] << 4);
             }
@@ -138,7 +127,23 @@ inline bool ds4Parse(const uint8_t* data, size_t size, Ds4State& out) {
         s.touch[0].down = s.touch[1].down = false;
     }
     out = s;
-    return true;
+}
+
+// 入力レポート (0xA1 を除いたもの。data[0] がレポートの番号) を読む。読めたら true。
+// 知らない番号、長さの足りないもの、CRC の合わない 0x11 は false (out は変えない)
+inline bool ds4Parse(const uint8_t* data, size_t size, Ds4State& out) {
+    if (size >= DS4_REPORT_FULL_SIZE && data[0] == DS4_REPORT_FULL) {
+        const size_t n = DS4_REPORT_FULL_SIZE - 4;
+        const uint32_t want = (uint32_t)data[n] | (uint32_t)data[n + 1] << 8 | (uint32_t)data[n + 2] << 16 | (uint32_t)data[n + 3] << 24;
+        if (ds4Crc(0xA1, data, n) != want) return false;
+        ds4ReadBody(data + 3, 4, out);
+        return true;
+    }
+    if (size >= DS4_REPORT_SHORT_SIZE && data[0] == DS4_REPORT_SHORT) {
+        ds4ReadBody(data + 1, 0, out);
+        return true;
+    }
+    return false;
 }
 
 // 出力レポート 0x11 を out (78 バイト) に作る。ライトバーの色、振動 (0 で止める)、レポートを送る間隔 (ミリ秒、1-62)

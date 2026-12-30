@@ -196,7 +196,7 @@ void testOff() {
 void testFindAndRemove() {
     FakeBt b;
     b.st.live = true;
-    strcpy(b.st.address, "E4:5F:01:01:52:63");
+    strcpy(b.st.address, "02:00:00:00:00:01");
     Host h;
     h.bt = &b;
     Menu m(h);
@@ -207,7 +207,7 @@ void testFindAndRemove() {
     char value[40];
     CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "0 pads"), 0);
     m.key(menu_key::ENTER);
-    CHECK_EQ(anyLineHas(m, "ready, address E4:5F:01:01:52:63"), true);
+    CHECK_EQ(anyLineHas(m, "ready, address 02:00:00:00:00:01"), true);
     m.key(menu_key::DOWN);
     m.key(menu_key::ENTER);
     CHECK_EQ(b.searches, 1);
@@ -215,11 +215,17 @@ void testFindAndRemove() {
     CHECK_EQ(strcmp(m.currentLabel(), "Stop searching"), 0);
     // 探している間に見つかって登録された
     CHECK_EQ(m.tick(), true);
-    b.pads.push_back(pad("00:1F:E2:CF:EF:30", true, 1));
+    b.pads.push_back(pad("02:00:00:00:00:02", true, 1));
     b.st.searching = false;
     CHECK_EQ(m.tick(), true);
     CHECK_EQ(anyLineHas(m, "paired"), true);
-    CHECK_EQ(anyLineHas(m, "00:1F:E2:CF:EF:30  joystick 1"), true);
+    CHECK_EQ(anyLineHas(m, "02:00:00:00:00:02  joystick 1"), true);
+    // 同じパッドを USB でも使っている (#736)
+    CHECK_EQ(anyLineHas(m, "(USB)"), false);
+    b.pads.back().usb = true;
+    CHECK_EQ(m.tick(), true);
+    CHECK_EQ(anyLineHas(m, "joystick 1 (USB)"), true);
+    b.pads.back().usb = false;
     CHECK_EQ(strcmp(m.currentLabel(), "Find a pad"), 0);
     // 見つからずに終わったとき、途中でやめたとき
     m.key(menu_key::ENTER);
@@ -252,10 +258,10 @@ void testFindAndRemove() {
 
     // 2 台目は登録だけ (つながっていない)。一覧が増えても、カーソルは同じパッドに残る
     m.key(menu_key::DOWN);
-    CHECK_EQ(strcmp(m.currentLabel(), "00:1F:E2:CF:EF:30"), 0);
+    CHECK_EQ(strcmp(m.currentLabel(), "02:00:00:00:00:02"), 0);
     b.pads.insert(b.pads.begin(), pad("AA:BB:CC:DD:EE:FF", false, 0));
     m.tick();
-    CHECK_EQ(strcmp(m.currentLabel(), "00:1F:E2:CF:EF:30"), 0);
+    CHECK_EQ(strcmp(m.currentLabel(), "02:00:00:00:00:02"), 0);
     CHECK_EQ(anyLineHas(m, "AA:BB:CC:DD:EE:FF  paired"), true);
     // 消す: 1 回目の Enter では確かめるだけ。ほかへ動いたら取り消し
     m.key(menu_key::ENTER);
@@ -274,7 +280,7 @@ void testFindAndRemove() {
     CHECK_EQ(m.inLeavePrompt(), true);
     CHECK_EQ(m.tick(), false); // 確かめを出している間は読み直さない (状態の行を書き換えない)
     m.key(menu_key::ESC);
-    go("00:1F:E2:CF:EF:30");
+    go("02:00:00:00:00:02");
     m.key(menu_key::ENTER);
     CHECK_EQ(anyLineHas(m, "press Enter again to remove this pad"), true);
     m.key(menu_key::SCROLL_LOCK);
@@ -287,13 +293,13 @@ void testFindAndRemove() {
     go("Bluetooth");
     m.key(menu_key::RIGHT); // on に戻す (動いている値と同じなので尋ねない)
     CHECK_EQ(m.inLeavePrompt(), false);
-    go("00:1F:E2:CF:EF:30");
+    go("02:00:00:00:00:02");
     m.key(menu_key::ENTER);
     CHECK_EQ(b.forgotten.empty(), true);
     m.key(menu_key::ENTER);
-    CHECK_EQ(b.forgotten == "00:1F:E2:CF:EF:30", true);
+    CHECK_EQ(b.forgotten == "02:00:00:00:00:02", true);
     CHECK_EQ(anyLineHas(m, "removed"), true);
-    CHECK_EQ(anyLineHas(m, "00:1F:E2:CF:EF:30"), false);
+    CHECK_EQ(anyLineHas(m, "02:00:00:00:00:02"), false);
     CHECK_EQ(strcmp(m.currentLabel(), "Restart"), 0); // 消えたパッドのあとの行に残る
     // Restart / Back に置いているとき、一覧が減ってもその項目のまま
     m.key(menu_key::DOWN);

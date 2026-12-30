@@ -26,6 +26,8 @@
 #include <fatfs/ff.h>
 
 #include "emulator.h"
+#include "hdmi_flip.h"
+#include "hdmi_mode.h"
 #include "host_net.h"
 #include "net_bridge.h"
 #include "pi5_fan.h"
@@ -33,6 +35,7 @@
 #include "platform/boot_drive.h"
 #include "platform/bezel.h"
 #include "platform/crt_effect.h"
+#include "platform/crt_arcade.h"
 #include "platform/display_select.h"
 #include "platform/ts6bga_output.h"
 #include "platform/boot_profile.h"
@@ -41,10 +44,12 @@
 #include "platform/hdmi_rate.h"
 #include "platform/vsync_lock.h"
 #include "platform/snapshot_wait.h"
+#include "platform/sony_pad.h"
 #include "platform/cyber_usb.h"
 #include "platform/input_map.h"
 #include "platform/buffer_spread.h"
 #include "platform/pad_map.h"
+#include "platform/pad_ports.h"
 #include "platform/pad_setup.h"
 #include "platform/key_log.h"
 #include "platform/key_merge.h"
@@ -69,6 +74,7 @@
 #include "platform/update_rollback.h"
 #include "platform/sample_clock.h"
 #include "platform/sound_info.h"
+#include "platform/stack_watch.h"
 #include "platform/uart_midi.h"
 #include "x68k/sram_file.h"
 
@@ -163,8 +169,13 @@ public:
     // Pi 3 の Circle の Initialize() は起動に失敗したコアで止まり、それより後のコアを起動しないので、それに合わせる
     // (Pi 5 では先にすべてのコアを起動するので、後のコアが動いていることもある。コアごとの受け渡しはどちらでも働く)
     unsigned failFrom = 0;
+    platform::StackWatch stackWatch; // コア 1 のスタックの使用量。コア 1 が埋めて、コア 0 の WatchStack() が見る
 };
 
+#if RASPPI >= 5
+void SetFrameBufferAttr(); // hdmi_mode.cpp
+extern u32 g_Pix68kFrameBuffer[3]; // Circle の lib/bcmframebuffer.cpp に足したもの。hdmi_mode= でなければ 0 のまま
+#endif
 class CKernel;
 
 // 設定メニューの Wi-Fi のページ (#449。platform/menu_wifi.h) の環境の側 (wifi_menu.cpp)。Wi-Fi を入れたカーネルだけが使う
@@ -199,6 +210,8 @@ private:
 
 // 設定メニュー (platform/menu.h) とネットワークの口 (host_net.h) から頼まれたことも、このクラスが行う
 // (machine_menu.cpp、machine_run.cpp)
+extern platform::StackWatch g_MainStackWatch; // コア 0 (main()) のスタックの使用量。main() が、CKernel を作る前に埋める
+
 class CKernel : public platform::MenuHost, public platform::MixerControl, public CHostNetEnv {
     friend class CWifiMenu;
     friend class CBtMenu;
@@ -298,6 +311,52 @@ private:
     void LogShownScreen();
     void LogOverscan();
     void MeasureVsync(unsigned frames, bool verbose);
+    void MeasureVsync(); // hdmi_mode= のとき: hdmi_signal から受け取る (hdmi_mode.cpp)
+    // Pi 5: pix68k.cfg の hdmi_mode= か cmdline.txt の pix68k_hdmi_mode= (試験用) のモードで HDMI を出し直す (hdmi_mode.cpp)
+    void SetupHdmiMode(const char* text, bool fromConfig);
+    void ConfirmHdmiMode();
+    platform::HdmiRecord ReadHdmiRecord(char (&text)[64]);
+    bool WriteHdmiRecord(const char* line);
+    struct HdmiGuardEnv;
+    struct HdmiTestEnv;
+    void ClearHdmiTestMark();
+    void EndHdmiGuard(); // 起動の途中で頼まれた再起動か停止の前
+    void PollHdmiGuard(u64 now);
+    void HangForHdmiTest(unsigned at);
+    void PauseHdmiGuard();
+    void ResumeHdmiGuard();
+    bool WriteHdmiTrial(const char* word, const char* name);
+    bool RemoveHdmiTrial();
+    struct HdmiRecordEnv;
+    void RestartFromHdmiMode(const char* why, bool marked) __attribute__((noreturn));
+    bool m_HdmiStarted = false;         // hdmi_signal::Start() を呼んだ
+    const char* m_HdmiName = nullptr;   // pix68k.cfg か組み合わせのファイルの hdmi_mode= で出している名前
+    platform::HdmiNote m_HdmiNote;      // 起動したら画面に出す知らせ (PollHdmiMode())
+    platform::HdmiBootGuard m_HdmiGuard; // 起動が終わるまで、ウォッチドッグで守る
+    platform::HdmiTestMark m_HdmiTestMark; // cmdline.txt の pix68k_hdmi_mode= のとき
+public:
+    void RestoreHdmiMode(); // 再起動の直前に呼ぶ: ファームウェアの画面がまた映るようにする (hdmi_mode= でなければ何もしない)
+private:
+    void PollHdmiMode(u64 now);
+    void StartHdmiRevert();
+    platform::HdmiRevert m_HdmiRevert; // 確かめ (ConfirmHdmiMode()) がないまま時間が過ぎたら再起動する
+    unsigned m_HdmiRevertSec = 0;
+    bool m_HdmiUnconfirmed = false; // 新しいモードにして、まだ確かめていない
+    unsigned m_HdmiOutW = 0, m_HdmiOutH = 0; // 出し直した大きさ (0 ならファームウェアのまま)
+    unsigned m_HdmiLines = 0;                // そのモードの 1 フレームの行の数 (帰線を含む)
+    // hdmi_mode= のときは、フレームバッファを 2 枚持つ。裏に書き終えてから、次に見せるほうを替える (hdmi_signal::Show()) ので、書くのが
+    // 遅れても、書いている途中の絵は出ない。使えなければ m_Flip.on が false で、前と同じく 1 枚に直接書く
+    platform::HdmiFlip m_Flip;
+    // 1 枚のとき: 走査の途中に書き始め、途中で追い越した数 (絵がずれて見える)。ログ用
+    // 2 枚のとき: 書き始めか書き終わりに、書いているほうが画面に出ていた数 (0 のはず)。m_FlipMidScan は、書き始めが走査の途中
+    // だった数 (1 枚なら裂けていた)、m_FlipLines は最後に書き始めたときと書き終えたときの走査の行 (上と下の 16 ビット)
+    u32 m_FlipTorn = 0, m_FlipWrites = 0, m_FlipMidScan = 0, m_FlipLines = 0;
+    void SetupHdmiFlip();
+    u8* BeginFlip();
+    void EndFlip(bool stopped);
+    bool WritingShown() const; // 2 枚のとき、書いているほうが画面に出ているか
+    // 2 枚をやめたあとも、描くのは m_Flip.front のほう (見せているのがそちらなので)
+    u8* FrontBuffer() { return (u8*)(uintptr)(m_Flip.buffer[0] != 0 ? m_Flip.buffer[m_Flip.front] : m_Screen.GetFrameBuffer()->GetBuffer()); }
     // 画面を出す口 (#329、platform/display_select.h)。ChooseDisplay() は m_Screen を作る前に呼ぶので static
     struct DisplayChoice {
         const char* optText = nullptr;                              // cmdline.txt の pix68k_display
@@ -394,7 +453,9 @@ private:
     bool m_TrialWatchdog = false;
     void StartTrialWatchdog();
     void StopTrialWatchdog();
-    bool WatchdogOn() const { return m_DeploySeconds != 0 || m_TrialWatchdog; }
+    bool WatchdogOn() const { return m_DeploySeconds != 0 || m_TrialWatchdog || m_HdmiWatchdog; }
+    bool m_HdmiWatchdog = false; // hdmi_mode= を試しているか、確かめてあるモードで起動している途中 (m_HdmiGuard)
+    bool MessageShown() const;   // 画面の左上に、いまメッセージを出している
     // 起動したあと、試している途中の記録 (/pix68k/update-pending.txt) があれば片付ける (machine_run.cpp の主ループから)
     void ServiceUpdateTrial();
     int m_TrialStep = 0;                // 0: まだ見ていない、1: 仕上げを待っている、2: 済んだ
@@ -458,6 +519,7 @@ private:
     void ReportCpu(const char* from);
     // Pi 5: 2 秒ごとに温度を読んで、ファンの速さを決める。主ループから毎回呼ぶ。ほかの機種では何もしない
     void ControlFan();
+    void WatchStack(); // コア 0 と 1 のスタックの使用量 (#723)
     static unsigned ReadMilliC(); // SoC の温度 (1/1000 度)。メールボックスを 1 回読む。読めなければ (QEMU など) 0
     // メモリとヒープの大きさ (kernel.cpp。ReadHeap() を参照)
     struct HeapStatus {
@@ -491,8 +553,8 @@ private:
     void KeyReport(int slot, unsigned char modifiers, const unsigned char rawKeys[6]);
     void DispatchKeys();
     void SendKeyReport(u8 mods, const u8 down[32]);
-    bool RebootFromKeyboard() { return RebootWritingBack("Ctrl+Alt+Delete", m_RebootRequest); }
-    bool RebootWritingBack(const char* who, platform::RebootRequest& request);
+    bool RebootFromKeyboard() { return RebootWritingBack("Ctrl+Alt+Delete", &m_RebootRequest); }
+    bool RebootWritingBack(const char* who, platform::RebootRequest* request);
     void ResendKeys();
     void ResendInput();
     bool InputPending() const;
@@ -579,7 +641,13 @@ private:
     void netBeginHeavy() override;
     void netEndHeavy() override;
     void netIdleUntil(u64 deadline) override { IdleUntil(deadline); }
-    void netSpinUs(unsigned us) override { SpinUs(us); }
+    void netSpinUs(unsigned us) override {
+        if (!HelpArcadeCrt()) SpinUs(us);
+    }
+    unsigned netMenuScreenBytes() override {
+        const unsigned n = m_HdmiOutW * m_HdmiOutH * 3; // hdmi_mode= でなければ 0
+        return n > 2048u * 1024u * 3u ? n : 2048u * 1024u * 3u;
+    }
     bool netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& height, bool withMenu = false) override;
     bool netSnapshotTs6bga(u8* rgb, unsigned capacity, int& width, int& height, bool output) override;
     unsigned netFloppyImage(int drive, u8* buf, unsigned capacity) override;
@@ -632,15 +700,20 @@ private:
     // この機種で選べない組み合わせは使わない (メニューは選ばないが、念のため)
     bool hasVideo() const override { return true; }
     bool hasBezel() const override { return true; }
-    bool videoAllowed(int scale, int filter) const override { return VideoAllowed(scale, filter); }
+    bool hasArcadeCrt() const override { return m_ArcadeCrtReady; } // Pi 5 だけ (StartCrt())
+    // CRT_ARCADE を選べない機種では、設定に残っていても写すときに外すので、ないものとして答える
+    bool videoAllowed(int scale, int filter) const override {
+        return VideoAllowed(scale, platform::videoFilterDrawn(filter, m_ArcadeCrtReady));
+    }
     // 枠 (video_filter= の cz-600de / cz-600db) は、絵を読めたときだけ選べる (初めて聞かれたときに起動したドライブから読む。
     // LoadBezel())。メニューが聞くのは、Bezel で枠を替えるときだけ (platform::MenuHost::bezelAvailable())
     bool bezelAvailable(int filter) const override { return const_cast<CKernel*>(this)->LoadBezel(filter) != nullptr; }
     void videoChanged(int scale, int filter) override {
-        if (!VideoAllowed(scale, filter)) return;
+        const int drawn = platform::videoFilterDrawn(filter, m_ArcadeCrtReady);
+        if (!VideoAllowed(scale, drawn)) return;
         m_Settings.videoScale = scale;
         m_Settings.videoFilter = filter;
-        __atomic_store_n(&m_Video, scale << 16 | filter, __ATOMIC_RELAXED);
+        __atomic_store_n(&m_Video, scale << 16 | drawn, __ATOMIC_RELAXED);
         UpdateStereoDisplay(scale);
     }
     // 画面の隅の数字も同じ。数字は数え直す (前に出していた数字は出さない)
@@ -767,10 +840,13 @@ private:
     platform::BootDriveOption m_DriveOption = platform::BootDriveOption::AUTO; // cmdline.txt の pix68k_drive
     unsigned m_WantId = 0;             // cmdline.txt の pix68k_id (deploy のとき。なければ 0)
     bool m_UsbDevicesPending = false;  // FinishBootDrive() が処理した USB の装置を、UpdateUsbDevices() がまだ登録していない
-    // HDMI の vsync (#494。MeasureVsync() が測る。reg が 0 なら使えない)
+    // HDMI の vsync (MeasureVsync() が測る。reg が 0 なら使えない)
+    // hdmi_mode= で出しているとき (m_HdmiOutW != 0) は、引数のない MeasureVsync() が on、periodNs、maxLine (絵の高さ)、lineNs だけを
+    // 決める。行の番号は VsyncLine() で読み、reg、channel、idleNs、window は使わない
     struct VsyncInfo {
-        uintptr reg = 0;     // 行の番号を読む HVS の SCALER_DISPSTATx (Pi 5 は DISPx_STATUS)
-        unsigned channel = 0; // HVS のチャンネル (Pi 5 は 0 が HDMI0、1 が HDMI1)
+        bool on = false;     // hdmi_mode= のとき: 使える
+        uintptr reg = 0;     // 画面の今の行の番号を読むもの (readScanLine() に渡す)
+        unsigned channel = 0; // 画面のチャンネル (Pi 5 は 0 が HDMI0、1 が HDMI1)
         u32 periodNs = 0;    // HDMI の周期
         u32 maxLine = 0;     // 行の番号の最大
         u32 idleNs = 0;      // 1 フレームのうち、行の番号が最大のまま止まっている時間
@@ -797,24 +873,16 @@ private:
     }
     VsyncWaitStats m_VsyncTaken;    // TakeVsyncStats() が受け取った区間 (コア 0 だけが使う)
     u32 m_VsyncLate = 0, m_VsyncTimeouts = 0; // 起動してからの数
-    // HDMI の周期の切り替え (hdmi_rate=auto、#504。hdmi_rate.cpp、platform/hdmi_rate.h)。コア 0 だけが使う
+    // HDMI の周期の切り替え (hdmi_rate=auto。hdmi_rate.cpp、platform/hdmi_rate.h)。コア 0 だけが使う
     struct HdmiRate {
         bool setup = false;             // SetupHdmiRate() を済ませた
-        bool on = false;                // 切り替えられる
+        platform::HdmiRateState state;  // 切り替えるか、見張るか
         bool relock = false;            // コア 1 が頼みを受け取ったら、vsync_lock を合わせ直させる
         bool wasPaused = false;         // 前に PollHdmiRate() を呼んだとき、X68000 を止めていた
         u64 lastPoll = 0;               // 前に PollHdmiRate() を呼んだ時刻
         unsigned width = 0, height = 0; // HDMI に出している大きさ
         u8 display = 2;                 // 口の ID (HDMI0 は 2、HDMI1 は 7)
-        uintptr rmReg = 0;              // Pi 5: HDMI の PLL の RM_OFFSET の番地
-        uintptr hdmiBase = 0;           // Pi 5: HDMI のレジスタ (音の CTS など) の番地
-        u32 periodNs = 0;               // Pi 5: 今の RM_OFFSET の周期 (計算の値)
-        u32 rmWritten = 0;              // Pi 5: RM_OFFSET にあるはずの値 (違えば、ファームウェアが PLL を設定し直した)
-        bool pllLost = false;           // Pi 5: ファームウェアが PLL を設定し直した。PLL にはもう書かない (再起動まで)
-        u32 ctsWritten = 0;             // Pi 5: 最後に書いた CTS (同じ値は書き直さない)
-        u32 totalPixels = 0;            // Pi 5: 1 フレームの画素の数 (帰線を含む。ピクセルバルブの設定から。0 なら CTS は書かない)
-        u32 baseOffset = 0;             // Pi 5: 起動時の RM_OFFSET (bit 30:0)
-        u32 basePeriodNs = 0;           // Pi 5: 起動時の HDMI の周期
+        u32 totalPixels = 0;            // Pi 5: 1 フレームの画素の数 (帰線を含む。0 なら分からない)
         unsigned switches = 0, failures = 0;
         platform::HdmiRateDecider decider;
     } m_HdmiRate;
@@ -833,18 +901,22 @@ private:
     void PollHdmiRate(u64 now, bool paused);
     enum class HdmiSwitch { OK, FAILED, RETRY }; // RETRY: 切り替えずにやめた (あとでもう 1 度試す)
     HdmiSwitch SwitchHdmiRate(const platform::HdmiTimings& t, u32 frameNs);
-    bool ApplyHdmiTimings(const platform::HdmiTimings& t, bool& screenOk);
+    bool ApplyHdmiTimings(const platform::HdmiTimings& t, bool& screenOk); // Pi 2〜4 だけ
+    void MeasureAfterSwitch(u32 wantNs);
     void RelockVsync();
 #if RASPPI >= 5
-    bool ApplyHdmiPeriodPi5(u32 periodNs);
-    void SyncHdmiCtsPi5();
-    bool HdmiPllChangedPi5();
-    void StopHdmiRatePi5(u32 rm);
-    u32 ReadPvTotalPixelsPi5(unsigned port) const;
+    // 役目は hdmi_rate.cpp
+    bool OpenHdmiPi5();
+    void SyncHdmiAudioPi5();
+    void SyncHdmiAudioPi5(u32 totalPixels, u32 periodNs);
+    void StopHdmiRatePi5();
 #endif
     u32 ReadPixelClockHz(); // Pi 2 / Pi 3 だけ
+    u32 SyncHdmiAudio(const platform::HdmiTimings& t, bool rateOk); // Pi 2 / Pi 3 だけ
     void SetupVsyncLock();
     void WaitVsyncWindow();
+    void AddVsyncWait(s32 waitNs, u64 serial);
+    u32 VsyncLine() const; // hdmi_mode= のとき: 画面のいまの行 (hdmi_signal::ScanLine())
     bool TakeVsyncStats();
     void CancelVsyncLog();
     void LogVsync();
@@ -871,21 +943,29 @@ private:
     const char* m_BtOffWhy = "Bluetooth is off (bluetooth=off)"; // Bluetooth を始めなかった理由 (設定メニューに出す)
     platform::BtMenuHost* btMenuHost() override { return CBtPads::HwAvailable() ? &m_BtMenu : nullptr; }
     bool restartSaves() const override { return true; } // restart() は pix68k.cfg に書いてから再起動する
-    // Bluetooth のパッド (CBtPads のリンクの番号) と、ジョイスティックのスロットの対応。-1 はつながっていない
-    int m_BtPadSlot[2] = {-1, -1};
+    // USB と Bluetooth のゲームパッドを、ジョイスティックのスロットに割り当てる。同じパッドが両方でつながったら、USB だけを使う
+    platform::PadPorts m_PadPorts;
     volatile bool m_BtResendWanted = false; // USB のゲームパッドが外れてスロットが空いた: Bluetooth のパッドを入れ直す
-    bool m_BtSlot[2] = {false, false}; // そのスロットを Bluetooth のパッドが使っている (m_pGamePad は nullptr のまま)
-    bool PadSlotFree(int s) const { return m_pGamePad[s] == nullptr && !m_BtSlot[s]; }
+    bool m_BtOnUsbLogged[platform::PadPorts::LINKS] = {}; // USB でも使っているので待たせていると、ログに出した
+    void SetupBtSlot(int slot, int link);
+    void LogPadPair();
+    bool ReadPadAddress(CUSBGamePadDevice* pad, unsigned n, platform::BtAddr& addr);
+    static void PadAddressRemovedHandler(CDevice* device, void* context);
+    platform::PadAddressCache m_PadAddresses; // ReadPadAddress() で読んだ結果
     static void BtPadHandler(void* context, int link, const platform::Ds4State* state);
     void HandlePadState(int slot, unsigned index, const TGamePadState* state);
-    void ReleasePadSlot(int slot);
+    void ReleasePadSlot(int slot, bool samePad = false);
+    void StartPadSwap(int slot);
+    platform::PadSwapFilter m_PadSwap[2]; // USB と Bluetooth が入れ替わり、割り当ても変わったとき、離すまで渡さないもの
+    void UpdatePadTouch(int slot, const platform::Ds4State& state);
     unsigned m_PadIndex[2] = {0, 0};     // 状態の通知の nDeviceIndex (upadN の N - 1)
     bool m_PadKnown[2] = {false, false}; // Circle が配置を知っているゲームパッドか
+    bool m_PadSticks[2] = {false, false}; // 軸の並びが分かっていて、サイバースティックに使える (platform::padTraits())
     bool m_PadNintendo[2] = {false, false}; // 任天堂の並び (上が X、左が Y)。platform::padButtonsByPosition()
     bool m_PadCyberUsb[2] = {false, false}; // USB の CYBER STICK (XE1AJ-USB。platform::isCyberUsb())
     unsigned m_CyberUsbDropped[2] = {0, 0};  // USB の CYBER STICK の、捨てたレポートの数
     u64 m_CyberUsbDropLogTicks[2] = {0, 0};  // 捨てたことを最後にログに出した時刻
-    bool m_PadSony[2] = {false, false};  // ソニーのゲームパッド (VID 054C か、Bluetooth の DualShock 4)。○ が決定、× が戻る
+    bool m_PadSony[2] = {false, false};  // ソニーのゲームパッド (platform::padTraits() か、Bluetooth の DualShock 4 / DualSense)。○ が決定、× が戻る
     const platform::PadLayout* m_PadLayout[2] = {nullptr, nullptr}; // VID:PID で並びの分かるゲームパッド (platform::findPadLayout())
     platform::PadMapTable m_PadMaps;     // pads.txt (LoadPadMaps()。USB のゲームパッドを探す前に読む。そのあと変えるのは SavePadMap() だけ)
     const platform::PadMap* m_PadMap[2] = {nullptr, nullptr}; // pads.txt にあるゲームパッド (ほかの並びより優先する)
@@ -900,7 +980,9 @@ private:
     // スティックの中央の補正 (主ループが 5 ミリ秒ごとに見て、200 回続けて動かなければ覚える)
     platform::CyberCenter m_CyberCenter[2] = {platform::CyberCenter(200), platform::CyberCenter(200)};
     platform::CyberStickHold m_CyberHold[2]; // サイバースティックにしたポート: メニューを閉じたあと、離すまで渡さない
-    platform::CyberTouchThrottle m_CyberTouch[2]; // タッチパッドのスロットル (Bluetooth の DualShock 4 だけ)
+    platform::CyberTouchThrottle m_CyberTouch[2]; // タッチパッドのスロットル (DualShock 4 と DualSense)
+    platform::BtPadKind m_UsbSony[2] = {platform::BT_PAD_UNKNOWN, platform::BT_PAD_UNKNOWN}; // USB のパッドの種類 (platform::sonyUsbKind())
+    platform::Ds4State m_UsbSonyState[2]; // USB のソニーのパッドの、最後のレポート (タッチパッドの前の位置を残すため)
     u8 m_PadTurbo[2] = {0, 0};           // そのうち連射にするトリガ (platform::joystickTurboBits())
     u8 m_PadWant[2] = {0, 0};            // ゲームパッドのジョイスティックのビット
     int m_PadSent[2] = {0, 0};           // コア 1 に送ったビット (-1 はまだ送っていない)
@@ -988,6 +1070,12 @@ private:
         u32 throttledEver = 0;    // 起動してから読んだ値をすべて OR したもの
     } m_CpuStatus;
     size_t m_ArmMemBytes = 0; // ファームウェアが ARM に渡した 1GB より下のメモリ (PROPTAG_GET_ARM_MEMORY。0 なら読めなかった)
+    u64 m_StackTicks = 0;        // WatchStack() が最後に見た時刻
+    unsigned m_StackSeconds = 0; // 全体を最後に見てからの秒数
+    struct {
+        unsigned used = 0; // ログに出した使用量
+        bool low = false;  // 残りが少ないことをログに出した
+    } m_StackSeen[2];      // コア 0 と 1
 #if RASPPI >= 5
     static constexpr unsigned kFanSeconds = 2;       // ファンの速さを決め直す間隔
     CPi5Fan m_Fan;
@@ -1107,6 +1195,15 @@ private:
     // 画面の出し方 (video_scale=、video_filter=。platform/crt_effect.h)
     int m_Video = platform::kDefaultVideoScale << 16; // video_scale << 16 | video_filter (コア 0 が書き、写す役のコアが読む)
     bool m_VideoAll = false;                // pix68k_crt_all=1 (Pi 3 でもどの組み合わせも選べる。VideoAllowed())
+    // video_filter=arcade_crt (platform/crt_arcade.h)。Pi 5 だけ (ほかは 1 フレームに収まらない)。メモリは StartCrt() で取る
+    platform::ArcadeCrtMap m_ArcadeCrtMap;
+    platform::ArcadeCrtShown m_ArcadeCrtShown;        // 前に写したときの広い光 (m_RowCache と組。フレームバッファが 2 枚なら入れ替える)
+    bool m_ArcadeCrtReady = false;                  // メモリが取れて選べるか (StartCrt() が決める)
+    platform::ArcadeCrtPool* m_pArcadeCrtPool = nullptr; // 行の計算をコア 0 が手伝うための作業場所 (StartCrt() で取る。17KB ほど)
+    u32 m_ArcadeCrtHelpedLogged = 0;                 // 前のログまでに手伝った組の数
+    // コア 0 で、待つだけのときに呼ぶ。コア 2 が video_filter=arcade_crt の行を計算していれば、1 組 (0.5ms ほど) を手伝って true
+    bool HelpArcadeCrt() { return m_pArcadeCrtPool != nullptr && platform::arcadeCrtHelp(*m_pArcadeCrtPool); }
+    static constexpr int kArcadeCrtMaxPixels = 1920 * 1200; // これより大きい枠には掛けない (1 フレームに収まらないため)
     platform::CrtMap m_CrtMap;              // 表 (写す役のコアだけが触る。画面の大きさか組み合わせが変わると作り直す)
     int m_CrtLast = 0;                      // 前に写したときの写し方 (m_CrtShown と同じ形。変わったらすべての行を写す。写す役のコアだけが触る)
     uint32_t m_CrtSerialShown = 0;          // 最後に効果を掛けて写した表 (CrtMap::serial。変わったらすべての行を写す)
@@ -1152,12 +1249,29 @@ private:
     // 前に写した X68000 の画面の写し。変わっていない行はフレームバッファに書かない (platform/frame_scale.h)。
     // フレームバッファを ShowFrame() 以外で書いたとき (メニュー) は valid を false にする
     platform::FrameRowCache m_RowCache;
+    // フレームバッファが 2 枚のとき (m_Flip)、上の「最後に写した」ものは、いま見せているほうの中身を表す。もう 1 枚の分はここに
+    // 置き、写す前に入れ替える (SwapPaint())。写す役のコアだけが触る
+    struct Paint {
+        int width = -1, height = -1, stereoHalf = 0, crtLast = 0, bezel = 0;
+        uint32_t crtSerial = 0;
+        platform::FrameScale scale;
+        platform::OsdState osd, bars;
+        platform::MessageState msg;
+        platform::MixerState mixer;
+        platform::FrameRowCache rows;
+        platform::ArcadeCrtShown arcade;
+    } m_PaintOther;
+    void SwapPaint();
+    // どちらのフレームバッファも、次に写すときにすべて描き直す
+    void RepaintAll() { m_ShownWidth = m_PaintOther.width = -1; }
     // メニューの下書き (ふつうのメモリ。フレームバッファと同じ 1 行の大きさ x 高さ)。設定メニューと起動の組み合わせの
     // メニューは、ここに描き終えてからフレームバッファに写す (表示中のフレームバッファに順に描くと、描き終えるまでの間に
     // メニューのない画面が映ってちらつく。#282)。Circle のヒープは 512KB より大きいブロックを解放しても使い回さないので、
     // 一度取ったら解放しない。ディスクのイメージを読む前 (StartMachine()) か、起動の組み合わせのメニューを出すときに取る
     u8* m_pMenuCanvas = nullptr;
     size_t m_MenuCanvasBytes = 0;
+    // hdmi_mode= で画面が大きくなった: 次に MenuCanvas() を呼んだときに取り直す (前のものは捨てる。1 回だけ)
+    void DropMenuCanvas() { m_pMenuCanvas = nullptr, m_MenuCanvasBytes = 0, m_pMenuUnder = nullptr, m_MenuUnderPixels = 0; }
     bool m_MenuCanvasWarned = false;
     // 板の下になるところの X68000 の画面の控え (板の幅 x 高さ。stereo=sbs なら 2 つ)。カーソルを動かしたときに、選んだ行と
     // 前の行だけを描き直すのに使う。メニューのほかのメモリと一緒に MenuCanvas() が取る。取れなければ毎回すべて描く
@@ -1237,7 +1351,16 @@ private:
     bool m_KeyLayoutAuto = true;       // pix68k.cfg の keyboard=auto (VID:PID と、Pi 400 では rpi-country-code から決める)
     platform::KeyLayout m_KeyLayoutCfg = platform::KeyLayout::STANDARD; // keyboard= で決めた種類 (auto でないとき)
     platform::KeyTracker m_Keys;       // USB キーボードの押しているキーと、X68000 に送ったキー
-    platform::MouseTracker m_Mouse;    // USB マウスの、まだ X68000 に送っていない移動量とボタン
+    platform::MouseTracker m_Mouse;    // マウスの、まだ X68000 に送っていない移動量とボタン
+    platform::MouseButtons m_MouseButtons; // USB マウス、VNC、タッチパッドが押しているボタン
+    platform::TouchMouse m_TouchMouse[2];  // サイバースティックでないポートの、ソニーのパッドのタッチパッド (#757)
+    platform::TouchMousePacer m_TouchPacer; // その動きを、1 パケットに入る分ずつ m_Mouse に渡す
+    platform::TouchMouseLink m_TouchLink;
+    struct TouchPort;                      // m_TouchLink から見た m_Mouse と Emulator (kernel.cpp)
+    bool m_MouseClosing = false;       // 入力を捨て始める前に、マウスを離しているところ (PauseForFukRead())。新しい入力は受けない
+    void ReleaseMouse();
+    void PumpTouchMouse();
+    bool TouchMouseReady() const;
     // キーボードごとの LED (送れなければ 0.25 秒から間を空けて送り直す)
     platform::LedSender m_Leds[MaxKeyboards] = {platform::LedSender{CLOCKHZ / 4}, platform::LedSender{CLOCKHZ / 4},
                                                 platform::LedSender{CLOCKHZ / 4}, platform::LedSender{CLOCKHZ / 4}};

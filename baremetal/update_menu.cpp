@@ -394,7 +394,7 @@ void CKernel::StartTrialWatchdog() {
 void CKernel::StopTrialWatchdog() {
     if (!m_TrialWatchdog) return;
     m_TrialWatchdog = false;
-    if (m_DeploySeconds == 0) m_Watchdog.Stop();
+    if (!WatchdogOn()) m_Watchdog.Stop(); // deploy か hdmi_mode= の試しが使っていれば、止めない
     m_Logger.Write(FromUpdate, LogNotice, "trial watchdog stopped");
 }
 
@@ -525,6 +525,7 @@ void CKernel::DropTrybootWanted(const char* why) {
 
 // 利用者が頼んだ再起動の直前に呼ぶ (deploy の終わりの再起動では呼ばない)
 void CKernel::PrepareRestart() {
+    EndHdmiGuard(); // hdmi_mode= の起動の途中で頼まれた再起動 (止まったのではない)
 #ifdef PIX68K_OTA
     // POST /reboot?tryboot=1 (試験用) なら本採用にせず、頼まれたとおり tryboot.txt で起動する
     if (!m_TrybootWanted) FinishTrialBeforeRestart();

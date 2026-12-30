@@ -478,6 +478,12 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(argv[i], "--ipl") && i + 1 < argc) iplPath = argv[++i];
         else if (!strcmp(argv[i], "--no-fpu")) config.fpu030 = false;
+        else if (!strcmp(argv[i], "--yac68k")) config.setCpu32Core(x68k::Config::Cpu32Core::YAC); // 68030 を yac68k で動かす (#723)
+        else if (!strcmp(argv[i], "--wait030") && i + 1 < argc) { // RAM の読み,書き,VRAM の読み,書き,68882 (足すクロック数)
+            int w[5];
+            if (sscanf(argv[++i], "%d,%d,%d,%d,%d", &w[0], &w[1], &w[2], &w[3], &w[4]) != 5) return 2;
+            for (int k = 0; k < 5; k++) config.wait030[k] = (uint8_t)w[k];
+        }
         else if (!strcmp(argv[i], "--fpu-board")) fpuBoard = true;
         else if (!strcmp(argv[i], "--mercury")) mercury = true;
         else if (!strcmp(argv[i], "--ts6bga")) ts6bga = true;

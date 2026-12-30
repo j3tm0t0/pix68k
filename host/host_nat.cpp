@@ -2,16 +2,27 @@
 // RFC 826 (ARP)、791 (IP)、792 (ICMP)、768 (UDP)、793 (TCP)、2131 / 2132 (DHCP) を見て書いた
 #include "host_nat.h"
 
+#ifdef _WIN32
+// Windows: Winsock を使う。下の「ソケットの違いを吸収する」で POSIX との違いをまとめ、ほかは同じコードを通す
+#define FD_SETSIZE 256 // TCP と UDP を合わせた数より大きくする
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+// windows.h の far と near (空のマクロ) が、pix68k のヘッダの名前とぶつかるので消す
+#undef far
+#undef near
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#include <stdio.h>
-#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
+#include <stdio.h>
+#include <string.h>
 
 #include <chrono>
 #include <deque>
@@ -22,10 +33,77 @@ namespace {
 
 using Ms = int64_t;
 
+// ---- ソケットの違いを吸収する (Windows は Winsock、ほかは POSIX) ----
+#ifdef _WIN32
+using Socket = SOCKET;
+const Socket kNoSocket = INVALID_SOCKET;
+using PollFd = WSAPOLLFD;
+constexpr int kShutdownWrite = SD_SEND;
+// Winsock は WSAStartup() してから使う (数を数えるので、いくつあってもよい)
+struct NetInit {
+    int error; // WSAStartup() の答え (0 なら使える)
+    NetInit() {
+        WSADATA d;
+        error = WSAStartup(MAKEWORD(2, 2), &d);
+    }
+    ~NetInit() {
+        if (!error) WSACleanup();
+    }
+};
+void closeSocket(Socket s) { closesocket(s); }
+bool setNonBlocking(Socket s) {
+    u_long one = 1;
+    return ioctlsocket(s, FIONBIO, &one) == 0;
+}
+// 直前の connect()、send()、recv() が、待たされるために終わらなかったか
+bool connectPending() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+bool wouldBlock() {
+    const int e = WSAGetLastError();
+    return e == WSAEWOULDBLOCK || e == WSAEINTR;
+}
+int sendSocket(Socket s, const uint8_t* d, size_t n) { return ::send(s, (const char*)d, (int)n, 0); }
+int recvSocket(Socket s, uint8_t* d, size_t n) { return ::recv(s, (char*)d, (int)n, 0); }
+// 待たずに見る。Windows 10 2004 より前の WSAPoll() は接続の失敗を知らせないので、書けるのを待つだけのもの
+// (つなぐ途中の接続を含む) は select() でも失敗を見る
+int pollSockets(PollFd* p, int n) {
+    if (WSAPoll(p, (ULONG)n, 0) < 0)
+        for (int i = 0; i < n; i++) p[i].revents = 0;
+    int ready = 0;
+    for (int i = 0; i < n; i++) {
+        if (!p[i].revents && p[i].events == POLLOUT) {
+            fd_set failed;
+            FD_ZERO(&failed);
+            FD_SET(p[i].fd, &failed);
+            timeval zero = {0, 0};
+            if (select(0, nullptr, nullptr, &failed, &zero) > 0) p[i].revents = POLLERR;
+        }
+        if (p[i].revents) ready++;
+    }
+    return ready;
+}
+#else
+using Socket = int;
+const Socket kNoSocket = -1;
+using PollFd = pollfd;
+constexpr int kShutdownWrite = SHUT_WR;
+struct NetInit {
+    int error = 0;
+};
 #ifdef MSG_NOSIGNAL
 constexpr int kSendFlags = MSG_NOSIGNAL; // Linux: 切れた相手に送っても SIGPIPE を出さない
 #else
 constexpr int kSendFlags = 0; // macOS: ソケットの SO_NOSIGPIPE で止める
+#endif
+void closeSocket(Socket s) { close(s); }
+bool setNonBlocking(Socket s) {
+    const int fl = fcntl(s, F_GETFL);
+    return fl >= 0 && fcntl(s, F_SETFL, fl | O_NONBLOCK) >= 0;
+}
+bool connectPending() { return errno == EINPROGRESS; }
+bool wouldBlock() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+ssize_t sendSocket(Socket s, const uint8_t* d, size_t n) { return ::send(s, d, n, kSendFlags); }
+ssize_t recvSocket(Socket s, uint8_t* d, size_t n) { return recv(s, d, n, 0); }
+int pollSockets(PollFd* p, int n) { return poll(p, (nfds_t)n, 0); }
 #endif
 
 constexpr int kMinFrame = 60;      // FCS を除いたイーサネットの最小の長さ (短いフレームは 0 で埋める)
@@ -84,10 +162,11 @@ Ms nowMs() {
 }
 
 // 待たない設定にできなければ false (X68000 を動かすスレッドが止まるので、そのソケットは使わない)
-bool setupSocket(int fd) {
-    const int fl = fcntl(fd, F_GETFL);
-    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return false;
+bool setupSocket(Socket fd) {
+    if (!setNonBlocking(fd)) return false;
+#ifndef _WIN32
     fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
 #ifdef SO_NOSIGPIPE
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
@@ -95,8 +174,23 @@ bool setupSocket(int fd) {
     return true;
 }
 
-// /etc/resolv.conf の最初の IPv4 の nameserver (ホストのバイト順)。なければ 0
-uint32_t resolvConfDns() {
+// ホストの最初の IPv4 の DNS サーバ (ホストのバイト順)。なければ 0。Windows はネットワークの設定から、ほかは
+// /etc/resolv.conf の nameserver から探す
+#ifdef _WIN32
+uint32_t hostDns() {
+    ULONG size = 0;
+    if (GetNetworkParams(nullptr, &size) != ERROR_BUFFER_OVERFLOW) return 0;
+    std::vector<uint8_t> buf(size);
+    FIXED_INFO* info = reinterpret_cast<FIXED_INFO*>(buf.data());
+    if (GetNetworkParams(info, &size) != NO_ERROR) return 0;
+    for (const IP_ADDR_STRING* s = &info->DnsServerList; s; s = s->Next) {
+        in_addr a;
+        if (inet_pton(AF_INET, s->IpAddress.String, &a) == 1 && a.s_addr) return ntohl(a.s_addr);
+    }
+    return 0;
+}
+#else
+uint32_t hostDns() {
     FILE* f = fopen("/etc/resolv.conf", "r");
     if (!f) return 0;
     char line[256];
@@ -109,12 +203,13 @@ uint32_t resolvConfDns() {
     fclose(f);
     return found;
 }
+#endif
 
 struct Udp {
     uint8_t mac[6];        // X68000 の MAC アドレス
     uint32_t gip, dip;     // X68000 のアドレス、X68000 から見た宛先
     uint16_t gport, dport;
-    int fd;
+    Socket fd;
     Ms last;
 };
 
@@ -123,7 +218,7 @@ struct Tcp {
     uint8_t mac[6];
     uint32_t gip, dip;
     uint16_t gport, dport;
-    int fd = -1;
+    Socket fd = kNoSocket;
     State state = CONNECTING;
     bool dead = false;     // 終わった (あとでまとめて消す)
     int mss = kDefaultMss; // X68000 へ送る 1 セグメントのデータの上限
@@ -150,6 +245,7 @@ struct Tcp {
 } // namespace
 
 struct HostNat::Impl {
+    NetInit net; // ソケットを閉じたあとに後始末するよう、最初に置く
     Config cfg;
     uint32_t dns = 0;
     std::deque<std::vector<uint8_t>> queue; // X68000 へ渡すフレーム
@@ -175,8 +271,8 @@ struct HostNat::Impl {
 
     ~Impl() {
         for (Tcp& c : tcps)
-            if (c.fd >= 0) close(c.fd);
-        for (Udp& u : udps) close(u.fd);
+            if (c.fd != kNoSocket) closeSocket(c.fd);
+        for (Udp& u : udps) closeSocket(u.fd);
     }
 
     // ---- X68000 へのフレーム ----
@@ -364,10 +460,10 @@ struct HostNat::Impl {
         if (!u) {
             sockaddr_in sa;
             if (!mapDst(dst, dport, sa)) return;
-            const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-            if (fd < 0) return;
+            const Socket fd = socket(AF_INET, SOCK_DGRAM, 0);
+            if (fd == kNoSocket) return;
             if (!setupSocket(fd) || connect(fd, (sockaddr*)&sa, sizeof sa) < 0) {
-                close(fd);
+                closeSocket(fd);
                 return;
             }
             if (udps.size() >= kMaxUdp) { // いちばん長く使っていない組を閉じる
@@ -375,7 +471,7 @@ struct HostNat::Impl {
                 for (auto it = udps.begin(); it != udps.end(); ++it)
                     if (it->last < oldest->last) oldest = it;
                 dropQueued(17, oldest->gip, oldest->gport, oldest->dip, oldest->dport);
-                close(oldest->fd);
+                closeSocket(oldest->fd);
                 udps.erase(oldest);
             }
             udps.push_back(Udp());
@@ -389,7 +485,7 @@ struct HostNat::Impl {
             u->fd = fd;
         }
         u->last = now;
-        if (::send(u->fd, data, (size_t)dlen, kSendFlags) < 0) {
+        if (sendSocket(u->fd, data, (size_t)dlen) < 0) {
             // 送れなければ捨てる (UDP は届かないことがある)
         }
     }
@@ -397,7 +493,7 @@ struct HostNat::Impl {
     void udpPump(Udp& u) {
         uint8_t buf[2048];
         for (int i = 0; i < 8; i++) { // 1 回に読むのは 8 個まで (X68000 へのフレームの列をあふれさせない)
-            const ssize_t n = recv(u.fd, buf, sizeof buf, 0);
+            const auto n = recvSocket(u.fd, buf, sizeof buf);
             if (n < 0) return; // 届いていない。相手のポートが閉じている (ECONNREFUSED) ときも、何も返さない
             u.last = now;
             if (n <= kMaxUdpData) udpOut(u.mac, u.dip, u.dport, u.gip, u.gport, buf, (int)n);
@@ -529,8 +625,8 @@ struct HostNat::Impl {
         kill(c);
     }
     void kill(Tcp& c) {
-        if (c.fd >= 0) close(c.fd);
-        c.fd = -1;
+        if (c.fd != kNoSocket) closeSocket(c.fd);
+        c.fd = kNoSocket;
         c.dead = true;
     }
     void sweep() {
@@ -710,19 +806,19 @@ struct HostNat::Impl {
     void tcpOpen(const uint8_t* mac, uint32_t src, uint16_t sport, uint32_t dst, uint16_t dport, uint32_t seq,
                  unsigned wnd, const uint8_t* p, int hl) {
         sockaddr_in sa;
-        int fd = -1;
+        Socket fd = kNoSocket;
         if (mapDst(dst, dport, sa)) fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
+        if (fd == kNoSocket) {
             tcpOut(mac, dst, dport, src, sport, 0, seq + 1, RST | ACK, 0, nullptr, 0, false);
             return;
         }
         int one = 1;
         const bool ready = setupSocket(fd);
-        if (ready) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+        if (ready) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof one);
         if (ready) tcpConnects++;
         const int r = ready ? connect(fd, (sockaddr*)&sa, sizeof sa) : -1;
-        if (!ready || (r < 0 && errno != EINPROGRESS)) {
-            close(fd);
+        if (!ready || (r != 0 && !connectPending())) {
+            closeSocket(fd);
             tcpOut(mac, dst, dport, src, sport, 0, seq + 1, RST | ACK, 0, nullptr, 0, false);
             return;
         }
@@ -783,18 +879,18 @@ struct HostNat::Impl {
     void flushIn(Tcp& c) {
         if (holdHostWrites) return;
         while (!c.in.empty()) {
-            const ssize_t n = ::send(c.fd, c.in.data(), c.in.size(), kSendFlags);
+            const auto n = sendSocket(c.fd, c.in.data(), c.in.size());
             if (n > 0) {
                 c.in.erase(c.in.begin(), c.in.begin() + n);
                 c.last = now; // ホストの相手が受け取っている間は、やり取りがあると数える
-            } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+            } else if (n < 0 && wouldBlock()) break;
             else {
                 reset(c);
                 return;
             }
         }
         if (c.in.empty() && c.guestFin && !c.shutWr) {
-            shutdown(c.fd, SHUT_WR);
+            shutdown(c.fd, kShutdownWrite);
             c.shutWr = true;
         }
     }
@@ -856,7 +952,7 @@ struct HostNat::Impl {
         while (!c.hostEof && (int)c.out.size() < kBufSize) {
             size_t want = (size_t)(kBufSize - (int)c.out.size());
             if (want > sizeof buf) want = sizeof buf;
-            const ssize_t n = recv(c.fd, buf, want, 0);
+            const auto n = recvSocket(c.fd, buf, want);
             if (n > 0) {
                 c.out.insert(c.out.end(), buf, buf + n);
                 c.last = now;
@@ -864,7 +960,7 @@ struct HostNat::Impl {
                 c.hostEof = true;
                 c.last = now; // 片方が閉じたあとの期限 (kTcpClosingIdleMs) は、ここから数える
             }
-            else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            else if (wouldBlock()) break;
             else {
                 reset(c); // ホストの相手が RST で切った
                 return;
@@ -920,7 +1016,7 @@ struct HostNat::Impl {
         for (auto it = udps.begin(); it != udps.end();) {
             if (now - it->last > (Ms)cfg.udpIdleMs) {
                 dropQueued(17, it->gip, it->gport, it->dip, it->dport);
-                close(it->fd);
+                closeSocket(it->fd);
                 it = udps.erase(it);
             } else ++it;
         }
@@ -931,7 +1027,7 @@ struct HostNat::Impl {
         lastPump = now;
         expireUdp(); // 先に閉じる。期限の過ぎた組や接続に届いていたものは X68000 に渡さない
         expireTcps();
-        std::vector<pollfd> fds;
+        std::vector<PollFd> fds;
         std::vector<Tcp*> owners; // fds と同じ並び。UDP は nullptr
         std::vector<Udp*> udpOwners;
         for (Tcp& c : tcps) {
@@ -952,7 +1048,7 @@ struct HostNat::Impl {
             owners.push_back(nullptr);
             udpOwners.push_back(&u);
         }
-        if (!fds.empty() && poll(fds.data(), (nfds_t)fds.size(), 0) > 0) {
+        if (!fds.empty() && pollSockets(fds.data(), (int)fds.size()) > 0) {
             for (size_t i = 0; i < fds.size(); i++) {
                 if (!fds[i].revents) continue;
                 if (udpOwners[i]) {
@@ -964,7 +1060,7 @@ struct HostNat::Impl {
                 if (c.state == Tcp::CONNECTING) {
                     int err = 0;
                     socklen_t l = sizeof err;
-                    if (getsockopt(c.fd, SOL_SOCKET, SO_ERROR, &err, &l) < 0 || err) reset(c); // つながらなかった
+                    if (getsockopt(c.fd, SOL_SOCKET, SO_ERROR, (char*)&err, &l) < 0 || err) reset(c); // つながらなかった
                     else connected(c);
                     continue;
                 }
@@ -992,11 +1088,13 @@ HostNat::HostNat() : HostNat(Config()) {}
 
 HostNat::HostNat(const Config& config) : impl_(new Impl) {
     impl_->cfg = config;
-    impl_->dns = config.dnsAddr ? config.dnsAddr : resolvConfDns();
+    impl_->dns = config.dnsAddr ? config.dnsAddr : hostDns();
     impl_->now = nowMs();
 }
 
 HostNat::~HostNat() { delete impl_; }
+
+int HostNat::startError() const { return impl_->net.error; }
 
 void HostNat::send(const uint8_t* f, int len) {
     if (len < MIN_FRAME || len > MAX_FRAME) return;
@@ -1023,8 +1121,8 @@ int HostNat::receive(uint8_t* buf, int cap) {
 
 void HostNat::reset() {
     for (Tcp& c : impl_->tcps)
-        if (c.fd >= 0) close(c.fd);
-    for (Udp& u : impl_->udps) close(u.fd);
+        if (c.fd != kNoSocket) closeSocket(c.fd);
+    for (Udp& u : impl_->udps) closeSocket(u.fd);
     impl_->tcps.clear();
     impl_->udps.clear();
     impl_->closed.clear();
@@ -1056,7 +1154,7 @@ int HostNat::queuedForTest() const { return (int)impl_->queue.size(); }
 
 unsigned HostNat::hostPortForTest(unsigned guestPort) const {
     for (const Tcp& c : impl_->tcps) {
-        if (c.dead || c.gport != guestPort || c.fd < 0) continue;
+        if (c.dead || c.gport != guestPort || c.fd == kNoSocket) continue;
         sockaddr_in a = {};
         socklen_t l = sizeof a;
         if (getsockname(c.fd, (sockaddr*)&a, &l) == 0) return ntohs(a.sin_port);

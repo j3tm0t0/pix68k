@@ -17,6 +17,7 @@
 #include "platform/bt_dualsense.h"
 #include "platform/bt_h4.h"
 #include "platform/bt_host.h"
+#include "platform/sony_pad.h"
 
 class CBtPads : private platform::BtBcmPort, private platform::BtListener {
 public:
@@ -64,6 +65,10 @@ public:
     // つながっているパッドの今の状態を、もう一度パッドの知らせに流す (ジョイスティックのスロットが空いたときに、
     // スロットを取れずにいたパッドを入れるため)
     void ResendPads();
+    // リンク link のパッドの今の状態は古いかもしれない: 次のレポートが届くまで ResendPads() で渡さない (platform::BtPadState)
+    void WaitForReport(int link);
+    // リンクの相手のアドレス (パッドの知らせの中で使う)
+    const platform::BtAddr& LinkAddress(int link) const { return m_LinkAddr[link]; }
     // 試験用: READY になって seconds 秒たったら、受信を取りこぼしたときと同じやり直しを 1 回する
     void TestRestartAfter(unsigned seconds) { m_TestRestartSeconds = seconds > 3600 ? 3600 : seconds; }
 
@@ -164,7 +169,7 @@ private:
     platform::BtHost m_Host;
     platform::BtH4Parser m_Parser;
     u8* m_pFirmware = nullptr;
-    // リングバッファはヒープに取る (Start() で)。CBtPads は CKernel の中にあり、CKernel は main() のスタック (128KB) に
+    // リングバッファはヒープに取る (Start() で)。CBtPads は CKernel の中にあり、CKernel は main() のスタック (256KB) に
     // 置かれるので、大きい配列をここに持たない
     u8* m_Ring = nullptr;
     // 割り込みが head を、Service() が tail を進める。読むほうが、相手の書いた位置までの中身を必ず見られるように、
@@ -200,8 +205,7 @@ private:
 
     TPadHandler* m_pPadHandler = nullptr;
     void* m_pPadContext = nullptr;
-    platform::Ds4State m_Pad[platform::BtHost::MAX_LINKS];
-    bool m_PadValid[platform::BtHost::MAX_LINKS] = {};
+    platform::BtPadState m_Pad[platform::BtHost::MAX_LINKS];
     platform::BtPadKind m_OutputKind[platform::BtHost::MAX_LINKS] = {}; // ライトバーの色などを、どの種類のパッドとして送ったか
     u32 m_LinkReadyAt[platform::BtHost::MAX_LINKS] = {}; // フィーチャーレポートを頼んだ時刻
     bool m_FeatureSent[platform::BtHost::MAX_LINKS] = {}; // フィーチャーレポート (全部入りに切り替えさせる) を頼んだ

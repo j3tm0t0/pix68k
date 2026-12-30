@@ -86,9 +86,10 @@ rsync -a --delete --exclude .git \
   --exclude /lib/dmachannel.cpp --exclude /lib/dma4channel.cpp --exclude /lib/sound/dmasoundbuffers.cpp \
   --exclude /lib/usb/xhcirootport.cpp --exclude /lib/usb/usbstandardhub.cpp --exclude /lib/usb/xhcicommandmanager.cpp \
   --exclude /include/circle/usb/xhcicommandmanager.h --exclude /lib/usb/xhciusbdevice.cpp --exclude /lib/usb/usbdevice.cpp \
-  --exclude /lib/bcm54213.cpp --exclude /lib/usb/usbkeyboard.cpp --exclude /include/circle/usb/pix68k_ufi_gate.h \
+  --exclude /lib/bcm54213.cpp --exclude /lib/usb/usbkeyboard.cpp --exclude /lib/bcmframebuffer.cpp --exclude /include/circle/usb/pix68k_ufi_gate.h \
   --exclude /lib/timer.cpp --exclude /include/circle/pix68k_counter_ticks.h \
   --exclude /lib/usb/usbmidihost.cpp --exclude /include/circle/usb/usbmidihost.h --exclude /include/circle/usb/usbdevice.h \
+  --exclude /lib/usb/usbgamepad.cpp --exclude /include/circle/usb/usbgamepad.h --exclude /lib/usb/usbgamepadps4.cpp \
   "$ROOT/external/circle/" "$OUT/circle/"
 cd "$OUT/circle"
 if [ -n "$WIFI" ]; then sh "$ROOT/tools/circle_wlan_patch.sh" "$ROOT/external/circle" .; fi
@@ -244,6 +245,20 @@ if cmp -s "$GENET.tmp" "$GENET"; then rm "$GENET.tmp"; else mv "$GENET.tmp" "$GE
 USBKBD=lib/usb/usbkeyboard.cpp
 sh "$ROOT/tools/circle_kbd_patch.sh" "$ROOT/external/circle/$USBKBD" "$USBKBD.tmp"
 if cmp -s "$USBKBD.tmp" "$USBKBD"; then rm "$USBKBD.tmp"; else mv "$USBKBD.tmp" "$USBKBD"; fi
+# USB ゲームパッド: 受け取ったレポートをそのまま読めるようにする (DualSense と DualShock 4 のタッチパッド。#736。理由は
+# tools/circle_gamepad_patch.sh に書いた)
+USBPAD=lib/usb/usbgamepad.cpp
+USBPADH=include/circle/usb/usbgamepad.h
+USBPS4=lib/usb/usbgamepadps4.cpp
+sh "$ROOT/tools/circle_gamepad_patch.sh" "$ROOT/external/circle/$USBPAD" "$USBPAD.tmp" "$ROOT/external/circle/$USBPADH" "$USBPADH.tmp" \
+  "$ROOT/external/circle/$USBPS4" "$USBPS4.tmp"
+for f in "$USBPAD" "$USBPADH" "$USBPS4"; do
+  if cmp -s "$f.tmp" "$f"; then rm "$f.tmp"; else mv "$f.tmp" "$f"; fi
+done
+# フレームバッファ: pix68k が用意したものを使えるようにする (hdmi_mode=。理由は tools/circle_fb_patch.sh に書いた)
+FBCPP=lib/bcmframebuffer.cpp
+sh "$ROOT/tools/circle_fb_patch.sh" "$ROOT/external/circle/$FBCPP" "$FBCPP.tmp"
+if cmp -s "$FBCPP.tmp" "$FBCPP"; then rm "$FBCPP.tmp"; else mv "$FBCPP.tmp" "$FBCPP"; fi
 # タイマ: AArch64 の CTimer::GetClockTicks() / GetClockTicks64() の us への換算が、Pi 4 / Pi 400 / Pi 5 では起動から約 95 時間で
 # あふれる (#571。理由は tools/circle_timer_patch.sh に書いた)。換算の関数 (src/platform/counter_ticks.h) を写し、それを使うように書き換える
 TICKH=include/circle/pix68k_counter_ticks.h
@@ -254,13 +269,16 @@ if cmp -s "$TIMERCPP.tmp" "$TIMERCPP"; then rm "$TIMERCPP.tmp"; else mv "$TIMERC
 
 # カーネルの大きさの上限 (Circle の KERNEL_MAX_SIZE。MB の単位。既定は 2MB)。.bss を含めた終わり (_end) が
 # 読み込む番地 (64 ビットは 0x80000、32 ビットの Pi 2 は 0x8000) + この値を超えると、Circle の sysinit() が何も表示せずに止まる。Pi 3 / Pi 4 / Pi 5 は 68030 / 68060 の命令表
-# (512KB ずつ) などで 2MB を超えるので 8MB にする。Circle の configure --kernel-max-size で渡す (Config.mk の DEFINE に
+# (512KB ずつ) や yac68k の 68030 / 68060 などで 8MB も超えるので 12MB にする。Circle の configure --kernel-max-size で渡す (Config.mk の DEFINE に
 # -DKERNEL_MAX_SIZE が入り、Circle のライブラリとアプリの C++ とアセンブラのすべてに渡る。KASAN を使うときの shadow の
 # 位置 (KASAN_SHADOW_MAPPING_OFFSET) も configure がこの値から決める)。
 # 2 にすると、configure は Circle の既定と同じなので -DKERNEL_MAX_SIZE を書かない。下の Config.mk の確かめでは、
 # そのときは 1 つもないことを確かめる。ただし今のカーネルは 2MB を超えるので、最後の _end の検査で必ず失敗する
-KERNEL_MAX_SIZE_MB=8
+KERNEL_MAX_SIZE_MB=12
 KERNEL_MAX_SIZE=$((KERNEL_MAX_SIZE_MB * 0x100000))
+# コア 1 つ分のスタック (Circle の KERNEL_STACK_SIZE。既定は 128KB)。コア 0 では、main() の枠 (CKernel。約 100KB) のほかに、Circle の sysinit()
+# が約 10KB、main() の中から呼ぶ処理が 14KB まで使う (Pi 5 で測った。設定の保存がいちばん深い)。128KB では残りが 1.4KB だったので、256KB にする
+KERNEL_STACK_KB=256
 # Pi Zero / Pi 1 (BCM2835) はコアが 1 つなので --multicore を付けない
 if [ "$N" = 1 ]; then MULTICORE=; else MULTICORE=--multicore; fi
 OPTS="-r $N -p $PREFIX $MULTICORE --keymap US --kernel-max-size $KERNEL_MAX_SIZE_MB -f $QEMU"
@@ -286,7 +304,7 @@ fi
 # 自動で有効にする (include/circle/sysconfig.h)。GCC は整数の 64 ビットの読み書きにも VFP のレジスタを使うことがあり、
 # 退避しないと、割り込みの処理が X68000 の計算の途中の値を壊す
 if [ "$N" = 1 ]; then SAVE_VFP=1; else SAVE_VFP=; fi
-CONFIG="$OPTS shim=$SHIM depth=32 fastseek=1 nocalibrate=1 msdelayhook=1 qemudwc2nak=1 qemuudpclosed=1 ufd1024=1 dmaresync=3 hotplug308=2 fuk295=1 iso650=4 umidi649=2${UFD_WRITE:+ ufdwrite=1}${WIFI:+ wifi=1}${SAVE_VFP:+ savevfp=1}${LINUX_GCC:+ nooutlineatomics=1 nounwind=1 nopie=1}"
+CONFIG="$OPTS shim=$SHIM depth=32 fastseek=1 nocalibrate=1 stack=$KERNEL_STACK_KB msdelayhook=1 qemudwc2nak=1 qemuudpclosed=1 ufd1024=1 dmaresync=3 hotplug308=2 fuk295=1 iso650=4 umidi649=2${UFD_WRITE:+ ufdwrite=1}${WIFI:+ wifi=1}${SAVE_VFP:+ savevfp=1}${LINUX_GCC:+ nooutlineatomics=1 nounwind=1 nopie=1}"
 if [ ! -f .pix68k-config ] || [ "$(cat .pix68k-config)" != "$CONFIG" ]; then
   # 設定をやり直している間は .pix68k-config を置かない。途中で失敗したとき、次のビルドが前の設定のまま
   # configure を飛ばさないようにする (書くのは、この if の最後まで成功したとき)
@@ -306,6 +324,7 @@ if [ ! -f .pix68k-config ] || [ "$(cat .pix68k-config)" != "$CONFIG" ]; then
   echo "EXTRAINCLUDE += -I $SHIM" >> Config.mk
   # 画面は 32 ビット (X68000 の画面を XRGB8888 のまま写す)。DEPTH は Circle のライブラリとアプリで揃える
   echo "DEFINE += -DDEPTH=32" >> Config.mk
+  echo "DEFINE += -DKERNEL_STACK_SIZE=$(printf '0x%X' $((KERNEL_STACK_KB * 1024)))" >> Config.mk
   # 遅延ループの較正 (CTimer::TuneMsDelay()) をしない。起動のたびに約 1 秒分のループを回す (Pi 3 の 600MHz で
   # 0.5 秒ほど、QEMU で 0.2 秒) が、結果を使うのは nsDelay() だけで、Circle も pix68k も使っていない
   # (Circle の include/circle/sysconfig.h の CALIBRATE_DELAY の注釈を参照)
@@ -400,7 +419,7 @@ if [ $((0x$END)) -gt $LIMIT ]; then
 fi
 printf '_end 0x%x (上限 0x%x、残り %d KB)\n' $((0x$END)) $LIMIT $(((LIMIT - 0x$END) / 1024))
 # main() がスタックに取る大きさを確かめる。CKernel は main() のローカル変数 (baremetal/main.cpp) で、Circle のスタックは
-# KERNEL_STACK_SIZE (128KB)。CKernel のメンバに大きい配列を足してこれを超えると、スタックがカーネルの領域にはみ出す
+# KERNEL_STACK_KB (上で決めた 256KB)。CKernel のメンバに大きい配列を足してこれを超えると、スタックがカーネルの領域にはみ出す
 # (Pi 4 / Pi 5 では、スタックに置いた USB のバッファが xhciendpoint.cpp の assert に掛かって、起動の途中で止まる。#525)。
 # 大きさは、コンパイラが書く main.su (baremetal/Makefile が main.o に -fstack-usage を付ける) から読む。逆アセンブルの
 # 「sub sp, sp, ...」を数える方法は、コンパイラの版によって命令の形が違い (即値を分ける、レジスタに入れてから引く)、
@@ -410,9 +429,10 @@ SU=$OUT/app/main.su
 MAIN_FRAME=$(awk -F'\t' '$1 ~ /[: ]main(\(|$)/ { print $2; exit }' "$SU")
 case $MAIN_FRAME in ''|*[!0-9]*) fail "$SU から main() のスタックの大きさを読めない ('$MAIN_FRAME')" ;; esac
 [ "$MAIN_FRAME" -gt 4096 ] || fail "$SU の main() のスタックの大きさ ($MAIN_FRAME) が小さすぎる。CKernel が main() のローカル変数でなくなったなら、この検査を直すこと"
-MAIN_FRAME_LIMIT=$((104 * 1024))
+# 上限は、残り (sysinit() と、main() から呼ぶ処理の分) が 96KB になるように決めた
+MAIN_FRAME_LIMIT=$((160 * 1024))
 if [ "$MAIN_FRAME" -gt $MAIN_FRAME_LIMIT ]; then
-  fail "main() がスタックに $((MAIN_FRAME / 1024)) KB を取っている (上限 $((MAIN_FRAME_LIMIT / 1024)) KB。Circle のスタックは 128KB)。CKernel のメンバの大きい配列をヒープに移すこと"
+  fail "main() がスタックに $((MAIN_FRAME / 1024)) KB を取っている (上限 $((MAIN_FRAME_LIMIT / 1024)) KB。Circle のスタックは $KERNEL_STACK_KB KB)。CKernel のメンバの大きい配列をヒープに移すこと"
 fi
 printf 'main() のスタック %d KB (上限 %d KB)\n' $((MAIN_FRAME / 1024)) $((MAIN_FRAME_LIMIT / 1024))
 # 割り込みの入口 (exceptionstub64.S) が、コア 0 の割り込みの時間を数える __wrap_InterruptHandler() (kernel.cpp) を

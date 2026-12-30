@@ -5,6 +5,8 @@
 //                 [--profile] [--render-thread] [--sound-thread] [--ring log2] [--pin CPU CPU CPU] [場面...]
 //
 //   --cpu 68030      X68030 (68030 25MHz)。IPL ROM の既定は IPLROM30.DAT
+//   --yac68k         68030 / 68060 を yac68k のコアで動かす (#723)
+//   --cpu060-wait W  yac68k の 68060 のバスの時間 (設定の cpu060_wait= と同じ値)
 //   --cpu 68060      060turbo (68060 50MHz)。IPL ROM の既定は IPLROM060.DAT、なければ IPLROM30.DAT
 //   --clock MHz      CPU のクロック。68000 は 10、16 (既定)、24、68060 は 50 (既定)、75、100
 //   --speed percent  CPU (68000 / 68030 / 68060) の命令の速さ (既定 100。Machine::setCpuSpeed)。200 ならクロックを 2 倍にしたのと同じ。
@@ -62,6 +64,7 @@
 #include <sched.h>
 #endif
 
+#include "platform/settings.h"
 #include "x68k/machine.h"
 #include "x68k/render.h"
 #include "x68k/sound_replay.h"
@@ -266,8 +269,7 @@ uint32_t checksum() {
     uint32_t misc[4] = {r.usp, r.ssp, r.sr, r.pc};
     h = fnv(h, (const uint8_t*)misc, sizeof misc);
     static uint8_t ram[0x400000];
-    bool ok;
-    for (uint32_t a = 0; a < sizeof ram; a++) ram[a] = gm->peek8(a, ok);
+    gm->peekRam(0, ram, sizeof ram);
     h = fnv(h, ram, sizeof ram);
     h = fnv(h, gm->video().tvram(), x68k::Video::TVRAM_SIZE);
     h = fnv(h, (const uint8_t*)gm->video().gvramWords(), x68k::Video::GVRAM_SIZE);
@@ -393,6 +395,8 @@ int main(int argc, char** argv) {
     bool soundThread = false;
     unsigned ringLog2 = 18;
     int cpuModel = 68000;
+    bool yac = false;
+    const char* wait060 = "";
     const char* iplPath = nullptr;
     int cpuSpeed = 100;
     int busWait = -1;
@@ -414,6 +418,8 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(a, "--clock") && hasArg) clock = (uint32_t)atoi(argv[++i]);
         else if (!strcmp(a, "--cpu") && hasArg) cpuModel = atoi(argv[++i]);
+        else if (!strcmp(a, "--yac68k")) yac = true;
+        else if (!strcmp(a, "--cpu060-wait") && hasArg) wait060 = argv[++i];
         else if (!strcmp(a, "--ipl") && hasArg) iplPath = argv[++i];
         else if (!strcmp(a, "--speed") && hasArg) cpuSpeed = atoi(argv[++i]);
         else if (!strcmp(a, "--bus-wait") && hasArg) busWait = atoi(argv[++i]);
@@ -471,6 +477,13 @@ int main(int argc, char** argv) {
         fprintf(stderr, "--clock: 10, 16 or 24 (68000), 25 to 196 (68060)\n");
         return 2;
     }
+    if (yac) config.setCpu32Core(x68k::Config::Cpu32Core::YAC);
+    x68k::Config::Wait060 wait;
+    if (!platform::parseCpu060Wait(wait060, wait)) {
+        fprintf(stderr, "--cpu060-wait: estimate, none or 7 numbers (ns)\n");
+        return 2;
+    }
+    config.setWait060(wait);
     if (busWait >= 0) config.setBusWait060(busWait); // setCpu() と setClockMHz() がクロックから決めた値を書き換える
     // 060turbo の --speed は実機の 68060 を 100 とした %。100 より小さい値は、設定の速さ (Config::speed060) として渡す
     if (cpuModel == 68060 && cpuSpeed < 100) config.speed060 = cpuSpeed;

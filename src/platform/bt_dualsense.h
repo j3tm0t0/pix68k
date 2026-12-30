@@ -36,13 +36,8 @@ constexpr int DS5_TOUCH_HEIGHT = 1080;
 // プレイヤーの LED (5 つの並び)。1 台目は真ん中、2 台目はその両隣 (PS5 と Linux と同じ)
 constexpr uint8_t DS5_PLAYER_LED_1 = 0x04, DS5_PLAYER_LED_2 = 0x0A;
 
-// 入力レポート 0x31 (0xA1 を除いたもの) を読む。読めたら true。番号違い、長さ不足、CRC の合わないものは false (out は変えない)
-inline bool dualSenseParse(const uint8_t* data, size_t size, Ds4State& out) {
-    if (size < DS5_REPORT_FULL_SIZE || data[0] != DS5_REPORT_FULL) return false;
-    const size_t n = DS5_REPORT_FULL_SIZE - 4;
-    const uint32_t want = (uint32_t)data[n] | (uint32_t)data[n + 1] << 8 | (uint32_t)data[n + 2] << 16 | (uint32_t)data[n + 3] << 24;
-    if (ds4Crc(0xA1, data, n) != want) return false;
-    const uint8_t* p = data + 2;
+// レポートの本体 (左スティック X から) を読む。USB の 0x01 と Bluetooth の 0x31 で同じ形
+inline void dualSenseReadBody(const uint8_t* p, Ds4State& out) {
     Ds4State s;
     s.lx = p[0];
     s.ly = p[1];
@@ -59,10 +54,20 @@ inline bool dualSenseParse(const uint8_t* data, size_t size, Ds4State& out) {
         s.touch[i] = out.touch[i]; // 離したあとは、最後の位置を残す
         s.touch[i].down = !(t[0] & 0x80);
         if (!s.touch[i].down) continue;
+        s.touch[i].id = t[0] & 0x7F;
         s.touch[i].x = (uint16_t)(t[1] | (t[2] & 0x0F) << 8);
         s.touch[i].y = (uint16_t)(t[2] >> 4 | t[3] << 4);
     }
     out = s;
+}
+
+// 入力レポート 0x31 (0xA1 を除いたもの) を読む。読めたら true。番号違い、長さ不足、CRC の合わないものは false (out は変えない)
+inline bool dualSenseParse(const uint8_t* data, size_t size, Ds4State& out) {
+    if (size < DS5_REPORT_FULL_SIZE || data[0] != DS5_REPORT_FULL) return false;
+    const size_t n = DS5_REPORT_FULL_SIZE - 4;
+    const uint32_t want = (uint32_t)data[n] | (uint32_t)data[n + 1] << 8 | (uint32_t)data[n + 2] << 16 | (uint32_t)data[n + 3] << 24;
+    if (ds4Crc(0xA1, data, n) != want) return false;
+    dualSenseReadBody(data + 2, out);
     return true;
 }
 

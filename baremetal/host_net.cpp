@@ -1817,7 +1817,7 @@ void CHttpTask::GetLog(bool head) {
 void CHttpTask::GetScreen(bool head, unsigned source) {
     // トークンを確かめた要求は、設定メニューを重ねた Pi の画面 (1920×1080 など) を写すことがあるので、大きく取る (#449)
     const bool withMenu = source == 0 && m_Token[0] != 0 && platform::sameToken(m_Token, m_Req.token);
-    const unsigned capacity = source || withMenu ? 2048u * 1024u * 3u : kScreenBytes;
+    const unsigned capacity = withMenu ? m_Env.netMenuScreenBytes() : source ? 2048u * 1024u * 3u : kScreenBytes;
     if (m_ScreenCapacity < capacity) {
         u8* replacement = new u8[capacity];
         if (replacement) {

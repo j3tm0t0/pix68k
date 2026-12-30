@@ -98,6 +98,33 @@ class Icon:
     def T(self, *p):  # 三角
         self.shapes.append([[p[0:2], p[2:4], p[4:6]]])
 
+    def D(self, rows, u):  # マス目の絵 (# を塗る。u はマスの一辺)。真ん中に置き、つながったマスは 1 つの輪郭にする (継ぎ目を薄くしない)
+        on = {(x, y) for y, r in enumerate(rows) for x, c in enumerate(r) if c == '#'}
+        x0, y0 = .5 - len(rows[0]) * u / 2, .5 - len(rows) * u / 2
+        edge = {}  # 塗ったマスを右に見て回る辺
+        for x, y in sorted(on):
+            for out, a, b in (((x, y - 1), (x, y), (x + 1, y)), ((x + 1, y), (x + 1, y), (x + 1, y + 1)),
+                              ((x, y + 1), (x + 1, y + 1), (x, y + 1)), ((x - 1, y), (x, y + 1), (x, y))):
+                if out not in on:
+                    edge.setdefault(a, []).append(b)
+        contours = []
+        while edge:
+            at = first = min(edge)
+            pts = []
+            while True:
+                to = edge[at].pop(0)
+                if not edge[at]:
+                    del edge[at]
+                if len(pts) < 2 or (pts[-1][0] - pts[-2][0]) * (to[1] - at[1]) != (pts[-1][1] - pts[-2][1]) * (to[0] - at[0]):
+                    pts.append(to)
+                else:
+                    pts[-1] = to
+                at = to
+                if at == first:
+                    break
+            contours.append([(x0 + x * u, y0 + y * u) for x, y in pts])
+        self.shapes.append(contours)
+
 
 def icons():
     def icon(name):
@@ -141,6 +168,16 @@ def icons():
     F, B, O, A, L, _ = icon('CURVE'); A(.5, 1.1, .8, PI + .75, 2 * PI - .75); A(.5, 1.5, .8, PI + .75, 2 * PI - .75)
     F, B, O, A, L, _ = icon('MASK')
     for i in range(9): O(.24 + i % 3 * .26, .24 + i // 3 * .26, .07)
+    # ARCADE: 昔の固定画面シューティング風の、ドット絵の宇宙人 (形は pix68k で考えたもの)
+    F, B, O, A, L, _ = icon('ARCADE')
+    table[-1][1].D(('#.........#',
+                    '.#..###..#.',
+                    '..#######..',
+                    '.##..#..##.',
+                    '.##..#..##.',
+                    '###########',
+                    '..#######..',
+                    '.##..#..##.'), .08)
     F, B, O, A, L, _ = icon('FRAME'); F(.06, .12, .88, .76, .1); F(.2, .24, .6, .46, .04, .8)
     F, B, O, A, L, _ = icon('OSD'); F(.1, .16, .8, .68, .06); L(.54, .32, .76, .32, .8); L(.54, .46, .76, .46, .8)
     F, B, O, A, L, _ = icon('SWAP'); L(.16, .34, .8, .34); L(.8, .34, .64, .2); L(.84, .66, .2, .66); L(.2, .66, .36, .8)

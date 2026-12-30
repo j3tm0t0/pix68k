@@ -1,20 +1,18 @@
-// HDMI の周期を、動いている最中に X68000 の画面モードの周期に切り替える (pix68k.cfg の hdmi_rate=auto。Pi 2〜5、#504、#503)。
-// 計算と、いつ切り替えるかの判定は platform/hdmi_rate.h。ここはファームウェアに頼む部分と、vsync_lock の合わせ直し。
+// HDMI の周期を、動いている最中に X68000 の画面モードの周期に切り替える (pix68k.cfg の hdmi_rate=auto。Pi 2〜5)。
+// 計算と、いつ切り替えるかの判定は platform/hdmi_rate.h。ここはハードウェアとファームウェアに頼む部分と、vsync_lock の合わせ直し。
 //
 // 切り替えの手順 (SwitchHdmiRate()。コア 0 の主ループ。画面を写す役は合成するコアに任せてある):
 //   1. vsync_lock で合わせていれば、コア 1 に合わせるのをやめさせる。写すコアがフレームを写し終えるのを待ち、
 //      切り替え終えるまでフレームバッファに書かせず、m_Vsync も読ませない (HoldScreen()。その間のフレームは出ない)
-//   2. メールボックスの Set timing (0x00048017) で、解像度はそのままピクセルクロックだけを変えた timings を頼む
-//      (Pi 4 で 150〜210ms。その間コア 0 は止まる)。ファームウェアがフレームバッファのレイヤーを外すので、続けて
-//      Allocate buffer (0x00040001) を送って戻す (番地も 1 行のバイト数も変わらない。中身も残る)
-//      Pi 5 (#503) はファームウェアが config.txt の hdmi_timings を読まないので、Set timing は使わず、HDMI の PLL の
-//      レジスタ (RM_OFFSET) を書き換える (1 回の書き込みで済み、フレームバッファはそのまま。Linux の vc6_hdmi_phy_init() が
-//      ピクセルクロックで変えるのは、この値と VCO の分周 (148.5MHz と同じ 7 のまま使える範囲だけ切り替える) だけ)。
-//      HDMI の音の CTS も新しいピクセルクロックの値に書き直す。測り直して頼んだ周期になっていなければ、RM_OFFSET と
-//      CTS を起動時の値に戻す
-//   3. HVS で周期を測り直す (0.2 秒)。頼んだ周期になっていなければ失敗 (ファームウェアがタグを知らないと、何も変わらない)
-//   4. Pi 2 / Pi 3 で HDMI から音を出していれば、HDMI の CTS (音のクロックをモニタが作り直すための値) を、
-//      PLLH のレジスタから読んだ実際のピクセルクロックに合わせて書き直す
+//   2. 解像度はそのままで、ピクセルクロックを変える (ApplyHdmiTimings())。
+//      Pi 2〜4: ファームウェアに timings を渡して頼む (Pi 4 で 150〜210ms。その間コア 0 は止まる)。ファームウェアが
+//      フレームバッファのレイヤーを外すので、続けて Allocate buffer (0x00040001) を送って戻す (番地も 1 行のバイト数も
+//      変わらない。中身も残る)
+//      Pi 5: ファームウェアが config.txt の hdmi_timings を読まないので、pix68k が自分で変える (hdmi_period_pi5.h)。
+//      フレームバッファはそのまま。HDMI の音の時計も新しいピクセルクロックに合わせる。測り直して頼んだ周期に
+//      なっていなければ、起動時の設定に戻し、戻ったかも測る
+//   3. 周期を測り直す (0.2 秒)。頼んだ周期になっていなければ失敗
+//   4. Pi 2 / Pi 3 で HDMI から音を出していれば、音の時計を実際のピクセルクロックに合わせる
 //   5. vsync_lock=on なら、新しい周期をコア 1 に渡して合わせ直させる
 #include <circle/bcm2835.h>
 #include <circle/bcmframebuffer.h>
@@ -27,6 +25,9 @@
 
 #include "kernel.h"
 #include "platform/hdmi_rate.h"
+#if RASPPI >= 5
+#include "hdmi_period_pi5.h"
+#endif
 
 static const char FromHdmiRate[] = "x68k";
 
@@ -34,23 +35,10 @@ static const char FromHdmiRate[] = "x68k";
 
 namespace {
 
-#if RASPPI >= 5
-// Pi 5 (#503): HDMI0 / HDMI1 の PLL の RM_OFFSET (Linux の bcm2712.dtsi の hdmi0 / hdmi1 の "rm" + 0x18)。bit 31 は
-// 「この値だけを使う」。音の CRP_CFG (bit 24 が「CTS をレジスタの値にする」)、CTS_0、CTS_1 は "hdmi" + 0xd0、0xd4、0xd8
-// (Circle の lib/sound/hdmisoundbasedevice.cpp の Pi 5 の番地)
-constexpr uintptr kRmOffsetReg[2] = {0x107c702018UL, 0x107c707018UL};
-constexpr uintptr kHdmiBase[2] = {0x107c701400UL, 0x107c706400UL};
-// ピクセルバルブ 0 / 1 (HDMI0 / HDMI1 のタイミングを作る。Linux の vc4_regs.h の PV_HORZA など)
-constexpr uintptr kPvBase[2] = {0x107c410000UL, 0x107c411000UL};
-constexpr unsigned kPvHorzA = 0x0c, kPvHorzB = 0x10, kPvVertA = 0x14, kPvVertB = 0x18;
-constexpr u32 kHdmiSoundRate = 48000; // pix68k が HDMI に出す音 (StartSound())
-constexpr u32 kRmOffsetOnly = 0x80000000u;
-constexpr unsigned kCrpCfg = 0xd0, kCts0 = 0xd4, kCts1 = 0xd8;
-constexpr u32 kCrpExternalCts = 1u << 24;
-#else
+#if RASPPI <= 4
 constexpr u32 kTagAllocateBuffer = 0x00040001;
 constexpr u32 kTagGetPitch = 0x00040008;
-constexpr u32 kTagSetTiming = 0x00048017;
+constexpr u32 kTagHdmiTiming = 0x00048017; // timings を渡して頼む
 constexpr u32 kTagGencmd = 0x00030080; // 値は、返りのコード (4 バイト) と、命令の文字列 (返事で置き換わる)
 constexpr unsigned kAllocateTries = 3; // Allocate buffer を試す回数
 #endif
@@ -63,9 +51,9 @@ constexpr unsigned kAckTimeoutMs = 500;      // コア 1 が頼みを受け取�
 constexpr u64 kStallUs = 300000;             // 主ループがこれより長く戻らなかったら、落ち着いた時間を数え直す
 
 #if RASPPI <= 4
-struct PACKED TagSetTiming {
+struct PACKED TagHdmiTiming {
     TPropertyTag Tag;
-    u8 Timing[platform::kHdmiSetTimingSize];
+    u8 Timing[platform::kHdmiTimingRequestSize];
 };
 #endif
 struct PACKED TagTwoWords {
@@ -78,6 +66,37 @@ void fillTag(TPropertyTag& tag, u32 id, unsigned valueSize, unsigned requestSize
     tag.nValueBufSize = valueSize;
     tag.nValueLength = requestSize;
 }
+
+#if RASPPI >= 5
+using Pi5Period = platform::HdmiPeriodPi5<struct Pi5Registers>;
+struct Pi5Registers {
+    u32 read(u64 at) { return read32((uintptr)at); }
+    void write(u64 at, u32 v) { write32((uintptr)at, v); }
+    u64 nowUs() { return CTimer::GetClockTicks64(); }
+} s_Pi5Registers;
+Pi5Period s_Pi5{s_Pi5Registers}; // コア 0 だけが使う
+
+// 使ってよいチップの版か。違えば、HDMI のレジスタを読みも書きもしない。
+// 書いて確かめた C1 と D0 だけ (platform::hdmi_pi5::chipSupported())
+// 初めに呼ぶのはコア 0 (MeasureVsync()) で、ほかのコアを動かす前
+bool chipOk() {
+    static int s_Ok = -1;
+    static_assert(platform::hdmi_pi5::chipSupported(SoCSteppingC1) && platform::hdmi_pi5::chipSupported(SoCSteppingD0), "stepping");
+    if (s_Ok < 0) s_Ok = platform::hdmi_pi5::chipSupported(CMachineInfo::Get()->GetSoCStepping());
+    return s_Ok != 0;
+}
+
+const char* writeResult(Pi5Period::Write w) {
+    switch (w) {
+    case Pi5Period::WRITE_OK: return "done";
+    case Pi5Period::WRITE_RANGE: return "out of range";
+    case Pi5Period::WRITE_NOT_STOPPED: return "the output did not stop";
+    case Pi5Period::WRITE_NO_PICTURE: return "no picture lines in 50 ms";
+    case Pi5Period::WRITE_NO_RESTART: return "the line number did not restart in 100 ms";
+    default: return "changed by something else";
+    }
+}
+#endif
 
 } // namespace
 
@@ -118,10 +137,15 @@ void CKernel::SetupHdmiRate() {
         }
         m_HdmiRate.display = (u8)id.a;
     } else {
+#if RASPPI >= 5
+        // 口が分からないまま、HDMI のレジスタを読まない
+        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the display port is not known; not switching the HDMI frame rate");
+        return;
+#endif
         m_HdmiRate.display = 2; // 古いファームウェア: HDMI とみる (違っていれば、切り替えたあとに測って失敗になる)
     }
 #if RASPPI <= 4
-    // config.txt の hdmi_timings / hdmi_cvt (hdmi_mode=87) で起動していると、ファームウェアは Set timing を受け取っても
+    // config.txt の hdmi_timings / hdmi_cvt (hdmi_mode=87) で起動していると、ファームウェアは timings を受け取っても
     // 何も変えない。ファームウェアの設定を gencmd (メールボックスの 0x00030080) で読んで、先に知らせる
     {
         static struct PACKED {
@@ -144,21 +168,22 @@ void CKernel::SetupHdmiRate() {
     }
 #endif
 #if RASPPI >= 5
-    // Pi 5: 起動時の周期と RM_OFFSET を組で覚えるので、ここで測り直し (pix68k_vsync_measure= で測った値は使わない)、
-    // 測る前とあとで RM_OFFSET が同じことを確かめる (下)
+    // Pi 5: 起動時の設定と周期を組で覚えるので、ここで測り直し (pix68k_vsync_measure= で測った値は使わない)、
+    // 測ったあとに、設定が測る前と同じことを確かめる (下)
     const unsigned port = m_HdmiRate.display == 7 ? 1 : 0;
-    const u32 rmBefore = read32(kRmOffsetReg[port]);
+    if (!OpenHdmiPi5()) {
+        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: cannot change the HDMI%u frame rate on this board; not switching", port);
+        return;
+    }
     m_Vsync.reg = 0;
 #endif
     if (m_Vsync.reg == 0) MeasureVsync(32, false);
 #if RASPPI >= 5
-    // 測っている間にファームウェアが PLL を設定し直した (測れなかったときも見る): 測った周期は使わない
+    // 測っている間に設定がほかから変えられた (測れなかったときも見る): 測った周期は使わない
     // (SetupVsyncLock() も合わせない)
-    const u32 rm = read32(kRmOffsetReg[port]);
-    if (rm != rmBefore) {
-        m_Logger.Write(FromHdmiRate, LogWarning,
-                       "hdmi_rate: the HDMI%u PLL changed while measuring (RM_OFFSET %08X, was %08X); not switching", port, rm, rmBefore);
-        m_HdmiRate.pllLost = true;
+    if (!s_Pi5.kept()) {
+        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the HDMI%u setting changed while measuring; not switching", port);
+        m_HdmiRate.state.lose();
         m_Vsync.reg = 0;
         return;
     }
@@ -168,32 +193,24 @@ void CKernel::SetupHdmiRate() {
         return;
     }
 #if RASPPI >= 5
-    // Pi 5: 画面を出している HDMI (口の ID 2 が HDMI0、7 が HDMI1。MeasureVsync() が測ったのも同じ口) の RM_OFFSET と、
-    // 今の周期を覚える
+    // Pi 5: 画面を出している HDMI (口の ID 2 が HDMI0、7 が HDMI1。MeasureVsync() が測ったのも同じ口) の今の周期を覚える
     if (m_Vsync.channel != port) {
-        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: measured HVS channel %u, but the display is HDMI%u; not switching",
+        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: measured display channel %u, but the display is HDMI%u; not switching",
                        m_Vsync.channel, port);
         return;
     }
-    m_HdmiRate.rmReg = kRmOffsetReg[port];
-    m_HdmiRate.hdmiBase = kHdmiBase[port];
-    m_HdmiRate.baseOffset = rm & ~kRmOffsetOnly;
-    m_HdmiRate.basePeriodNs = platform::hdmiSnapPeriodNs(m_Vsync.periodNs);
-    u32 same;
-    if ((rm & kRmOffsetOnly) == 0 ||
-        !platform::hdmiRmOffsetForPeriod(m_HdmiRate.baseOffset, m_HdmiRate.basePeriodNs, m_HdmiRate.basePeriodNs, same)) {
-        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: unexpected HDMI%u PLL setting (RM_OFFSET %08X); not switching", port, rm);
+    s_Pi5.setBase(platform::hdmiSnapPeriodNs(m_Vsync.periodNs));
+    if (!s_Pi5.inRange(s_Pi5.baseNs())) {
+        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: unexpected HDMI%u setting at boot; not switching", port);
         return;
     }
-    m_HdmiRate.rmWritten = rm;
-    m_HdmiRate.periodNs = m_HdmiRate.basePeriodNs;
-    // 1 フレームの画素の数 (音の CTS の計算に使う)。読み方が合わなければ 0 で、CTS は書かない
-    // Circle の HDMI の音は HDMI0 のレジスタにだけ設定するので、CTS を書き直すのは画面が HDMI0 のときだけ
-    m_HdmiRate.totalPixels = port == 0 ? ReadPvTotalPixelsPi5(port) : 0;
+    // 1 フレームの画素の数 (音の時計を合わせるのに使う)。分からなければ 0 で、音の時計は変えない
+    // Circle の HDMI の音は HDMI0 にだけ出るので、音の時計を合わせるのは画面が HDMI0 のときだけ
+    m_HdmiRate.totalPixels = port == 0 ? s_Pi5.totalPixels() : 0;
     if (port == 0 && m_HdmiRate.totalPixels == 0)
-        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: unexpected pixel valve timings; not updating the HDMI audio CTS");
+        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the size of the HDMI frame is not known; not adjusting the HDMI audio clock");
 #endif
-    m_HdmiRate.on = true;
+    m_HdmiRate.state.start();
     m_Logger.Write(FromHdmiRate, LogNotice,
                    "hdmi_rate: auto; switches the HDMI frame rate (%ux%u, display ID %u) to the X68000 screen mode (%u.%02u to %u.%02u Hz)",
                    m_HdmiRate.width, m_HdmiRate.height, m_HdmiRate.display,
@@ -204,9 +221,19 @@ void CKernel::SetupHdmiRate() {
 }
 
 #if RASPPI <= 3
-// HDMI のピクセルクロック (Hz) を、PLLH のレジスタから読む (Pi 2 / Pi 3。Linux の clk-bcm2835.c の bcm2835_pll_get_rate() と
-// bcm2835_pll_divider_get_rate() と同じ式。Circle の CHDMISoundBaseDevice も起動時に同じ読み方をするが、PLLH_PIX の
-// 分周は 1 と決めている): 水晶 x (NDIV + FRAC / 2^20) / PDIV を、PLLH_PIX の分周と、固定の 10 で割る。読めなければ 0
+// HDMI のピクセルクロック (Hz) を、PLLH のレジスタから読む (Pi 2 / Pi 3)。読めなければ 0。
+// 水晶 x (NDIV + FRAC / 2^20) / PDIV を、PLLH_PIX の分周と、固定の 10 で割る。
+//
+// この関数は次の 2 つをもとに、pix68k 向けに書き換えたもの (2026 年):
+//   Circle の lib/sound/hdmisoundbasedevice.cpp の CHDMISoundBaseDevice::GetPixelClockRate()
+//     Copyright (C) 2021-2024  R. Stange <rsta2@o2online.de>
+//     GPL version 3 or (at your option) any later version
+//   Linux の drivers/clk/bcm/clk-bcm2835.c の bcm2835_pll_get_rate()、bcm2835_pll_rate_from_divisors()、
+//   bcm2835_pll_divider_get_rate()
+//     Copyright (C) 2010,2015 Broadcom
+//     Copyright (C) 2012 Stephen Warren
+//     SPDX-License-Identifier: GPL-2.0+
+// Circle と違い、PLLH_PIX の分周も読む (Circle は 1 と決めている)
 u32 CKernel::ReadPixelClockHz() {
     constexpr uintptr kCm = ARM_IO_BASE + 0x101000;
     const u64 osc = CMachineInfo::Get()->GetGPIOClockSourceRate(GPIOClockSourceOscillator);
@@ -225,6 +252,40 @@ u32 CKernel::ReadPixelClockHz() {
     if (pix == 0) pix = 256;
     return (u32)(rate / pix / 10);
 }
+
+// Pi 2 / Pi 3: HDMI から音を出しているとき、音の時計 (モニタが音のクロックを作り直すのに使う CTS) を、切り替えたあとの実際の
+// ピクセルクロックに合わせる。t は頼んだ timings、rateOk は頼んだ周期になったのを測って確かめたか。
+// 書いた CTS を返す (書かなければ 0。ログに使う)。
+// Circle の CHDMISoundBaseDevice は、動かし始めたときのピクセルクロックから CTS = ピクセルクロック x N / (128 x 48000)、
+// N = 128 x 48000 / 1000 (CTS はピクセルクロックの kHz の値になる) を 1 回だけ書く。切り替えを頼んだあとは、周期が測れたかや
+// 頼んだ周期になったかによらず、レジスタから読んだ実際のピクセルクロックで書き直す (読めなければ触らない)。
+// Pi 4 は実際のクロックと関係のない値 (BVB のクロック) で書いていて、切り替えても変わらないので触らない。
+//
+// CTS の式と書く番地は、Circle の lib/sound/hdmisoundbasedevice.cpp の CHDMISoundBaseDevice::RunHDMI() をもとにしている (2026 年):
+//   Copyright (C) 2021-2024  R. Stange <rsta2@o2online.de>
+//   GPL version 3 or (at your option) any later version
+u32 CKernel::SyncHdmiAudio(const platform::HdmiTimings& t, bool rateOk) {
+    u32 cts = 0;
+    const u32 hz = ReadPixelClockHz();
+    if (hz == 0 && rateOk) { // 読めなかったが、頼んだ周期になったのは測って確かめた: 頼んだクロックを使う
+        cts = t.clockKHz;
+        write32(ARM_HDMI_BASE + 0xAC, cts);
+        write32(ARM_HDMI_BASE + 0xB0, cts);
+    }
+    if (hz != 0) {
+        cts = hz / 1000; // Circle と同じく切り捨てる
+        // 頼んだ周期になったのを測って確かめたのに、読んだクロックが頼んだクロックと 1% より違えば、読み方が
+        // このファームウェアに合っていない: 頼んだクロックを使う
+        if (rateOk && (cts > t.clockKHz + t.clockKHz / 100 || cts + t.clockKHz / 100 < t.clockKHz)) {
+            m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the pixel clock read from the hardware is %u kHz, not %u kHz; using %u kHz for the audio CTS",
+                           cts, t.clockKHz, t.clockKHz);
+            cts = t.clockKHz;
+        }
+        write32(ARM_HDMI_BASE + 0xAC, cts); // HDMI_CTS_0
+        write32(ARM_HDMI_BASE + 0xB0, cts); // HDMI_CTS_1
+    }
+    return cts;
+}
 #endif
 
 // HDMI の周期を切り替える前に呼ぶ: 写すコアがフレームを写し終えるのを待ち、ReleaseScreen() までフレームバッファに
@@ -238,13 +299,18 @@ void CKernel::ReleaseScreen() { __atomic_store_n(&m_ScreenHold, false, __ATOMIC_
 
 // 主ループが呼ぶ (now は CTimer::GetClockTicks64()。paused は X68000 を止めている間)
 void CKernel::PollHdmiRate(u64 now, bool paused) {
-    if (!m_HdmiRate.on || m_pEmulator == nullptr) return;
+    if (m_pEmulator == nullptr) return;
 #if RASPPI >= 5
-    // ファームウェアが PLL を設定し直した (HDMI を抜き差ししたときなどに起きうる): RM_OFFSET が最後に書いた値と違う。
-    // hdmi_rate も vsync_lock も再起動までやめる (StopHdmiRatePi5())
-    if (HdmiPllChangedPi5()) return;
-    SyncHdmiCtsPi5(); // 音を動かし始めたあとの最初の 1 回 (ふだんはレジスタを 1 つ読むだけ)
+    // 設定がほかから変えられた (HDMI を抜き差ししたときのファームウェアなど)。
+    // hdmi_rate も vsync_lock も再起動までやめる (StopHdmiRatePi5())。
+    // 変えられていなければ、音の時計だけを合わせる (ふつうに書くのは、音を動かし始めたあとの最初の 1 回)。
+    // 失敗が続いて切り替えるのをやめたあとも、見張りと音の時計は続ける (platform::hdmi_pi5::watch())
+    if (!platform::hdmi_pi5::watch(s_Pi5Registers, m_HdmiRate.state, s_Pi5, m_SoundIsHdmi ? m_HdmiRate.totalPixels : 0)) {
+        StopHdmiRatePi5();
+        return;
+    }
 #endif
+    if (!m_HdmiRate.state.switching()) return;
     // 止めていた時間と、主ループが長く戻らなかった時間 (ゲームパッドからのリセットのように、主ループの 1 周の中で止めて
     // ディスクを書き戻して動かし始めることがある) は、画面モードが落ち着いた時間に数えない
     const bool stalled = m_HdmiRate.lastPoll != 0 && now - m_HdmiRate.lastPoll > kStallUs;
@@ -264,26 +330,23 @@ void CKernel::PollHdmiRate(u64 now, bool paused) {
         return;
     }
     const u32 frameNs = m_pEmulator->x68kFramePeriodNs();
-    if (!m_HdmiRate.decider.update(now, frameNs, m_Vsync.reg != 0 ? m_Vsync.periodNs : 0)) return;
     platform::HdmiTimings t;
-    if (!platform::hdmiTimingsForPeriod(m_HdmiRate.width, m_HdmiRate.height, frameNs, t)) return;
+    const auto step = m_HdmiRate.decider.step(now, frameNs, m_Vsync.reg != 0 ? m_Vsync.periodNs : 0, [this, &t](u32 ns) {
+        if (!platform::hdmiTimingsForPeriod(m_HdmiRate.width, m_HdmiRate.height, ns, t)) return false;
 #if RASPPI >= 5
-    // PLL の範囲 (VCO が 8〜12GHz) を外れる周期は、合わせるのをやめさせる前に断る (50Hz で起動したときの 61.46Hz など)。
-    // 失敗した切り替えと同じ扱いにする (画面モードが変わるまで頼まない)
-    u32 offset;
-    if (!platform::hdmiRmOffsetForPeriod(m_HdmiRate.baseOffset, m_HdmiRate.basePeriodNs, t.periodNs(), offset)) {
-        m_Logger.Write(FromHdmiRate, LogWarning,
-                       "hdmi_rate: X68000 frame %u.%03u us is out of the range of the HDMI PLL; not switching until the screen mode changes",
-                       frameNs / 1000, frameNs % 1000);
-        m_HdmiRate.decider.switched(now, false);
-        if (m_HdmiRate.decider.gaveUp()) {
-            m_HdmiRate.on = false;
-            m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: %u switches failed in a row; not switching any more",
-                           platform::HdmiRateDecider::kMaxFailures);
-        }
-        return;
-    }
+        return s_Pi5.inRange(t.periodNs()); // 作れる周期の範囲は、起動したときのモードで変わる
+#else
+        return true;
 #endif
+    });
+#if RASPPI >= 5
+    // 合わせられない画面モードでは、今の周期のままにする。失敗には数えない。同じ周期では 1 回だけログに出す
+    if (step == platform::HdmiRateDecider::Step::REFUSED)
+        m_Logger.Write(FromHdmiRate, LogNotice,
+                       "hdmi_rate: X68000 frame %u.%03u us is out of the range of the HDMI output; keeping the HDMI frame rate in this screen mode",
+                       frameNs / 1000, frameNs % 1000);
+#endif
+    if (step != platform::HdmiRateDecider::Step::SWITCH) return;
     HdmiSwitch r = HdmiSwitch::FAILED;
     WhileComposerPresents([this, &t, frameNs, &r] { r = SwitchHdmiRate(t, frameNs); });
     const u64 after = CTimer::GetClockTicks64();
@@ -293,33 +356,31 @@ void CKernel::PollHdmiRate(u64 now, bool paused) {
         return;
     }
     m_HdmiRate.decider.switched(after, r == HdmiSwitch::OK);
-    if (m_HdmiRate.on && m_HdmiRate.decider.gaveUp()) {
-        m_HdmiRate.on = false;
+    if (m_HdmiRate.state.switching() && m_HdmiRate.decider.gaveUp()) {
+        m_HdmiRate.state.giveUp();
         m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: %u switches failed in a row; not switching any more",
                        platform::HdmiRateDecider::kMaxFailures);
     }
 }
 
-// ファームウェアに timings を頼み、フレームバッファのレイヤーを戻す (手順の 2)。Set timing を送れたら true
-// (周期が変わったかは、呼んだ側が測り直して確かめる)。screenOk は、フレームバッファが前と同じ番地と 1 行のバイト数で、
-// 画面の分の大きさで戻ったか
-#if RASPPI >= 5
-// Pi 5: Set timing は使わず、HDMI の PLL の RM_OFFSET を書き換える (ApplyHdmiPeriodPi5())。フレームバッファには触らない
-bool CKernel::ApplyHdmiTimings(const platform::HdmiTimings& t, bool& screenOk) {
-    screenOk = true;
-    return ApplyHdmiPeriodPi5(t.periodNs());
-}
-#else
+// HDMI の周期を変える (手順の 2)。頼めたら true (周期が変わったかは、呼んだ側が測り直して確かめる)。
+// screenOk は、フレームバッファが前と同じ番地と 1 行のバイト数で、画面の分の大きさで使えるか
+// (false なら、呼んだ側は画面を書き換えるのを再起動までやめる)
+// Pi 5 は、この代わりに s_Pi5.change() を使う (SwitchHdmiRate())
+#if RASPPI <= 4
 bool CKernel::ApplyHdmiTimings(const platform::HdmiTimings& t, bool& screenOk) {
     CBcmPropertyTags tags;
-    TagSetTiming set;
-    fillTag(set.Tag, kTagSetTiming, sizeof set.Timing, sizeof set.Timing);
-    platform::hdmiPackSetTiming(t, m_HdmiRate.display, set.Timing);
-    // Set timing の返事には、応えたことを示すビットが立たない (Pi 4 で、切り替わったときも立たなかった) ので、
+    TagHdmiTiming req;
+    fillTag(req.Tag, kTagHdmiTiming, sizeof req.Timing, sizeof req.Timing);
+    if (!platform::hdmiPackTimingRequest(t, m_HdmiRate.display, req.Timing)) {
+        screenOk = true; // 何も送っていないので、フレームバッファは前のまま
+        return false;
+    }
+    // この頼みの返事には、応えたことを示すビットが立たない (Pi 4 で、切り替わったときも立たなかった) ので、
     // 通ったかはここでは分からない
-    const bool setOk = tags.GetTags(&set, sizeof set);
-    if (!setOk) m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the firmware refused the set timing request");
-    // Set timing が通っていなくても、レイヤーが外れていないとは言えないので、Allocate buffer は必ず送る
+    const bool setOk = tags.GetTags(&req, sizeof req);
+    if (!setOk) m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the firmware refused the timing request");
+    // 頼みが通っていなくても、レイヤーが外れていないとは言えないので、Allocate buffer は必ず送る
     CBcmFrameBuffer* fb = m_Screen.GetFrameBuffer();
     bool allocOk = false;
     u32 gotBuffer = 0, gotSize = 0;
@@ -352,9 +413,28 @@ bool CKernel::ApplyHdmiTimings(const platform::HdmiTimings& t, bool& screenOk) {
 }
 #endif
 
+// 切り替えたあとに、周期を測り直す。測れなければ m_Vsync.reg は 0 のまま (vsync_lock は合わせない)。wantNs と違うか、測れなければ、
+// 長めにもう 1 度測る (12 フレームでは、端の境目が割り込みで 40us 遅れると 200ppm ずれる)
+void CKernel::MeasureAfterSwitch(u32 wantNs) {
+    m_Vsync.reg = 0;
+    MeasureVsync(kMeasureFrames, false);
+    if (m_Vsync.reg == 0 || !platform::hdmiPeriodWithin(m_Vsync.periodNs, wantNs, platform::kHdmiSwitchedPpm)) {
+        m_Vsync.reg = 0;
+        MeasureVsync(kMeasureAgainFrames, false);
+    }
+}
+
 CKernel::HdmiSwitch CKernel::SwitchHdmiRate(const platform::HdmiTimings& t, u32 frameNs) {
     const u64 t0 = CTimer::GetClockTicks64();
     const u32 wantNs = t.periodNs();
+    // 頼んだ周期と、そのために設定したピクセルクロック (書く前にやめたなら 0)
+    const auto logAsked = [this, frameNs, wantNs](u32 clockKHz) {
+        CString clock;
+        if (clockKHz != 0) clock.Format("pixel clock %u kHz", clockKHz);
+        else clock = "the pixel clock was not changed";
+        m_Logger.Write(FromHdmiRate, LogNotice, "hdmi_rate: X68000 frame %u.%03u us; asked for an HDMI frame of %u.%03u us (%s)",
+                       frameNs / 1000, frameNs % 1000, wantNs / 1000, wantNs % 1000, (const char*)clock);
+    };
     // 1. 合わせるのをやめさせる
     const bool wasLocking = m_pEmulator->vsyncHdmiPeriodNs() != 0;
     if (wasLocking) {
@@ -381,87 +461,75 @@ CKernel::HdmiSwitch CKernel::SwitchHdmiRate(const platform::HdmiTimings& t, u32 
     // 2. timings を頼み、フレームバッファのレイヤーを戻す
     u32 cts = 0; // 書き直した HDMI の CTS (Pi 2 / Pi 3 で HDMI の音のときだけ。ログ用)
     const u64 t1 = CTimer::GetClockTicks64();
+#if RASPPI >= 5
+    // Pi 5: 書いて、測って (手順の 3) 確かめる。頼んだ周期になっていなければ、起動時の設定に戻して、また測る
+    u64 t2 = 0;
+    const bool screenOk = true; // フレームバッファには触らない
+    const Pi5Period::Result result = s_Pi5.change(wantNs, [this, &t2](u32 ns) {
+        if (t2 == 0) t2 = CTimer::GetClockTicks64();
+        SyncHdmiAudioPi5(); // 音の時計は、測る前に、書いたクロックに合わせる
+        MeasureAfterSwitch(ns);
+        return m_Vsync.reg != 0 ? m_Vsync.periodNs : 0;
+    });
+    // 設定がほかから変えられた: 測った周期は使わず、合わせ直さずに終わる
+    if (result == Pi5Period::CHANGED) {
+        logAsked(s_Pi5.wroteClockKHz());
+        StopHdmiRatePi5();
+        ReleaseScreen();
+        return HdmiSwitch::FAILED;
+    }
+    const bool sent = result == Pi5Period::SWITCHED;
+    if (!sent) {
+        // 手順の失敗と、周期が合わなかったことは、分けて出す
+        const auto report = [this](const char* what, Pi5Period::Write w, u32 gotNs, u32 ns) {
+            if (w != Pi5Period::WRITE_OK)
+                m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: %s the pixel clock did not finish: %s", what, writeResult(w));
+            if (gotNs == 0)
+                m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the HDMI frame rate was not measured after %s the pixel clock", what);
+            else if (!platform::hdmiPeriodWithin(gotNs, ns, platform::kHdmiSwitchedPpm))
+                m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the HDMI was at %u.%03u us after %s the pixel clock, not %u.%03u us",
+                               gotNs / 1000, gotNs % 1000, what, ns / 1000, ns % 1000);
+            else if (w != Pi5Period::WRITE_OK)
+                m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the HDMI was at the right frame rate all the same (%u.%03u us)",
+                               gotNs / 1000, gotNs % 1000);
+        };
+        report("changing", s_Pi5.firstWrite(), s_Pi5.firstNs(), wantNs);
+        SyncHdmiAudioPi5(); // 戻せなかったときは、測った周期に合わせる
+        const u32 now = s_Pi5.periodNs();
+        if (result == Pi5Period::RESTORED)
+            m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: restored the HDMI setting of the boot (measured %u.%03u us)",
+                           s_Pi5.measuredNs() / 1000, s_Pi5.measuredNs() % 1000);
+        else {
+            report("restoring", s_Pi5.lastWrite(), s_Pi5.measuredNs(), s_Pi5.baseNs());
+            m_Logger.Write(FromHdmiRate, LogWarning,
+                           s_Pi5.measuredNs() != 0
+                               ? "hdmi_rate: could not restore the HDMI setting of the boot; the HDMI audio clock follows the measured %u.%03u us"
+                               : "hdmi_rate: could not restore the HDMI setting of the boot; the HDMI audio clock is left at the last pixel "
+                                 "clock written (%u.%03u us)",
+                           now / 1000, now % 1000);
+        }
+    }
+#else
     bool screenOk = false;
     const bool sent = ApplyHdmiTimings(t, screenOk);
     const u64 t2 = CTimer::GetClockTicks64();
-#if RASPPI >= 5
-    // ファームウェアが PLL を設定し直していた: 測らず、合わせ直さずに終わる (StopHdmiRatePi5() が全部やめた)
-    if (m_HdmiRate.pllLost) {
-        ReleaseScreen();
-        return HdmiSwitch::FAILED;
-    }
-#endif
-    // 3. 測り直す。測れなければ m_Vsync.reg は 0 のまま (vsync_lock は合わせない)。頼んだ周期と違うか、測れなければ、
-    //    長めにもう 1 度測る (12 フレームでは、端の境目が割り込みで 40us 遅れると 200ppm ずれる)
-    m_Vsync.reg = 0;
-    MeasureVsync(kMeasureFrames, false);
-    if (m_Vsync.reg == 0 || !platform::hdmiPeriodWithin(m_Vsync.periodNs, wantNs, platform::kHdmiSwitchedPpm)) {
-        m_Vsync.reg = 0;
-        MeasureVsync(kMeasureAgainFrames, false);
-    }
-#if RASPPI >= 5
-    // 測っている間にファームウェアが PLL を設定し直していたら、測った周期は使わない (合わせ直さずに終わる)
-    if (HdmiPllChangedPi5()) {
-        ReleaseScreen();
-        return HdmiSwitch::FAILED;
-    }
-    // 頼んだ周期になっていなければ、起動時の値に戻して測り直す (書き換えたままにしない)
-    if (!(sent && m_Vsync.reg != 0 && platform::hdmiPeriodWithin(m_Vsync.periodNs, wantNs, platform::kHdmiSwitchedPpm))) {
-        if (m_Vsync.reg != 0)
-            m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the HDMI was at %u.%03u us after the change, not %u.%03u us",
-                           m_Vsync.periodNs / 1000, m_Vsync.periodNs % 1000, wantNs / 1000, wantNs % 1000);
-        if (ApplyHdmiPeriodPi5(m_HdmiRate.basePeriodNs))
-            m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: restored the HDMI PLL setting (RM_OFFSET %08X)",
-                           kRmOffsetOnly | m_HdmiRate.baseOffset);
-        // 戻す直前にファームウェアが設定し直していた: 書かず、合わせ直さずに終わる
-        if (m_HdmiRate.pllLost) {
-            ReleaseScreen();
-            return HdmiSwitch::FAILED;
-        }
-        m_Vsync.reg = 0;
-        MeasureVsync(kMeasureFrames, false);
-        if (HdmiPllChangedPi5()) { // 測っている間に設定し直された
-            ReleaseScreen();
-            return HdmiSwitch::FAILED;
-        }
-    }
+    MeasureAfterSwitch(wantNs); // 3. 測り直す
 #endif
     const bool measured = m_Vsync.reg != 0;
     const bool rateOk = sent && measured && platform::hdmiPeriodWithin(m_Vsync.periodNs, wantNs, platform::kHdmiSwitchedPpm);
 #if RASPPI <= 3
-    // 4. HDMI の音の CTS。Circle の CHDMISoundBaseDevice は、動かし始めたときのピクセルクロックから
-    //    CTS = ピクセルクロック x N / (128 x 48000)、N = 128 x 48000 / 1000 (CTS はピクセルクロックの kHz の値になる) を
-    //    1 回だけ書く。切り替えを頼んだあとは、周期が測れたかや頼んだ周期になったかによらず、PLLH のレジスタから読んだ
-    //    実際のピクセルクロックで書き直す (読めなければ触らない)。
-    //    Pi 4 は実際のクロックと関係のない値 (BVB のクロック) で書いていて、切り替えても変わらないので触らない
-    if (m_SoundIsHdmi) {
-        const u32 hz = ReadPixelClockHz();
-        if (hz == 0 && rateOk) { // 読めなかったが、頼んだ周期になったのは測って確かめた: 頼んだクロックを使う
-            cts = t.clockKHz;
-            write32(ARM_HDMI_BASE + 0xAC, cts);
-            write32(ARM_HDMI_BASE + 0xB0, cts);
-        }
-        if (hz != 0) {
-            cts = hz / 1000; // Circle と同じく切り捨てる
-            // 頼んだ周期になったのを測って確かめたのに、読んだクロックが頼んだクロックと 1% より違えば、読み方が
-            // このファームウェアに合っていない: 頼んだクロックを使う
-            if (rateOk && (cts > t.clockKHz + t.clockKHz / 100 || cts + t.clockKHz / 100 < t.clockKHz)) {
-                m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the pixel clock read from PLLH is %u kHz, not %u kHz; using %u kHz for the audio CTS",
-                               cts, t.clockKHz, t.clockKHz);
-                cts = t.clockKHz;
-            }
-            write32(ARM_HDMI_BASE + 0xAC, cts); // HDMI_CTS_0
-            write32(ARM_HDMI_BASE + 0xB0, cts); // HDMI_CTS_1
-        }
-    }
+    // 4. HDMI の音の時計。周期が測れたかや頼んだ周期になったかによらず合わせる
+    if (m_SoundIsHdmi) cts = SyncHdmiAudio(t, rateOk);
 #endif
-    m_Logger.Write(FromHdmiRate, LogNotice,
-                   "hdmi_rate: X68000 frame %u.%03u us; asked for an HDMI frame of %u.%03u us (pixel clock %u kHz)", frameNs / 1000,
-                   frameNs % 1000, wantNs / 1000, wantNs % 1000, t.clockKHz);
+#if RASPPI >= 5
+    logAsked(s_Pi5.wroteClockKHz());
+#else
+    logAsked(t.clockKHz); // ファームウェアに頼んだ値
+#endif
     if (!screenOk) {
         // フレームバッファが戻らなかった: 前の番地に書かせないよう、写すコアは止めたままにして、もう切り替えない
         // (画面は映らないか、止まったままになる。X68000 は動き続ける)
-        m_HdmiRate.on = false;
+        m_HdmiRate.state.giveUp();
         m_HdmiRate.failures++;
         m_Logger.Write(FromHdmiRate, LogError, "hdmi_rate: the screen is not updated any more; reboot to get it back");
         return HdmiSwitch::FAILED;
@@ -474,17 +542,19 @@ CKernel::HdmiSwitch CKernel::SwitchHdmiRate(const platform::HdmiTimings& t, u32 
         m_HdmiRate.switches++;
         if (cts != 0)
             m_Logger.Write(FromHdmiRate, LogNotice,
-                           "hdmi_rate: switched in %u ms (set timing %u ms; audio CTS %u); %u switch(es) since boot",
+                           "hdmi_rate: switched in %u ms (HDMI setting %u ms; audio CTS %u); %u switch(es) since boot",
                            (unsigned)((t3 - t0) / 1000), (unsigned)((t2 - t1) / 1000), cts, m_HdmiRate.switches);
         else
-#if RASPPI >= 5
-            m_Logger.Write(FromHdmiRate, LogNotice, "hdmi_rate: switched in %u ms (PLL write %u ms); %u switch(es) since boot",
-#else
-            m_Logger.Write(FromHdmiRate, LogNotice, "hdmi_rate: switched in %u ms (set timing %u ms); %u switch(es) since boot",
-#endif
+            m_Logger.Write(FromHdmiRate, LogNotice, "hdmi_rate: switched in %u ms (HDMI setting %u ms); %u switch(es) since boot",
                            (unsigned)((t3 - t0) / 1000), (unsigned)((t2 - t1) / 1000), m_HdmiRate.switches);
     } else {
         m_HdmiRate.failures++;
+#if RASPPI >= 5
+        // 理由は上で出した。戻した周期が、頼んだ周期と同じこともある
+        if (measured && platform::hdmiPeriodWithin(m_Vsync.periodNs, wantNs, platform::kHdmiSwitchedPpm))
+            m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the switch did not finish; not trying again until the screen mode changes");
+        else
+#endif
         if (measured)
             m_Logger.Write(FromHdmiRate, LogWarning,
                            "hdmi_rate: the HDMI is at %u.%03u us, not %u.%03u us; not trying again until the screen mode changes",
@@ -497,89 +567,68 @@ CKernel::HdmiSwitch CKernel::SwitchHdmiRate(const platform::HdmiTimings& t, u32 
 }
 
 #if RASPPI >= 5
-// Pi 5: HDMI の PLL の RM_OFFSET を、周期が periodNs になる値にする。HDMI から音を出していれば CTS も合わせる。
-// 範囲の外か、ファームウェアが PLL を設定し直していたら、書かずに false (後者は StopHdmiRatePi5() で全部やめる)。
-// 書いた直後に違う値が読めたときも、全部やめて false
-bool CKernel::ApplyHdmiPeriodPi5(u32 periodNs) {
-    u32 offset = 0;
-    if (!platform::hdmiRmOffsetForPeriod(m_HdmiRate.baseOffset, m_HdmiRate.basePeriodNs, periodNs, offset)) return false;
-    // 書く直前にも、RM_OFFSET が最後に書いた値のままかを見る。違えばファームウェアが設定し直したので、書かない
-    if (HdmiPllChangedPi5()) return false;
-    write32(m_HdmiRate.rmReg, kRmOffsetOnly | offset);
-    m_HdmiRate.rmWritten = kRmOffsetOnly | offset; // 実機 (D0) では、書いた値がそのまま読めた
-    // 読める値が違う版の SoC だと、このあと「ファームウェアが変えた」とみて止まる。原因が分かるようにログに出す
-    if (const u32 back = read32(m_HdmiRate.rmReg); back != m_HdmiRate.rmWritten) {
-        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: RM_OFFSET reads back %08X after writing %08X", back, m_HdmiRate.rmWritten);
-        StopHdmiRatePi5(back); // 今のクロックが分からないので、CTS は切り替え先の値にせず、全部やめる (読み直さない)
+// ---- Pi 5 の HDMI0 (レジスタの番地と、書く順番は hdmi_period_pi5.h) ----
+// 起動時の HDMI の設定を覚える (SetupHdmiRate() が、周期を測る前に 1 回呼ぶ)。画面を出している口は m_HdmiRate.display
+// (2 が HDMI0、7 が HDMI1)。設定は変えない。この基板か、この設定では切り替えられないなら false
+bool CKernel::OpenHdmiPi5() {
+    switch (s_Pi5.open(m_HdmiRate.display, chipOk(), m_HdmiRate.width, m_HdmiRate.height)) {
+    case Pi5Period::OPEN_OK: return true;
+    case Pi5Period::OPEN_CHIP:
+        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: this revision of the BCM2712 (%02X) is not supported",
+                       (unsigned)CMachineInfo::Get()->GetSoCStepping());
+        return false;
+    case Pi5Period::OPEN_SETTING:
+        m_Logger.Write(FromHdmiRate, LogWarning,
+                       "hdmi_rate: the firmware set up the HDMI in an unknown way (%08X %08X %08X %08X %08X %08X, %u pixels)",
+                       read32(platform::hdmi_pi5::kRun), s_Pi5.boot(0), s_Pi5.boot(1), s_Pi5.boot(5), s_Pi5.boot(6), s_Pi5.boot(12),
+                       read32(platform::hdmi_pi5::kFramePixels));
+        return false;
+    default:
+        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: only HDMI0 is supported on Raspberry Pi 5");
         return false;
     }
-    m_HdmiRate.periodNs = periodNs;
-    SyncHdmiCtsPi5();
-    return true;
 }
 
-// Pi 5: HDMI の音の CTS を、今のピクセルクロックの値にする (platform::hdmiCtsFor())。Circle (CHDMISoundBaseDevice) は
-// 音を動かし始めたときに、CRP_CFG の bit 24 (CTS をレジスタの値にする) を立て、N (bit 19:0) と CTS を 1 回だけ書く。
-// Pi 5 ではその CTS がピクセルクロックでなく別のクロック (BVB) から計算した値 (実機で 324000。148.5MHz なら 148500) なので、
-// 切り替える前でも書き直す。音を動かし始めていなければ (bit 24 が 0) 何もしない。主ループからも呼ぶ (PollHdmiRate())。
-// Circle が CTS を書くのは StartSound() の 1 回だけで、SetupHdmiRate() より前
-void CKernel::SyncHdmiCtsPi5() {
-    if (!m_SoundIsHdmi || m_HdmiRate.hdmiBase == 0 || m_HdmiRate.totalPixels == 0) return;
-    const u32 crp = read32(m_HdmiRate.hdmiBase + kCrpCfg);
-    if ((crp & kCrpExternalCts) == 0) return;
-    const u32 want = platform::hdmiCtsFor(m_HdmiRate.totalPixels, m_HdmiRate.periodNs, crp & 0xfffff, kHdmiSoundRate);
-    // 最後に書いた値と比べる (レジスタの読み戻しとは比べない。読める値が書いた値と違う機械で、書き続けないように)
-    if (want == 0 || want == m_HdmiRate.ctsWritten) return;
-    const u32 was = read32(m_HdmiRate.hdmiBase + kCts0);
-    write32(m_HdmiRate.hdmiBase + kCts0, want);
-    write32(m_HdmiRate.hdmiBase + kCts1, want);
-    m_HdmiRate.ctsWritten = want;
-    m_Logger.Write(FromHdmiRate, LogNotice, "hdmi_rate: HDMI audio CTS %u -> %u (N %u, %u Hz)", was, want, crp & 0xfffff,
-                   kHdmiSoundRate);
+// 口 port (0 が HDMI0、1 が HDMI1) に、画面のどの行を出しているか。0 から絵の高さまで (1080p なら 0〜1080)。
+// 絵の行をすべて出し終えてから次のフレームが始まるまでは、絵の高さのまま止まり、次のフレームで 0 に戻る。
+// 読めなければ -1 (読む側は 0 とみるので、周期が測れず、hdmi_rate も vsync_lock も使わない)。何も書かない。
+// コア 0〜2 が続けて何度も呼ぶので、待たずにすぐ返すこと。
+// 画面の周期は、CKernel::MeasureVsync() がこの行の番号の戻る間隔から測る
+int ScanLinePi5(unsigned port) { return platform::hdmi_pi5::scanLine(s_Pi5Registers, port, chipOk()); }
+
+// HDMI0 から音を出しているとき、音の時計 (モニタが音のクロックを作り直すのに使う値) を、今のピクセルクロックに合わせる。
+// 今のピクセルクロックは、1 フレームの画素の数 m_HdmiRate.totalPixels と周期 s_Pi5.periodNs() から決まる
+// (platform::hdmi_pi5::syncAudio())。音を出していない (m_SoundIsHdmi が false か、まだ動かし始めていない) とき、
+// 画素の数が 0 のとき、もう合わせてあるときは、何もしない。周期を変えた直後に呼ばれる (主ループの毎回の分は
+// platform::hdmi_pi5::watch())
+void CKernel::SyncHdmiAudioPi5() { SyncHdmiAudioPi5(m_HdmiRate.totalPixels, s_Pi5.periodNs()); }
+void CKernel::SyncHdmiAudioPi5(u32 totalPixels, u32 periodNs) {
+    if (m_SoundIsHdmi) platform::hdmi_pi5::syncAudio(s_Pi5Registers, totalPixels, periodNs);
 }
 
-// Pi 5: ファームウェアが HDMI の PLL を設定し直したか (RM_OFFSET が最後に書いた値と違う) を見る。設定し直していたら true。
-// HDMI を抜き差ししたときなどに起きうるが、ファームウェアが何をどの順に変えるかは分かっていないので、安全な側に倒す:
-//   - PLL にはもう書かない。hdmi_rate は再起動までやめる (on = false)
+// Pi 5: HDMI の設定がほかから変えられたときの後始末。HDMI を抜き差ししたときのファームウェアなどで起きうるが、何がどの順に
+// 変わるかは分かっていないので、変えた側の設定を残し、安全な側に倒す:
+//   - HDMI の設定にはもう書かない。hdmi_rate は再起動までやめる (HdmiRateState::lose())。切り替えの途中で止めたタイミングが止まったままの
+//     ときだけ、動かす桁を戻す (s_Pi5.follow())
 //   - vsync_lock も再起動までやめさせる (Emulator::stopVsyncLock()。コア 1 の応えを待たずに、写すコアは窓を待たなくなり、
 //     コア 1 は合わせなくなる)。測り直しも合わせ直しもしない
-//   - 音の CTS は、RM_OFFSET が起動時の値で、ピクセルバルブから読んだ総画素数も起動時と同じとき (起動時のモードに
-//     戻ったとみる) だけ、起動時の周期の値に書き直す。それ以外は触らない
-// 主ループの毎回 (PollHdmiRate())、PLL に書く直前 (ApplyHdmiPeriodPi5())、周期を測ったあと (SwitchHdmiRate()) に呼ぶ。
-// 書いた直後に違う値が読めたときは、ApplyHdmiPeriodPi5() が StopHdmiRatePi5() を直接呼ぶ
-bool CKernel::HdmiPllChangedPi5() {
-    if (m_HdmiRate.pllLost) return true;
-    const u32 rm = read32(m_HdmiRate.rmReg);
-    if (rm == m_HdmiRate.rmWritten) return false;
-    StopHdmiRatePi5(rm);
-    return true;
-}
-
-// Pi 5: hdmi_rate と vsync_lock を再起動までやめる (上の説明のとおり)。rm は、最後に書いた値と違って読めた RM_OFFSET
-void CKernel::StopHdmiRatePi5(u32 rm) {
-    if (m_HdmiRate.pllLost) return;
-    m_HdmiRate.pllLost = true;
-    m_HdmiRate.on = false;
+//   - 音の時計は、いまの設定の周期に合わせる。周期が分からなければ触らず、そのことをログに出す
+void CKernel::StopHdmiRatePi5() {
+    if (m_HdmiRate.state.settingLost()) return;
+    m_HdmiRate.state.lose();
     m_HdmiRate.relock = false;
     if (m_pEmulator != nullptr) m_pEmulator->stopVsyncLock();
     CancelVsyncLog(); // 頼んである 10 秒ごとのログは出さない
     m_Logger.Write(FromHdmiRate, LogWarning,
-                   "hdmi_rate: the firmware changed the HDMI PLL (RM_OFFSET %08X, was %08X); hdmi_rate and vsync_lock are off until "
-                   "the next boot",
-                   rm, m_HdmiRate.rmWritten);
-    // CTS を書く直前に、総画素数と RM_OFFSET をまとめて確かめる
-    if (m_HdmiRate.totalPixels != 0 && ReadPvTotalPixelsPi5(m_HdmiRate.display == 7 ? 1 : 0) == m_HdmiRate.totalPixels &&
-        read32(m_HdmiRate.rmReg) == (kRmOffsetOnly | m_HdmiRate.baseOffset)) {
-        m_HdmiRate.periodNs = m_HdmiRate.basePeriodNs;
-        SyncHdmiCtsPi5();
+                   "hdmi_rate: the HDMI setting was changed by something else; hdmi_rate and vsync_lock are off until the next boot");
+    const Pi5Period::Current now = s_Pi5.follow();
+    if (now.periodNs == 0) {
+        m_Logger.Write(FromHdmiRate, LogWarning, "hdmi_rate: the new HDMI frame rate is not known; not adjusting the HDMI audio clock");
+        return;
     }
-}
-
-// Pi 5: ピクセルバルブの設定から、1 フレームの画素の数を読む (読み方が合わなければ 0。platform::hdmiPvTotalPixels())
-u32 CKernel::ReadPvTotalPixelsPi5(unsigned port) const {
-    const uintptr pv = kPvBase[port & 1];
-    return platform::hdmiPvTotalPixels(read32(pv + kPvHorzA), read32(pv + kPvHorzB), read32(pv + kPvVertA), read32(pv + kPvVertB),
-                                       m_HdmiRate.width, m_HdmiRate.height);
+    SyncHdmiAudioPi5(now.totalPixels, now.periodNs);
+    m_Logger.Write(FromHdmiRate, LogNotice, "hdmi_rate: the HDMI is now at %u.%03u us (%u pixels per frame)%s", now.periodNs / 1000,
+                   now.periodNs % 1000, now.totalPixels, m_SoundIsHdmi ? "; the HDMI audio clock follows it" : "");
 }
 #endif
 
@@ -588,7 +637,7 @@ void CKernel::RelockVsync() {
     if (m_Vsync.reg == 0) return;
     if (m_Vsync.window.endLine != m_Vsync.maxLine) {
         m_Logger.Write(FromHdmiRate, LogWarning,
-                       "vsync_lock: the HVS stays at the last line for only %u us per frame; not locking to the vsync",
+                       "vsync_lock: the display stays at the last line for only %u us per frame; not locking to the vsync",
                        m_Vsync.idleNs / 1000);
         return;
     }

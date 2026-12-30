@@ -6,19 +6,18 @@
 #include "x68k/state.h"
 #include "x68k/sram_file.h"
 #include "x68k/textscreen.h"
+#include "host_compat.h" // windows.h のマクロがあるので、x68k のヘッダより後に読む
 
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
 #include <cstring>
 #include <cstdlib>
-#include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 std::string systemDirectory, memory = "2MB", clockOption = "16MHz", diskDrive = "FD0";
@@ -220,11 +219,10 @@ int main(int argc, char** argv) {
     }
     realInput = real;
     if (real && (!fs::exists(fs::path(argv[2]) / "IPLROM.DAT") || !fs::exists(argv[3]))) return 77;
-    char temp[] = "/tmp/pix68k-retro-runtime.XXXXXX";
-    char* dir = mkdtemp(temp);
-    if (!dir) return 1;
+    const fs::path dir = makeTempDir("pix68k-retro-runtime");
+    if(dir.empty()) return 1;
     struct Cleanup { fs::path path; ~Cleanup() { fs::remove_all(path); } } cleanup{dir};
-    systemDirectory = dir;
+    systemDirectory = dir.string();
     fs::path romDir = fs::path(dir) / "pix68k";
     fs::create_directory(romDir);
     std::vector<uint8_t> ipl(x68k::Machine::IPL_SIZE), cg(x68k::Machine::CG_SIZE), disk(1261568);
@@ -239,7 +237,8 @@ int main(int argc, char** argv) {
     write(romDir / "IPLROM.DAT", ipl); write(romDir / "CGROM.DAT", cg);
     fs::path content = fs::path(dir) / "disk.xdf";
     write(content, disk);
-    retro_game_info game = {content.c_str(), nullptr, 0, nullptr};
+    const std::string contentName = content.string(); // Windows の path::c_str() は wchar_t
+    retro_game_info game = {contentName.c_str(), nullptr, 0, nullptr};
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library) { fprintf(stderr, "%s\n", dlerror()); return 1; }
     Api api;
@@ -496,8 +495,9 @@ int main(int argc, char** argv) {
     write(secondDisk, disk);
     const std::string entries = "# two disks\ndisk.xdf\nsecond disk.xdf\n";
     write(playlist, {entries.begin(), entries.end()});
-    retro_game_info pair = {playlist.c_str(), nullptr, 0, nullptr};
-    CHECK_EQ(diskControl.set_initial_image(1, secondDisk.c_str()), true);
+    const std::string playlistName = playlist.string(), secondName = secondDisk.string();
+    retro_game_info pair = {playlistName.c_str(), nullptr, 0, nullptr};
+    CHECK_EQ(diskControl.set_initial_image(1, secondName.c_str()), true);
     CHECK_EQ(api.retro_load_game(&pair), true);
     std::vector<uint8_t> pairState(api.retro_serialize_size());
     CHECK_EQ(api.retro_serialize(pairState.data(), pairState.size()), true);
@@ -507,7 +507,7 @@ int main(int argc, char** argv) {
     CHECK_EQ(diskControl.set_image_index(0), false);
     char path[2048], tiny[1] = {'x'};
     CHECK_EQ(diskControl.get_image_path(1, path, sizeof path), true);
-    CHECK_EQ(std::strcmp(path, secondDisk.c_str()), 0);
+    CHECK_EQ(std::strcmp(path, secondName.c_str()), 0);
     CHECK_EQ(diskControl.get_image_label(1, path, sizeof path), true);
     CHECK_EQ(std::strcmp(path, "second disk.xdf"), 0);
     CHECK_EQ(diskControl.get_image_path(1, tiny, 1), false);
@@ -560,7 +560,8 @@ int main(int argc, char** argv) {
     }
     fs::path hardDisk = fs::path(dir) / "blank.hdf";
     write(hardDisk, std::vector<uint8_t>(256 * 64));
-    retro_game_info hd = {hardDisk.c_str(), nullptr, 0, nullptr};
+    const std::string hardName = hardDisk.string();
+    retro_game_info hd = {hardName.c_str(), nullptr, 0, nullptr};
     CHECK_EQ(api.retro_load_game(&hd), true);
     CHECK_EQ(diskControl.get_num_images(), 0);
     api.retro_unload_game();

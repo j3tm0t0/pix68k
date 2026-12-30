@@ -882,7 +882,7 @@ void testBg() {
     // BG0 はいつも BG1 より手前
     CHECK_EQ(S.at(0, 0), S.T(0x11));
     CHECK_EQ(S.at(1, 0), S.T(0x22));
-    CHECK_EQ(S.at(2, 0), S.T(0));
+    CHECK_EQ(S.at(2, 0), S.T(0x20)); // どちらもドットは 0 で、ブロックは 1 と 2。奥の BG1 のブロックの色
     CHECK_EQ(S.at(7, 3), S.T(0x17));
     // スプライトは、3 なら BG の手前、2 なら BG0 と BG1 の間、1 なら BG の後ろ (3.2.2 節)
     S.sprite(0, 0, 0, 0x0402, 3);
@@ -897,27 +897,29 @@ void testBg() {
     CHECK_EQ(S.at(1, 0), S.T(0x22));
     CHECK_EQ(S.at(2, 0), S.T(0x43));
     S.sprite(0, 0, 0, 0x0402, 0);
-    CHECK_EQ(S.at(2, 0), S.T(0));
+    CHECK_EQ(S.at(2, 0), S.T(0x20));
     // それぞれの ON/OFF と、使う BG データエリア
     S.sp16(0x808, 0x0200 | 0x08 | 0x10);
     CHECK_EQ(S.at(0, 0), S.T(0x22));
     S.sp16(0x808, 0x0200 | 0x01);
-    CHECK_EQ(S.at(1, 0), S.T(0));
+    CHECK_EQ(S.at(1, 0), S.T(0x10));
     S.sp16(0x808, 0x0200 | 0x01 | 0x02); // BG0 が エリア 1
     CHECK_EQ(S.at(1, 0), S.T(0x22));
     S.sp16(0x808, 0x0200 | 0x08); // BG1 が エリア 0
     CHECK_EQ(S.at(0, 0), S.T(0x11));
-    // パターンのドットがすべて 0 のブロックは、色コードの上位 4 ビット (bit11-8) が 0 でなくても透明
-    // (上位 4 ビットだけの色コード $30 にはならない。本に記述がなく、render.cpp の先頭の注釈のとおりに決めた)
+    // パターンのドットがすべて 0 でも、色コードの上位 4 ビット (bit11-8) が 0 でなければ、その色 (ブロック x 16) が出る
+    // (実機の結果。#754。スプライトとの重なりや反転などとの組み合わせは、実機で見た規則をあてはめた)
     S.sp16(0x808, 0x0200 | 0x01);
     S.bgCell(0, 5, 5, 0x0300 | 200); // パターン 200 は何も書いていない
     S.palette(256 + 0x30, 0xffff);
     // ブロック (5, 5) の中のドット: 8x8 ドットのパターンなら (43, 43)、16x16 ドットなら (83, 83)
-    CHECK_EQ(S.at(43, 43), S.T(0));
+    CHECK_EQ(S.at(43, 43), paletteToRgb(0xffff));
     CHECK_EQ(S.at(83, 83), S.T(0));
     S.palette(256, 0x1234);
-    CHECK_EQ(S.at(43, 43), paletteToRgb(0x1234)); // どの画面も透明なので、テキストパレット 0 の色
-    CHECK_EQ(S.at(83, 83), paletteToRgb(0x1234));
+    CHECK_EQ(S.at(43, 43), paletteToRgb(0xffff));
+    CHECK_EQ(S.at(83, 83), paletteToRgb(0x1234)); // どの画面も透明なので、テキストパレット 0 の色
+    S.palette(256 + 0x30, 0);
+    CHECK_EQ(S.at(43, 43), 0u); // ブロックの色が $0000 なら、テキストパレット 0 の色ではなく黒
     S.palette(256, 0);
     S.palette(256 + 0x30, Screen::tcolor(0x30));
     // 上下と左右の反転
@@ -934,7 +936,7 @@ void testBg() {
     S.sp16(0x802, 16 - 9);
     CHECK_EQ(S.at(5, 9), S.T(0x52));
     CHECK_EQ(S.at(6, 9), S.T(0x52));
-    CHECK_EQ(S.at(7, 9), S.T(0));
+    CHECK_EQ(S.at(7, 9), S.T(0x50));
     S.sp16(0x800, 512 - 10);
     S.sp16(0x802, 512 - 20);
     CHECK_EQ(S.at(10, 20), S.T(0x11));
@@ -1033,6 +1035,239 @@ void testSpritePosition() {
 
 // ---- Renderer: 画面どうしの重なり ----
 
+// BG のドットが 0 で、色のブロックが 0 でない所 (Z) と、テキスト、グラフィックの重なり。実機 (X68000 Compact、
+// tools/priotest) の結果 (#754)。Z だけの所は、どの条件でも Z の色が出る
+void testBgBlockColor() {
+    S.init();
+    S.mode256x256();
+    S.vc(2, 0x006f);
+    S.bgCell(0, 0, 0, 0x0200); // パターン 0 は空、ブロック 2
+    S.sp16(0x808, 0x0200 | 0x01);
+    for (int x : {1, 3}) S.gword(x, 0, 0x1111);
+    S.tdot(2, 0, 1);
+    S.tdot(3, 0, 1);
+    const uint32_t z = S.T(0x20), tx = S.T(1), gr = S.G(1);
+    const struct { uint8_t r1; uint32_t zg, ztg; } cases[] = {
+        {0x06, z, tx},  {0x01, gr, tx}, {0x14, gr, gr}, {0x04, gr, gr}, {0x10, gr, gr}, {0x00, gr, gr},
+        {0x05, z, gr},  {0x11, gr, tx}, {0x02, z, tx},  {0x12, z, tx},  {0x24, gr, gr}, {0x15, gr, tx},
+        {0x08, gr, gr}, {0x16, z, tx},  {0x20, gr, gr}, {0x28, gr, gr}, {0x29, gr, tx}, {0x2a, z, tx},
+    };
+    for (const auto& c : cases) {
+        S.vc(1, (uint16_t)(c.r1 << 8 | 0xe4));
+        CHECK_EQ(S.at(0, 0), z);
+        CHECK_EQ(S.at(1, 0), c.zg);
+        CHECK_EQ(S.at(2, 0), tx);
+        CHECK_EQ(S.at(3, 0), c.ztg);
+    }
+    // 同じく zdot の結果。ブロックが出るのは、いちばん奥の BG だけ
+    S.vc(1, 0x06e4);
+    S.gword(9, 0, 0x1111);
+    S.bgCell(1, 1, 0, 0x0500);                  // BG1 だけ: ドット 0、ブロック 5 (x = 8..15)
+    S.bgCell(0, 2, 0, 0x0200);                  // BG0 と BG1 の両方 (x = 16..23)
+    S.bgCell(1, 2, 0, 0x0500);
+    S.sp16(0x808, 0x0200 | 0x01 | 0x08 | 0x10); // BG0 はエリア 0、BG1 はエリア 1
+    const uint32_t y = S.T(0x50), none = S.T(0);
+    CHECK_EQ(S.at(0, 0), none); // BG1 のブロックは 0。BG0 のブロック 2 は出ない
+    CHECK_EQ(S.at(1, 0), gr);
+    CHECK_EQ(S.at(8, 0), y);
+    CHECK_EQ(S.at(9, 0), y);
+    CHECK_EQ(S.at(16, 0), y);
+    S.sprite(0, 0, 0, 0x0602, 3); // ドットが 0 のスプライトは、手前でも何もしない
+    S.sprite(1, 8, 0, 0x0602, 2);
+    CHECK_EQ(S.at(0, 0), none);
+    CHECK_EQ(S.at(8, 0), y);
+    S.sprite(0, 0, 0, 0, 0);
+    S.sprite(1, 0, 0, 0, 0);
+    S.vc(1, 0x01e4); // LMZ2 と同じ順位: BG1 のブロックも、グラフィックの奥
+    CHECK_EQ(S.at(8, 0), y);
+    CHECK_EQ(S.at(9, 0), gr);
+    S.vc(1, 0x06e4);
+    S.palette(256, 0x4210); // テキストパレット 0 が $0000 でなければ、BG1 のブロックが 0 の所はその色
+    CHECK_EQ(S.at(1, 0), paletteToRgb(0x4210));
+    CHECK_EQ(S.at(9, 0), y);
+    S.palette(256, 0);
+    S.palette(256 + 0x50, 0); // ブロックの色が $0000 なら、グラフィックが見える
+    CHECK_EQ(S.at(9, 0), gr);
+    S.palette(256 + 0x50, Screen::tcolor(0x50));
+    S.sp16(0x808, 0x0200 | 0x08 | 0x10); // BG1 だけ
+    CHECK_EQ(S.at(0, 0), none);
+    CHECK_EQ(S.at(8, 0), y);
+    S.sp16(0x808, 0x0200 | 0x01 | 0x10); // BG0 だけ
+    CHECK_EQ(S.at(0, 0), z);
+    CHECK_EQ(S.at(1, 0), z);
+    CHECK_EQ(S.at(8, 0), none);
+    CHECK_EQ(S.at(9, 0), gr);
+    CHECK_EQ(S.at(16, 0), z);
+}
+
+// 16x16 ドットの BG (512x512)。priotest を動かした画面と同じ設定
+void testBgBlockColorWide() {
+    S.init();
+    S.vc(1, 0x06e4);
+    S.vc(2, 0x006f);
+    S.bgCell(0, 0, 0, 0x0200); // パターン 0 は空
+    S.bgCell(0, 1, 0, 0x0301); // パターン 1 は左上のドットだけ
+    S.pcg8(4, 0, 0x40000000);
+    S.gword(1, 0, 0x1111);
+    S.tdot(2, 0, 1);
+    for (int bg : {0x01, 0x09}) { // BG1 の表示のビットは、16x16 ドットでは関係しない (実機では見ていない)
+        S.sp16(0x808, (uint16_t)(0x0200 | bg | 0x10));
+        CHECK_EQ(S.at(0, 0), S.T(0x20));
+        CHECK_EQ(S.at(1, 0), S.T(0x20));
+        CHECK_EQ(S.at(2, 0), S.T(1));
+        CHECK_EQ(S.at(15, 15), S.T(0x20));
+        CHECK_EQ(S.at(16, 0), S.T(0x34));
+        CHECK_EQ(S.at(17, 0), S.T(0x30));
+        CHECK_EQ(S.at(32, 0), S.T(0));
+    }
+    // 端数のスクロールで、左端が 1 つのブロックの途中から始まる
+    S.sp16(0x800, 5);
+    CHECK_EQ(S.at(10, 0), S.T(0x20));
+    CHECK_EQ(S.at(11, 0), S.T(0x34));
+    CHECK_EQ(S.at(26, 0), S.T(0x30));
+    CHECK_EQ(S.at(27, 0), S.T(0));
+    S.sp16(0x800, 0);
+    // 上のテキストのドットの色が $0000 なら、ブロックの色は出ない (グラフィックがあれば見える)
+    S.palette(256 + 1, 0);
+    CHECK_EQ(S.at(2, 0), 0u);
+    S.gword(2, 0, 0x1111);
+    CHECK_EQ(S.at(2, 0), S.G(1));
+}
+
+// 半透明と特殊プライオリティでの、ブロックだけの色コード。実機 (X68000 Compact) の zdot の結果 (#754)
+void testBgBlockColorSpecial() {
+    S.init();
+    S.pcg8(4, 0, 0); // 16x16 ドットのパターン 0、1 は空
+    S.bgCell(0, 0, 0, 0x0200); // x = 0..15 はブロック 2、16..31 はブロック 0
+    S.sp16(0x808, 0x0200 | 0x01);
+    const uint16_t c2 = 0xfffe, z = 0x1234;
+    S.palette(2, c2);
+    for (int x : {4, 20}) S.gword(x, 0, 0x0003);  // 領域に入っているドット
+    for (int x : {8, 24}) S.gword(x, 0, 0x0002);  // 入っていないドット
+    // テキスト / スプライトとの半透明。スプライト、グラフィック、テキストの順
+    S.vc(1, 0x09e4);
+    S.vc(2, 0x1d6f);
+    for (uint16_t color : {z, (uint16_t)0}) {
+        S.palette(256 + 0x20, color);
+        // ブロックの色はグラフィックの手前なので、そのまま出る。色が $0000 なら、グラフィックが $0000 と混ざる
+        CHECK_EQ(S.at(0, 0), paletteToRgb(color));
+        CHECK_EQ(S.at(4, 0), paletteToRgb(color ? color : mix(c2, 0)));
+        CHECK_EQ(S.at(8, 0), paletteToRgb(color ? color : c2));
+        CHECK_EQ(S.at(20, 0), paletteToRgb(mix(c2, 0))); // ブロック 0 の所は、奥のテキストパレット 0 と混ざる
+        CHECK_EQ(S.at(24, 0), paletteToRgb(c2));
+    }
+    // テキストパレット 0 が $0000 でないとき: ブロックの色が $0000 の所は $0000 と、ブロック 0 の所はテキストパレット 0 と混ざる
+    S.palette(256, 0x4210);
+    CHECK_EQ(S.at(0, 0), 0u);
+    CHECK_EQ(S.at(4, 0), paletteToRgb(mix(c2, 0)));
+    CHECK_EQ(S.at(20, 0), paletteToRgb(mix(c2, 0x4210)));
+    S.palette(256, 0);
+    // グラフィックが手前なら、ブロックの色と混ざる
+    S.vc(1, 0x24e4);
+    for (uint16_t color : {z, (uint16_t)0}) {
+        S.palette(256 + 0x20, color);
+        CHECK_EQ(S.at(4, 0), paletteToRgb(mix(c2, color)));
+        CHECK_EQ(S.at(8, 0), paletteToRgb(c2));
+    }
+    // 特殊プライオリティ: 領域に入っているドットだけ、ブロックの色より手前
+    S.vc(1, 0x06e4);
+    S.vc(2, 0x146f);
+    S.palette(256 + 0x20, z);
+    CHECK_EQ(S.at(0, 0), paletteToRgb(z));
+    CHECK_EQ(S.at(4, 0), paletteToRgb(c2));
+    CHECK_EQ(S.at(8, 0), paletteToRgb(z));
+    S.palette(256 + 0x20, 0);
+    CHECK_EQ(S.at(4, 0), paletteToRgb(c2));
+    CHECK_EQ(S.at(8, 0), paletteToRgb(c2));
+}
+
+// ブロックだけの色コードを、色コードのまま渡す経路 (IndexedLineSink) と、フレームの途中や次のフレームでの書き換えで描く
+void testBgBlockColorPaths() {
+    auto setup = [](Screen& s) {
+        s.init();
+        s.mode256x256();
+        s.vc(1, 0x06e4);
+        s.vc(2, 0x0060);
+        for (int row = 0; row < 32; row++)
+            for (int column = 0; column < 32; column++) {
+                s.bgCell(0, column, row, 0x0200);                    // BG0 はブロック 2
+                s.bgCell(1, column, row, column & 1 ? 0x0500 : 0);   // BG1 は、奇数の列だけブロック 5
+            }
+        s.tdot(20, 0, 1);
+        s.sp16(0x808, 0x0200 | 0x01 | 0x10);
+    };
+    // 色コードを渡しても、ふつうに描いたときと同じ。グラフィックがあるときもないときも
+    pix68k_retro::PalettedFrame frame;
+    frame.skipSoftware = true;
+    setup(S);
+    for (int bg : {0x00, 0x01, 0x08, 0x09}) for (uint16_t zero : {(uint16_t)0, (uint16_t)0x4210}) for (int ranks : {0x01, 0x06, 0x09, 0x12, 0x24})
+        for (int enable : {0x40, 0x60, 0x6f, 0x1d6f}) {
+            S.sp16(0x808, (uint16_t)(0x0200 | 0x10 | bg));
+            S.palette(256, zero);
+            S.vc(1, (uint16_t)(ranks << 8 | 0xe4));
+            S.vc(2, (uint16_t)enable);
+            S.r.setIndexedLineSink(nullptr);
+            S.r.renderLine(0);
+            uint32_t expected[256];
+            memcpy(expected, S.px, sizeof expected);
+            S.r.setIndexedLineSink(&frame);
+            S.r.renderLine(0);
+            if (enable <= 0x60) CHECK_EQ(frame.supported[0], 1); // グラフィックがなければ、いつも色コードで渡せる
+            frame.resolve(S.px, 256, 1);
+            CHECK_EQ(memcmp(expected, S.px, sizeof expected), 0);
+        }
+    S.r.setIndexedLineSink(nullptr);
+
+    // その場で描くものと、記録を写しに当てて描くもの
+    static Screen direct, source, shadow;
+    static uint32_t ring[1 << 14];
+    x68k::VideoJournal journal;
+    journal.init(ring, 14);
+    x68k::VideoReplayer replayer(journal, shadow.v, shadow.r);
+    auto pump = [&]() {
+        journal.publish();
+        while (replayer.step()) {
+        }
+    };
+    shadow.r.setTarget(shadow.px, Renderer::MAX_WIDTH, Renderer::MAX_WIDTH, Renderer::MAX_HEIGHT);
+    source.v.setJournal(&journal);
+    setup(direct);
+    setup(source);
+    pump();
+    auto both = [&](auto write) {
+        write(direct);
+        write(source);
+    };
+    for (int f = 0; f < 2; f++) {
+        const uint16_t color = f ? 0x0ff0 : 0x1234; // 2 フレーム目は、パレットだけを変えて描き直す
+        both([&](Screen& s) { s.palette(256 + 0x20, color); });
+        for (int raster = 0; raster < 512; raster++) {
+            if (raster == 100) both([](Screen& s) { s.sp16(0x808, 0x0200 | 0x01 | 0x08 | 0x10); }); // BG1 を ON
+            if (raster == 200) both([](Screen& s) { s.sp16(0x808, 0x0200 | 0x01 | 0x10); });        // BG1 を OFF
+            if (raster == 300) both([](Screen& s) { s.palette(256 + 0x20, 0x4444); });              // 途中でパレットだけ
+            direct.r.onRaster(raster);
+            journal.push(x68k::VideoJournal::make(x68k::VideoJournal::OP_RASTER, (uint32_t)raster, 0));
+            pump();
+        }
+        journal.push(x68k::VideoJournal::make(x68k::VideoJournal::OP_CONTROL, x68k::VideoJournal::CTL_FRAME_END, 0));
+        pump();
+        for (const Screen* s : {&direct, &shadow}) {
+            auto px = [&](int x, int y) { return s->px[y * Renderer::MAX_WIDTH + x]; };
+            for (int x : {0, 8}) {
+                CHECK_EQ(px(x, 0), paletteToRgb(color));
+                CHECK_EQ(px(x, 49), paletteToRgb(color));
+                CHECK_EQ(px(x, 50), x ? s->T(0x50) : 0u);
+                CHECK_EQ(px(x, 99), x ? s->T(0x50) : 0u);
+                CHECK_EQ(px(x, 100), paletteToRgb(color));
+                CHECK_EQ(px(x, 149), paletteToRgb(color));
+                CHECK_EQ(px(x, 150), paletteToRgb(0x4444));
+                CHECK_EQ(px(x, 255), paletteToRgb(0x4444));
+            }
+        }
+    }
+    source.v.setJournal(nullptr);
+}
+
 void testLayerPriority() {
     S.init();
     S.vc(2, 0x006f);
@@ -1062,6 +1297,22 @@ void testLayerPriority() {
         {0x21e4, {tx, tx, tx, gr, tx, none, gr}}, // テキスト、グラフィック、スプライト
         {0x18e4, {gr, gr, sp, gr, tx, none, gr}}, // グラフィック、スプライト、テキスト
         {0x24e4, {gr, gr, tx, gr, tx, none, gr}}, // グラフィック、テキスト、スプライト
+        // 同じ値 (本では禁止)。実機 (X68000 Compact、tools/priotest) の結果 (#752)
+        {0x01e4, {tx, tx, tx, gr, tx, none, gr}}, // S = T = 0、G = 1 (LMZ2)。S は G より値が小さくても奥になる
+        {0x14e4, {gr, gr, tx, gr, tx, none, gr}}, // S = T = 1、G = 0
+        {0x04e4, {gr, gr, sp, gr, tx, none, gr}}, // S = G = 0、T = 1
+        {0x10e4, {gr, gr, tx, gr, tx, none, gr}}, // T = G = 0、S = 1
+        {0x00e4, {gr, gr, tx, gr, tx, none, gr}}, // 全部 0
+        {0x05e4, {sp, gr, sp, gr, tx, none, sp}}, // S = 0、T = G = 1
+        {0x11e4, {tx, tx, tx, gr, tx, none, gr}}, // S = G = 1、T = 0
+        {0x02e4, {tx, tx, tx, gr, tx, none, sp}}, // S = T = 0、G = 2
+        {0x15e4, {tx, tx, tx, gr, tx, none, gr}}, // 全部 1
+        {0x08e4, {gr, gr, sp, gr, tx, none, gr}}, // S = G = 0、T = 2
+        {0x16e4, {tx, tx, tx, gr, tx, none, sp}}, // S = T = 1、G = 2
+        {0x20e4, {gr, gr, tx, gr, tx, none, gr}}, // T = G = 0、S = 2
+        {0x28e4, {gr, gr, tx, gr, tx, none, gr}}, // S = T = 2、G = 0
+        {0x29e4, {tx, tx, tx, gr, tx, none, gr}}, // S = T = 2、G = 1
+        {0x2ae4, {tx, tx, tx, gr, tx, none, sp}}, // 全部 2
     };
     for (const Case& c : cases) {
         S.vc(1, c.r1);
@@ -1961,7 +2212,7 @@ void testSpriteRam() {
     S.pcg8(8, 0, 0x40000000);
     S.bgCell(0, 0, 0, 0x0702); // 拡張側: パターン 2
     S.sp16(0x808, 0x0200 | 0x01);
-    CHECK_EQ(S.at(0, 0), S.T(0));
+    CHECK_EQ(S.at(0, 0), S.T(0x10));
     S.sp16(0x808, 0x0200 | 0x01 | 0x04);
     CHECK_EQ(S.at(0, 0), S.T(0x73));
 
@@ -2041,12 +2292,12 @@ void testSpriteRamOff() {
     S.sp16(0x808, 0x0200 | 0x01);
     CHECK_EQ(S.at(0, 0), S.T(0x11));
     S.sp16(0x808, 0x0200 | 0x01 | 0x04);
-    CHECK_EQ(S.at(0, 0), S.T(0)); // パターン 255 は空
+    CHECK_EQ(S.at(0, 0), S.T(0xf0)); // パターン 255 は空なので、ブロックの色
     S.pcg8(255, 7, 0x00000005);   // 右下のドット。反転して、各ブロックの左上に出る
     CHECK_EQ(S.at(0, 0), S.T(0xf5));
     CHECK_EQ(S.at(8, 0), S.T(0xf5));
     CHECK_EQ(S.at(248, 248), S.T(0xf5));
-    CHECK_EQ(S.at(1, 0), S.T(0));
+    CHECK_EQ(S.at(1, 0), S.T(0xf0));
     S.sp16(0x808, 0x0200 | 0x01 | 0x04 | 0x02); // 拡張側のもう 1 つのエリアも同じ
     CHECK_EQ(S.at(0, 0), S.T(0xf5));
     S.sp16(0x808, 0x0200 | 0x08 | 0x20); // BG1
@@ -2157,6 +2408,10 @@ int main() {
     testSpriteRowBounds();
     testBg();
     testSpritePosition();
+    testBgBlockColor();
+    testBgBlockColorWide();
+    testBgBlockColorSpecial();
+    testBgBlockColorPaths();
     testLayerPriority();
     testTransparency();
     testHalfTransparency();

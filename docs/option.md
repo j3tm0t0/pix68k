@@ -55,6 +55,8 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | `--ram MB` | `ram` | 本体のメモリ (1〜12MB、既定 4MB) |
 | `--high-mem MB` | `high_mem` | X68030 のハイメモリ (`$01000000` から、最大 16MB) |
 | `--local-mem MB` | `local_mem` | 060turbo のローカルメモリ (`$10000000` から、最大 256MB、既定 128MB) |
+| `--cpu32-core C` | `cpu32_core` | 68030 と 68060 の CPU コア。`prev` (既定) は今までのコア、`yac68k` は yac68k のコア。`yac68k` で保存したステートは `prev` では読めない ([yac68k-cpu32.md](yac68k-cpu32.md)) |
+| `--cpu060-wait W` | `cpu060_wait` | `cpu32_core=yac68k` の 68060 のバスの時間。`estimate` (既定)、`none`、ns の値 7 つを `,` で区切ったもの ([yac68k-cpu32.md](yac68k-cpu32.md)) |
 | `--no-fpu`、`--fpu` | `fpu030` | 68030 の FPU (68882) を使わない / 使う (既定は使う) |
 | `--bus-sync-sprite` | `bus_sync_sprite` | X68030 と 060turbo で、スプライト (`$EB0000`〜`$EBFFFF`) の読み書きも I/O と同じ 1.6 マイクロ秒ごとの区切りにそろえる (既定はそろえない) |
 | `--fc2-cut` | `cut_fc2_pin` | FC2 ピンをカットした本体にする。CPU のアクセスにスーパーバイザ保護が働かなくなる (NetBSD/x68k の X サーバ向け) |
@@ -75,11 +77,18 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 
 | オプション | 設定ファイルのキー | 内容 |
 |---|---|---|
-| `--sram FILE` | - | SRAM の保存先 (既定 `~/.cache/pix68k/sram.dat`。68030 は `sram30.dat`、060turbo は `sram060.dat`)。起動時に読み、書き換えられていたら終了時に書く |
+| `--sram FILE` | `sram` | SRAM の保存先 (既定 `~/.cache/pix68k/sram.dat`。68030 は `sram30.dat`、060turbo は `sram060.dat`)。起動時に読み、書き換えられていたら終了時に書く |
+| `--sram-dir DIR` | `sram_dir` | SRAM の保存先のディレクトリ。ファイル名は CPU ごとに `sram.dat`、`sram30.dat`、`sram060.dat`。ディレクトリは作らないので、先に作っておく。強い順に `--sram`、`--sram-dir`、`sram=`、`sram_dir=`。`sram=` と `sram_dir=` はホスト版だけで、組み合わせ (`--profile`) の指定が pix68k.cfg より優先する |
 | `--no-sram` | - | SRAM のファイルを読み書きしない |
 | `--sram-memsize fix\|keep` | `sram_memsize` | `fix` (既定) は起動のたびに、SRAM のメインメモリの容量を `--ram` の値に書き換える。`keep` は SRAM の値のまま |
 | `--sram-boot DEV` | `sram_boot` | 起動のたびに SRAM の起動装置を書き換える (`std`、`hd0`〜`hd15`、`scsi0`〜`scsi6`、`2hd0`〜`2hd3`、`rom$XXXXXX`、`ram$XXXXXX`。既定 `keep` は変えない) |
 | `--no-boot-warn`、`--boot-warn` | `boot_warn` | SRAM からの起動と、FD のブートセクタの書き換えを知らせない / 知らせる (既定は知らせる) |
+
+SRAM を保存しない場合 (どれも警告を出す):
+
+- 指定したファイルがあるのに、SRAM のファイルとして読めないとき (動かしている間にそうなったときも同じ)。間違えて指した別のファイルを壊さないため、終了時にも書き換えない。壊れた SRAM のファイルを作り直すときは、そのファイルを消してから起動する
+- 設定ファイルの `sram=` か `sram_dir=` に使えない行があるとき (値が空、127 バイトを超えるなど)。ほかの保存先は使わない。`--sram` か `--sram-dir` を付ければ、そちらを使う
+- 設定ファイルのディレクトリやファイル名を足したパスが 1023 バイトを超えるとき
 
 ## 拡張ボード
 
@@ -91,7 +100,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | `--mercury`、`--no-mercury` | `mercury` | まーきゅりーゆにっと (16 ビットの PCM と YMF288 2 個、`$ECC080`) をつなぐ / 外す |
 | `--mercury-rhythm DIR` | `mercury_rhythm` | YMF288 のリズム音源の WAV (`2608_BD.WAV` など 6 つ) を置いたディレクトリ。指定すると `--mercury` も付けたことになる。なければ ROM のディレクトリから探す |
 | `--neptune`、`--no-neptune` | `neptune` | ネットワークボード Neptune-X (NE2000 互換、`$ECE000`) をつなぐ / 外す |
-| `--neptune-link L` | `neptune_link` | フレームの送受信の先 (`echo` (既定)、`loopback`、`pcap:IF`、`tap:NAME`、`nat` (Windows 版にはない))。`--neptune` も付けたことになる |
+| `--neptune-link L` | `neptune_link` | フレームの送受信の先 (`echo` (既定)、`loopback`、`pcap:IF`、`tap:NAME`、`nat`)。`--neptune` も付けたことになる |
 | `--neptune-mac M` | `neptune_mac` | ボードの MAC アドレス (既定 `02:68:6b:00:00:01`) |
 | `--rs232c SPEC` | `rs232c` | RS-232C (SCC のチャネル A) の相手。`tcp:PORT` で 127.0.0.1 の PORT に待ち受け、`tcp:ADDR:PORT` で ADDR に待ち受ける。`off` (既定) はつながない |
 | `--stereo off\|sbs` | `stereo` | 立体視端子 (3D スコープ) を使うソフトの絵の出し方。`sbs` は左右の目の絵を左右に並べて出す |
@@ -106,7 +115,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | `--window-size WxH` | - | 起動したときのウィンドウの大きさ (`1280x960` のように書く。320x240〜7680x4320、既定 768x512)。タイトルバーと枠は含まない。Mac の Retina など、OS が画面を拡大して出しているときは、拡大する前の大きさ。起動したあとも、ふつうに大きさを変えられる |
 | `--fullscreen` | - | 枠なしのフルスクリーンで起動する。動いている間は Alt + Enter (Mac は option + return) で切り替える (下の「フルスクリーン」) |
 | `--video-scale S` | `video_scale` | X68000 の画面の拡大の仕方。`off`、`integer`、`aspect` (既定)、`full` ([README の「画面の出し方」](../README.md#画面の出し方-video_scalevideo_filter)) |
-| `--video-filter F` | `video_filter` | ブラウン管のように見せる効果。`scanline`、`curve`、`mask` を `,` でつなぐ。`none` (既定) で効果なし。モニタの枠 (`cz-600de`、`cz-600db`) はベアメタル版だけ |
+| `--video-filter F` | `video_filter` | ブラウン管のように見せる効果。`scanline`、`curve`、`mask` を `,` でつなぐか、`arcade_crt` (Mac の Apple シリコンだけ。[video.md](video.md))。`none` (既定) で効果なし。モニタの枠 (`cz-600de`、`cz-600db`) はベアメタル版だけ |
 | `--scale-up F` | `scale_up` | 拡大して出すときの補間。`nearest`、`linear`、`sharp` (既定) |
 | `--scale-down F` | `scale_down` | 縮小して出すときの補間。`nearest`、`linear`、`area` (既定) |
 | `--osd M` | `osd` | 画面の右上の数字 (fps、速さなど)。`on` (既定) は X68000 の画面の外の余白に入るときだけ出し、`fps` は余白がなければ重ねて出す。`off` は出さない |
@@ -116,7 +125,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 ### フルスクリーン
 
 - Alt + Enter は、設定メニューを開いていても使える。Alt は左右どちらでもよい。テンキーの Enter では切り替わらない。この Enter は X68000 にもメニューにも渡さない。Alt は X68000 の XF1 (左) / XF5 (右) なので、先に押した Alt は X68000 に届く (離せば、離したことも届く)。
-- 戻すと、フルスクリーンにする前のウィンドウの大きさになる。メニューの Restart のあともフルスクリーンのままだが、そこから戻すと `--window-size` の大きさ (なければ 768x512) になる。
+- 戻すと、フルスクリーンにする前のウィンドウの大きさになる。メニューの Restart や Boot profile で起動し直したあともフルスクリーンのままだが、そこから戻すと `--window-size` の大きさ (なければ 768x512) になる。
 - Alt + Enter を別の機能に使うウィンドウマネージャでは、キーが pix68k に届かない。そのときは `--fullscreen` で起動する。
 - Linux の X11 でウィンドウマネージャを動かしていないときは、フルスクリーンにしてもウィンドウの大きさが変わらない。`--window-size` に画面の大きさを書いて起動する。
 
@@ -162,7 +171,8 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | Alt + Enter | フルスクリーンを切り替える |
 | Shift + F12 | 音を鳴らしたまま音量を変えるミキサーを開く、閉じる |
 
-- 値を変えただけでは保存しない。**Save settings** で `--config` のファイルに書く (`--config` を付けていなければ保存できない)。`--profile` を付けたときは、ネットワークや画面の出し方などの共通の項目を `--config` のファイルに、ほかの項目を `pix68k-NAME.cfg` に書く。共通の項目でも、`pix68k-NAME.cfg` に行があればそちらに書く。保存していない変更があるまま閉じようとすると、尋ねる。
+- メニューは、コマンドラインで指定した値を反映して出す。**Restart** しても、コマンドラインの指定は残る (メニューで替えた項目は、替えた値になる)。
+- 値を変えただけでは保存しない。**Save settings** で `--config` のファイルに書く (`--config` を付けていなければ保存できない)。`--profile` を付けたときは、ネットワークや画面の出し方などの共通の項目を `--config` のファイルに、ほかの項目を `pix68k-NAME.cfg` に書く。共通の項目でも、`pix68k-NAME.cfg` に行があればそちらに書く。保存していない変更があるまま閉じようとすると、尋ねる。コマンドラインで指定しただけの、電源を入れ直す項目の値は書かない (すぐに反映する項目は、出ている値を書く)。
 - 電源を入れ直さないと反映されない項目は、動いている値と違うとき項目の横に `*` が付く。**Restart** で反映する (設定ファイルには書かない)。
 - 画面の出し方、画面の隅の数字 (OSD)、音量、サイバースティックの設定は、変えるとすぐに反映する。
 
@@ -187,7 +197,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | State slot、Save state、Load state | - | ステートの保存と読み込み (スロット 0〜9) |
 | Reset | - | X68000 をリセットする |
 | Save settings | - | 設定ファイルに保存する |
-| Boot profile | - | 起動の組み合わせを選んで再起動する (ベアメタル版だけ。ホスト版は `--profile` で選ぶ) |
+| Boot profile | - | 起動の組み合わせを選んで再起動する。ホスト版では、`--config` のディレクトリに `pix68k-NAME.cfg` があるときに出る。`--profile` をその組み合わせに替えて起動し直すので、ほかのコマンドラインの指定は組み合わせより優先する。設定は保存しない (残すなら、先に Save settings) |
 | Restart | - | 電源を入れ直す |
 | Close | - | メニューを閉じる |
 
@@ -197,7 +207,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 |---|---|
 | Input | Joystick 1、Joystick 2 (`joy1`、`joy2`。`digital` か Cyber Stick)、Cyber Stick: swap sticks (`cyber_swap`)、Cyber Stick: invert Y (`cyber_invert_y`)、Cursor keys as numpad (`cursor_numpad`) |
 | Boards | FPU board (`fpu_board`)、Mercury Unit (`mercury`)、Neptune-X (`neptune`)、MIDI board (`midi`)、MIDI out (`midi_out`。MIDI board をつなぐときだけ)、MIDI device (`midi_usb_device`。MIDI out が USB MIDI のときだけ)、Sprite RAM (`sprite_ram`) |
-| Display | Scale (`video_scale`。off、integer、aspect、full)、Scale up (`scale_up`。nearest、linear、sharp)、Scale down (`scale_down`。nearest、linear、area)、Scanlines、Curve、Mask (`video_filter`。それぞれ on / off) |
+| Display | Scale (`video_scale`。off、integer、aspect、full)、Scale up (`scale_up`。nearest、linear、sharp)、Scale down (`scale_down`。nearest、linear、area)、Scanlines、Curve、Mask、Arcade CRT (`video_filter`。それぞれ on / off。Arcade CRT は選べる環境だけ) |
 | Sound mixer | OPM、ADPCM、Mercury PCM、YMF288、MIDI、CD、Master (`vol_*`。-40〜12dB、または off) |
 
 音源の ROM や SoundFont のファイル名は、メニューでは変えない (設定ファイルかオプションで指定する)。

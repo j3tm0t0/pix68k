@@ -25,6 +25,7 @@
 // FatFs、ログ、USB、ヒープ (Circle の new はスピンロックを使う) はコア 0 だけが使う。
 #pragma once
 
+#include <circle/memio.h>
 #include <stdint.h>
 
 #include "single_core.h"
@@ -33,6 +34,7 @@
 #include "platform/core_work.h"
 #include "platform/interval_handoff.h"
 #include "platform/stereo_sbs.h"
+#include "platform/touch_mouse.h"
 #include "platform/vsync_lock.h"
 #include "x68k/machine.h"
 #include "x68k/render.h"
@@ -40,11 +42,17 @@
 #include "x68k/sound_replay.h"
 #include "x68k/video_replay.h"
 
-// HVS の「今合成している行」のレジスタ (Pi 2〜4 は SCALER_DISPSTATx、Pi 5 は DISPx_STATUS) の行の番号のビット (#494、#503)
+// 画面の今の行の番号を読む。lineReg は CKernel::MeasureVsync() が選んだもの (Pi 2〜4 は行の番号のレジスタの番地、
+// Pi 5 は画面の口の番号 + 1)
 #if RASPPI >= 5
-static constexpr uint32_t kHvsLineMask = 0x1fff;
+int ScanLinePi5(unsigned port); // hdmi_rate.cpp
+inline uint32_t readScanLine(uintptr_t lineReg) {
+    const int line = ScanLinePi5((unsigned)lineReg - 1);
+    return line < 0 ? 0 : (uint32_t)line;
+}
 #else
-static constexpr uint32_t kHvsLineMask = 0xfff;
+static constexpr uint32_t kScanLineMask = 0xfff;
+inline uint32_t readScanLine(uintptr_t lineReg) { return read32(lineReg) & kScanLineMask; }
 #endif
 
 namespace platform {
@@ -199,6 +207,13 @@ public:
         iocsX = (int16_t)(uint16_t)(v >> 16);
         iocsY = (int16_t)(uint16_t)v;
     }
+    // コア 0 が送ったマウスのイベントの数 (下位 16 ビット。割り込みを止めて読む)
+    uint16_t mouseQueued() const { return __atomic_load_n(&mouseQueued_, __ATOMIC_RELAXED); }
+    // その数が seq だったときまでのイベントを、全部 X68000 のマウスのパケットにしたか (送り終えていなくてもよい)。
+    // mouseFeedback() の sent と違い、あとからほかのマウスのイベントが続いていても分かる
+    bool mouseTaken(uint16_t seq) const { return (int16_t)(uint16_t)(__atomic_load_n(&mouseTaken_, __ATOMIC_RELAXED) - seq) >= 0; }
+    // X68000 がマウスを読んでいるか (platform::MouseReading。コア 1 がフレームの終わりに書く)
+    bool mouseReading() const { return __atomic_load_n(&mouseReadingNow_, __ATOMIC_RELAXED); }
     // X68000 の画面の大きさ (VNC で送る画面と同じ。合成するコアがフレームごとに書く。まだなければ 0)
     void screenSize(int& width, int& height) const {
         const uint32_t v = __atomic_load_n(&screenSize_, __ATOMIC_ACQUIRE);
@@ -414,11 +429,17 @@ public:
     }
 
     // ---- HDMI の vsync に合わせる (vsync_lock=on。platform/vsync_lock.h、#494) ----
-    // コア 0 で、コア 1 を動かす前に呼ぶ。測った HDMI の周期 (ns。0 なら合わせない)、行の番号を読む HVS のレジスタ、
+    // コア 0 で、コア 1 を動かす前に呼ぶ。測った HDMI の周期 (ns。0 なら合わせない)、行の番号を読むレジスタ、
     // 行の番号の最大、1 行の時間 (ns)
-    void setVsyncLock(uint32_t hdmiPeriodNs, uintptr_t hvsReg, unsigned maxLine, uint32_t lineNs) {
+    // hdmi_mode= のとき: twoBuffers はフレームバッファが 2 枚 (platform::vsyncFlipWaitNs())、scanLine は画面のいまの行を答える関数
+    // (hdmi_signal::ScanLine()。あれば lineReg は使わず、maxLine は絵の高さ)
+    using ScanLineFn = int (*)();
+    void setVsyncLock(uint32_t hdmiPeriodNs, uintptr_t lineReg, unsigned maxLine, uint32_t lineNs, bool twoBuffers = false,
+                      ScanLineFn scanLine = nullptr) {
+        vsyncLock_.setTwoBuffers(twoBuffers);
         vsyncLock_.setHdmiPeriod(hdmiPeriodNs);
-        vsyncReg_ = hvsReg;
+        vsyncReg_ = lineReg;
+        vsyncScanLine_ = scanLine;
         vsyncMaxLine_ = maxLine;
         vsyncLineNs_ = lineNs;
         __atomic_store_n(&vsyncHdmiNs_, hdmiPeriodNs, __ATOMIC_RELAXED);
@@ -428,14 +449,14 @@ public:
     // コア 1 を動かしたあとに、コア 0 が HDMI の周期などを変える (hdmi_rate=auto で HDMI の周期を切り替えたとき。#504)。
     // コア 1 が次のフレームの終わりで受け取り、合わせるのをやめて平均を取り直す (hdmiPeriodNs が 0 なら合わせない)。
     // 受け取るまで次を頼まないこと (vsyncChangeDone() で確かめる)
-    void requestVsyncChange(uint32_t hdmiPeriodNs, uintptr_t hvsReg, unsigned maxLine, uint32_t lineNs) {
+    void requestVsyncChange(uint32_t hdmiPeriodNs, uintptr_t lineReg, unsigned maxLine, uint32_t lineNs) {
         vsyncNew_.periodNs = hdmiPeriodNs;
-        vsyncNew_.reg = hvsReg;
+        vsyncNew_.reg = lineReg;
         vsyncNew_.maxLine = maxLine;
         vsyncNew_.lineNs = lineNs;
         __atomic_store_n(&vsyncNewSeq_, vsyncNewSeq_ + 1, __ATOMIC_RELEASE);
     }
-    // vsync_lock を再起動までやめさせる (コア 0 が呼ぶ。Pi 5 でファームウェアが HDMI の PLL を設定し直したとき。#503)。
+    // vsync_lock を再起動までやめさせる (コア 0 が呼ぶ。Pi 5 で HDMI の設定がほかから変えられたとき)。
     // requestVsyncChange() と違って、コア 1 が前の頼みを受け取るのを待たなくてよい。コア 1 は次のフレームから合わせず、
     // 写すコアはすぐに窓を待たなくなる (CKernel::WaitVsyncWindow())。あとから届いた requestVsyncChange() も合わせない
     void stopVsyncLock() { __atomic_store_n(&vsyncStopped_, 1u, __ATOMIC_RELEASE); }
@@ -580,6 +601,10 @@ private:
     uint32_t mousePackets_ = 0;
     uint16_t mouseQueued_ = 0;     // コア 0 (USB の割り込みか、割り込みを止めたコア 0) が書く
     uint16_t mouseDispatched_ = 0; // コア 1 が書く
+    uint16_t mouseTaken_ = 0;      // mouseDispatched_ のうち、パケットにした分まで (コア 1 が書く)
+    void noteMouseTaken();
+    platform::MouseReading mouseReading_; // コア 1 だけが使う
+    bool mouseReadingNow_ = false;
     uint32_t mousePacketsAtDispatch_ = 0; // 最後にマウスのイベントを受け取ったときの、X68000 のマウスのパケットの数 (コア 1)
     uint32_t screenSize_ = 0;      // screenSize() の値 (幅 << 16 | 高さ)
     uint64_t mouseFeedback_ = 0;   // mouseFeedback() の値をまとめたもの (コア 1 がフレームの終わりに書く)
@@ -640,6 +665,7 @@ private:
     uint32_t vsyncSeenSeq_ = 0;          // コア 1 だけが使う
     platform::NsAccumulator vsyncAcc_;   // 同じ
     uintptr_t vsyncReg_ = 0;             // setVsyncLock() で決める
+    ScanLineFn vsyncScanLine_ = nullptr; // 同じ (hdmi_mode= のときだけ)
     unsigned vsyncMaxLine_ = 0;
     uint32_t vsyncLineNs_ = 0;
     // requestVsyncChange() の頼み (コア 0 が中身を書いてから番号を進め、コア 1 が受け取って vsyncNewAck_ に番号を書く)
@@ -655,6 +681,6 @@ private:
     uint32_t x68kFramePeriodNs_ = 0; // コア 1 が書く
     uint32_t vsyncHdmiNs_ = 0;       // vsyncLock_ の HDMI の周期の写し (コア 0 が読む)
     // コア 1 がフレームごとに呼ぶ。合わせるなら、基準の時刻 (baseTicks) をずらす量 (us) を返す。untilWindowNs は
-    // フレームを終えたときの、次の窓までの時間
+    // フレームを終えたときの、次の窓までの時間 (フレームバッファが 2 枚なら VsyncPhaseLock::scheduleUntil() の値)
     int64_t vsyncStep(uint64_t frameCycles, uint64_t hz, int32_t untilWindowNs);
 };

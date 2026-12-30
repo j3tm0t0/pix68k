@@ -596,6 +596,7 @@ public:
         return rest;
     }
     void reset() { held_ = false; }
+    void hold() { held_ = true; } // 次に離したところを見るまで渡さない
     bool held() const { return held_; }
     // 離したとみる幅 (中央から)。スティックは、遊び (cyberAxis()) の中なら $80 ちょうどになるので、中央を覚えていない軸の
     // ずれを許す分だけ取る。広く取ると、まだ倒している / 握っている入力が、抑えを解いたときに X68000 に届く
@@ -621,8 +622,12 @@ private:
 // VID:PID でボタンの並びが分かるもの。レポートの i 番目のボタンを、Circle が配置を知っているゲームパッドと同じ
 // TGamePadButton のビット (map[i]) に並べ直し、known と同じに扱う (十字キーはハットのまま)
 struct PadLayout {
+    // 上と左のボタンの決まり、トリガ A / B の割り当てが違う (padTraits())。SONY は、軸も Circle が配置を知っている
+    // ゲームパッドと同じ並び (左 X、左 Y、右 X、右 Y、L2、R2) で、サイバースティックに使える
+    enum Style : uint8_t { NINTENDO, SONY };
     uint16_t vid, pid;
     const char* name;
+    Style style;
     int count;            // map の数 (レポートのボタンの数)
     uint32_t map[16];     // 0 なら使わない
 };
@@ -630,19 +635,28 @@ struct PadLayout {
 namespace pad_bit { // TGamePadButton (Circle の usbgamepad.h) のビット
 static constexpr uint32_t HOME = 1u << 0, LT = 1u << 3, RT = 1u << 4, LB = 1u << 5, RB = 1u << 6, Y = 1u << 7,
                           B = 1u << 8, A = 1u << 9, X = 1u << 10, SELECT = 1u << 11, L3 = 1u << 12, R3 = 1u << 13,
-                          PLUS = 1u << 19, MINUS = 1u << 20;
+                          START = 1u << 14, UP = 1u << 15, RIGHT = 1u << 16, DOWN = 1u << 17, LEFT = 1u << 18,
+                          PLUS = 1u << 19, MINUS = 1u << 20, TOUCHPAD = 1u << 21;
 } // namespace pad_bit
 
 // Switch 互換の HID のゲームパッドに多い並び: Y、B、A、X、L、R、ZL、ZR、-、+、左スティック、右スティック、Home、Capture。
-// Capture は Circle の Switch Pro コントローラと同じく Select のビットにする
+// Capture は Circle の Switch Pro コントローラと同じく Select のビットにする。
+// USB の DualSense (#737) は □、×、○、△、L1、R1、L2、R2、CREATE、OPTIONS、L3、R3、PS、タッチパッド、ミュート。
+// レポート記述子 (0x01 の、軸 6 本、1 バイト、ハット、ボタン 15 個) と、Bluetooth の 0x31 の本体 (bt_dualsense.h) が同じ
+// 並びになる。ミュートは Bluetooth と同じく使わない。DualSense Edge (0df2) の記述子は手に入れていない。
+// controllers.fandom.com の Sony_DualSense の構造体では、Edge の背面と Fn のボタンはミュートより後ろにあり、ほかは同じ
 inline const PadLayout* findPadLayout(uint16_t vid, uint16_t pid) {
     using namespace pad_bit;
     static const PadLayout kLayouts[] = {
-        {0x0f0d, 0x00c1, "HORIPAD S", 14,
+        {0x0f0d, 0x00c1, "HORIPAD S", PadLayout::NINTENDO, 14,
          {Y, B, A, X, LB, RB, LT, RT, MINUS, PLUS, L3, R3, HOME, SELECT}},
         // HORI の PCエンジン用のパッド (PCEngine PAD) も同じ並びで、I が A (ビット 2)、II が B (ビット 1)、
         // SELECT が - (ビット 8)、RUN が + (ビット 9) (pad_log で確かめた)。ほかのビットは使わない
-        {0x0f0d, 0x0138, "PCEngine PAD", 10, {0, B, A, 0, 0, 0, 0, 0, MINUS, PLUS}},
+        {0x0f0d, 0x0138, "PCEngine PAD", PadLayout::NINTENDO, 10, {0, B, A, 0, 0, 0, 0, 0, MINUS, PLUS}},
+        {0x054c, 0x0ce6, "DualSense", PadLayout::SONY, 15,
+         {X, A, B, Y, LB, RB, LT, RT, SELECT, START, L3, R3, HOME, TOUCHPAD, 0}},
+        {0x054c, 0x0df2, "DualSense Edge", PadLayout::SONY, 15,
+         {X, A, B, Y, LB, RB, LT, RT, SELECT, START, L3, R3, HOME, TOUCHPAD, 0}},
     };
     for (const PadLayout& l : kLayouts)
         if (l.vid == vid && l.pid == pid) return &l;
@@ -655,6 +669,35 @@ inline unsigned remapPadButtons(const PadLayout& layout, unsigned raw) {
     for (int i = 0; i < layout.count && i < 32; i++)
         if (raw & (1u << i)) v |= layout.map[i];
     return v;
+}
+
+// ハット (0 上、時計回りに 7 まで。ほかは離している) を、TGamePadButton の十字キーのビットにする
+inline uint32_t padHatButtons(int hat) {
+    using namespace pad_bit;
+    static const uint32_t kHat[8] = {UP, UP | RIGHT, RIGHT, RIGHT | DOWN, DOWN, DOWN | LEFT, LEFT, LEFT | UP};
+    return hat >= 0 && hat <= 7 ? kHat[hat] : 0;
+}
+
+// レポートのボタン (raw) を、layout (なければ nullptr) で TGamePadButton のビットにする。SONY は、Circle が配置を知っている
+// ゲームパッドと同じく、ハット (padHatButtons() の値) も十字キーのビットにする (サイバースティックは十字キーをビットで見る)
+inline unsigned standardPadButtons(const PadLayout* layout, unsigned raw, int hat) {
+    if (layout == nullptr) return raw;
+    return remapPadButtons(*layout, raw) | (layout->style == PadLayout::SONY ? padHatButtons(hat) : 0u);
+}
+
+// USB のゲームパッドの、配置による扱いの違い。circleKnows は Circle が配置を知っているか、layout は並べ直しに使う表
+// (使わなければ nullptr。pads.txt の割り当てを使うときも nullptr)
+struct PadTraits {
+    bool sony = false;     // ○ が決定 (トリガ A)、× が戻る (トリガ B)
+    bool nintendo = false; // 上が X、左が Y (padButtonsByPosition())
+    bool sticks = false;   // 軸の並びが分かっていて、サイバースティックに使える
+};
+inline PadTraits padTraits(uint16_t vid, bool circleKnows, const PadLayout* layout) {
+    PadTraits t;
+    t.sony = (vid == 0x054c && circleKnows) || (layout != nullptr && layout->style == PadLayout::SONY);
+    t.nintendo = (vid == 0x057e && circleKnows) || (layout != nullptr && layout->style == PadLayout::NINTENDO);
+    t.sticks = circleKnows || (layout != nullptr && layout->style == PadLayout::SONY);
+    return t;
 }
 
 // ゲームパッドの Start + Select (X68000 のリセット) を見つける。ゲームパッドごとに 1 つ持つ。
@@ -787,6 +830,27 @@ private:
     uint8_t menuHeld_ = 0;            // メニューの中で新しく押して、まだ離していない方向とボタン
     unsigned pages_ = 0, pagesHeld_ = 0; // L1 / R1 の、前のレポートで押していたものと、メニューの中で押してまだ離していないもの
 };
+
+// ジョイスティックのスロットのゲームパッドが外れた。次のパッドのために、押していたものの記録を片付ける。
+// samePad: 同じパッドの USB と Bluetooth が入れ替わるだけ (#736)。押したままかもしれないので、押していた記録と、離すまで
+// X68000 に渡さない抑え (PadMenuInput::closed()、CyberStickHold) を残す。消すと、メニューを閉じてから押し続けているボタンが
+// ゲームに届き、PS ボタンならメニューがまた開く。スロットルの位置と、覚えた中央も残す。
+// メニューの押し続けの繰り返しだけはやめる (次のレポートが来るまで、離したことが分からないため)。
+// 記録は割り当てたあとのボタンで持つので、USB と Bluetooth で割り当てが違うときは PadSwapFilter (pad_map.h) も使う
+inline void changePad(bool samePad, PadMenuInput& menu, PadResetCombo& reset, CyberStickHold& hold, CyberCenter& center,
+                      CyberTouchThrottle& touch, bool& click) {
+    if (samePad) {
+        menu.forgetHeld();
+        touch.release();
+        return;
+    }
+    menu.reset();
+    reset.reset();
+    hold.reset();
+    center.forget();
+    touch.reset();
+    click = false;
+}
 
 // 2 台のゲームパッドの、1 回の入力の更新でのリセット (PadResetCombo) と設定メニュー (PadMenuInput) の判定 (ホスト版。
 // SDL のイベントを受けるたびに、2 台の今の状態をまとめて渡す)。リセットするかは、更新を始めたときにメニューを開いていたか

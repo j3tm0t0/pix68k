@@ -29,6 +29,7 @@ struct BtMenuPad {
     char address[18] = "";
     bool connected = false;
     int joystick = 0; // つながっているときの、ジョイスティックの番号 (1 か 2。割り当てが無ければ 0)
+    bool usb = false; // 同じパッドを USB でも使っている (joystick は USB のほうの番号)
 };
 
 // 環境 (ベアメタル版のカーネル) が用意するもの
@@ -176,7 +177,7 @@ public:
             } else if (i < FIRST_PAD + padCount_) {
                 const BtMenuPad& p = pads_[i - FIRST_PAD];
                 t.add(" ").add(p.address).add("  ");
-                if (p.connected && p.joystick > 0) t.add("joystick ").add((long)p.joystick);
+                if (p.connected && p.joystick > 0) t.add("joystick ").add((long)p.joystick).add(p.usb ? " (USB)" : "");
                 else t.add(p.connected ? "connected" : "paired");
             } else {
                 // on / off を変えてあれば、Restart は保存もすることを名前で見せる

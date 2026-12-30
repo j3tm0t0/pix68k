@@ -77,10 +77,13 @@ struct Code {
     }
 };
 
+bool gYac = false; // --yac68k: 68030 を yac68k のコアで動かす
+
 // main を CODE、handler を HANDLER に置いて動かし、処理ルーチンが LOG に書いたバイトを n 個集める
 std::vector<uint8_t> run(int cpu, const Code& main, const Code& handler, size_t n) {
     x68k::Config cfg;
     cfg.setCpu(cpu);
+    if (gYac && cpu != 68000) cfg.setCpu32Core(x68k::Config::Cpu32Core::YAC);
     x68k::Machine* m = new x68k::Machine(cfg);
     static uint8_t rom[x68k::Machine::IPL_SIZE];
     makeRom(rom);
@@ -228,7 +231,8 @@ void testOpmRestart(int cpu) {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    gYac = argc > 1 && !strcmp(argv[1], "--yac68k");
     if (!x68k::Config::has020()) { // 68030 / 68060 だけの試験
         printf("no 68030 / 68060 in this build; skipped\n");
         return 77;

@@ -7,6 +7,7 @@
 // loadState() は、全体を CHECK で確かめてから LOAD で読む。読めないファイルは CHECK で断り、ボードは LOAD のときだけ変える。
 #include "x68k/fpu_board.h"
 
+#include "x68k/mc68881_state.h"
 #include "x68k/state.h"
 
 namespace x68k {
@@ -18,48 +19,7 @@ using m68k::Mc68881State;
 
 constexpr uint32_t CHIP_TAG = 0x36383831; // "6881"。どの版でも同じ
 
-// ---------------------------------------------------------------- 版 30 からの並び
-
-static_assert(Mc68881State::VERSION == 1, "Mc68881State のメンバが変わった。transferChip() と state.h の版を直すこと");
-
-void transferNumber(StateIO& s, m68k::FpuExtended& x) {
-    s.loc(x.signExp);
-    s.loc(x.mant);
-}
-
-// メンバを 1 つずつ、mc68881.h と fpu_state.h で宣言されている順に読み書きする (yac68k の docs/compatibility.md の
-// 「Storing a state」)。203 バイトのうち、タグを除いた 199 バイト
-void transferChip(StateIO& s, Mc68881State& c) {
-    s.loc(c.version);
-    s.loc(c.fpu.version);
-    for (m68k::FpuExtended& x : c.fpu.fp) transferNumber(s, x);
-    s.loc(c.fpu.fpcr);
-    s.loc(c.fpu.fpsr);
-    s.loc(c.fpu.fpiar);
-    transferNumber(s, c.fpu.exceptional);
-    s.loc(c.fpu.pending);
-    s.loc(c.fpu.used);
-    uint8_t model = (uint8_t)c.model;
-    s.loc(model);
-    c.model = (m68k::FpuModel)model;
-    s.loc(c.phase);
-    s.loc(c.longs);
-    s.loc(c.registers);
-    s.loc(c.vector);
-    s.loc(c.address);
-    s.loc(c.word);
-    s.loc(c.primitive);
-    s.loc(c.restore);
-    s.loc(c.dn);
-    for (uint32_t& v : c.data) s.loc(v);
-    s.loc(c.fpsr);
-    s.loc(c.frameLongs);
-    for (uint32_t& v : c.frame) s.loc(v);
-    s.loc(c.clocks);
-    s.loc(c.waitClocks);
-    s.loc(c.written);
-    s.loc(c.moved);
-}
+// 版 30 からの並び: mc68881_state.h の transferChip()
 
 // ---------------------------------------------------------------- 版 29 までの並び
 

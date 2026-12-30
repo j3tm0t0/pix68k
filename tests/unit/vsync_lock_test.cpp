@@ -1,3 +1,4 @@
+#include <stdlib.h>
 // src/platform/vsync_lock.h のテスト: HDMI の vsync に合わせるかの判定 (平均と行き来の幅)、ずらす量 (目標、半周期での
 // 折り返し、上限)、lead の変え方、窓の決め方と窓までの時間、待つかの判定、ns の端数の持ち越し。最後に、コア 1 と写すコアを
 // 真似て (処理時間のばらつき、待ち時間が届くまでの遅れを入れて)、位相が目標に寄ることを確かめる
@@ -276,9 +277,93 @@ void testConverges() {
                 }
 }
 
+// フレームバッファが 2 枚のとき: 遅れは前の絵を 2 回以上出したときだけ。lead は半周期のまま
+void testFlipWait() {
+    using platform::vsyncFlipWaitNs;
+    printf("flip wait\n");
+    const uint32_t p = 18031710;
+    CHECK_EQ(vsyncFlipWaitNs(3000000, 0, p, false), 3000000);
+    CHECK_EQ(vsyncFlipWaitNs(15000000, 0, p, false), 15000000); // 半周期より長くても遅れではない
+    CHECK_EQ(vsyncFlipWaitNs(15000000, 9000000, p, false), 24000000);
+    CHECK_EQ(vsyncFlipWaitNs(15000000, 50000000, p, false), (int32_t)(p * 2));
+    CHECK_EQ(vsyncFlipWaitNs(15000000, 0, p, true), 15000000 - (int32_t)p);
+    CHECK_EQ(vsyncFlipWaitNs((int32_t)p, 0, p, true), -1);
+    // 合成に重いフレームが混ざっても、前の絵を 2 度出すのは初めの何回かだけで、あとは続けて出る。
+    // コア 1 はフレームを終えたとき、前のフレームの合成が終わっていなければ待つ。写すコアは、前の切り替えが効くのを待ってから書く
+    static const int64_t kStarts[] = {100000, 4000000, 9000000, 14000000, 17900000};
+    for (int64_t start : kStarts) {
+        VsyncPhaseLock l;
+        l.setTwoBuffers(true);
+        l.setHdmiPeriod(p);
+        int64_t base = start, done = 0, latch = 0; // コア 1 の予定、前の合成の終わり、前の切り替えが効いた帰線
+        int lateRepeats = 0;
+        for (int i = 0; i < 20000; i++) {
+            const int64_t end = base > done ? base : done;
+            const int64_t compose = i % 97 == 0 ? 13000000 : i % 31 == 0 ? 7000000 : 1500000;
+            done = (end > latch ? end : latch) + compose;
+            const int64_t next = (done / p + 1) * p;
+            if (i > 3000 && next - latch > p) lateRepeats++;
+            CHECK_EQ(i == 0 || next > latch, true); // どの絵も出る
+            latch = next;
+            const int32_t until = (int32_t)(p - end % p);
+            l.adaptLead(vsyncFlipWaitNs(until, 0, p, false));
+            base += p + l.correction(until);
+        }
+        if (lateRepeats > 1) printf("  start %lld: %d repeats\n", (long long)start, lateRepeats);
+        CHECK_EQ(lateRepeats <= 1, true);
+        CHECK_EQ(l.lead(), (int32_t)(p / 2));
+    }
+}
+
+// フレームバッファが 2 枚で、合成と写しに半周期より長くかかるとき (3840x1600 の重い video_filter)。コア 1 は、コア 2 が前のフレームを
+// 終えるまで次のフレームを渡せない。基準の時刻がずれ続けず、コア 1 が予定に遅れ続けず、どの絵も 1 回ずつ出ること
+void testHeavyCompose() {
+    const int64_t p = 18031711;
+    static const int64_t kDrift[] = {-1500, 0, 1500}, kCopy[] = {1500000, 6000000, 9700000, 12000000};
+    for (const int64_t drift : kDrift) { // X68000 と HDMI の周期の差 (約 80ppm)
+        for (const int64_t copy : kCopy) {
+            for (int64_t start = 0; start < p; start += p / 7) {
+                VsyncPhaseLock l;
+                l.setTwoBuffers(true);
+                l.setHdmiPeriod(p);
+                int64_t base = start, last = 0, free = 0, latch = 0, shifted = 0; // 予定、前のフレームの終わり、コア 2 が空く時刻、前の切り替えが効いた帰線
+                int repeats = 0, replaced = 0, late = 0;
+                const int kFrames = 30000, kSettled = 3000;
+                for (int i = 0; i < kFrames; i++) {
+                    const int64_t begin = base > last ? base : last;
+                    const int64_t ready = begin + 2500000 + (i * 7919 % 13) * 60000; // 処理の時間は揺れる
+                    const int64_t end = ready > free ? ready : free;
+                    last = end;
+                    const int64_t composed = end + 1800000;
+                    free = (composed > latch ? composed : latch) + copy + ((int64_t)i * 104729 % 11) * 50000;
+                    const int64_t next = (free / p + 1) * p;
+                    const int32_t until = (int32_t)(p - end % p);
+                    const int64_t nominal = base + p + drift, ahead = nominal - end;
+                    const int32_t s = l.correction(l.scheduleUntil(until, ahead));
+                    base = nominal + s;
+                    if (i > kSettled) {
+                        shifted += s + drift;
+                        if (next - latch > p) repeats++;
+                        if (next <= latch) replaced++;
+                        if (ahead < 0) late++;
+                    }
+                    latch = next;
+                }
+                const bool good = repeats <= 1 && replaced == 0 && late == 0 && shifted < p / 20 && shifted > -p / 20;
+                if (!good)
+                    printf("  drift %lld copy %lld start %lld: %d repeats, %d replaced, %d late, shifted %lld\n", (long long)drift, (long long)copy,
+                           (long long)start, repeats, replaced, late, (long long)shifted);
+                CHECK_EQ(good, true);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
+    testHeavyCompose();
+    testFlipWait();
     testGate();
     testCorrection();
     testLead();

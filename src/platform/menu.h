@@ -550,6 +550,8 @@ public:
         (void)filter;
         return true;
     }
+    // video_filter= の CRT_ARCADE をメニューに出すか (計算が間に合う機種だけ。出さなければ、設定にあっても掛けない)
+    virtual bool hasArcadeCrt() const { return true; }
     // video_scale= の scale と video_filter= の filter の組み合わせを、この環境で選べるか
     virtual bool videoAllowed(int scale, int filter) const {
         (void)scale;
@@ -1258,7 +1260,7 @@ public:
         // ここから入力のページ (Input) の項目
         I_JOY1, I_JOY2, I_CYBER_SWAP, I_CYBER_INVERT_Y, I_CURSOR_NUMPAD, I_PAD_SETUP, I_JOY_BACK,
         // ここから画面の出し方のページの項目
-        I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_BEZEL, I_DISPLAY_BACK,
+        I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_ARCADE_CRT, I_BEZEL, I_DISPLAY_BACK,
         // ここから音のミキサーのページの項目 (I_VOL_OPM からの並びは Settings::volume と同じ)
         I_VOL_OPM, I_VOL_ADPCM, I_VOL_MERCURY, I_VOL_YMF288, I_VOL_MIDI, I_VOL_CD, I_VOL_MASTER, I_MIXER_BACK,
         // 前の版に戻してよいかを尋ねるページ (はじめは No)
@@ -1304,6 +1306,7 @@ private:
         case I_SCANLINE:
         case I_CURVE:
         case I_MASK: return host_.hasVideo();
+        case I_ARCADE_CRT: return host_.hasVideo() && host_.hasArcadeCrt();
         case I_SCALE_UP:
         case I_SCALE_DOWN: return host_.hasVideo() && host_.hasResample();
         case I_BEZEL: return host_.hasVideo() && host_.hasBezel();
@@ -1335,7 +1338,7 @@ private:
         static const uint8_t kSound[] = {I_MIXER, I_USB_AUDIO, I_MIDI, I_MIDI_OUT, I_MIDI_DEVICE, I_PAGE_BACK, I_COUNT};
         static const uint8_t kSystem[] = {I_PROFILE, I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED, I_BOARDS, I_WIFI, I_BLUETOOTH, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_PAGE_BACK, I_COUNT};
         static const uint8_t kBoards[] = {I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_SPRITE_RAM, I_BACK, I_COUNT};
-        static const uint8_t kDisplay[] = {I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_BEZEL, I_OSD, I_OSD_BARS, I_DISPLAY_BACK, I_COUNT};
+        static const uint8_t kDisplay[] = {I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_ARCADE_CRT, I_BEZEL, I_OSD, I_OSD_BARS, I_DISPLAY_BACK, I_COUNT};
         if (layout == MENU_LAYOUT_CLASSIC) return nullptr;
         switch (page) {
         case MAIN: return kMain;
@@ -1396,7 +1399,7 @@ private:
             "Disks / SCSI", "State", "Sound", "System", "Back",
             "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "MIDI device", "Sprite RAM", "Back",
             "Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Cursor keys as numpad", "Gamepad setup", "Back",
-            "Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", "Bezel", "Back",
+            "Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", PIX68K_ARCADE_CRT_LABEL, "Bezel", "Back",
             "OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back",
             "No", "Yes, roll back and restart",
             "No", "Yes, update and restart",
@@ -1451,6 +1454,7 @@ private:
         case I_SCANLINE:
         case I_CURVE:
         case I_MASK:
+        case I_ARCADE_CRT:
         case I_BEZEL: return "video_filter";
         case I_OSD: return "osd";
         case I_VOL_OPM: return "vol_opm";
@@ -1622,12 +1626,10 @@ private:
             if (const char* bezel = videoBezelName(pending_.videoFilter);
                 bezel != nullptr && host_.hasBezel() && host_.bezelAvailable(pending_.videoFilter)) {
                 t.add(bezel);
-                if ((pending_.videoFilter & CRT_EFFECT_BITS) != 0)
-                    t.add(" + ").add(videoFilterName(pending_.videoFilter & CRT_EFFECT_BITS));
+                if (const char* e = effectText(pending_.videoFilter)) t.add(" + ").add(e);
             } else {
                 t.add(videoScaleName(pending_.videoScale));
-                const int effect = pending_.videoFilter & CRT_EFFECT_BITS;
-                if (effect != CRT_OFF) t.add(" + ").add(videoFilterName(effect));
+                if (const char* e = effectText(pending_.videoFilter)) t.add(" + ").add(e);
             }
             break;
         case I_SCALE:
@@ -1642,6 +1644,7 @@ private:
         case I_SCANLINE:
         case I_CURVE:
         case I_MASK:
+        case I_ARCADE_CRT:
             t.add((pending_.videoFilter & filterBit(it)) ? "on" : "off");
             break;
         case I_BEZEL: {
@@ -2031,8 +2034,13 @@ private:
         }
         case I_SCANLINE:
         case I_CURVE:
-        case I_MASK: {
-            const int f = pending_.videoFilter ^ filterBit(it);
+        case I_MASK:
+        case I_ARCADE_CRT: {
+            int f = pending_.videoFilter ^ filterBit(it);
+            // CRT_ARCADE とほかの 3 つは一緒に掛けられないので、on にしたほうを残す (CRT_ARCADE を選べない環境では、
+            // 掛けていないので、設定を消さずに残す)
+            if (it == I_ARCADE_CRT && (f & CRT_ARCADE) != 0) f &= ~CRT_EFFECT_BITS;
+            if (it != I_ARCADE_CRT && (f & filterBit(it)) != 0 && host_.hasArcadeCrt()) f &= ~CRT_ARCADE;
             if (!host_.videoAllowed(pending_.videoScale, f)) {
                 notAvailable();
                 break;
@@ -2095,8 +2103,16 @@ private:
             break;
         }
     }
-    // Scanlines、Curve、Mask の項目が切り替える効果のビット
-    static int filterBit(Item it) { return it == I_SCANLINE ? CRT_SCANLINE : it == I_CURVE ? CRT_CURVE : CRT_MASK; }
+    // Display の行に出す効果の名前 (arcade_crt は、ほかの効果より優先して掛けるので、それだけを出す)
+    // 効果がなければ nullptr
+    const char* effectText(int filter) const {
+        if ((filter & CRT_ARCADE) != 0 && host_.hasArcadeCrt()) return PIX68K_ARCADE_CRT_LABEL;
+        return (filter & CRT_EFFECT_BITS) != 0 ? videoFilterName(filter & CRT_EFFECT_BITS) : nullptr;
+    }
+    // Scanlines、Curve、Mask、PIX68K_ARCADE_CRT_LABEL の項目が切り替える効果のビット
+    static int filterBit(Item it) {
+        return it == I_SCANLINE ? CRT_SCANLINE : it == I_CURVE ? CRT_CURVE : it == I_MASK ? CRT_MASK : CRT_ARCADE;
+    }
     // 画面の出し方で、選べない組み合わせを選ぼうとした
     void notAvailable() {
         status_.clear();
@@ -2308,6 +2324,7 @@ private:
         case I_SCANLINE: return "Dark lines like a CRT";
         case I_CURVE: return "Curved picture like a CRT";
         case I_MASK: return "Color dots like a CRT";
+        case I_ARCADE_CRT: return "Dots and soft light like a CRT";
         case I_BEZEL: return "Monitor frame around the picture";
         case I_VOL_OPM: case I_VOL_ADPCM: case I_VOL_MERCURY: case I_VOL_YMF288: case I_VOL_MIDI: case I_VOL_CD: case I_VOL_MASTER:
             return "%: peak level in the last 10 s";

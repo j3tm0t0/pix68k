@@ -9,7 +9,10 @@
 
 namespace scene {
 
-inline void poke8(x68k::Machine& m, uint32_t a, uint8_t v) { m.write8(a, v, m68k::FC_SUPER_DATA); }
+inline void poke8(x68k::Machine& m, uint32_t a, uint8_t v) {
+    m.cpuSnoopWrite(a, 1); // CPU の外から書く (68060 のキャッシュに古い値を残さない)
+    m.write8(a, v, m68k::FC_SUPER_DATA);
+}
 inline void poke16(x68k::Machine& m, uint32_t a, uint16_t v) {
     poke8(m, a, (uint8_t)(v >> 8));
     poke8(m, a + 1, (uint8_t)v);

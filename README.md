@@ -105,6 +105,8 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `clock` | `10`、`16`、`24` / `25`〜`196` | `16` / `50` | CPU のクロック (MHz)。68000 は 10、16、24 (XVI を 24MHz にクロックアップしたもの) のどれか、68060 は 25 から 196 (060turbo のオシレータを替えたのと同じで、本体のバスの時間は変わらない)。68030 は 25 で固定 | ○ |
 | `ram` | `1`〜`12` | `4` | 本体のメモリ (MB) | ○ |
 | `high_mem` | `0`〜`16` | `0` | X68030 のハイメモリ (MB) ([x68030.md](docs/x68030.md)) | ○ |
+| `cpu32_core` | `prev`、`yac68k` | `prev` | X68030 と 060turbo の CPU コア (比べるための設定。[yac68k-cpu32.md](docs/yac68k-cpu32.md)) | ○ |
+| `cpu060_wait` | `estimate`、`none`、ns の値 7 つ | `estimate` | `cpu32_core=yac68k` の 060turbo のバスの時間 ([yac68k-cpu32.md](docs/yac68k-cpu32.md)) | ○ |
 | `fpu030` | `on`、`off` | `on` | X68030 の 68882。`off` で外す (68030 の MMU はそのまま。[m68030-pmmu.md](docs/m68030-pmmu.md)) | ○ |
 | `local_mem` | `0`〜`256` | `128` | 060turbo のローカルメモリ (MB) ([060turbo.md](docs/060turbo.md)) | ○ |
 | `max_speed` | `on`、`off` | `off` | 最高速モード。実時間に間に合う範囲で CPU をいちばん速く動かす ([060turbo.md](docs/060turbo.md)) | ○ |
@@ -115,6 +117,8 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `internal_scsi` | `auto`、`on`、`off` | `auto` | 内蔵 SCSI のある機種か。内蔵 SCSI の ROM がないときの `$FC0000`〜`$FDFFFF` が、`on` ではバスエラー、`off` では IPL ROM と同じ内容になる (内蔵 SCSI のない機種の動き)。`auto` は、`cpu=68000` では XVI と Compact の IPL ROM だけ `on`、ほかは `off` と同じ (SRAM の ROM 起動の番地がこの範囲のときはバスエラー)。`cpu=68000` 以外では `on` と同じ | ○ |
 | `sram_memsize` | `fix`、`keep` | `fix` | `fix` は起動のたびに SRAM のメインメモリの容量を `ram` に合わせる | ○ |
 | `sram_boot` | `keep`、`std`、`hd0`〜`hd15`、`scsi0`〜`scsi6`、`2hd0`〜`2hd3`、`rom$XXXXXX`、`ram$XXXXXX` | `keep` | 起動のたびに SRAM の起動装置を書き換える (`SWITCH.X` の `BOOT=` と同じ書き方)。`SWITCH.X` で変えた起動装置も次の起動で戻る ([disks-and-scsi.md](docs/disks-and-scsi.md) の「68000 の機種で SCSI から起動できないとき」) | ○ |
+| `sram` | ファイルの名前 | - | ホスト版だけ。SRAM の保存先のファイル。CPU を替えても同じファイルを使う (`/` で始まらなければ、設定ファイルのディレクトリから) | ○ |
+| `sram_dir` | ディレクトリの名前 | - | ホスト版だけ。SRAM の保存先のディレクトリ。ファイル名は CPU ごとに `sram.dat`、`sram30.dat`、`sram060.dat`。`sram` もあれば、そちらを使う。起動オプションとの優先順位は [option.md](docs/option.md) | ○ |
 | `scsi_ex` | `on`、`off` | `off` | 外付け SCSI ボード ([disks-and-scsi.md](docs/disks-and-scsi.md)) | ○ |
 | `scsi_ex_rom` | ファイル名 | `SCSIEXROM.DAT` | 外付け SCSI ボードの ROM | ○ |
 | `sc0`〜`sc6` | ファイル名 | なし | SCSI のハードディスクのイメージ (HDS)。外付け SCSI ボードがなければ X68030 / 060turbo の内蔵 SCSI | ○ |
@@ -164,8 +168,12 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `video_scale` | `off`、`integer`、`aspect`、`full` | `aspect` (Raspberry Pi 2 は `integer`) | 画面の拡大の仕方 (下の「画面の出し方」) | ○ |
 | `scale_up` | `nearest`、`linear`、`sharp` | `sharp` | ホスト版だけ。画面を拡大して出すときの補間の仕方 (下の「画面の出し方」) | ○ |
 | `scale_down` | `nearest`、`linear`、`area` | `area` | ホスト版だけ。画面を縮小して出すときの補間の仕方 (下の「画面の出し方」) | ○ |
-| `video_filter` | `scanline`、`curve`、`mask`、`cz-600de`、`cz-600db` を `,` で並べる。`none` | `none` | ブラウン管のように見せる効果と、モニタの枠 (同上) | ○ |
+| `video_filter` | `scanline`、`curve`、`mask`、`arcade_crt`、`cz-600de`、`cz-600db` を `,` で並べる。`none` | `none` | ブラウン管のように見せる効果と、モニタの枠 (同上) | ○ |
 | `osd` | `on`、`fps`、`off` | `on` | 画面の右上に fps、速さ、温度、IP アドレスなどを出す。ベアメタル版は余白が足りなければ `on` でも画面に重ねる。ホスト版は `fps` のときだけ重ねる | ○ |
+| `hdmi_mode` | `off`、`2560x1080`、`2880x1200`、`3840x1600` | `off` | ウルトラワイドのモニターに合わせた解像度で出す。Raspberry Pi 5 で、モニターを 1 台だけ HDMI0 につないだときに使える ([baremetal.md](docs/baremetal.md) の「ウルトラワイドのモニターに出す」) | - |
+| `hdmi_rate` | `off`、`auto` | `off` | `auto` で、HDMI の周期を X68000 の画面モードに合わせて切り替える。Raspberry Pi 5 では、モニターを 1 台だけ HDMI0 につないだときに使える ([baremetal.md](docs/baremetal.md) の「動いている最中に HDMI の周期を切り替える」) | - |
+| `vsync_lock` | `on`、`off` | `off` | HDMI の周期が X68000 とほぼ同じとき、画面を写すのを HDMI の vsync に合わせる。Raspberry Pi 5 で使える条件は `hdmi_rate` と同じ ([baremetal.md](docs/baremetal.md) の「`vsync_lock=on` のときの動き」) | - |
+| `usb_audio` | `on`、`off` | `off` | `on` で、USB DAC をつないでいる間、音を HDMI の代わりに USB DAC に出す。Raspberry Pi 4 / 400 / 5 だけ ([baremetal.md](docs/baremetal.md) の「USB DAC」) | - |
 | `render_core`、`sound_core` | `on`、`off` | `on` | `off` で画面 / 音の合成もコア 1 で行う | - |
 | `autotype` | 文字列 | なし | X68000 を動かし始めて `autotype_wait` 秒たったら打つ文字列 (`POST /type` と同じエスケープ。下の「起動の組み合わせ」) | ○ |
 | `autotype_wait` | `0`〜`600` | `10` | `autotype` を打つまでの秒数 (ホスト版は 1 秒を 55 フレームと数える) | ○ |
@@ -203,10 +211,14 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `scanline` | スキャンライン (元の 1 行から作る表示の行のうち、最後の 1 行を半分の明るさにする。縦 2 倍以上に拡大したときだけ) |
 | `curve` | たる型のゆがみ (四隅が内側に寄り、外は黒) と、四隅を暗くする |
 | `mask` | アパーチャーグリル (横 3 画素ごとの R、G、B の縦じま) と、横の少しのにじみ |
+| `arcade_crt` | 80 年代のアーケードのモニタのように、光の点と、明るい所のまわりに広がる光を出す。Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) のホスト版だけ。下の説明と [video.md](docs/video.md) を参照 |
 | `cz-600de` | モニタの枠 (グレー)。下の「モニタの枠」 |
 | `cz-600db` | モニタの枠 (黒) |
 
 `video_filter=scanline,curve,mask` のように `,` で並べる (順番は問わない)。`none` か空なら効果なし (既定)。知らない名前は飛ばして、知っている名前だけを使い、ログに `video_filter=scanline,foo: unknown names ignored` のように出す (後の版で名前が増えても、そのファイルを前の版で読めるように)。
+`arcade_crt` (設定メニューでは「Arcade CRT」) は、`scanline`、`curve`、`mask` とは一緒に掛けない (両方書いてあれば `arcade_crt` だけを掛ける)。モニタの枠とは一緒に使える。画面を並べて出しているとき (`stereo=sbs`) と、枠が元の画面より小さいときは掛けない。ベアメタル版では、枠が 1920x1200 の画素数を超えるときも掛けない。
+ほかの Raspberry Pi、x86 の Mac と PC (Windows、Linux)、aarch64 の Linux では、計算が 1 フレームの時間に収まらないので選べない。設定に書いてあっても `arcade_crt` は掛けず、ベアメタル版はログに知らせ、ホスト版は `video_filter=arcade_crt: too slow on this CPU; ignored` と出す。設定メニューでほかの項目を保存しても、`pix68k.cfg` の `arcade_crt` は消さない。
+
 X68000 の画面の中身は変えないので、`/screen.ppm`、`--screenshot`、ステートには入らない。右上の数字 (`osd=`) と左上のメッセージには掛けない。右上の数字と左上のメッセージは、`video_scale=` の枠の外の余白に置く (余白が足りないとき、ベアメタル版は X68000 の画面に重ねる。`full` には余白がない)。
 
 `aspect` と `full` の高さは、ベアメタル版では 1200 ラインまで (3840x2160 では `aspect` が 1600x1200、`full` が 2133x1200)。枠が元の画面より小さくなるとき (`pix68k_gpu_scale=2` でフレームバッファが 960x540 のときの 768 ドットの画面など) と、`pix68k_gpu_scale` の縦と横の倍率が違うときは、整数倍にする。
@@ -214,8 +226,8 @@ X68000 の画面の中身は変えないので、`/screen.ppm`、`--screenshot`�
 
 ホスト版も同じ枠でウィンドウの中に出す。既定は `aspect` で、ウィンドウに入る最大の 4:3 にする (既定の 768x512 のウィンドウなら 682x512)。`aspect` と `full` は、ウィンドウが X68000 の画面より小さくても縮めて出し、切らない (`integer` と `off` は、ベアメタル版と同じく真ん中を切り出す)。前の版のホスト版は、ウィンドウに入る最大の 3:2 に引き伸ばしていた (768x512 のウィンドウなら 768x512)。ウィンドウいっぱいに出すなら `full` にする。
 
-設定メニューでは Display のページ (Scale、Scanlines、Curve、Mask) で切り替え、すぐに見た目が変わる。主のページには `aspect + scanline,curve` のようにまとめて出す。
-Raspberry Pi 2 と Raspberry Pi 3 (Zero 2 W、3A+ は Pi 3 と同じ) では、`curve` と、`full` と `mask` の組は選べない (CPU で作るので、1 フレームの時間に収まらない)。`pix68k.cfg` に書いてあれば、`curve`、`mask` の順に外して選べる組み合わせにし、ログに出す。Raspberry Pi 4 / 5 ではどれも選べる。
+設定メニューでは Display のページ (Scale、Scanlines、Curve、Mask、Arcade CRT) で切り替え、すぐに見た目が変わる。主のページには `aspect + scanline,curve` のようにまとめて出す。
+Raspberry Pi 2 と Raspberry Pi 3 (Zero 2 W、3A+ は Pi 3 と同じ) では、`curve` と、`full` と `mask` の組は選べない (CPU で作るので、1 フレームの時間に収まらない)。`pix68k.cfg` に書いてあれば、`curve`、`mask` の順に外して選べる組み合わせにし、ログに出す。Raspberry Pi 4 / 5 では `scanline`、`curve`、`mask` をどの組み合わせでも選べる (`arcade_crt` は Raspberry Pi 5 だけ)。
 作り方と、かかる時間は [baremetal.md](docs/baremetal.md) の「画面の出し方」を参照。
 
 ##### モニタの枠 (`cz-600de`、`cz-600db`)
@@ -260,18 +272,18 @@ autotype_wait = 15
   ↑↓ (ゲームパッドは上下) で選び、Enter (ゲームパッドは A / B) で決める。`profile_wait=` 秒 (既定 5) 何も押さなければ、前回選んだものになる。
   何か押すと待つのをやめる (Shift などの修飾キーだけと、ゲームパッドの左右では止まらない。起動したときから押したままのゲームパッドのボタンも数えない)。組み合わせが 1 つもなければメニューは出さず、今までどおり `pix68k.cfg` で起動する。
   メニューを出すときは、その分 (`profile_wait=` 秒ほど) 起動が遅くなる。キーボードとゲームパッドのために USB の装置を X68000 を動かす前に探し、探し終えてから少なくとも 2 秒は待つ
-- **pix68k.cfg との重ね方**: 組み合わせを選んだときは、`pix68k.cfg` からは共通の項目 (`net`、`net_*`、`syslog`、`keyboard`、`cursor_numpad`、`hat`、
-  `video_filter`、`video_scale`、`scale_up`、`scale_down`、`osd`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`midi_usb_device`、`midi_usb_cable`、`midi_sync`、`midi_delay`、`write_back`、`boot_warn`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
+- **pix68k.cfg との重ね方**: 組み合わせを選んだときは、`pix68k.cfg` からは共通の項目 (`net`、`net_*`、`mdns`、`vnc`、`wifi`、`syslog`、`keyboard`、`cursor_numpad`、`hat`、`pad_log`、
+  `video_filter`、`video_scale`、`scale_up`、`scale_down`、`osd`、`osd_bars`、`usb_audio`、`vsync_lock`、`hdmi_rate`、`hdmi_mode`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`midi_usb_device`、`midi_usb_cable`、`midi_sync`、`midi_delay`、`write_back`、`boot_warn`、`experimental_usb_fdd_write`、`sram`、`sram_dir`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
   X68000 の構成 (CPU、メモリ、ディスク、拡張ボード、MIDI、`autotype`) は組み合わせのファイルだけから読む。書いていない項目は既定の値になる。
   `pix68k.cfg` の `fd0=` などが組み合わせに混ざらないようにするためで、`pix68k.cfg` に写して使っていた控えのファイルは、そのまま置けば写したときと同じ構成になる。
-  組み合わせのファイルに共通の項目を書けば、そちらを使う
+  組み合わせのファイルに共通の項目を書けば、そちらを使う。`hdmi_mode` だけは逆で、`pix68k.cfg` に書いてあれば (`off` でも) そちらを使う
 - **前回の選択**は `/pix68k/profile.sel` に名前を 1 行で書いて覚える。前と違うものを選んだときと、設定メニューか HTTP で頼まれたときだけ書く
 - **設定メニュー**: X68000 を動かしている間も、設定メニューの System のページの「Boot profile」で一覧から選んで再起動できる。[settings-menu.md](docs/settings-menu.md)
 - **autotype**: `autotype=` の文字列を、X68000 を動かし始めて `autotype_wait=` 秒 (既定 10) たったら打つ。書き方は HTTP の `POST /type` と同じ
   (`\n` は Enter、`\e` は ESC。`#` は注釈になるので書けない)。`pix68k.cfg` に書けば、組み合わせなしで起動したときに打つ
 - **HTTP**: `POST /reboot?profile=<名前>` で、`pix68k.cfg` を書き換えずにその組み合わせで再起動する (メニューは出さない)。[network-api.md](docs/network-api.md)
 - **設定メニューの「Save settings」**は、組み合わせで動いているときは、共通の項目を `pix68k.cfg` に、そのほかを組み合わせのファイルに書く (共通の項目でも、組み合わせのファイルにその行があれば組み合わせのファイルに書く)。ベアメタル版では「Save as new」を選ぶと、いまの設定で新しい組み合わせのファイルを作れる
-- ホスト版は `--profile <名前>` で、`--config` のファイルと同じディレクトリの `pix68k-<名前>.cfg` を同じように重ねて読む (メニューはない)
+- ホスト版は `--profile <名前>` で、`--config` のファイルと同じディレクトリの `pix68k-<名前>.cfg` を同じように重ねて読む。起動時のメニューは出さない。動かしている間は、設定メニューの「Boot profile」で切り替えられる ([option.md](docs/option.md))
 
 ### cmdline.txt (ベアメタル版)
 
@@ -321,7 +333,7 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
   USB キーボードは 4 台までいっしょに使える
 - Raspberry Pi 400: 本体のキーボードは、ラズベリーのキーを押している間ほかのキーを X68000 にしかないキーに置き換える (ラズベリー + 1〜5 が XF1〜XF5 など)。
   英語 (US) 版と日本語版は自動で見分ける (日本語版では 半角/全角 のキーが 全角 になる)。ほかの国の配列の Pi 400 は US 版として扱う
-- マウスとゲームパッド: USB マウスは X68000 のマウス、USB ゲームパッドはジョイスティック 1、2 になる。
+- マウスとゲームパッド: USB マウスは X68000 のマウス、USB ゲームパッドはジョイスティック 1、2 になる。DualShock 4 と DualSense のタッチパッドも、X68000 のマウスになる。
   `joy1=cyber` / `joy2=cyber` で、そのポートをサイバースティックのアナログモードにし、ゲームパッドの右スティック (スロットルは左スティックの上下など) で操作する ([docs/cyberstick.md](docs/cyberstick.md))。
   ゲームパッドの Start と Select を同時に押すと、X68000 をリセットする (設定メニューの Reset と同じ。ベアメタル版では、Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S と PCEngine PAD) か、`pads.txt` に Start と Select を割り当てたゲームパッドで使える。`pads.txt` は設定メニューの Gamepad setup で作れる ([docs/settings-menu.md](docs/settings-menu.md)))
   ホスト版では、ウィンドウの中を左クリックするとマウスを取り込み、中ボタンのクリックか Ctrl + Alt で戻す ([build-and-test.md](docs/build-and-test.md))
@@ -413,7 +425,8 @@ cmake --build build/libretro --target pix68k_libretro libretro_api_test libretro
 ctest --test-dir build/libretro -R '^libretro_' --output-on-failure
 ```
 
-SDL2 は不要。出力は macOS では `pix68k_libretro.dylib`、Linux では `pix68k_libretro.so`。
+SDL2 は不要。出力は macOS では `pix68k_libretro.dylib`、Linux では `pix68k_libretro.so`、
+Windows (MSYS2 の UCRT64) では `pix68k_libretro.dll` (MSYS2 の DLL がなくても読み込める)。
 `PIX68K_HOST=ON` と併用すれば SDL2 版も作れる。RetroArch の「コアをロード」から読み込むか、
 `retroarch -L build/libretro/pix68k_libretro.so disk.xdf` で起動する (macOS では `.dylib`)。
 一緒にできる `pix68k_libretro.info` を RetroArch の「コア情報」のディレクトリに置くと、名前と必要な ROM が表示される。
@@ -469,6 +482,7 @@ RetroPie 用の独立モジュールと導入手順は [retropie/README.md](retr
 | [keyboard.md](docs/keyboard.md) | USB キーボード、Ctrl + Alt + Delete、Raspberry Pi 400 のキーボードのキーの置き換え |
 | [network-api.md](docs/network-api.md) | ネットワークの口 (HTTP と syslog) |
 | [x68030.md](docs/x68030.md) | X68030 (68030 と 68882) |
+| [yac68k-cpu32.md](docs/yac68k-cpu32.md) | X68030 と 060turbo の CPU を yac68k で動かす設定 |
 | [fpu.md](docs/fpu.md) | FPU (68882 と 68060 の内蔵 FPU) の作り、資料にない所の決め方、試験 |
 | [060turbo.md](docs/060turbo.md) | 060turbo (68060)、68060 のサイクル数、本体のバス、最高速モード |
 | [disks-and-scsi.md](docs/disks-and-scsi.md) | SASI の HD のイメージの作り方、増設メモリ、外付け SCSI ボード、CD-ROM、ディスクの書き戻し |

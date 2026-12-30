@@ -245,6 +245,7 @@ int CKernel::RunBootMenu(const platform::ProfileList& list, int initial) {
                                         platform::PadStartFilter(CLOCKHZ * 3 / 10)};
     for (auto& p : pads) p.start(CTimer::GetClockTicks64());
     int shownSeconds = -2, shownCursor = -1, shownAsk = 0, row = -1;
+    PauseHdmiGuard(); // ここで電源を切られても、起動の途中で止まったと数えない
     while (row < 0) {
         UpdateUsbDevices();
         KeepAlive();
@@ -252,6 +253,14 @@ int CKernel::RunBootMenu(const platform::ProfileList& list, int initial) {
             m_Logger.Write(FromProfile, LogNotice, "restarting (Ctrl+Alt+Delete)");
             if (m_DeploySeconds != 0) FinishDeploy(false);
             PrepareRestart(); // 試している更新なら本採用にする (HTTP のサーバはまだ動いていないので、ほかの更新のタスクはない)
+            RestoreHdmiMode();
+            reboot();
+        }
+        if (m_HdmiRevert.due(CTimer::GetClockTicks64())) { // hdmi_mode= が映っていない (RunMachine() と同じ。まだ書き戻すものはない)
+            m_Logger.Write(FromProfile, LogWarning, "hdmi_mode: not confirmed in time; restarting");
+            if (m_DeploySeconds != 0) FinishDeploy(false);
+            PrepareRestart();
+            RestoreHdmiMode();
             reboot();
         }
         for (int u; row < 0 && (u = PopMenuKey()) >= 0;) row = menu.key((u8)u);
@@ -272,6 +281,7 @@ int CKernel::RunBootMenu(const platform::ProfileList& list, int initial) {
             if (RollBack(msg)) {
                 m_Logger.Write(FromProfile, LogNotice, "restarting (%s)", buf);
                 if (m_DeploySeconds != 0) FinishDeploy(false);
+                RestoreHdmiMode();
                 reboot();
             }
             menu.setRollback(rollbackVersion());
@@ -290,6 +300,7 @@ int CKernel::RunBootMenu(const platform::ProfileList& list, int initial) {
         }
         if (row < 0) IdleUntil(CTimer::GetClockTicks64() + CLOCKHZ / 100);
     }
+    ResumeHdmiGuard();
     m_Logger.Write(FromProfile, LogNotice, "chosen: %s%s", menu.rowName(row), menu.waiting() ? " (timeout)" : "");
     // 決めるのに押したキー (Enter) とボタンを離すまで待つ (X68000 に送らないように。長くても 2 秒)。
     // m_BootPadBits はメニューの間だけ更新されるので、待ち終わるまで m_BootMenuActive を下ろさない

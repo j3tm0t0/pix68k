@@ -69,6 +69,8 @@ public:
     // 実体は 512x512 ワード。CPU からの見え方は CRTC R20 のメモリモード (色数と 1024 モード) で変わる (gvram.cpp)
     uint8_t gvramRead(uint32_t offset) const;
     void gvramWrite(uint32_t offset, uint8_t v);
+    // ワードの書き込み。offset は偶数。結果も journal の記録も、上位、下位の順に gvramWrite() を 2 回呼ぶのと同じ
+    void gvramWrite16(uint32_t offset, uint16_t v);
     // 実体のワード (i = y * 512 + x)
     uint16_t gvramWord(uint32_t i) const { return gvram_[i & (GVRAM_SIZE / 2 - 1)]; }
     // 実体の先頭 (512x512 ワード。y * 512 + x の順)

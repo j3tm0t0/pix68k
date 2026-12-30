@@ -1076,7 +1076,7 @@ void testResample() {
     m.open(running, saved);
     if (!moveTo(m, "Display")) return;
     m.key(mk::ENTER);
-    static const char* const kRows[] = {"Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", "Back"};
+    static const char* const kRows[] = {"Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", PIX68K_ARCADE_CRT_LABEL, "Back"};
     for (const char* row : kRows) {
         CHECK_EQ(strcmp(m.currentLabel(), row), 0);
         m.key(mk::DOWN);
@@ -1124,8 +1124,9 @@ void testScale() {
     // pi3 なら curve と、full + mask を選べない (試験用の決まり)
     struct VideoHost : FakeHost {
         int scale = -1, filter = -1, calls = 0;
-        bool pi3 = false;
+        bool pi3 = false, arcade = true;
         bool hasVideo() const override { return true; }
+        bool hasArcadeCrt() const override { return arcade; }
         bool videoAllowed(int sc, int f) const override {
             return !pi3 || ((f & CRT_CURVE) == 0 && !(sc == VIDEO_SCALE_FULL && (f & CRT_MASK)));
         }
@@ -1135,6 +1136,49 @@ void testScale() {
             calls++;
         }
     } vh;
+    // CRT_ARCADE を選べない機種 (Pi 3 / 4) で、設定に arcade_crt がある: 写すときだけ外す。ほかの項目は変えられ、
+    // 保存しても arcade_crt は消えない (baremetal/kernel.h の videoAllowed() と videoChanged()、StartCrt() と同じ決まり)
+    {
+        struct NoArcadeHost : FakeHost {
+            int filter = -1, drawn = -1;
+            bool hasVideo() const override { return true; }
+            bool hasArcadeCrt() const override { return false; }
+            bool videoAllowed(int sc, int f) const override {
+                const int d = videoFilterDrawn(f, false);
+                return (d & CRT_ARCADE) == 0 && videoAllowedPi3(sc, d);
+            }
+            void videoChanged(int, int f) override {
+                filter = f;
+                drawn = videoFilterDrawn(f, false);
+            }
+        } nh;
+        Settings file;
+        CHECK_EQ((int)applySetting(file, "video_filter", "scanline,curve," PIX68K_ARCADE_CRT_VALUE), (int)SettingResult::OK);
+        Settings run = file;
+        run.videoFilter = videoFilterKept(file.videoFilter, CRT_SCANLINE); // StartCrt() が arcade_crt と curve を外した
+        CHECK_EQ(run.videoFilter, (int)(CRT_SCANLINE | CRT_ARCADE));
+        CHECK_EQ(videoFilterKept(CRT_CURVE, 0), 0);
+        CHECK_EQ(videoFilterDrawn(CRT_ARCADE | CRT_MASK, true), (int)(CRT_ARCADE | CRT_MASK));
+        Menu m(nh);
+        char b[64];
+        m.open(run, file);
+        moveTo(m, "Display");
+        m.key(mk::ENTER);
+        moveTo(m, "Scale");
+        const int before = m.pending().videoScale;
+        m.key(mk::RIGHT);
+        CHECK_EQ(m.pending().videoScale != before, 1);
+        moveTo(m, "Mask");
+        m.key(mk::RIGHT);
+        CHECK_EQ(nh.drawn & CRT_ARCADE, 0);
+        CHECK_EQ(m.pending().videoFilter & CRT_ARCADE, (int)CRT_ARCADE);
+        moveTo(m, "Scanlines");
+        m.key(mk::LEFT);
+        CHECK_EQ(nh.filter & CRT_ARCADE, (int)CRT_ARCADE);
+        // 保存するときに書く値
+        formatSetting(m.pending(), *findSettingKey("video_filter"), b, sizeof b);
+        CHECK_EQ(strstr(b, PIX68K_ARCADE_CRT_VALUE) != nullptr, 1);
+    }
     Menu ms(vh);
     Settings running, saved;
     running.videoScale = VIDEO_SCALE_OFF; // メニューで off にしたが、保存していない
@@ -1149,8 +1193,8 @@ void testScale() {
     if (moveTo(ms, "Display")) {
         CHECK_EQ(strcmp(ms.currentValue(buf, sizeof buf), "off"), 0);
         ms.key(mk::ENTER);
-        static const char* const kRows[] = {"Scale", "Scanlines", "Curve", "Mask", "Back"};
-        for (int i = 0; i < 5; i++) {
+        static const char* const kRows[] = {"Scale", "Scanlines", "Curve", "Mask", PIX68K_ARCADE_CRT_LABEL, "Back"};
+        for (int i = 0; i < 6; i++) {
             CHECK_EQ(strcmp(ms.currentLabel(), kRows[i]), 0);
             ms.key(mk::DOWN);
         }
@@ -1187,6 +1231,36 @@ void testScale() {
         ms.key(mk::LEFT);
         CHECK_EQ(vh.filter, (int)(CRT_CURVE | CRT_MASK));
         CHECK_EQ(vh.calls, 11);
+        // CRT_ARCADE とほかの 3 つは、on にしたほうだけが残る
+        moveTo(ms, PIX68K_ARCADE_CRT_LABEL);
+        ms.key(mk::RIGHT);
+        CHECK_EQ(vh.filter, (int)CRT_ARCADE);
+        CHECK_EQ(strcmp(ms.currentValue(buf, sizeof buf), "on"), 0);
+        ms.key(mk::ESC);
+        CHECK_EQ(strcmp(ms.currentValue(buf, sizeof buf), "integer + " PIX68K_ARCADE_CRT_LABEL), 0);
+        ms.key(mk::ENTER);
+        // 選べない環境では項目を出さず、設定にあっても名前を出さない
+        vh.arcade = false;
+        for (int i = 0; i < 12; i++) {
+            ms.key(mk::DOWN);
+            CHECK_EQ(strcmp(ms.currentLabel(), PIX68K_ARCADE_CRT_LABEL) != 0, 1);
+        }
+        ms.key(mk::ESC);
+        CHECK_EQ(strcmp(ms.currentValue(buf, sizeof buf), "integer"), 0);
+        ms.key(mk::ENTER);
+        moveTo(ms, "Curve"); // ほかの効果を変えても、設定の CRT_ARCADE は消さない
+        ms.key(mk::RIGHT);
+        CHECK_EQ(vh.filter, (int)(CRT_ARCADE | CRT_CURVE));
+        ms.key(mk::LEFT);
+        CHECK_EQ(vh.filter, (int)CRT_ARCADE);
+        vh.arcade = true;
+        moveTo(ms, "Curve");
+        ms.key(mk::RIGHT);
+        CHECK_EQ(vh.filter, (int)CRT_CURVE);
+        moveTo(ms, "Mask");
+        ms.key(mk::RIGHT);
+        CHECK_EQ(vh.filter, (int)(CRT_CURVE | CRT_MASK));
+        vh.calls = 11;
         // Esc で主のページの Display に戻る。値はまとめて出す
         ms.key(mk::ESC);
         CHECK_EQ(ms.isOpen(), 1);
@@ -1262,8 +1336,8 @@ void testScale() {
         running.videoFilter = CRT_SCANLINE;
         mb.open(running, saved);
         if (openDisplay(mb)) {
-            static const char* const kRows[] = {"Scale", "Scanlines", "Curve", "Mask", "Bezel", "Back"};
-            for (int i = 0; i < 6; i++) {
+            static const char* const kRows[] = {"Scale", "Scanlines", "Curve", "Mask", PIX68K_ARCADE_CRT_LABEL, "Bezel", "Back"};
+            for (int i = 0; i < 7; i++) {
                 CHECK_EQ(strcmp(mb.currentLabel(), kRows[i]), 0);
                 mb.key(mk::DOWN);
             }
@@ -1537,6 +1611,8 @@ void testUsbAudio() {
         n.buildView(view);
         CHECK_EQ(ph.on, 1);
         CHECK_EQ(menuIconFor(view.rows[1].item) != MenuIcon::NONE, 1);
+        // Display のページの項目は、どれもアイコンを持つ
+        for (int it = Menu::I_SCALE; it <= Menu::I_DISPLAY_BACK; it++) CHECK_EQ(menuIconFor(it) != MenuIcon::NONE, 1);
         CHECK_EQ(strcmp(view.rows[1].label, "USB audio"), 0);
         CHECK_EQ(strcmp(view.rows[1].value, "on"), 0);
         CHECK_EQ(view.rows[1].adjustable && view.rows[1].selected, 1);
@@ -5235,7 +5311,7 @@ void testClassicOrder() {
     static const char* const kBoards[] = {"FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "Sprite RAM", "Back", nullptr};
     static const char* const kBoardsUsb[] = {"FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "MIDI device", "Sprite RAM", "Back", nullptr};
     static const char* const kJoystick[] = {"Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Cursor keys as numpad", "Gamepad setup", "Back", nullptr};
-    static const char* const kDisplay[] = {"Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", "Bezel", "Back", nullptr};
+    static const char* const kDisplay[] = {"Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", PIX68K_ARCADE_CRT_LABEL, "Bezel", "Back", nullptr};
     static const char* const kMixer[] = {"OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back", nullptr};
     static const struct {
         const char* open;

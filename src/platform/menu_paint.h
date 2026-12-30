@@ -63,6 +63,7 @@ inline MenuIcon menuIconFor(int item) {
     case M::I_SCANLINE: return MenuIcon::SCANLINE;
     case M::I_CURVE: return MenuIcon::CURVE;
     case M::I_MASK: return MenuIcon::MASK;
+    case M::I_ARCADE_CRT: return MenuIcon::ARCADE;
     case M::I_BEZEL: return MenuIcon::FRAME;
     case M::I_OSD: case M::I_OSD_BARS: return MenuIcon::OSD;
     case M::I_MIXER: return MenuIcon::MIXER;

@@ -103,6 +103,8 @@ public:
     virtual void netSpinUs(unsigned us) = 0;                // us マイクロ秒、空回りで待つ (待った時間として数える。#239)
     // withMenu: 設定メニューを開いていれば、メニューを重ねた画面を写す (メニューには SSID が出るので、トークンを
     // 確かめた要求だけ。#449)
+    // メニューを重ねた画面 (withMenu) を写すのに要るバイト数 (hdmi_mode= の画面は大きい)
+    virtual unsigned netMenuScreenBytes() { return 2048u * 1024u * 3u; }
     virtual bool netSnapshotScreen(u8* rgb, unsigned capacity, int& width, int& height, bool withMenu = false) = 0;
     virtual bool netSnapshotTs6bga(u8* rgb, unsigned capacity, int& width, int& height, bool output) = 0;
     // ドライブ drive に、実物のフロッピーディスクドライブ (USB-FDD) から読んだディスクが入っていれば、そのイメージを

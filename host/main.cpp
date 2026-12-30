@@ -9,6 +9,8 @@
 //   --frames N       X68000 の N フレーム分動かしたら終わる (CI 用。SDL_VIDEODRIVER=dummy と組み合わせる)
 //   --no-wait        実時間に合わせず、できるだけ速く動かす
 //   --sram FILE      SRAM の保存先 (既定 ~/.cache/pix68k/sram.dat)。起動時に読み、書き換えられていたら終了時に書く
+//   --sram-dir DIR   SRAM の保存先のディレクトリ。ファイル名は CPU ごと (sram.dat、sram30.dat、sram060.dat)。--sram が勝つ。
+//                    設定ファイルの sram= と sram_dir= でも指定できる (コマンドラインが優先)
 //   --no-sram        SRAM のファイルを読み書きしない
 //   --no-boot-warn   SRAM からの起動と、FD のブートセクタの書き換えを知らせない (設定ファイルの boot_warn=off)
 //   --screenshot F   終了時の画面を PPM で書き出す
@@ -73,13 +75,16 @@
 //   --fullscreen     枠なしのフルスクリーンで起動する (Alt + Enter で切り替え)
 //   --video-scale S / --video-filter F / --osd M / --cyber-usb-deadzone N / --fuk-lead US
 //                    設定ファイルの video_scale= / video_filter= / osd= / cyber_usb_deadzone= / fuk_lead= と同じ値
+//   --cpu32-core C   68030 / 68060 のコア (設定ファイルの cpu32_core= と同じ値。prev (既定) か yac68k)
+//   --cpu060-wait W  yac68k の 68060 のバスの時間 (設定ファイルの cpu060_wait= と同じ値。estimate (既定)、none、
+//                    ns の値 7 つを , で区切ったもの)
 //   --boot-warn / --fpu  設定ファイルの boot_warn=off / fpu030=off を打ち消す (--no-boot-warn、--no-fpu の反対)
 //   --scale-up F     画面を拡大して出すときの補間 (設定ファイルの scale_up=)。nearest (最近傍)、linear (バイリニア)、
 //                    sharp (最近傍で整数倍に広げてからバイリニア。既定)
 //   --scale-down F   画面を縮小して出すときの補間 (設定ファイルの scale_down=)。nearest、linear、area (CPU の面積平均。既定)
 //   --stereo-swap    左右の目を入れ替える (設定ファイルの stereo_swap=on。--no-stereo-swap で打ち消す)
 //   --neptune        ネットワークボード Neptune-X (NE2000 互換、$ECE000) をつなぐ (--no-neptune で外す)
-//   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME、nat (Windows 版を除く)。host_ether.h)。--neptune も付けたことになる
+//   --neptune-link L フレームの送受信の先 (echo (既定)、loopback、pcap:IF、tap:NAME、nat。host_ether.h)。--neptune も付けたことになる
 //   --neptune-mac M  ボードの MAC アドレス (既定 02:68:6b:00:00:01)
 //   --rs232c SPEC    RS-232C (SCC のチャネル A) の相手 (設定ファイルの rs232c=)。tcp:PORT で 127.0.0.1 の PORT に待ち受け、
 //                    tcp:ADDR:PORT で ADDR に待ち受ける。off (既定) はつながない (host_serial.h)
@@ -146,6 +151,7 @@
 //                    (ネットワーク、画面の出し方など) に重ねて読む (platform/boot_profile.h。ベアメタル版の起動時の
 //                    メニューで選ぶのと同じ)。autotype= があれば --type / --type-after (autotype_wait= 秒を 55 フレーム / 秒で
 //                    数える) にする。メニューの「Save settings」は、共通の項目を --config に、そのほかを pix68k-NAME.cfg に書く
+//                    組み合わせはメニューの「Boot profile」でも切り替えられる
 //   --image-dir DIR  メニューでディスクのイメージを選ぶディレクトリ (既定は --config のディレクトリ、
 //                    なければ ~/.cache/pix68k/disk)
 //   --state-dir DIR  ステートのファイル (state0.p68 から state9.p68) の場所 (既定 ~/.cache/pix68k)
@@ -172,6 +178,7 @@
 #include <io.h>
 #include <stdlib.h>
 extern "C" __declspec(dllimport) int __stdcall MoveFileExA(const char*, const char*, unsigned long);
+extern "C" __declspec(dllimport) unsigned long __stdcall GetFileAttributesA(const char*);
 extern "C" __declspec(dllimport) unsigned __stdcall GetConsoleOutputCP(void);
 extern "C" __declspec(dllimport) int __stdcall SetConsoleOutputCP(unsigned);
 static inline int fsync(int fd) { return _commit(fd); }
@@ -207,6 +214,7 @@ static inline char* realpath(const char* p, char* out) {
 
 #include <functional>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -221,6 +229,7 @@ static inline char* realpath(const char* p, char* out) {
 #include "window_icon.h"
 
 #include "platform/crt_effect.h"
+#include "platform/crt_arcade.h"
 #include "platform/cyber_usb.h"
 #include "platform/input_map.h"
 #include "platform/boot_profile.h"
@@ -246,7 +255,11 @@ static inline char* realpath(const char* p, char* out) {
 #include "platform/stereo_sbs.h"
 #include "platform/wav_file.h"
 #include "platform/test_pattern.h"
+#include "platform/touch_mouse.h"
 #include "x68k/machine.h"
+#ifndef PIX68K_NO_CPU020
+#include "yac68k/m68060.h"
+#endif
 #include "x68k/max_speed.h"
 #include "x68k/render.h"
 #include "x68k/sram_file.h"
@@ -363,7 +376,8 @@ public:
     // モニタの枠 (cz-600de、cz-600db) はホスト版では使わない (起動するときにログで知らせる)
     void setVideo(int scale, int filter) {
         scale_ = scale;
-        crt_ = filter & platform::CRT_EFFECT_BITS;
+        arcadeCrt_ = platform::kArcadeCrtOnHost && (filter & platform::CRT_ARCADE) != 0;
+        crt_ = arcadeCrt_ ? 0 : filter & platform::CRT_EFFECT_BITS; // arcade_crt とほかの効果は一緒に掛けない
     }
     // 拡大と縮小の補間の仕方 (scale_up= と scale_down= の platform::Resample)。次の present() から使う
     void setScaleFilter(int up, int down) {
@@ -654,19 +668,41 @@ private:
         }
     }
 
+    // video_filter=arcade_crt (platform/crt_arcade.h) の表を用意する。作れなければ (縮めて出すとき、メモリが足りないときなど) false (効果なしで描く)
+    bool buildArcadeCrt(int sw, int sh, int cw, int ch) {
+        if (cw > arcadeCrtMap_.maxW || ch > arcadeCrtMap_.maxH || sw > arcadeCrtMap_.maxSrcW) {
+            const uint32_t serial = arcadeCrtMap_.serial;
+            arcadeCrtMap_ = platform::ArcadeCrtMap();
+            arcadeCrtMap_.serial = serial; // 番号は戻さない (同じ番号は同じ表のこと)
+            arcadeCrtMem_.reset(new (std::nothrow) uint64_t[platform::arcadeCrtBytes(cw, ch, sw) / 8 + 1]);
+            arcadeCrtLine_.reset(new (std::nothrow) uint32_t[(size_t)cw + 8]);
+            if (!arcadeCrtMem_ || !arcadeCrtLine_) return false;
+            platform::arcadeCrtInit(arcadeCrtMap_, arcadeCrtMem_.get(), cw, ch, sw);
+        }
+        if (!arcadeCrtShownMem_) {
+            arcadeCrtShownMem_.reset(new (std::nothrow) uint64_t[platform::arcadeCrtShownBytes(platform::kCrtMaxSrc) / 8 + 1]);
+            if (!arcadeCrtShownMem_) return false;
+            platform::arcadeCrtShownInit(arcadeCrtShown_, arcadeCrtShownMem_.get(), platform::kCrtMaxSrc);
+        }
+        if (!arcadeCrtMap_.tried(sw, sh, cw, ch)) platform::arcadeCrtBuild(arcadeCrtMap_, sw, sh, cw, ch);
+        return arcadeCrtMap_.valid;
+    }
+
     // 効果 (video_filter=) を掛けた絵を、表 (frame_.cw x frame_.ch) の大きさで CPU で作り、SDL に絵の大きさまで拡大させて
     // 描く (ベアメタル版と同じ platform/crt_effect.h)。掛けなかったら (効果がない、表を作れない) false を返す。
     // X68000 の画面 (pixels) は変えない (--screenshot とステートには入らない)。右上の数字と左上のメッセージはこのあとに
     // 描くので、ゆがまない
     bool presentCrt(const uint32_t* pixels, int pitch) {
         const int crt = stereo_ ? crt_ & ~platform::CRT_CURVE : crt_; // 並べた絵にはゆがみを掛けない
-        if (crt <= platform::CRT_OFF || crt >= platform::CRT_PRESET_COUNT) return false;
+        const bool arcade = arcadeCrt_ && !stereo_; // 並べた絵には掛けない (左右の目の絵に、もう一方の光が広がるため)
+        if (!arcade && (crt <= platform::CRT_OFF || crt >= platform::CRT_PRESET_COUNT)) return false;
         const platform::FrameScale& fs = frame_.s;
         const int cw = frame_.cw, ch = frame_.ch;
         if (cw == 0) return false;
+        if (arcade && !buildArcadeCrt(fs.srcW, fs.srcH, cw, ch)) return false;
         // 表の大きさで描くか (1 画素が 1 画素)、SDL に拡大させるか
         const bool scaled = cw != fs.dstW || ch != fs.dstH;
-        if (!crtMap_.tried(crt, fs.srcW, fs.srcH, cw, ch)) {
+        if (!arcade && !crtMap_.tried(crt, fs.srcW, fs.srcH, cw, ch)) {
             if (cw > crtMap_.maxW || ch > crtMap_.maxH) {
                 crtMem_.assign(platform::crtMapBytes(cw, ch) / 4 + 1, 0);
                 platform::crtMapInit(crtMap_, crtMem_.data(), cw, ch);
@@ -675,7 +711,7 @@ private:
             }
             platform::crtBuildMap(crtMap_, crt, fs.srcW, fs.srcH, cw, ch);
         }
-        if (!crtMap_.valid) return false;
+        if (!arcade && !crtMap_.valid) return false;
         if (!crtTexture_ || crtTexW_ != cw || crtTexH_ != ch) {
             if (crtTexture_) SDL_DestroyTexture(crtTexture_);
             crtTexture_ = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, cw, ch);
@@ -689,7 +725,16 @@ private:
         int texPitch = 0;
         if (SDL_LockTexture(crtTexture_, nullptr, &tex, &texPitch) != 0) return false;
         const uint32_t* src = pixels + (size_t)fs.srcY * pitch + fs.srcX;
-        for (int y = 0; y < ch; y++) {
+        if (arcade) {
+            platform::FrameScale gs; // テクスチャの中の置き方 (左上から、表の大きさ)
+            gs.kx = gs.ky = 0;
+            gs.srcW = fs.srcW;
+            gs.srcH = fs.srcH;
+            gs.dstW = cw;
+            gs.dstH = ch;
+            platform::presentArcadeCrt(src, pitch, (uint8_t*)tex, (size_t)texPitch, gs, arcadeCrtMap_, arcadeCrtShown_, arcadeCrtLine_.get());
+        }
+        for (int y = 0; !arcade && y < ch; y++) {
             const uint32_t* line = platform::crtRenderRow(crtMap_, src, pitch, y, crtLine_[0].data(), crtLine_[1].data());
             memcpy((uint8_t*)tex + (size_t)y * texPitch, line, (size_t)cw * 4);
         }
@@ -808,6 +853,11 @@ private:
     std::vector<uint16_t> shrinkTmp_;
     std::vector<uint32_t> shrinkSum_;
     platform::CrtMap crtMap_;
+    bool arcadeCrt_ = false;
+    platform::ArcadeCrtMap arcadeCrtMap_;
+    platform::ArcadeCrtShown arcadeCrtShown_;
+    std::unique_ptr<uint64_t[]> arcadeCrtMem_, arcadeCrtShownMem_;
+    std::unique_ptr<uint32_t[]> arcadeCrtLine_;
     std::vector<uint32_t> crtMem_, crtLine_[2];
     platform::OsdRect osdRect_; // 最後に描いた右上の数字の場所 (描かなければ w = 0)
     const platform::MixerView* mixer_ = nullptr;
@@ -896,13 +946,14 @@ public:
                 break;
             case SDL_MOUSEMOTION:
                 if (captured_ && !mixerOpen() && (e.motion.xrel || e.motion.yrel))
-                    sink_.onMouse(e.motion.xrel, e.motion.yrel, mouseMask_.report(buttons_, false));
+                    sink_.onMouse(e.motion.xrel, e.motion.yrel, mouseButtons_.set(MouseButtons::USB, mouseMask_.report(buttons_, false)));
                 break;
             case SDL_MOUSEBUTTONDOWN:
             case SDL_MOUSEBUTTONUP: mouseButton(e.button); break;
             case SDL_WINDOWEVENT:
                 if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                     setCapture(false);
+                    releaseMouse(); // フォーカスのない間は、タッチパッドを離したことが届かない
                     // SDL は、フォーカスを失うときに、押しているキーの SDL_KEYUP をこのイベントの前に出すので、ふつうは残っていない。
                     // 残っていれば、ここで離す (cursorNumpad_ が覚えている押したキーも、これで空になる)
                     releaseSentKeys();
@@ -925,6 +976,7 @@ public:
                     if (pads_[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) == e.cbutton.which &&
                         e.cbutton.button < 32 && !cyberUsb_[i])
                         padTap_[i] |= 1u << e.cbutton.button;
+                touchButton(e.cbutton);
                 updateJoysticks();
                 break;
             case SDL_JOYBUTTONDOWN:
@@ -959,7 +1011,10 @@ public:
                 }
                 updateJoysticks();
                 break;
-            case SDL_CONTROLLERBUTTONUP: updateJoysticks(); break;
+            case SDL_CONTROLLERBUTTONUP:
+                touchButton(e.cbutton);
+                updateJoysticks();
+                break;
 #if SDL_VERSION_ATLEAST(2, 0, 14)
             case SDL_CONTROLLERTOUCHPADDOWN:
             case SDL_CONTROLLERTOUCHPADUP:
@@ -967,6 +1022,18 @@ public:
                 // タッチパッドのスロットル (DualShock 4 など): 1 本目の指を前後に動かした分だけ動かす (離しても残る)。
                 // まとめて届いたイベントも、1 つずつ順に渡す (いまの指の位置を読み直すと、途中の動きや離したことを落とす)
                 // 設定メニューやミキサーを開いている間は動かさない (触れていても、離したものとして扱う)
+                // サイバースティックでないポートでは、X68000 のマウスを動かす (2 本目の指も見る。#757)
+                if (e.ctouchpad.touchpad == 0 && e.ctouchpad.finger >= 0 && e.ctouchpad.finger < 2)
+                    for (int i = 0; i < 2; i++) {
+                        if (!pads_[i] || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) != e.ctouchpad.which) continue;
+                        // SDL は、幅も高さも 0 から 1 で渡す。縦の刻みを横に合わせる
+                        const int height = SDL_GameControllerGetType(pads_[i]) == SDL_CONTROLLER_TYPE_PS4 ? 942 : 1080;
+                        touchEvents_[i].finger(e.ctouchpad.finger, e.type != SDL_CONTROLLERTOUCHPADUP,
+                                               e.type == SDL_CONTROLLERTOUCHPADDOWN,
+                                               (int)(e.ctouchpad.x * (platform::TouchMouse::WIDTH - 1)),
+                                               (int)(e.ctouchpad.y * (height - 1)),
+                                               [&](const platform::TouchMouse::Finger* f, bool click) { updateTouchMouse(i, f, click); });
+                    }
                 if (e.ctouchpad.touchpad == 0 && e.ctouchpad.finger == 0) {
                     for (int i = 0; i < 2; i++) {
                         if (!pads_[i] || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) != e.ctouchpad.which) continue;
@@ -981,6 +1048,7 @@ public:
             }
         }
         commitCyberUsbTaps();
+        tickTouchMouse();
         repeatPadMenuKey();
         return quit;
     }
@@ -1111,6 +1179,7 @@ public:
     // ゲームコントローラの Start + Select (Back) を押したときに呼ぶもの (X68000 のリセット)
     void setPadReset(std::function<void()> onReset) { onPadReset_ = onReset; }
     // Alt + Enter を押したときに呼ぶもの (フルスクリーンの切り替え)。このキーは X68000 に送らない
+    void setMousePackets(std::function<uint32_t()> f) { mousePackets_ = std::move(f); }
     void setFullscreenToggle(std::function<void()> onToggle) { onFullscreen_ = onToggle; }
 
 private:
@@ -1140,7 +1209,7 @@ private:
     // ミキサーを開く: メニューと同じく、押しているものをすべて離したことにする。マウスは捕まえたまま
     void openMixer() {
         releaseKeys();
-        if (captured_ && buttons_) sink_.onMouse(0, 0, 0);
+        releaseMouse();
         mixerLastKey_ = 0;
         mixer_->open();
         updateJoysticks();
@@ -1150,8 +1219,40 @@ private:
     void openMenu() {
         releaseKeys();
         setCapture(false);
+        releaseMouse();
         if (onOpen_) onOpen_();
         updateJoysticks();
+    }
+    // どのマウスのボタンも離したことにする。タッチパッドを押し込んだままなら、一度離すまで押したことにしない
+    void releaseMouse() {
+        for (platform::TouchEvents& t : touchEvents_) t.cancel();
+        for (platform::TouchMouse& t : touchMouse_) t.release();
+        touchPacer_.clear();
+        if (!mouseButtons_.all()) return;
+        mouseButtons_.clear();
+        sink_.onMouse(0, 0, 0);
+    }
+    // タッチパッドを X68000 のマウスにする (サイバースティックでないポート。#757)
+    void updateTouchMouse(int i, const platform::TouchMouse::Finger* fingers, bool click) {
+        const bool blocked = inputToMenu();
+        const platform::TouchMouse::Move m = touchMouse_[i].update(fingers, click, blocked || cyber_[i]);
+        if (blocked) return;
+        touchPacer_.take(i, m, blocked);
+        pumpTouchMouse();
+    }
+    // ためた動きとボタンのうち、いま送れる分を送る。前に送った分は、X68000 のマウスが次のパケットを作れば届いている
+    void pumpTouchMouse() {
+        touchPacer_.pump(mousePackets_ && mousePackets_() != touchPackets_, mouseReading_.reading(), [this](int dx, int dy, uint8_t buttons) {
+            sink_.onMouse(dx, dy, mouseButtons_.set(MouseButtons::TOUCH, buttons));
+            if (mousePackets_) touchPackets_ = mousePackets_();
+        });
+    }
+    // 届いたイベントを処理し終えたら (1 フレームに 1 回)、待っていた押し込みと、ためた動きの続きを渡す
+    void tickTouchMouse() {
+        if (mousePackets_) mouseReading_.frame(mousePackets_());
+        for (int i = 0; i < 2; i++)
+            touchEvents_[i].tick([&](const platform::TouchMouse::Finger* f, bool click) { updateTouchMouse(i, f, click); });
+        pumpTouchMouse();
     }
     void releaseKeys() {
         releaseSentKeys();
@@ -1180,6 +1281,19 @@ private:
         else sent_[u >> 3] &= (uint8_t)~(1u << (u & 7));
     }
 
+    // タッチパッドの押し込み (押して離すのが同じ poll() に収まっても、1 回ずつ渡す)
+    void touchButton(const SDL_ControllerButtonEvent& b) {
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        if (b.button != SDL_CONTROLLER_BUTTON_TOUCHPAD) return;
+        for (int i = 0; i < 2; i++) {
+            if (!pads_[i] || SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) != b.which) continue;
+            touchEvents_[i].button(b.type == SDL_CONTROLLERBUTTONDOWN, inputToMenu(),
+                                   [&](const platform::TouchMouse::Finger* f, bool click) { updateTouchMouse(i, f, click); });
+        }
+#else
+        (void)b;
+#endif
+    }
     void mouseButton(const SDL_MouseButtonEvent& b) {
         if (menuOpen()) return;
         bool down = b.type == SDL_MOUSEBUTTONDOWN;
@@ -1197,7 +1311,7 @@ private:
         if (down) buttons_ |= bit;
         else buttons_ &= (uint8_t)~bit;
         const uint8_t v = mouseMask_.report(buttons_, mixerOpen());
-        if (!mixerOpen()) sink_.onMouse(0, 0, v);
+        if (!mixerOpen()) sink_.onMouse(0, 0, mouseButtons_.set(MouseButtons::USB, v));
     }
 
     void setCapture(bool on) {
@@ -1211,7 +1325,7 @@ private:
         if (!on && buttons_) {
             buttons_ = 0;
             mouseMask_.reset();
-            sink_.onMouse(0, 0, 0);
+            sink_.onMouse(0, 0, mouseButtons_.set(MouseButtons::USB, 0));
         }
     }
 
@@ -1256,6 +1370,10 @@ private:
             cyberUsb_[i] = false;
             cyberUsbTap_[i] = cyberUsbPending_[i] = 0;
             touchThrottle_[i].reset();
+            touchMouse_[i].reset();
+            touchEvents_[i].reset();
+            touchPacer_.disconnect(i);
+            pumpTouchMouse();
             cyberCenter_[i].forget();
             padInput_.reset(i);
             printf("joystick %d removed\n", i + 1);
@@ -1595,6 +1713,14 @@ private:
     platform::Menu* menu_;
     platform::Mixer* mixer_;
     platform::MouseButtonMask mouseMask_;
+    using MouseButtons = platform::MouseButtons;
+    MouseButtons mouseButtons_;           // 捕まえたマウスとタッチパッドが押しているボタン
+    platform::TouchMouse touchMouse_[2];  // サイバースティックでないポートのタッチパッド
+    platform::TouchEvents touchEvents_[2];
+    platform::TouchMousePacer touchPacer_;
+    platform::MouseReading mouseReading_;
+    std::function<uint32_t()> mousePackets_; // X68000 のマウスが作ったパケットの数
+    uint32_t touchPackets_ = 0;              // touchPacer_ から最後に送ったときの、その数
     uint8_t mixerLastKey_ = 0; // ミキサーに最後に渡した、キーボードのキー
     uint8_t shift_ = 0;        // 押している Shift (bit0 左、bit1 右)
     uint8_t alt_ = 0;          // 押している Alt (同じ)
@@ -1855,7 +1981,7 @@ struct Options {
     bool writeBack = false;
     long maxFrames = -1;
     bool noWait = false;
-    char sram[1024];
+    char sram[1024] = {0}; // SRAM のファイル (chooseSram() が決める。空なら SRAM を読み書きしない)
     bool useSram = true;
     const char* screenshot = nullptr;
     int ts6bga = 0;                         // --ts6bga (0 は無効、1 は $EE0000、2 は $EF0000)
@@ -1874,6 +2000,8 @@ struct Options {
     bool joyKeys = false;
     int clockMHz = 16;
     bool fpu030 = true;
+    int cpu32Core = 0; // platform::Settings::cpu32Core
+    char cpu060Wait[platform::Settings::PATH_SIZE] = {0}; // --cpu060-wait (空なら estimate)
     int cpu = 68000;
     const char* ipl = nullptr;
     int highMemMB = 0;
@@ -1892,7 +2020,9 @@ struct Options {
     int scaleDown = platform::RESAMPLE_BEST;  // scale_down= / --scale-down (縮小して出すときの補間)
     int videoScale = platform::VIDEO_SCALE_ASPECT; // video_scale= (メニューで変えるとすぐに反映する。既定は hostDefaultSettings())
     int videoFilter = 0;                            // video_filter= (同じ)
-    bool sramGiven = false;
+    char sramFile[1024] = {0};  // --sram (空ならなし)
+    char sramDir[1024] = {0};   // --sram-dir (空ならなし。設定ファイルの sram= と sram_dir= は fileSettings にある)
+    bool sramSettingBad = false; // 設定ファイルに、使えない sram= か sram_dir= がある
     bool bootWarn = true;          // --no-boot-warn (boot_warn=。platform/boot_warn.h)
     bool fixSramMemorySize = true; // --sram-memsize (false なら keep)
     bool restarted = false;        // メニューの Restart で runMachine() を呼び直した (最初の起動ではない)
@@ -1906,6 +2036,10 @@ struct Options {
     long pressAfter = 60;
     // 設定ファイルを読んだときの値 (メニューの「Save settings」は、これと違う項目だけを書く)
     platform::Settings fileSettings = hostDefaultSettings();
+    // 設定ファイルの値にコマンドラインの指定を重ねたもの (rememberCommandLine())。fromCommandLine[] は、コマンドラインで
+    // 変えた項目 (kSettingKeys の順)。menuSettings は、次に作り直すときの設定 (メニューに出す。Restart と Save settings で替わる)
+    platform::Settings commandLine, menuSettings;
+    bool fromCommandLine[platform::kSettingKeyCount] = {};
     // ディスクのイメージの名前 (-0 / -1 / -h か設定ファイル。メニューで替えると書き換える)
     char diskPath[2][1024] = {{0}, {0}};
     char hdfPath[1024] = {0};
@@ -1999,6 +2133,8 @@ struct Disk {
 const int kMenuWidth = 768, kMenuHeight = 512;
 // runMachine() の戻り値: メニューの「Restart」で、新しい設定で作り直す
 const int kRestart = 3;
+// runMachine() と runWithArgs() の戻り値: メニューの「Boot profile」で、別の組み合わせにしてコマンドラインから読み直す
+const int kSwitchProfile = 4;
 
 // 実物のフロッピーディスクドライブ (Linux のブロックデバイス。USB-FDD の /dev/sdX) から、ディスクの全体を読む (#286)。
 // 読めなければ理由を出して nullptr。デバイスは読むだけで開く (host/real_floppy_dev.h)
@@ -2158,15 +2294,64 @@ const char* underDir(const char* path, const char* dir) {
     return nullptr;
 }
 
-// 設定ファイルの値のファイル名: / で始まらなければ、設定ファイルのあるディレクトリから
-void configPath(const char* cfg, const char* value, char* out, size_t size) {
-    if (value[0] == 0 || isAbsolutePath(value) || !cfg[0]) {
-        snprintf(out, size, "%s", value);
-        return;
-    }
+// 設定ファイルの値のファイル名: / で始まらなければ、設定ファイルのあるディレクトリから。入りきらずに切れたら false
+bool configPath(const char* cfg, const char* value, char* out, size_t size) {
+    if (value[0] == 0 || isAbsolutePath(value) || !cfg[0]) return (size_t)snprintf(out, size, "%s", value) < size;
     char dir[1024];
     dirName(cfg, dir, sizeof dir);
-    snprintf(out, size, "%s/%s", dir, value);
+    return (size_t)snprintf(out, size, "%s/%s", dir, value) < size;
+}
+
+// SRAM のファイルを読む。正しければ data (SRAM_SIZE バイト。nullptr なら捨てる) に写す。
+// 正しい SRAM でないファイルは、名前を間違えて指したほかのファイルかもしれないので、書き換えない (BAD)
+enum class SramFile { MISSING, OK, BAD };
+SramFile readSram(const char* path, uint8_t* data, size_t& size) {
+    size = 0;
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        if (errno != ENOENT) return SramFile::BAD;
+        // リンク先のないシンボリックリンクは置き換えない
+#ifdef _WIN32
+        if (GetFileAttributesA(path) != 0xffffffff) return SramFile::BAD; // リンク自体の属性を返す。なければ -1
+#else
+        if (lstat(path, &st) == 0) return SramFile::BAD;
+#endif
+        return SramFile::MISSING;
+    }
+    if (!S_ISREG(st.st_mode)) return SramFile::BAD; // FIFO は、開くと止まる
+    uint8_t* buf = loadWhole(path, size);
+    if (!buf) return SramFile::BAD;
+    uint32_t generation;
+    const bool ok = x68k::SramSlots::parse(buf, size, generation);
+    if (ok && data) memcpy(data, buf, x68k::Machine::SRAM_SIZE);
+    free(buf);
+    return ok ? SramFile::OK : SramFile::BAD;
+}
+
+// SRAM のファイルを opt.sram に決める。強い順に --sram、--sram-dir、sram=、sram_dir=、既定 (~/.cache/pix68k)。
+// 決められなければ opt.sram を空にし、理由を返す。ほかの保存先には替えない (別の構成の SRAM を書き換えないように)
+const char* chooseSram(Options& opt, const char* home) {
+    // X68030 と 060turbo の SRAM は X68000 のものと分ける (メモリの容量などが違う)
+    const char* file = opt.cpu == 68030 ? "sram30.dat" : opt.cpu == 68060 ? "sram060.dat" : "sram.dat";
+    const platform::Settings& s = opt.fileSettings;
+    char dir[1024];
+    bool fits;
+    if (opt.sramFile[0]) {
+        fits = (size_t)snprintf(opt.sram, sizeof opt.sram, "%s", opt.sramFile) < sizeof opt.sram;
+    } else if (!opt.sramDir[0] && opt.sramSettingBad) {
+        opt.sram[0] = 0;
+        return "sram= or sram_dir= in the settings file cannot be used";
+    } else if (!opt.sramDir[0] && s.sram[0]) {
+        fits = configPath(opt.config, s.sram, opt.sram, sizeof opt.sram);
+    } else {
+        if (opt.sramDir[0]) fits = (size_t)snprintf(dir, sizeof dir, "%s", opt.sramDir) < sizeof dir;
+        else if (s.sramDir[0]) fits = configPath(opt.config, s.sramDir, dir, sizeof dir);
+        else fits = (size_t)snprintf(dir, sizeof dir, "%s/.cache/pix68k", home ? home : ".") < sizeof dir;
+        fits = fits && (size_t)snprintf(opt.sram, sizeof opt.sram, "%s/%s", dir, file) < sizeof opt.sram;
+    }
+    if (fits) return nullptr;
+    opt.sram[0] = 0;
+    return "the path is too long";
 }
 
 // 設定 (pix68k.cfg の項目) を Options に写す
@@ -2199,6 +2384,8 @@ void applySettings(const platform::Settings& s, Options& opt) {
     configPath(opt.config, s.cd, opt.cd, sizeof opt.cd);
     opt.cdId = s.cdId;
     opt.fpu030 = s.fpu030 != 0;
+    opt.cpu32Core = s.cpu32Core;
+    platform::copyString(opt.cpu060Wait, sizeof opt.cpu060Wait, s.cpu060Wait);
     opt.fpuBoard = s.fpuBoard;
     opt.mercury = s.mercury != 0;
     configPath(opt.config, s.mercuryRhythm, opt.mercuryRhythm, sizeof opt.mercuryRhythm);
@@ -2335,18 +2522,32 @@ platform::Settings settingsForFile(const Options& opt, const platform::Settings&
     return f;
 }
 
+platform::Settings runningSettings(const Options& opt);
 void applyRestartSettings(const platform::Settings& s, Options& opt) {
     Options before = opt;
+    const platform::Settings running = runningSettings(before);
     applySettings(s, opt);
-    auto keep = [&](const char* value, const char* old, char* cur, size_t size) {
+    // running は、動いている値をメニューに渡した形 (絶対パスなどに直してある)。それと同じなら、切れていても今のまま
+    auto keep = [&](const char* value, const char* run, const char* old, char* cur, size_t size) {
         snprintf(cur, size, "%s", old);
-        restartPath(opt, value, cur, size);
+        if (strcmp(value, run) != 0) restartPath(opt, value, cur, size);
     };
-    for (int d = 0; d < 2; d++) keep(s.fd[d], before.diskPath[d], opt.diskPath[d], sizeof opt.diskPath[d]);
-    keep(s.hd0, before.hdfPath, opt.hdfPath, sizeof opt.hdfPath);
-    keep(s.scsiExRom, before.scsiExRom, opt.scsiExRom, sizeof opt.scsiExRom);
-    for (int id = 0; id < 7; id++) keep(s.sc[id], before.sc[id], opt.sc[id], sizeof opt.sc[id]);
-    keep(s.cd, before.cd, opt.cd, sizeof opt.cd);
+    for (int d = 0; d < 2; d++) keep(s.fd[d], running.fd[d], before.diskPath[d], opt.diskPath[d], sizeof opt.diskPath[d]);
+    keep(s.hd0, running.hd0, before.hdfPath, opt.hdfPath, sizeof opt.hdfPath);
+    keep(s.scsiExRom, running.scsiExRom, before.scsiExRom, opt.scsiExRom, sizeof opt.scsiExRom);
+    for (int id = 0; id < 7; id++) keep(s.sc[id], running.sc[id], before.sc[id], opt.sc[id], sizeof opt.sc[id]);
+    keep(s.cd, running.cd, before.cd, opt.cd, sizeof opt.cd);
+    // Settings に入りきらずに切れたパスも、動いている値と同じなら今のまま
+    auto keepLong = [](const char* value, const char* old, char* cur, size_t size) {
+        char trunc[platform::Settings::PATH_SIZE];
+        platform::copyString(trunc, sizeof trunc, old);
+        if (strcmp(trunc, value) == 0) snprintf(cur, size, "%s", old);
+    };
+    keepLong(s.mercuryRhythm, before.mercuryRhythm, opt.mercuryRhythm, sizeof opt.mercuryRhythm);
+    keepLong(s.midiSf2, before.midiSf2, opt.midiSf2, sizeof opt.midiSf2);
+    keepLong(s.midiMt32Ctrl, before.midiMt32Ctrl, opt.midiMt32Ctrl, sizeof opt.midiMt32Ctrl);
+    keepLong(s.midiMt32Pcm, before.midiMt32Pcm, opt.midiMt32Pcm, sizeof opt.midiMt32Pcm);
+    keepLong(s.midiSc55, before.midiSc55, opt.midiSc55, sizeof opt.midiSc55);
 }
 
 // いま動いている設定 (メニューに渡す)。ホスト版で使わない項目 (render_core など) は設定ファイルの値のまま
@@ -2383,6 +2584,8 @@ platform::Settings runningSettings(const Options& opt) {
     platform::copyString(s.cd, sizeof s.cd, opt.cd);
     s.cdId = opt.cdId;
     s.fpu030 = opt.fpu030;
+    s.cpu32Core = opt.cpu32Core;
+    platform::copyString(s.cpu060Wait, sizeof s.cpu060Wait, opt.cpu060Wait);
     s.fpuBoard = opt.fpuBoard;
     s.mercury = opt.mercury;
     platform::copyString(s.mercuryRhythm, sizeof s.mercuryRhythm, opt.mercuryRhythm);
@@ -2422,6 +2625,58 @@ platform::Settings runningSettings(const Options& opt) {
     return settingsForFile(opt, s);
 }
 
+// すぐに反映する項目。メニューはいまの値を出し (Menu::open())、Save settings はその値を書く
+bool isLiveSettingKey(const char* key) {
+    static const char* const kLive[] = {"fd0",       "fd1",        "osd",      "osd_bars",   "usb_audio",  "video_scale",
+                                        "video_filter", "scale_up", "scale_down", "cyber_swap", "cyber_invert_y",
+                                        "cursor_numpad"};
+    for (const char* k : kLive)
+        if (strcmp(k, key) == 0) return true;
+    return strncmp(key, "vol_", 4) == 0;
+}
+
+void copySetting(platform::Settings& to, const platform::Settings& from, const platform::SettingKey& k) {
+    const size_t size = k.kind == platform::SettingKey::PATH ? (size_t)platform::Settings::PATH_SIZE : sizeof(int);
+    memcpy((char*)&to + k.offset, (const char*)&from + k.offset, size);
+}
+
+// コマンドラインを読む前と後に呼び、違う項目を「コマンドラインで変えた」とみなす (rememberCommandLine())。
+// メニューの Restart は、相対パスを設定ファイルのディレクトリからとして読む。コマンドラインで今のディレクトリから
+// 渡したものは、絶対パスにしておく
+platform::Settings settingsWithFullPaths(Options& opt) {
+    for (char* p : {opt.mercuryRhythm, opt.midiSf2, opt.midiMt32Ctrl, opt.midiMt32Pcm, opt.midiSc55})
+        absolutePath(p, sizeof opt.midiSf2);
+    return runningSettings(opt);
+}
+
+// コマンドラインを読み終えたときに呼ぶ。before は、読む前の settingsWithFullPaths()。
+// 動いている値は、コマンドラインの指定がなくても設定ファイルの値と違うことがある (相対パスは絶対パスになり、cpu=68030 の
+// clock= は使わない)。それをコマンドラインの指定と取り違えないよう、設定ファイルの値とは比べない
+void rememberCommandLine(Options& opt, const platform::Settings& before) {
+    const platform::Settings now = settingsWithFullPaths(opt);
+    // CPU を替えたときは、clock= を使うかどうかも変わるので、動いているクロックを引き継ぐ
+    const bool cpuGiven = now.cpu != before.cpu;
+    opt.menuSettings = opt.fileSettings;
+    for (int i = 0; i < platform::kSettingKeyCount; i++) {
+        const platform::SettingKey& k = platform::kSettingKeys[i];
+        const bool clock = cpuGiven && strcmp(k.key, "clock") == 0 && !platform::sameSetting(now, opt.fileSettings, k);
+        opt.fromCommandLine[i] = !isLiveSettingKey(k.key) && (clock || !platform::sameSetting(now, before, k));
+        if (opt.fromCommandLine[i]) copySetting(opt.menuSettings, now, k);
+    }
+    opt.commandLine = opt.menuSettings;
+}
+
+// メニューに「保存してある (次に起動したときの) 設定」として渡す値。設定ファイルの値に、コマンドラインと、
+// メニューで Restart した値を重ねる
+platform::Settings menuSavedSettings(const Options& opt) {
+    platform::Settings s = opt.fileSettings;
+    for (int i = 0; i < platform::kSettingKeyCount; i++) {
+        const platform::SettingKey& k = platform::kSettingKeys[i];
+        if (!isLiveSettingKey(k.key)) copySetting(s, opt.menuSettings, k);
+    }
+    return s;
+}
+
 // 設定ファイルを読み、Options と opt.fileSettings に入れる。読めなければ false。
 // --profile があれば、そのファイルを設定ファイルの共通の項目に重ねて読む (platform/boot_profile.h)
 bool readConfigFile(Options& opt) {
@@ -2442,7 +2697,10 @@ bool readConfigFile(Options& opt) {
             return false;
         }
         dirName(opt.config, dir, sizeof dir);
-        snprintf(opt.profilePath, sizeof opt.profilePath, "%s/%s", dir, name);
+        if ((size_t)snprintf(opt.profilePath, sizeof opt.profilePath, "%s/%s", dir, name) >= sizeof opt.profilePath) {
+            fprintf(stderr, "--profile: the path is too long\n");
+            return false;
+        }
         data = loadWhole(opt.profilePath, size);
         if (!data) {
             fprintf(stderr, "--profile: cannot read %s\n", opt.profilePath);
@@ -2456,16 +2714,29 @@ bool readConfigFile(Options& opt) {
         text, opt.profile[0] ? &prof : nullptr, s, true,
         // net_token の値は出さない (ベアメタル版と同じ。platform/setting_warning.h)
         [&](bool fromProfile, const char* key, const char* value, platform::SettingResult r) {
+            if (strcmp(key, "sram") == 0 || strcmp(key, "sram_dir") == 0) opt.sramSettingBad = true;
             char msg[384];
             platform::formatSettingWarning(msg, sizeof msg, key, value, r);
             fprintf(stderr, "%s: %s\n", fromProfile ? opt.profilePath : opt.config, msg);
         },
         [&](bool fromProfile, const char* line) {
+            char word[16] = {0}; // = を書き忘れた「sram one.dat」も、使えない指定として扱う
+            sscanf(line, "%15s", word);
+            if (strcmp(word, "sram") == 0 || strcmp(word, "sram_dir") == 0) opt.sramSettingBad = true;
             char msg[384];
             platform::formatIgnoredLine(msg, sizeof msg, line);
             fprintf(stderr, "%s: %s\n", fromProfile ? opt.profilePath : opt.config, msg);
         },
         hostDefaultSettings());
+    // 空の sram= と sram_dir= を「指定なし」と読むと、ほかの保存先の SRAM を書き換えるので、使えない指定とする
+    for (const platform::ConfigText* t : {&text, &prof})
+        t->forEach(
+            [&](const platform::ConfigText::Entry& e) {
+                if (e.value[0] || (strcmp(e.key, "sram") != 0 && strcmp(e.key, "sram_dir") != 0)) return;
+                opt.sramSettingBad = true;
+                fprintf(stderr, "%s: %s= is empty\n", t == &prof ? opt.profilePath : opt.config, e.key);
+            },
+            [](const char*) {});
     // autotype= (起動したあとに打つ文字列)。コマンドラインの --type / --type-after のほうが勝つ (あとで読む)
     if (s.autotype[0]) {
         platform::unescapeTyped(s.autotype, strlen(s.autotype), opt.typeText, sizeof opt.typeText);
@@ -2843,6 +3114,13 @@ public:
         return true;
     }
     bool saveSettings(const platform::Settings& s, platform::MenuText& msg) override {
+        if (!writeSettingsFile(s, msg)) return false;
+        for (int i = 0; i < platform::kSettingKeyCount; i++)
+            if (!platform::sameSetting(s, opt_.commandLine, platform::kSettingKeys[i])) opt_.fromCommandLine[i] = false;
+        opt_.menuSettings = s;
+        return true;
+    }
+    bool writeSettingsFile(const platform::Settings& s, platform::MenuText& msg) {
         if (!opt_.config[0]) {
             msg.add("no settings file (use --config)");
             return false;
@@ -2864,7 +3142,13 @@ public:
         platform::ConfigText text;
         text.load(data ? (const char*)data : "", data ? size : 0);
         free(data);
-        const platform::Settings fileValues = settingsForFile(opt_, s);
+        platform::Settings fileValues = settingsForFile(opt_, s);
+        // コマンドラインで指定しただけの値は書かない (メニューで替えた値は書く)
+        for (int i = 0; i < platform::kSettingKeyCount; i++) {
+            const platform::SettingKey& k = platform::kSettingKeys[i];
+            if (opt_.fromCommandLine[i] && platform::sameSetting(s, opt_.commandLine, k))
+                copySetting(fileValues, opt_.fileSettings, k);
+        }
         if (opt_.profile[0]) {
             // --profile のときは、共通の項目を --config に、そのほかを組み合わせのファイルに書く (platform/boot_profile.h)
             data = loadWhole(opt_.profilePath, size);
@@ -2907,6 +3191,67 @@ public:
         return true;
     }
     const platform::Settings& restartSettings() const { return restart_; }
+    // 起動の組み合わせ。--config のディレクトリに pix68k-NAME.cfg があるときだけ、メニューに「Boot profile」を出す。
+    // ディレクトリは、メニューを開くときに refreshProfiles() で見る (bootProfile() は描くたびに呼ばれる)
+    void refreshProfiles() { hasProfiles_ = opt_.config[0] && (opt_.profile[0] || scanProfiles(nullptr)); }
+    const char* bootProfile() const override { return hasProfiles_ ? opt_.profile : nullptr; }
+    bool listProfiles(platform::ProfileList& list) override {
+        scanProfiles(&list);
+        return listed_;
+    }
+    // ホスト版の Restart と同じく、設定は保存しない (残すなら、先に Save settings)
+    bool restartWithProfile(const platform::Settings&, const char* name, bool, platform::MenuText& msg) override {
+        if (name[0]) {
+            char path[1200];
+            struct stat st;
+            if (!profilePathOf(name, path, sizeof path) || stat(path, &st) != 0) {
+                msg.add("not found: pix68k-").add(name).add(".cfg");
+                return false;
+            }
+        }
+        platform::copyString(nextProfile_, sizeof nextProfile_, name);
+        switchProfile_ = true;
+        msg.add("restarting with ").add(name[0] ? name : "pix68k.cfg");
+        return true;
+    }
+    bool switchProfile() const { return switchProfile_; }
+    const char* nextProfile() const { return nextProfile_; }
+    bool profilePathOf(const char* name, char* path, size_t size) const {
+        char file[64], dir[1024];
+        if (!platform::profileFileName(name, file, sizeof file)) return false;
+        dirName(opt_.config, dir, sizeof dir);
+        snprintf(path, size, "%s/%s", dir, file);
+        return true;
+    }
+    // --config のディレクトリの組み合わせを list に足す。list が nullptr なら、1 つでもあるかだけを返す
+    bool scanProfiles(platform::ProfileList* list) {
+        char dir[1024];
+        dirName(opt_.config, dir, sizeof dir);
+        DIR* d = opendir(dir);
+        listed_ = d != nullptr;
+        if (!d) return false;
+        bool found = false;
+        while (dirent* e = readdir(d)) {
+            char name[platform::PROFILE_NAME_MAX + 1], path[1200];
+            bool tmp = false;
+            if (!platform::profileNameFromFile(e->d_name, name, sizeof name, &tmp) || tmp) continue;
+            struct stat st;
+            if (!profilePathOf(name, path, sizeof path) || stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            found = true;
+            if (!list) break;
+            // 題は 1 行目だけなので、頭の 512 バイトを読む
+            char head[512], title[platform::PROFILE_TITLE_MAX + 1] = "";
+            bool sjis = false;
+            if (FILE* f = fopen(path, "rb")) {
+                const size_t n = fread(head, 1, sizeof head, f);
+                platform::profileTitle(head, n, title, sizeof title, &sjis, (size_t)st.st_size > n);
+                fclose(f);
+            }
+            if (!list->add(name, title, sjis)) listed_ = false;
+        }
+        closedir(d);
+        return found;
+    }
     void osdChanged(int osd) override { opt_.osd = osd; }
     void cursorNumpadChanged(int on) override { opt_.cursorNumpad = on != 0; } // HostInput がキーを送るたびに読む
     void cyberOptionsChanged(int swap, int invertY) override { // 主ループが HostInput に渡す
@@ -2957,7 +3302,7 @@ public:
         memcpy(s.volume, opt_.volume, sizeof s.volume);
         char buf[64];
         platform::MenuText msg(buf, sizeof buf);
-        const bool ok = saveSettings(s, msg);
+        const bool ok = writeSettingsFile(s, msg);
         if (!ok) fprintf(stderr, "mixer: volumes not saved: %s\n", buf);
         return ok;
     }
@@ -2970,8 +3315,9 @@ public:
     x68k::Sound::Levels levelsSeen = {}; // takeSound() が取った分の合計 (終わるときのログに出す)
     platform::SoundWindow soundWindow_;
     x68k::Sound::Levels mixerLevels_ = {}; // ミキサーがまだ取っていない分
-    // ホスト版はどの組み合わせも選べる
+    // ホスト版はどの組み合わせも選べる (CRT_ARCADE は、計算が間に合う CPU 向けのビルドだけ)
     bool hasVideo() const override { return true; }
+    bool hasArcadeCrt() const override { return platform::kArcadeCrtOnHost; }
     void videoChanged(int scale, int filter) override {
         opt_.videoScale = scale;
         opt_.videoFilter = filter;
@@ -2996,6 +3342,8 @@ private:
     Disk* disks_;
     ScsiUnit* units_;
     platform::Settings restart_;
+    bool hasProfiles_ = false, listed_ = false, switchProfile_ = false;
+    char nextProfile_[platform::PROFILE_NAME_MAX + 1] = {};
     char rootName_[1100] = {};
     char diskAbs_[2][1100] = {};
 };
@@ -3088,13 +3436,23 @@ x68k::MidiOut* loadSc55(const char* dir, int rate) {
     return synth;
 }
 
-// まーきゅりーゆにっとの YMF288 のリズムの音を dir から読む (最初の 1 回だけ。読んだ音は終わるまで持ち続ける)。
+// まーきゅりーゆにっとの YMF288 のリズムの音を dir から読む。読んだ音は持ち続け、メニューの「Boot profile」で dir が
+// 替わったときだけ読み直す (前の Machine を消したあとに呼ぶこと)。
 // ファイルの名前は大文字と小文字のどちらでもよい
 void loadOpnRhythm(const char* dir) {
     static platform::OpnRhythm rhythm;
+    static uint8_t* files[x68k::Opn3::RHYTHMS] = {}; // rhythm が指しているファイルの中身
+    static std::string loadedDir;
     static bool loaded = false;
-    if (loaded) return;
+    if (loaded && loadedDir == dir) return;
+    x68k::Opn3::setRhythm(nullptr);
+    rhythm = platform::OpnRhythm();
+    for (uint8_t*& f : files) {
+        free(f);
+        f = nullptr;
+    }
     loaded = true;
+    loadedDir = dir;
     int found = 0;
     for (int i = 0; i < x68k::Opn3::RHYTHMS; i++) {
         char name[32], path[1100];
@@ -3109,6 +3467,7 @@ void loadOpnRhythm(const char* dir) {
         }
         if (!file) continue;
         if (rhythm.add(i, file, size)) {
+            files[i] = file;
             found++;
         } else {
             fprintf(stderr, "%s: not a 16-bit PCM WAV file; not used\n", path);
@@ -3189,6 +3548,19 @@ void printCpuDiagnostics(x68k::Machine& m) {
         backend = c->mmuOn_;
         fpu = model == 68060 ? "68060" : c->fpuEnabled030_ ? "68882" : "none";
         if (model == 68030) for (const auto& e : c->atc030_) if (e.valid) atc++;
+    } else if (auto* y = m.yacCpu32()) {
+        y->core().getRegisters(regs);
+        m68k::MmuState mmu;
+        m68k::Mmu060State mmu060;
+        if (y->core().saveMmu060State(mmu060)) {
+            tc = mmu060.registers.tc;
+            translation = backend = (tc & 0x8000u) != 0;
+        } else if (y->core().saveMmuState(mmu)) {
+            tc = mmu.registers.tc;
+            translation = backend = (tc & 0x80000000u) != 0;
+            for (uint32_t tag : mmu.atcTag) atc += tag & 1; // bit0 が有効
+        }
+        fpu = model == 68060 ? "68060" : cfg.fpu030 ? "68882" : "none";
     } else
 #endif
         m.cpu().getRegisters(regs);
@@ -3238,6 +3610,8 @@ int runMachine(Options& opt) {
     // Machine は大きいので (メイン RAM、SRAM、FDC のバッファなど) ヒープに置く
     x68k::Config config;
     config.setCpu(opt.cpu);
+    config.setCpu32Core((x68k::Config::Cpu32Core)opt.cpu32Core);
+    platform::cpu060WaitToConfig(opt.cpu060Wait, config);
     config.fpu030 = opt.fpu030;
     // 古い書き方の speed060 (--speed060、speed060=) は、クロックに読み替える (clock × speed060 / 100)
     config.setClockMHz(platform::Settings::clockWithSpeed060(opt.cpu, opt.clockMHz, opt.speed060));
@@ -3467,19 +3841,20 @@ int runMachine(Options& opt) {
 
     bool sramBootWarn = false;
     int scsiBootWarnId = -1; // SCSI の起動の設定の警告 (platform/boot_warn.h の 3 と 4。scsiBootWarn())
-    if (opt.useSram) {
+    bool saveSram = false; // 終わるときに SRAM をファイルに書いてよい
+    if (opt.useSram && opt.sram[0]) {
         // 正しい SRAM のファイル (16KB か、ベアメタル版の 16KB + 後書き。x68k/sram_file.h) のときだけ写す
         // (途中までのファイルで SRAM を半端に書き換えない)
         size_t size = 0;
-        uint8_t* data = loadWhole(opt.sram, size);
-        uint32_t generation;
-        if (data && x68k::SramSlots::parse(data, size, generation)) {
-            memcpy(m->sram(), data, x68k::Machine::SRAM_SIZE);
+        const SramFile r = readSram(opt.sram, m->sram(), size);
+        saveSram = r != SramFile::BAD; // まだなければ、新しく作る
+        if (r == SramFile::OK) {
             printf("SRAM: %s\n", opt.sram);
-        } else if (data) {
-            fprintf(stderr, "SRAM: %s is not a valid SRAM file (%zu bytes); ignored\n", opt.sram, size);
+        } else if (r == SramFile::BAD && size) {
+            fprintf(stderr, "SRAM: %s is not a valid SRAM file (%zu bytes); ignored, and it will not be overwritten\n", opt.sram, size);
+        } else if (r == SramFile::BAD) {
+            fprintf(stderr, "SRAM: cannot read %s; it will not be overwritten\n", opt.sram);
         }
-        free(data);
     }
     if (opt.bootWarn) {
         // SCSI から起動する ID と、外付け SCSI ボードから起動しない SRAM (platform/boot_warn.h の 3 と 4)。SRAM のファイルが
@@ -3512,6 +3887,9 @@ int runMachine(Options& opt) {
     // メニューを開いている間に出す画面 (X68000 の画面を 768x512 に引き伸ばし、メニューを重ねる)
     uint32_t* overlay = (uint32_t*)calloc((size_t)kMenuWidth * kMenuHeight, 4);
     SdlVideo* video = new SdlVideo;
+    // 設定は残し (保存しても消さない)、掛けない (SdlVideo::setVideo())
+    if (!platform::kArcadeCrtOnHost && (opt.videoFilter & platform::CRT_ARCADE) != 0)
+        fprintf(stderr, "video_filter=" PIX68K_ARCADE_CRT_VALUE ": too slow on this CPU; ignored\n");
     // stereo=sbs (#541): 左右の目の絵を並べた絵 (1 行 kStereoPitch 画素)。並べないフレームは screen をそのまま出す
     static constexpr int kStereoPitch = 2048;
     bool stereoOn = opt.stereo == platform::STEREO_SBS;
@@ -3677,7 +4055,8 @@ int runMachine(Options& opt) {
     platform::Menu menu(menuHost);
     platform::Mixer mixer(menuHost);
     HostInput input(m->input(), opt.joyKeys, &menu, [&]() {
-        menu.open(runningSettings(opt), opt.fileSettings);
+        menuHost.refreshProfiles();
+        menu.open(runningSettings(opt), menuSavedSettings(opt));
         printf("menu: opened\n");
     }, &mixer);
     menuHost.input = &input;
@@ -3688,6 +4067,7 @@ int runMachine(Options& opt) {
     input.setCursorNumpad(&opt.cursorNumpad);
     input.setCyberDebug(opt.cyberDebug || getenv("PIX68K_CYBER_DEBUG") != nullptr);
     input.openConnectedPads();
+    input.setMousePackets([&]() { return m->mouse().packets(); });
     input.setFullscreenToggle([&]() {
         video->setFullscreen(!video->fullscreen());
         printf("fullscreen: %s\n", video->fullscreen() ? "on" : "off");
@@ -4011,8 +4391,11 @@ int runMachine(Options& opt) {
         writePpm(screen, x68k::Renderer::MAX_WIDTH, renderer.width(), renderer.height(), opt.screenshot);
         printf("screenshot %dx%d: %s\n", renderer.width(), renderer.height(), opt.screenshot);
     }
-    if (opt.useSram && m->sramDirty()) {
-        if (saveFile(opt.sram, m->sram(), x68k::Machine::SRAM_SIZE)) printf("SRAM saved: %s\n", opt.sram);
+    if (saveSram && m->sramDirty()) {
+        size_t size = 0; // 動いている間に、同じ名前で SRAM でないファイルができていないかも見る
+        if (readSram(opt.sram, nullptr, size) == SramFile::BAD)
+            fprintf(stderr, "SRAM: %s is no longer a valid SRAM file; not saved\n", opt.sram);
+        else if (saveFile(opt.sram, m->sram(), x68k::Machine::SRAM_SIZE)) printf("SRAM saved: %s\n", opt.sram);
         else perror(opt.sram);
         m->clearSramDirty();
     }
@@ -4052,9 +4435,15 @@ int runMachine(Options& opt) {
     free(screen);
     free(overlay);
     delete m;
+    if (restart && menuHost.switchProfile()) {
+        platform::copyString(opt.profile, sizeof opt.profile, menuHost.nextProfile());
+        printf("restarting with %s%s\n", opt.profile[0] ? "profile " : "pix68k.cfg", opt.profile);
+        return kSwitchProfile;
+    }
     if (restart) {
         // メニューで選んだ設定で作り直す (main() がもう一度 runMachine() を呼ぶ)
         applyRestartSettings(menuHost.restartSettings(), opt);
+        opt.menuSettings = menuHost.restartSettings();
         opt.press[0] = 0; // --press は最初の起動だけ
         printf("restarting with the new settings\n");
         return kRestart;
@@ -4065,12 +4454,12 @@ int runMachine(Options& opt) {
 void usage(const char* argv0) {
     fprintf(stderr,
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
-            "          [--sram file | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
+            "          [--sram file | --sram-dir dir | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
             "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|25..196]\n"
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut] [--internal-scsi auto|on|off] [--ts6bga 0|1|2] [--ts6bga-screenshot out.ppm]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--window-size WxH] [--fullscreen] [--video-scale off|integer|aspect|full] [--video-filter none|scanline,curve,mask] [--osd on|fps|off] [--boot-warn | --no-boot-warn] [--fpu | --no-fpu] [--cursor-numpad | --no-cursor-numpad] [--cyber-usb-deadzone percent] [--fuk-lead us] [--scale-up nearest|linear|sharp] [--scale-down nearest|linear|area] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--window-size WxH] [--fullscreen] [--video-scale off|integer|aspect|full] [--video-filter none|scanline,curve,mask|" PIX68K_ARCADE_CRT_VALUE "] [--osd on|fps|off] [--boot-warn | --no-boot-warn] [--fpu | --no-fpu] [--cursor-numpad | --no-cursor-numpad] [--cyber-usb-deadzone percent] [--fuk-lead us] [--scale-up nearest|linear|sharp] [--scale-down nearest|linear|area] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME|nat] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|host|none] [--vol name=dB]...\n"
@@ -4097,32 +4486,32 @@ bool parseRange(const char* s, int lo, int hi, int& out) {
 
 } // namespace
 
-int main(int argc, char** argv) {
-#ifdef _WIN32
-    // 文字列は UTF-8 (host/windows/utf8.manifest でコードページを UTF-8 にしてある)。コマンドプロンプトに出すパスが
-    // 化けないよう、コンソールの出力のコードページを UTF-8 にし、終わるときに戻す。マニフェストが無視される
-    // Windows 10 1903 より前では、文字列は ANSI のコードページ (CP932 など) のままなので、コンソールも変えない
-    static unsigned consoleCp = GetConsoleOutputCP();
-    if (GetACP() == 65001 && consoleCp != 0 && consoleCp != 65001 && SetConsoleOutputCP(65001))
-        atexit([] { SetConsoleOutputCP(consoleCp); });
-#endif
+// --sram と --sram-dir の値を写す。空か、入りきらなければ false (ほかの保存先を使わないよう、誤りにする)
+static bool sramArg(const char* value, char* out, size_t size) {
+    return value[0] != 0 && (size_t)snprintf(out, size, "%s", value) < size;
+}
+
+// コマンドラインを読んで動かす。profile が nullptr でなければ、--profile の代わりにそれを使う (空なら組み合わせなし。
+// メニューの「Boot profile」で切り替えたとき)。kSwitchProfile を返すときは、nextProfile に次の組み合わせを入れる
+static int runWithArgs(int argc, char** argv, const char* profile, char* nextProfile, size_t nextSize) {
     static Options opt;
+    const bool fullscreen = opt.fullscreen; // 前の組み合わせで動かしたウィンドウの状態 (runMachine() が入れる)
+    opt = Options();
     const char* home = getenv("HOME");
 #ifdef _WIN32
     if (!home) home = getenv("USERPROFILE");
 #endif
     snprintf(opt.romDir, sizeof opt.romDir, "%s/.cache/pix68k/rom", home ? home : ".");
-    snprintf(opt.sram, sizeof opt.sram, "%s/.cache/pix68k/sram.dat", home ? home : ".");
     snprintf(opt.stateDir, sizeof opt.stateDir, "%s/.cache/pix68k", home ? home : ".");
     // 設定ファイル (--config) と組み合わせ (--profile) を先に読む (コマンドラインのほうを優先する)。ほかのオプションの値 (--type "--config" など) を
     // 拾わないよう、値を取るオプションはその値を飛ばす
     static const char* const kTakesValue[] = {
-        "--frames", "-r", "-0", "-1", "-h", "--sram", "--screenshot", "--type", "--type-after", "--wav", "--time",
+        "--frames", "-r", "-0", "-1", "-h", "--sram", "--sram-dir", "--screenshot", "--type", "--type-after", "--wav", "--time",
         "--sram-memsize", "--sram-boot", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
         "--max-speed-limit", "--scale-up", "--scale-down", "--video-filter", "--video-scale", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram", "--ts6bga",
-        "--ts6bga-screenshot", "--internal-scsi"};
+        "--ts6bga-screenshot", "--internal-scsi", "--cpu32-core", "--cpu060-wait"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
             i += 2;
@@ -4140,9 +4529,13 @@ int main(int argc, char** argv) {
             continue;
         }
         if (strcmp(argv[i], "--config") != 0 || i + 1 >= argc) continue;
-        snprintf(opt.config, sizeof opt.config, "%s", argv[i + 1]);
+        if ((size_t)snprintf(opt.config, sizeof opt.config, "%s", argv[i + 1]) >= sizeof opt.config) {
+            fprintf(stderr, "--config: the path is too long\n"); // 切れた名前の、別の設定ファイルを読まない
+            return 2;
+        }
         i++;
     }
+    if (profile) snprintf(opt.profile, sizeof opt.profile, "%s", profile);
     // 設定ファイルは絶対パスにしておく。設定の値のパス (設定ファイルのディレクトリから) が絶対パスになり、メニューの値
     // (--image-dir からの相対パス) と見分けられる
     absolutePath(opt.config, sizeof opt.config);
@@ -4151,6 +4544,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (opt.config[0] && !readConfigFile(opt)) return 2;
+    const platform::Settings beforeCommandLine = settingsWithFullPaths(opt);
     bool clockGiven = false; // --clock を書いた (CPU に合わなければ警告する)
     for (int i = 1; i < argc; i++) {
         const char* a = argv[i];
@@ -4176,6 +4570,20 @@ int main(int argc, char** argv) {
             // 続く引数がちょうど 1 か 2 なら枚数として読む (ほかの引数はみな - で始まるので、取り違えない)
             opt.fpuBoard = 1;
             if (hasArg && (!strcmp(argv[i + 1], "1") || !strcmp(argv[i + 1], "2"))) opt.fpuBoard = argv[++i][0] - '0';
+        } else if (!strcmp(a, "--cpu32-core") && hasArg) {
+            platform::Settings t;
+            if (platform::applySetting(t, "cpu32_core", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "--cpu32-core: %s: want prev or yac68k\n", argv[i]);
+                return 1;
+            }
+            opt.cpu32Core = t.cpu32Core;
+        } else if (!strcmp(a, "--cpu060-wait") && hasArg) {
+            platform::Settings t;
+            if (platform::applySetting(t, "cpu060_wait", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "--cpu060-wait: %s: want estimate, none or 7 numbers (ns) separated by commas\n", argv[i]);
+                return 1;
+            }
+            platform::copyString(opt.cpu060Wait, sizeof opt.cpu060Wait, t.cpu060Wait);
         } else if (!strcmp(a, "--no-fpu")) {
             opt.fpu030 = false;
         } else if (!strcmp(a, "--fpu")) {
@@ -4405,9 +4813,16 @@ int main(int argc, char** argv) {
             opt.readOnly = true;
         } else if (!strcmp(a, "--no-wait")) {
             opt.noWait = true;
+        } else if (!strcmp(a, "--sram-dir") && hasArg) {
+            if (!sramArg(argv[++i], opt.sramDir, sizeof opt.sramDir)) {
+                fprintf(stderr, "--sram-dir: empty or too long\n");
+                return 2;
+            }
         } else if (!strcmp(a, "--sram") && hasArg) {
-            snprintf(opt.sram, sizeof opt.sram, "%s", argv[++i]);
-            opt.sramGiven = true;
+            if (!sramArg(argv[++i], opt.sramFile, sizeof opt.sramFile)) {
+                fprintf(stderr, "--sram: empty or too long\n");
+                return 2;
+            }
         } else if (!strcmp(a, "--no-boot-warn")) {
             opt.bootWarn = false;
         } else if (!strcmp(a, "--boot-warn")) {
@@ -4575,13 +4990,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "neptune: bad MAC address %s (like 02:68:6b:00:00:01)\n", opt.neptuneMac);
             return 2;
         }
-        // nat はホスト版だけの値 (host_ether.h)。Windows 版には入れていない
-#ifdef _WIN32
-        if (isHostNatLink(opt.neptuneLink)) {
-            fprintf(stderr, "neptune: nat: not available on Windows\n");
-            return 2;
-        }
-#endif
+        // nat はホスト版だけの値 (host_ether.h)
         const platform::NeptuneLink kind =
             isHostNatLink(opt.neptuneLink) ? platform::NeptuneLink::ECHO : platform::parseNeptuneLink(opt.neptuneLink, arg);
         if (kind == platform::NeptuneLink::BAD) { // eth はベアメタル版の値なので、ホスト版は echo にする (host_ether.cpp)
@@ -4615,19 +5024,45 @@ int main(int argc, char** argv) {
     // ゲームコントローラは使えなくても動かす
     if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0)
         fprintf(stderr, "warning: game controllers are not available: %s\n", SDL_GetError());
+    if (profile) {
+        opt.press[0] = 0;     // --press は最初の起動だけ
+        opt.restarted = true; // 構成が変わって使えなくなった sram_boot= では、終わらない (Restart と同じ)
+        opt.fullscreen = fullscreen; // Restart と同じく、新しいウィンドウも同じ状態で開く
+    }
     int rc;
     if (opt.testPattern) {
         rc = runTestPattern(opt.maxFrames, opt.windowW, opt.windowH, opt.fullscreen, opt.scaleUp, opt.scaleDown);
     } else {
+        rememberCommandLine(opt, beforeCommandLine);
         do {
-            // X68030 と 060turbo の SRAM は X68000 のものと分ける (メモリの容量などが違う)
-            if (!opt.sramGiven)
-                snprintf(opt.sram, sizeof opt.sram, "%s/.cache/pix68k/%s", home ? home : ".",
-                         opt.cpu == 68030 ? "sram30.dat" : opt.cpu == 68060 ? "sram060.dat" : "sram.dat");
+            const char* noSram = chooseSram(opt, home); // Restart で CPU が替わると、ファイル名も替わる
+            if (noSram && opt.useSram) fprintf(stderr, "SRAM: %s; SRAM is not loaded or saved\n", noSram);
             rc = runMachine(opt);
             opt.restarted = true;
         } while (rc == kRestart);
     }
+    if (rc == kSwitchProfile) {
+        snprintf(nextProfile, nextSize, "%s", opt.profile);
+        return rc;
+    }
     SDL_Quit();
+    return rc;
+}
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    // 文字列は UTF-8 (host/windows/utf8.manifest でコードページを UTF-8 にしてある)。コマンドプロンプトに出すパスが
+    // 化けないよう、コンソールの出力のコードページを UTF-8 にし、終わるときに戻す。マニフェストが無視される
+    // Windows 10 1903 より前では、文字列は ANSI のコードページ (CP932 など) のままなので、コンソールも変えない
+    static unsigned consoleCp = GetConsoleOutputCP();
+    if (GetACP() == 65001 && consoleCp != 0 && consoleCp != 65001 && SetConsoleOutputCP(65001))
+        atexit([] { SetConsoleOutputCP(consoleCp); });
+#endif
+    char profile[64] = {0};
+    int rc = runWithArgs(argc, argv, nullptr, profile, sizeof profile);
+    while (rc == kSwitchProfile) {
+        const std::string name = profile;
+        rc = runWithArgs(argc, argv, name.c_str(), profile, sizeof profile);
+    }
     return rc;
 }

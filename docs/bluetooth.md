@@ -38,7 +38,7 @@ curl -T BCM4345C5.hcd -H "X-Pix68k-Token: ..." http://<アドレス>/files/pix68
 4. `Find a pad` を選ぶ。約 60 秒探し、見つけたゲームパッドを登録する。登録できると一覧にアドレスが出て、ライトバーが点灯する (1 台目は青、2 台目は赤)。DualSense は、タッチパッドの下のプレイヤーの LED も点く (1 台目は真ん中の 1 つ、2 台目はその両隣の 2 つ)。
 5. 次からは、PS ボタンを押すだけでつながる。
 
-つながったゲームパッドは、USB のゲームパッドと同じに使える (空いているジョイスティックのポートに入る。PS ボタンで設定メニューを開く。OPTIONS + SHARE で X68000 をリセット。[settings-menu.md](settings-menu.md))。ボタンの並びはソニーの配置で、○ がトリガ A (決定)、× がトリガ B、△ と □ がその連射 ([baremetal.md](baremetal.md))。DualSense の CREATE は SHARE と同じ扱い。タッチパッドはサイバースティックのスロットルになる ([cyberstick.md](cyberstick.md))。DualSense のマイクのミュートボタンは使わない。
+つながったゲームパッドは、USB のゲームパッドと同じに使える (空いているジョイスティックのポートに入る。PS ボタンで設定メニューを開く。OPTIONS + SHARE で X68000 をリセット。[settings-menu.md](settings-menu.md))。ボタンの並びはソニーの配置で、○ がトリガ A (決定)、× がトリガ B、△ と □ がその連射 ([baremetal.md](baremetal.md))。DualSense の CREATE は SHARE と同じ扱い。タッチパッドは X68000 のマウスになる ([baremetal.md](baremetal.md) の「タッチパッドのマウス」)。`joy1=cyber` / `joy2=cyber` にしたポートでは、サイバースティックのスロットルになる ([cyberstick.md](cyberstick.md))。DualSense のマイクのミュートボタンは使わない。
 
 登録を消すには、Bluetooth のページの一覧でそのゲームパッドを選び、Enter を 2 回押す。登録は SD カードの `/pix68k/bt_keys.txt` に入っている (8 台まで。HTTP からは読むことも書くこともできない)。
 
@@ -48,7 +48,12 @@ curl -T BCM4345C5.hcd -H "X-Pix68k-Token: ..." http://<アドレス>/files/pix68
 - **`midi_out = uart` と同時に使えないことがある**: `midi_uart = 0` (GPIO 14) で MIDI を出しているときは、Bluetooth を始めない。Pi 3 / Zero 2 W では `midi_uart` は 0 しか選べないので、`midi_out = uart` と Bluetooth のどちらかになる。Pi 4 / Pi 400 では `midi_uart` を 2〜5 にすれば両方使える。Pi 5 では、どの `midi_uart` でも両方使える (`midi_uart = 10` は 3 ピンの UART の端子で、Bluetooth とは関係なく、その端子のログが止まる)。`midi_out = usb` は UART を使わないので、Bluetooth と同時に使える。
 - **電池**: 電池が空に近い DualShock 4 は、つながって 1 秒ほどで自分から切れて電源が落ちる。充電してから使う。
   DualSense でも、電池の不足と見られる切断があった (Pi 400)。つながって 3〜32 秒で切れるのを繰り返し、ログには `closed (13)` (ゲームパッドのほうから切った) と出た。充電しながら使うと安定した。
-- **USB のケーブル**: DualShock 4 や DualSense を、動いている Raspberry Pi や PC に USB のケーブルでつないだままにすると、Bluetooth でなく USB でつながろうとする。充電は充電器で。
+- **USB のケーブル**: DualShock 4 や DualSense を、動いている Raspberry Pi に USB のケーブルでつなぐと、USB のゲームパッドになる。Bluetooth の接続が残っていても、同じゲームパッドなら USB だけを使う (#736)。
+  - Bluetooth で使っている途中でケーブルをつなぐと、USB に切り替わる。USB の登録が済むまで Bluetooth がつながったままなら、ジョイスティックの番号は変わらない。ゲームパッドが先に Bluetooth を切ると、つなぎ直したのと同じになり、空いている番号のうち小さいほうに入る。ケーブルを抜いたとき、Bluetooth がつながったままなら、同じ番号のまま Bluetooth に戻る。切れていたら、PS ボタンでつなぎ直す。
+  - USB と Bluetooth の両方でつながっている間、設定メニューの Bluetooth のページには `joystick 1 (USB)` と出る。
+  - 操作は USB でも同じ。タッチパッドも同じに使える。サイバースティックのスロットルのとき、タッチパッドで決めた位置は、上のように番号を引き継いだときは変わらない。先に Bluetooth が切れたときは中央に戻る。ライトバーとプレイヤーの LED の色や点き方は、USB では pix68k が決めない。
+  - 同じゲームパッドかどうかは、USB から読んだゲームパッドの Bluetooth のアドレスで見分けるので、同じ機種を 2 台つないでも、2 台とも使える。アドレスを読めないとき (互換品など) は別のゲームパッドとして扱い、両方でつなぐと 2 台分になる。そのときはログに `cannot read the Bluetooth address over USB` と出る。ケーブルを抜くか、Bluetooth の登録を消す。
+  - `pads.txt` に書いた割り当ては、USB でつないでいる間だけ使う。そのため、USB と Bluetooth が切り替わると割り当てが変わる。切り替わったときに押していたボタンと方向は、それぞれ一度離すまで使わない。
 - **PS4 / PS5 本体**: 本体に登録し直したゲームパッドは、pix68k の登録を忘れる。もう一度 `Find a pad` で登録する。
 - Wi-Fi (`wifi = on`) と同時に使える。Pi 400 で、両方を入れて起動し、ゲームパッドが使えることを確かめた。
 

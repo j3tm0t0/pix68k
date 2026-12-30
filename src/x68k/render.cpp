@@ -65,8 +65,16 @@
 //     まとめ、引いたあとの色が $0000 かどうかでグラフィックとの重なりを決める:
 //       1. テキストとスプライト + BG のうち優先順位の高いほうの色コードが 0 でなければそれ、0 なら低いほうの
 //          色コードを使う。スプライト + BG は、パターンのドットが 0 の所 (スプライトも BG もない所) が色コード 0。
-//          BG のブロックやスプライトの色コードの上位 4 ビット (bit11-8) が 0 でなくても、パターンのドットが 0 なら
-//          色コードは 0 とする (上位 4 ビットだけの色コードにはしない。資料に記述がなく、ここで決めた)
+//          例外: BG とスプライトのどのドットもない所では、いちばん奥の BG (BG1 を表示していれば BG1、なければ BG0) の
+//          データの上位 4 ビット (bit11-8、ブロック) が 0 でなければ、ブロック x 16 が色コードになる。BG1 を表示して
+//          いれば、BG1 のブロックが 0 でも BG0 のブロックは出ない。テキストのドットがある所には、スプライト画面が
+//          手前でも出ない。スプライトの色コードの上位 4 ビットは、ドットが 0 なら出ない。実機 (X68000 Compact、
+//          2026-12-29、tools/priotest の priotest と zdot) の結果から決めた (#754)。
+//          BG1 のブロックが 0 の所は、黒ではなく色コード 0: テキストパレット 0 を灰色にすると灰色、グラフィックがあれば
+//          グラフィックが見えた。
+//          敷いたブロックの色が $0000 なら、テキストパレット 0 が灰色でも、その色ではなく黒かグラフィックになった。
+//          半透明と特殊プライオリティ、16x16 ドットの BG とスプライト、色が $0000 のテキストのドットとの重なりも見た。
+//          見ていない (推測): 15kHz の画面、拡張側の BG、BG のスクロール、16 色でないグラフィック
 //          表示していない画面は、すべてのドットが色コード 0
 //       2. その色コードでテキストパレットを引く。色コードを出した画面がグラフィックより手前なら、色が $0000 で
 //          なければその色、$0000 ならグラフィックの色を出す
@@ -77,8 +85,16 @@
 //     テキストパレット 0 が $0000 でなければ、テキストもスプライトもグラフィックより手前のとき、グラフィックは
 //     見えない (ドラキュラは、その並びの場面では必ずテキストパレット 0 を $0000 にしていて、これと合う)。
 //     スプライトのドットの色が $0000 なら、その下の BG もテキストも出ずにグラフィックが見える (Seafy 氏の資料と合う)。
-//   - 優先順位に同じ値や 3 (どちらも禁止) を入れたときは、値の小さい順、同じならスプライト、テキスト、
-//     グラフィックの順に手前とする。
+//   - 優先順位に同じ値を入れたとき (本の PDF 191 ページで禁止)。実機 (X68000 Compact、2026-12-29、tools/priotest) で
+//     R1 の上位バイトを 18 通り ($00、$01、$02、$04、$05、$06、$08、$10、$11、$12、$14、$15、$16、$20、$24、$28、$29、
+//     $2A) にして見た重なり (#752。同じ順位が 15 通り、ふつうの順が $06、$12、$24 の 3 通り) は、次の規則ですべて説明できる。
+//     値がすべて違うふつうの設定では、値の小さい順と同じになる:
+//       a. スプライトの値がテキストの値より小さければスプライト、テキスト、そうでなければ (同じ値も) テキスト、スプライトの順
+//       b. グラフィックは、自分の値の位置に入る (0 はいちばん手前、1 は 2 番目、2 はいちばん奥)。ほかの値とは比べない
+//     LMZ2 2.01 (音楽プレイヤー) は $01 を書き、画面全体の BG の上にテキストで文字を出す。
+//     実機で見ていない組み合わせは、規則からの推測。値が 0〜2 では同じ順位の $0A、$19、$1A、$22、$25、$26 と、
+//     ふつうの順の $18、$21 ($09 は zdot で一部だけ見た)。3 (本で禁止) を含むものも全部推測で、グラフィックの 3 は
+//     2 と同じくいちばん奥とした。
 //   - スプライトどうしは番号の小さいほうが手前。32 個は番号の小さい順に数え、横にはみ出して見えないものも数える。
 //   - 16x16 ドットのパターンの 8x8 ドットの並びは、左上、左下、右上、右下の順 (図 8 は手元の資料で読めなかった。
 //     ゲームの画面で確かめた)。
@@ -96,7 +112,9 @@
 //   - セカンドページとの半透明では、セカンドページより奥のページは混ぜない。ページが 1 つだけのモード (65536 色、
 //     実画面 1024x1024) では何もしない。
 //   - テキスト / スプライトと混ぜるのは、上の 1. の色コードを出した画面がグラフィックより奥のときで、その色コードの
-//     色と混ぜる (どちらも色コード 0 ならテキストパレット 0 の色)。bit9 と bit8 の両方が 1 のときは、セカンドページと
+//     色と混ぜる (どちらも色コード 0 ならテキストパレット 0 の色)。手前でも、BG のブロックだけの色コードで色が $0000 なら、
+//     $0000 と混ざって暗くなる (実機、2026-12-30、zdot、R1 の上位が $09 で見た。#754)。手前のスプライトやテキストの
+//     ドットの色が $0000 のときは、実機で見ておらず、混ぜないままにした。bit9 と bit8 の両方が 1 のときは、セカンドページと
 //     混ぜた色を、さらにテキスト / スプライトと混ぜる。
 //   - R2 の bit10 が 0 のとき (本では未定義) は、領域の指定がないものとして、bit12 の半透明と特殊プライオリティを
 //     行わない。bit14 の半透明は bit10 によらず行う。
@@ -191,6 +209,17 @@ inline void mergeCodes(uint8_t* dst, const uint8_t* front, const uint8_t* back, 
         memcpy(&b, back + x, sizeof b);
         const Bytes merged = f | (b & ~(Bytes)(f != 0));
         memcpy(dst + x, &merged, sizeof merged);
+    }
+}
+
+// sprite の色コードのうち、下位 4 ビットが 0 のもの (BG のブロックだけの色) を、text のドットがある所で 0 にする
+inline void dropBlankUnderText(uint8_t* sprite, const uint8_t* text, int w) {
+    for (int x = 0; x < w; x += 8) {
+        Bytes s, t;
+        memcpy(&s, sprite + x, sizeof s);
+        memcpy(&t, text + x, sizeof t);
+        s &= ~((Bytes)((s & 15) == 0) & (Bytes)(t != 0));
+        memcpy(sprite + x, &s, sizeof s);
     }
 }
 
@@ -430,8 +459,8 @@ void Renderer::onRaster(int raster) {
 }
 
 // スプライト + BG 画面の 1 ライン。spriteLine_[MARGIN..MARGIN + w) に色コード (0 は透明)。
-// スプライト画面が出ていなければ false
-bool Renderer::buildSpriteLine(int y, int w) {
+// スプライト画面が出ていなければ false。special: 半透明か特殊プライオリティのライン
+bool Renderer::buildSpriteLine(int y, int w, bool special) {
     const uint8_t* mem = video_.sprite();
     const unsigned control = be16(mem + 0x808);
     if (!(control & 0x0200)) return false;
@@ -560,6 +589,34 @@ bool Renderer::buildSpriteLine(int y, int w) {
             }
         }
     };
+
+    // いちばん奥の BG の、データのブロックだけの色コード (ブロック x 16) を先に敷く (先頭の説明)。上に来るドットは、
+    // 色コードの下位 4 ビットが 0 でないので区別できる。その色とテキストパレット 0 がどちらも $0000 なら、敷いても
+    // 見える色は変わらないので敷かない (ふつうのゲームはこれ)。半透明と特殊プライオリティのラインでは、色が $0000 でも
+    // 色コードが 0 かどうかで混ぜ方が変わるので (composeSpecial())、いつも敷く
+    spriteBlank_ = false;
+    const int rearBg = !wide && (control & 0x08) ? 1 : control & 0x01 ? 0 : -1;
+    unsigned visible = 0; // 敷くと見える色が変わりうるブロック (ビット)。0 なら BG のデータを見ない
+    if (rearBg >= 0) {
+        const uint16_t* const colors = video_.paletteColors() + 256;
+        if (special || colors[0]) visible = 0xfffe;
+        else for (unsigned b = 1; b < 16; b++) visible |= (unsigned)(colors[b * 16] != 0) << b;
+    }
+    if (visible) {
+        const int n = rearBg;
+        const uint8_t* data = bank[(control >> (n ? 5 : 2)) & 1] + 0x4000 + ((control >> (n ? 4 : 1)) & 1) * 0x2000;
+        const int scrollX = be16(mem + 0x800 + n * 4), scrollY = be16(mem + 0x802 + n * 4);
+        const int shift = wide ? 4 : 3, tile = 1 << shift, size = 64 << shift;
+        const uint8_t* rowData = data + (((line + scrollY) & (size - 1)) >> shift) * 128;
+        const int bx = (scrollX - right) & (size - 1);
+        int column = bx >> shift;
+        for (int x = -(bx & (tile - 1)); x < sw; x += tile, column = (column + 1) & 63) {
+            const unsigned block = rowData[column * 2] & 15u;
+            if (!(visible >> block & 1)) continue;
+            memset(dst + x, (int)(block << 4), (size_t)tile);
+            spriteBlank_ = true;
+        }
+    }
 
     // 奥から順に: BG の後ろのスプライト、BG1、間のスプライト、BG0、手前のスプライト
     drawSprites(0);
@@ -778,7 +835,9 @@ void Renderer::composeSpecial(int w, uint32_t* out, uint16_t r2, int graphic, co
             // テキストパレット 0 と混ぜるか、セカンドページと (あれば) テキストと順に混ぜる
             uint16_t mixed = textPalette0 ? blend(color, t0) : color;
             if (!textPalette0 && withSecond) mixed = blend(mixed, pal[second[x] | 1]);
-            if (!textPalette0 && withText && !above) mixed = blend(mixed, other);
+            // 手前でも、BG のブロックだけの色コード (0x10、0x20、...、0xf0) とは混ぜる。その色が $0000 のときに効く
+            const bool blank = above && front[x] && !(front[x] & 15);
+            if (withText && (!above || blank)) mixed = blend(mixed, other);
             // 混ぜた結果が $0000 でも、ここにはグラフィックのドットがある
             const uint16_t shown = above && other ? other : mixed;
             if (marked && (wordColor || data) && color) result = shown;
@@ -920,7 +979,7 @@ bool Renderer::composeLine(int y, int w, uint32_t* out) {
     const bool special = (r2 & 0x4000) || (r2 & 0x1400) == 0x1400;
 
     const int graphic = buildGraphicLine(y, w, r0, r1, r2, special);
-    const uint8_t* sprite = (r2 & 0x40) && buildSpriteLine(y, w) ? spriteLine_ + MARGIN : nullptr;
+    const uint8_t* sprite = (r2 & 0x40) && buildSpriteLine(y, w, special) ? spriteLine_ + MARGIN : nullptr;
     const uint8_t* text = nullptr;
     if (r2 & 0x20) {
         if (graphic == GRAPHIC_NONE && !sprite && !(w & 7) && !(video_.reg(10) & 7)) {
@@ -935,15 +994,18 @@ bool Renderer::composeLine(int y, int w, uint32_t* out) {
         }
         buildTextLine(video_, y, w, textLine_ + MARGIN);
         text = textLine_ + MARGIN;
+        // ブロックだけの色コードは、スプライト画面が手前でも、テキストのドットがある所には出ない
+        if (sprite && spriteBlank_) dropBlankUnderText(spriteLine_ + MARGIN, text, w);
     }
 
-    // 画面どうしの優先順位 (R1 の上位バイト)。値の小さいものが手前。同じ値ならスプライト、テキスト、グラフィックの順
-    const int spriteRank = (r1 >> 12) & 3, textRank = (r1 >> 10) & 3, graphicRank = (r1 >> 8) & 3;
-    const bool spriteFirst = spriteRank <= textRank;
+    // 画面どうしの優先順位 (R1 の上位バイト)。スプライトとテキストは値を比べて順を決め (同じならテキストが手前)、
+    // グラフィックは自分の値の位置 (0 = いちばん手前、1 = 間、2 = いちばん奥) に入る (先頭の説明)
+    const int graphicRank = (r1 >> 8) & 3;
+    const bool spriteFirst = ((r1 >> 12) & 3) < ((r1 >> 10) & 3);
     const uint8_t* const upper = spriteFirst ? sprite : text; // テキストとスプライトのうち手前のもの
     const uint8_t* const lower = spriteFirst ? text : sprite;
-    const bool upperAbove = (spriteFirst ? spriteRank : textRank) <= graphicRank;
-    const bool lowerAbove = (spriteFirst ? textRank : spriteRank) <= graphicRank;
+    const bool upperAbove = graphicRank >= 1;
+    const bool lowerAbove = graphicRank >= 2;
     // テキストとスプライトを、グラフィックより手前の分 (front) と奥の分 (back) にまとめる。
     // 表示していない画面は、すべてのドットが色コード 0 の画面として扱う
     const int stacking = lowerAbove ? STACK_ABOVE : upperAbove ? STACK_SPLIT : STACK_BELOW;
