@@ -115,7 +115,7 @@ SRAM を保存しない場合 (どれも警告を出す):
 | `--window-size WxH` | - | 起動したときのウィンドウの大きさ (`1280x960` のように書く。320x240〜7680x4320、既定 768x512)。タイトルバーと枠は含まない。Mac の Retina など、OS が画面を拡大して出しているときは、拡大する前の大きさ。起動したあとも、ふつうに大きさを変えられる |
 | `--fullscreen` | - | 枠なしのフルスクリーンで起動する。動いている間は Alt + Enter (Mac は option + return) で切り替える (下の「フルスクリーン」) |
 | `--video-scale S` | `video_scale` | X68000 の画面の拡大の仕方。`off`、`integer`、`aspect` (既定)、`full` ([README の「画面の出し方」](../README.md#画面の出し方-video_scalevideo_filter)) |
-| `--video-filter F` | `video_filter` | ブラウン管のように見せる効果。`scanline`、`curve`、`mask` を `,` でつなぐか、`arcade_crt` (Mac の Apple シリコンだけ。[video.md](video.md))。`none` (既定) で効果なし。モニタの枠 (`cz-600de`、`cz-600db`) はベアメタル版だけ |
+| `--video-filter F` | `video_filter` | ブラウン管のように見せる効果。`scanline`、`curve`、`mask` を `,` でつなぐか、`arcade_crt` (Mac の Apple シリコンと、AVX2 のある x86_64 の CPU。[video.md](video.md))。`none` (既定) で効果なし。モニタの枠 (`cz-600de`、`cz-600db`) はベアメタル版だけ |
 | `--arcade-crt-glow G` | `arcade_crt_glow` | `video_filter=arcade_crt` の、明るい所のまわりに広がる光の強さ。`normal` (既定)、`strong` ([video.md](video.md)) |
 | `--scale-up F` | `scale_up` | 拡大して出すときの補間。`nearest`、`linear`、`sharp` (既定) |
 | `--scale-down F` | `scale_down` | 縮小して出すときの補間。`nearest`、`linear`、`area` (既定) |

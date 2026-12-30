@@ -597,21 +597,27 @@ target_compile_definitions(crt_effect_scalar_test PRIVATE PIX68K_CRT_NO_NEON)
 target_compile_options(crt_effect_scalar_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME crt_effect_scalar_test COMMAND crt_effect_scalar_test)
 
-# video_filter=arcade_crt (platform/crt_arcade.h)。aarch64 では FP16 の命令があればそれを使う版、scalar は固定小数の版
+# video_filter=arcade_crt (platform/crt_arcade.h)。aarch64 では FP16 の命令があればそれを使う版、x86_64 では CPU が対応して
+# いれば AVX2 の版、scalar は固定小数の版
+# Windows の GCC は、AVX の値をスタックに退避するときの揃え (32 バイト) を守らないことがあるので、揃えを要らない命令にする
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  set(PIX68K_AVX_OPTIONS -Wa,-muse-unaligned-vector-move)
+endif()
 add_executable(crt_arcade_test tests/unit/crt_arcade_test.cpp)
 target_include_directories(crt_arcade_test PRIVATE src)
-target_compile_options(crt_arcade_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+target_compile_options(crt_arcade_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti ${PIX68K_AVX_OPTIONS})
 target_link_libraries(crt_arcade_test Threads::Threads)
 add_test(NAME crt_arcade_test COMMAND crt_arcade_test)
 # 1 枚の絵に掛けて PPM に出す道具 (見た目と時間を見る。試験では動かさない)
 add_executable(crt_arcade_ppm tools/crt_arcade_ppm.cpp)
 target_include_directories(crt_arcade_ppm PRIVATE src)
+target_compile_options(crt_arcade_ppm PRIVATE ${PIX68K_AVX_OPTIONS})
 target_link_libraries(crt_arcade_ppm Threads::Threads)
-# x86 では crt_arcade_test が同じ固定小数の版になるので、作らない
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+# ほかの CPU では crt_arcade_test が同じ固定小数の版になるので、作らない
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|x86_64|AMD64")
   add_executable(crt_arcade_scalar_test tests/unit/crt_arcade_test.cpp)
   target_include_directories(crt_arcade_scalar_test PRIVATE src)
-  target_compile_definitions(crt_arcade_scalar_test PRIVATE PIX68K_CRT_NO_NEON)
+  target_compile_definitions(crt_arcade_scalar_test PRIVATE PIX68K_CRT_NO_NEON PIX68K_ARCADE_CRT_NO_AVX2)
   target_compile_options(crt_arcade_scalar_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
   target_link_libraries(crt_arcade_scalar_test Threads::Threads)
   add_test(NAME crt_arcade_scalar_test COMMAND crt_arcade_scalar_test)
@@ -1297,7 +1303,7 @@ if(PIX68K_HOST)
   if(SDL2_FOUND)
     add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_nat.cpp host/host_file.cpp host/host_serial.cpp host/host_fuk.cpp host/host_midi.cpp host/alsa_midi.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
     target_include_directories(pix68k PRIVATE src)
-    target_compile_options(pix68k PRIVATE -Wall -Wextra)
+    target_compile_options(pix68k PRIVATE -Wall -Wextra ${PIX68K_AVX_OPTIONS})
     if(WIN32 AND TARGET SDL2::SDL2main)
       # SDL2main の WinMain から main() を呼ぶ。-mconsole で、コマンドプロンプトに出力が出るようにする
       target_link_libraries(pix68k SDL2::SDL2main)

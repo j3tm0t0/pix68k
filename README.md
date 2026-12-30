@@ -214,13 +214,13 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `scanline` | スキャンライン (元の 1 行から作る表示の行のうち、最後の 1 行を半分の明るさにする。縦 2 倍以上に拡大したときだけ) |
 | `curve` | たる型のゆがみ (四隅が内側に寄り、外は黒) と、四隅を暗くする |
 | `mask` | アパーチャーグリル (横 3 画素ごとの R、G、B の縦じま) と、横の少しのにじみ |
-| `arcade_crt` | 80 年代のアーケードのモニタのように、光の点と、明るい所のまわりに広がる光を出す。Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) のホスト版。Raspberry Pi 3 / 4 系は [GPU 版の試作](docs/gpu-crt.md) を使うときだけ。下の説明と [video.md](docs/video.md) を参照 |
+| `arcade_crt` | 80 年代のアーケードのモニタのように、光の点と、明るい所のまわりに広がる光を出す。Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) か AVX2 のある x86_64 の CPU で動くホスト版。Raspberry Pi 3 / 4 系は [GPU 版の試作](docs/gpu-crt.md) を使うときだけ。下の説明と [video.md](docs/video.md) を参照 |
 | `cz-600de` | モニタの枠 (グレー)。下の「モニタの枠」 |
 | `cz-600db` | モニタの枠 (黒) |
 
 `video_filter=scanline,curve,mask` のように `,` で並べる (順番は問わない)。`none` か空なら効果なし (既定)。知らない名前は飛ばして、知っている名前だけを使い、ログに `video_filter=scanline,foo: unknown names ignored` のように出す (後の版で名前が増えても、そのファイルを前の版で読めるように)。
 `arcade_crt` (設定メニューでは「Arcade CRT」) は、`scanline`、`curve`、`mask` とは一緒に掛けない (両方書いてあれば `arcade_crt` だけを掛ける)。モニタの枠とは一緒に使える。画面を並べて出しているとき (`stereo=sbs`) と、枠が元の画面より小さいときは掛けない。ベアメタル版では、枠の画素数が 1920x1200 を超えるときも掛けない (Raspberry Pi 5 の [GPU 版の試作](docs/gpu-crt.md) では 2880x2160)。Raspberry Pi 4 で使えるウルトラワイドは 2560x1080 まで ([設定](docs/baremetal.md#raspberry-pi-4-で-2560x1080-のウルトラワイドに出す))。それより大きい解像度は Raspberry Pi 5 で使う。広がる光の強さは `arcade_crt_glow` で選ぶ。
-ほかの Raspberry Pi、x86 の Mac と PC (Windows、Linux)、aarch64 の Linux では、計算が 1 フレームの時間に収まらないので選べない (Raspberry Pi 3 / 4 系は、`cmdline.txt` に `pix68k_gpu_crt=1` を書いて GPU 版の試作が動けば選べる。Raspberry Pi 4 では間に合わないので、モニタの枠とは一緒に使わない)。設定に書いてあっても `arcade_crt` は掛けず、ベアメタル版はログに知らせ、ホスト版は `video_filter=arcade_crt: too slow on this CPU; ignored` と出す。設定メニューでほかの項目を保存しても、`pix68k.cfg` の `arcade_crt` は消さない。
+ほかの Raspberry Pi、AVX2 のない x86_64 の CPU、aarch64 の Linux では、計算が 1 フレームの時間に収まらないので選べない (Raspberry Pi 3 / 4 系は、`cmdline.txt` に `pix68k_gpu_crt=1` を書いて GPU 版の試作が動けば選べる。Raspberry Pi 4 では間に合わないので、モニタの枠とは一緒に使わない)。設定に書いてあっても `arcade_crt` は掛けず、ベアメタル版はログに知らせ、ホスト版は `video_filter=arcade_crt: too slow on this CPU (needs AVX2 or FP16); ignored` と出す。設定メニューでほかの項目を保存しても、`pix68k.cfg` の `arcade_crt` は消さない。
 
 X68000 の画面の中身は変えないので、`/screen.ppm`、`--screenshot`、ステートには入らない。右上の数字 (`osd=`) と左上のメッセージには掛けない。右上の数字と左上のメッセージは、`video_scale=` の枠の外の余白に置く (余白が足りないとき、ベアメタル版は X68000 の画面に重ねる。`full` には余白がない)。
 

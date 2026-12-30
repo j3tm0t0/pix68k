@@ -95,9 +95,10 @@ TS-6BGA 互換の仮想フレームバッファを Raspberry Pi 4 / 5 の第2 HD
 |---|---|
 | Raspberry Pi 5 (ベアメタル版) | 使える。既定は CPU 版 |
 | Mac (Apple シリコン) のホスト版 | 使える |
+| x86_64 の Windows、Linux、Intel の Mac のホスト版で、CPU が AVX2、FMA、F16C に対応 (Intel は第 4 世代の Core から。一部の Pentium、Celeron を除く) | 使える |
 | Raspberry Pi 3、4、400、Zero 2 W | 既定では使えない。Pi 3 / 4 系のカーネルには [GPU 版の試作](gpu-crt.md) がある |
 | Raspberry Pi 1、2 | 使えない |
-| Intel の Mac、Windows、Linux のホスト版 (Raspberry Pi 5 の Linux も) | 使えない |
+| AVX2 のない x86_64 の CPU、aarch64 の Linux (Raspberry Pi 5 の Linux も)、そのほかのホスト版 | 使えない |
 
 - Scanlines、Curve、Mask (`scanline`、`curve`、`mask`) とは一緒に使えない。メニューで片方を on にすると、もう片方は off になる
 - モニタの枠 (`cz-600de`、`cz-600db`) とは一緒に使える

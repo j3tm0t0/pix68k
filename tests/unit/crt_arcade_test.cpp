@@ -2,7 +2,7 @@
 //   - 変わった行だけを書いた絵が、すべての行を書いた絵といつも同じ (広い光が変わっていない行に及ぶぶんも含めて)
 //   - 止まった絵では 1 行も書かない。黒い画面は真っ黒のまま
 //   - 固定小数の版 (crt_arcade_scalar_test) は、どの機種とコンパイラでも同じ絵になる (絵のハッシュ)
-//   - 16 ビットの浮動小数の版 (PIX68K_ARCADE_CRT_FP16) は、丸めがコンパイラで変わりうるので、ハッシュの代わりに
+//   - 浮動小数の版 (16 ビットの PIX68K_ARCADE_CRT_FP16 と、AVX2 の PIX68K_ARCADE_CRT_X86) は、丸めがコンパイラで変わりうるので、ハッシュの代わりに
 //     固定小数の版の絵の明るさ (縦横 4 つずつに分けた平均) と比べる
 #include <cstdio>
 #include <cstdlib>
@@ -251,7 +251,18 @@ static void testLevels() {
 #endif
 }
 
+// 浮動小数の版を試すか (x86_64 では、CPU が AVX2 に対応していなければ固定小数の版になる)
+static bool floating() {
 #if defined(PIX68K_ARCADE_CRT_FP16)
+    return true;
+#elif defined(PIX68K_ARCADE_CRT_X86)
+    return cpuHasAvx2();
+#else
+    return false;
+#endif
+}
+
+#if defined(PIX68K_ARCADE_CRT_FP16) || defined(PIX68K_ARCADE_CRT_X86)
 // 固定小数の版の cells (PRINT_CELLS=1 で出したもの)。並びは main の cases と同じ
 static const double kCells[10][48] = {
     {150.16, 149.75, 150.52, 149.94, 151.80, 150.50, 150.83, 150.54, 151.37, 149.43, 149.84, 149.67, 151.33, 152.70, 154.28, 151.61,
@@ -395,6 +406,7 @@ int main() {
     testGpu();
     testTrim();
     testGlow();
+    printf("%s version\n", (floating()) ? "floating point" : "fixed point");
     // ハッシュは、x86 と aarch64、Clang と GCC で同じ (固定小数の版)
     const struct {
         int w, h, dw, dh;
@@ -408,25 +420,25 @@ int main() {
     };
     for (const auto& c : cases) {
         const uint64_t h = testSize(c.w, c.h, c.dw, c.dh);
-#if defined(PIX68K_ARCADE_CRT_FP16)
-        const double* const want = kCells[&c - cases];
-        double worst = 0;
-        for (int i = 0; i < 48; i++) {
-            const double d = cells[i] - want[i];
-            if (d > worst) worst = d;
-            if (-d > worst) worst = -d;
-        }
-        printf("  mean diff %.3f\n", worst);
-        CHECK(worst < 0.25);
-        const bool same = true;
-        (void)h;
-#else
-        const bool same = h == c.hash;
-        if (getenv("PRINT_CELLS")) {
-            printf("CELLS {");
-            for (int i = 0; i < 48; i++) printf("%.2f,%s", cells[i], i == 47 ? "},\n" : " ");
+        bool same = h == c.hash;
+#if defined(PIX68K_ARCADE_CRT_FP16) || defined(PIX68K_ARCADE_CRT_X86)
+        if (floating()) {
+            const double* const want = kCells[&c - cases];
+            double worst = 0;
+            for (int i = 0; i < 48; i++) {
+                const double d = cells[i] - want[i];
+                if (d > worst) worst = d;
+                if (-d > worst) worst = -d;
+            }
+            printf("  mean diff %.3f\n", worst);
+            CHECK(worst < 0.25);
+            same = true;
         }
 #endif
+        if (!floating() && getenv("PRINT_CELLS")) {
+            printf("CELLS {");
+            for (int i = 0; i < 48; i++) printf("%.2f,%s", cells[i], (i == 47) ? "},\n" : " ");
+        }
         if (!same) {
             printf("hash %016llx\n", (unsigned long long)h);
             failures++;
