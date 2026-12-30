@@ -13,7 +13,9 @@ pix68k emulates the Sharp X68000 on Raspberry Pi 2 / 3 / 4 / 5 without an OS
 68000 models only). A host build (SDL2)
 for macOS and Linux is used for development and testing.
 IPL ROM, CGROM and disk images are not included; use your own.
-The documentation is in Japanese. License: GPLv3 (the logo in `assets/logo/` is CC BY 4.0).
+[English quick start](README.en.md) · [Configuration guide](docs/config-reference.en.md)
+
+License: GPLv3 (the logo in `assets/logo/` is CC BY 4.0).
 
 ## pix68k について
 
