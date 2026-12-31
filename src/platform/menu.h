@@ -443,6 +443,10 @@ enum MenuLayout { MENU_LAYOUT_CLASSIC, MENU_LAYOUT_PAGES };
 // 操作の案内に出すキーの名前 (最後に使った機器に合わせる)。PAD_SONY は、○ が決定で × が戻る
 enum MenuGuide { MENU_GUIDE_KEYBOARD, MENU_GUIDE_PAD, MENU_GUIDE_PAD_SONY };
 
+struct MenuTime {
+    int year, month, day, hour, minute;
+};
+
 class MenuHost {
 public:
     virtual ~MenuHost() {}
@@ -487,6 +491,32 @@ public:
     virtual void resetMachine() = 0;
     virtual bool saveState(int slot, MenuText& msg) = 0;
     virtual bool loadState(int slot, MenuText& msg) = 0;
+    // スロットの中身 (platform/state_files.h の stateFilesPresent())。0 なら分からない
+    enum : unsigned { STATE_KNOWN = 1, STATE_USED = 2, STATE_BACKUP = 4 };
+    virtual unsigned stateFiles(int slot) {
+        (void)slot;
+        return 0;
+    }
+    // スロットのステート (state<N>.p68) を保存した日時。分からなければ false (Raspberry Pi には時計がなく、ベアメタル版で書いたファイルに日時は付かない)
+    virtual bool stateTime(int slot, MenuTime& t) {
+        (void)slot, (void)t;
+        return false;
+    }
+    // ステートを読み込む前の X68000 を覚えていて、undoLoad() で戻せるか (電源を切るまで)
+    virtual bool hasLoadUndo() { return false; }
+    // 読み込む前の X68000 に戻す (もう一度呼べば、戻す前に戻る)
+    virtual bool undoLoad(MenuText& msg) {
+        msg.add("no load to undo");
+        return false;
+    }
+    // 減らない時刻 (ミリ秒)。State のページに入った直後の Load state を受けないために使う (Menu::settled())。0 なら、時刻を見ない
+    virtual uint64_t clockMs() { return 0; }
+    // スロットのステートと、上書きする前の控えを入れ替える (もう一度呼べば元に戻る)。動いている X68000 は変えない
+    virtual bool swapState(int slot, MenuText& msg) {
+        (void)slot;
+        msg.add("no backup");
+        return false;
+    }
     // 設定を保存する
     virtual bool saveSettings(const Settings& s, MenuText& msg) = 0;
     // 電源を入れ直して設定を反映する。戻ったら (ホスト版はメニューを閉じたあとに作り直す) true
@@ -563,6 +593,8 @@ public:
         (void)scale;
         (void)filter;
     }
+    // メニューで arcade_crt_glow= を変えた (すぐに反映する。呼ぶ時機は videoChanged() と同じ)
+    virtual void arcadeGlowChanged(int glow) { (void)glow; }
     // 拡大と縮小の補間 (scale_up= と scale_down=) をメニューで変えられるか (ホスト版だけ。hasVideo() も true のとき)
     virtual bool hasResample() const { return false; }
     // メニューで scale_up= / scale_down= を変えた (すぐに反映する。呼ぶ時機は videoChanged() と同じ)
@@ -729,6 +761,7 @@ public:
         // 画面の拡大もすぐに反映する項目なので、いまの値を出す (画面の隅の数字と右下のバーも同じ)
         pending_.videoScale = running.videoScale;
         pending_.videoFilter = running.videoFilter;
+        pending_.arcadeGlow = running.arcadeGlow;
         pending_.scaleUp = running.scaleUp;
         pending_.scaleDown = running.scaleDown;
         pending_.osd = running.osd;
@@ -788,6 +821,11 @@ public:
         status_.add(text);
     }
     bool isOpen() const { return open_; }
+    // 画面を描き終えた (描くのに時間がかかる環境が、描くたびに呼ぶ)。State のページに入ってはじめてなら、settled() をここから数える
+    void drawn() {
+        if (quietUndrawn_) quietFrom_ = host_.clockMs();
+        quietUndrawn_ = false;
+    }
     // 「Restart」が選ばれた (ホスト版は閉じたあとに作り直す)
     bool restartRequested() const { return restartPending_; }
     // 「Check for update」を選んだあと、1 回だけ true (環境は、画面を描いてから調べる)
@@ -1045,6 +1083,7 @@ public:
         int item = -1;        // ITEM なら Item
         bool changed = false; // 「*」(Restart で反映する変更)
         bool selected = false;
+        bool dim = false;     // 選んでも何も起きない (空のスロットの Load state など)。字を暗くする
         bool adjustable = false; // ←→ で値が変わる
         char label[LINE_BYTES] = {};
         char value[LINE_BYTES] = {};
@@ -1081,7 +1120,7 @@ public:
             ViewRow& r = v.rows[v.count++];
             r.kind = kind;
             r.item = -1;
-            r.changed = r.selected = r.adjustable = false;
+            r.changed = r.selected = r.dim = r.adjustable = false;
             r.label[0] = r.value[0] = 0;
             return &r;
         };
@@ -1233,6 +1272,8 @@ public:
                 r->changed = changed(it);
                 r->selected = i == cursor_;
                 r->adjustable = adjustable(it);
+                r->dim = (it == I_LOAD_STATE && !loadable()) || (it == I_UNDO_LOAD && !host_.hasLoadUndo()) ||
+                         (it == I_SWAP_STATE && (stateFiles_ & MenuHost::STATE_KNOWN) && !(stateFiles_ & MenuHost::STATE_BACKUP));
                 if (r->selected) v.help = it == I_MIDI_DEVICE ? midiDeviceHelp() : describe(it);
                 copyString(r->label, LINE_BYTES, shownLabel(it));
                 MenuText val(r->value, LINE_BYTES);
@@ -1252,7 +1293,7 @@ public:
     enum Item {
         I_FD0, I_FD1, I_FD0_DUMP, I_FD1_DUMP, I_UFD_WRITE, I_HD0, I_CD, I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED,
         I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_JOYSTICK, I_BOARDS, I_DISPLAY, I_MIXER, I_USB_AUDIO, I_OSD, I_OSD_BARS,
-        I_WIFI, I_BLUETOOTH, I_SLOT, I_SAVE_STATE, I_LOAD_STATE, I_RESET, I_SAVE_SETTINGS, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_PROFILE, I_RESTART, I_CLOSE,
+        I_WIFI, I_BLUETOOTH, I_SLOT, I_SAVE_STATE, I_LOAD_STATE, I_SWAP_STATE, I_UNDO_LOAD, I_RESET, I_SAVE_SETTINGS, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_PROFILE, I_RESTART, I_CLOSE,
         // ページに分けるとき (menuLayout()) だけ使う項目
         I_DISKS, I_STATE, I_SOUND, I_SYSTEM, I_PAGE_BACK,
         // ここから拡張ボードのページの項目
@@ -1260,7 +1301,7 @@ public:
         // ここから入力のページ (Input) の項目
         I_JOY1, I_JOY2, I_CYBER_SWAP, I_CYBER_INVERT_Y, I_CURSOR_NUMPAD, I_PAD_SETUP, I_JOY_BACK,
         // ここから画面の出し方のページの項目
-        I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_ARCADE_CRT, I_BEZEL, I_DISPLAY_BACK,
+        I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_ARCADE_CRT, I_ARCADE_GLOW, I_BEZEL, I_DISPLAY_BACK,
         // ここから音のミキサーのページの項目 (I_VOL_OPM からの並びは Settings::volume と同じ)
         I_VOL_OPM, I_VOL_ADPCM, I_VOL_MERCURY, I_VOL_YMF288, I_VOL_MIDI, I_VOL_CD, I_VOL_MASTER, I_MIXER_BACK,
         // 前の版に戻してよいかを尋ねるページ (はじめは No)
@@ -1307,6 +1348,7 @@ private:
         case I_CURVE:
         case I_MASK: return host_.hasVideo();
         case I_ARCADE_CRT: return host_.hasVideo() && host_.hasArcadeCrt();
+        case I_ARCADE_GLOW: return host_.hasVideo() && host_.hasArcadeCrt() && (pending_.videoFilter & CRT_ARCADE) != 0;
         case I_SCALE_UP:
         case I_SCALE_DOWN: return host_.hasVideo() && host_.hasResample();
         case I_BEZEL: return host_.hasVideo() && host_.hasBezel();
@@ -1325,6 +1367,8 @@ private:
         case I_STATE:
         case I_SOUND:
         case I_SYSTEM:
+        case I_SWAP_STATE:
+        case I_UNDO_LOAD:
         case I_PAGE_BACK: return paged();
         default: return true;
         }
@@ -1334,11 +1378,11 @@ private:
     static const uint8_t* pageItems(Page page, MenuLayout layout) {
         static const uint8_t kMain[] = {I_FD0, I_FD1, I_STATE, I_DISKS, I_JOYSTICK, I_DISPLAY, I_SOUND, I_SYSTEM, I_SAVE_SETTINGS, I_RESET, I_RESTART, I_CLOSE, I_COUNT};
         static const uint8_t kDisks[] = {I_HD0, I_CD, I_SCSI_EX, I_SC0, I_SC1, I_SC2, I_SC3, I_SC4, I_SC5, I_SC6, I_FD0_DUMP, I_FD1_DUMP, I_UFD_WRITE, I_PAGE_BACK, I_COUNT};
-        static const uint8_t kState[] = {I_SAVE_STATE, I_LOAD_STATE, I_SLOT, I_PAGE_BACK, I_COUNT};
+        static const uint8_t kState[] = {I_LOAD_STATE, I_SAVE_STATE, I_SLOT, I_UNDO_LOAD, I_SWAP_STATE, I_PAGE_BACK, I_COUNT};
         static const uint8_t kSound[] = {I_MIXER, I_USB_AUDIO, I_MIDI, I_MIDI_OUT, I_MIDI_DEVICE, I_PAGE_BACK, I_COUNT};
         static const uint8_t kSystem[] = {I_PROFILE, I_CPU, I_CLOCK, I_RAM, I_HIGH_MEM, I_LOCAL_MEM, I_MAX_SPEED, I_BOARDS, I_WIFI, I_BLUETOOTH, I_UPDATE_CHECK, I_UPDATE_APPLY, I_ROLLBACK, I_RESTART, I_PAGE_BACK, I_COUNT};
         static const uint8_t kBoards[] = {I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_SPRITE_RAM, I_BACK, I_COUNT};
-        static const uint8_t kDisplay[] = {I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_ARCADE_CRT, I_BEZEL, I_OSD, I_OSD_BARS, I_DISPLAY_BACK, I_COUNT};
+        static const uint8_t kDisplay[] = {I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_ARCADE_CRT, I_ARCADE_GLOW, I_BEZEL, I_OSD, I_OSD_BARS, I_DISPLAY_BACK, I_COUNT};
         if (layout == MENU_LAYOUT_CLASSIC) return nullptr;
         switch (page) {
         case MAIN: return kMain;
@@ -1395,11 +1439,11 @@ private:
         static const char* const kLabels[I_COUNT] = {
             "FD0", "FD1", "Save FD0 image", "Save FD1 image", "Write XDF", "HD0 (SASI)", "CD-ROM", "CPU", "Clock", "RAM", "High memory", "Local memory", "Max speed",
             "SCSI board", "SC0", "SC1", "SC2", "SC3", "SC4", "SC5", "SC6", "Input", "Boards", "Display", "Sound mixer", "USB audio", "OSD", "OSD bars",
-            "Wi-Fi", "Bluetooth", "State slot", "Save state", "Load state", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Boot profile", "Restart", "Close",
+            "Wi-Fi", "Bluetooth", "State slot", "Save state", "Load state", "Undo last save", "Undo last load", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Boot profile", "Restart", "Close",
             "Disks / SCSI", "State", "Sound", "System", "Back",
             "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "MIDI device", "Sprite RAM", "Back",
             "Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Cursor keys as numpad", "Gamepad setup", "Back",
-            "Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", PIX68K_ARCADE_CRT_LABEL, "Bezel", "Back",
+            "Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", PIX68K_ARCADE_CRT_LABEL, "CRT glow", "Bezel", "Back",
             "OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back",
             "No", "Yes, roll back and restart",
             "No", "Yes, update and restart",
@@ -1449,6 +1493,7 @@ private:
         case I_CYBER_INVERT_Y: return "cyber_invert_y";
         case I_CURSOR_NUMPAD: return "cursor_numpad";
         case I_SCALE: return "video_scale";
+        case I_ARCADE_GLOW: return "arcade_crt_glow";
         case I_SCALE_UP: return "scale_up";
         case I_SCALE_DOWN: return "scale_down";
         case I_SCANLINE:
@@ -1641,6 +1686,9 @@ private:
         case I_SCALE_DOWN:
             t.add(scaleDownName(pending_.scaleDown));
             break;
+        case I_ARCADE_GLOW:
+            t.add(arcadeGlowName(pending_.arcadeGlow));
+            break;
         case I_SCANLINE:
         case I_CURVE:
         case I_MASK:
@@ -1701,6 +1749,23 @@ private:
             break;
         case I_SLOT:
             t.add((long)slot_);
+            if (page_ == STATE && (stateFiles_ & MenuHost::STATE_KNOWN)) t.add((stateFiles_ & MenuHost::STATE_USED) ? " (saved)" : " (empty)");
+            break;
+        case I_LOAD_STATE:
+            if (!paged()) break;
+            t.add((long)slot_);
+            if (!loadable()) t.add(" (empty)");
+            else if (hasStateTime_) {
+                const auto two = [&t](int v) { t.add(v < 10 ? "0" : "").add((long)v); };
+                t.add(" (").add((long)stateTime_.year).add("-"), two(stateTime_.month), t.add("-"), two(stateTime_.day);
+                t.add(" "), two(stateTime_.hour), t.add(":"), two(stateTime_.minute), t.add(")");
+            } else if (stateFiles_ & MenuHost::STATE_USED) t.add(" (saved)");
+            break;
+        case I_UNDO_LOAD:
+            t.add(host_.hasLoadUndo() ? "ready" : "(no load)");
+            break;
+        case I_SWAP_STATE: // 上書きする前の控えがあるか
+            if (stateFiles_ & MenuHost::STATE_KNOWN) t.add((stateFiles_ & MenuHost::STATE_BACKUP) ? "backup" : "(no backup)");
             break;
         case I_STATE:
             t.add("slot ").add((long)slot_);
@@ -2024,6 +2089,10 @@ private:
             host_.videoChanged(pending_.videoScale, pending_.videoFilter);
             break;
         }
+        case I_ARCADE_GLOW:
+            pending_.arcadeGlow = (pending_.arcadeGlow + dir + ARCADE_GLOW_COUNT) % ARCADE_GLOW_COUNT;
+            host_.arcadeGlowChanged(pending_.arcadeGlow);
+            break;
         case I_SCALE_UP:
         case I_SCALE_DOWN: {
             // nearest → linear → sharp (縮小は area) の順。戻るキーは逆
@@ -2098,6 +2167,7 @@ private:
         }
         case I_SLOT:
             slot_ = (slot_ + dir + 10) % 10;
+            lookAtSlot();
             break;
         default:
             break;
@@ -2217,12 +2287,34 @@ private:
         page_ = page;
         cursor_ = 0;
         restoreCursor();
+        if (page == STATE) {
+            lookAtSlot();
+            if (!loadable()) cursor_ = 1; // Save state
+            quietFrom_ = host_.clockMs();
+            quietUndrawn_ = true;
+        }
+    }
+    // 選んでいるスロットの中身を見る (SD カードを読むので、State のページに入ったときと、スロットか中身が変わったときだけ)
+    void lookAtSlot() {
+        stateFiles_ = host_.stateFiles(slot_);
+        hasStateTime_ = (stateFiles_ & MenuHost::STATE_USED) && host_.stateTime(slot_, stateTime_);
+    }
+    // 選んでいるスロットに、読めるステートがあるか (分からなければ true)
+    bool loadable() const { return !(stateFiles_ & MenuHost::STATE_KNOWN) || (stateFiles_ & MenuHost::STATE_USED); }
+    // State のページに入ってから QUIET_MS の間、決定が押されていないか。Load state から始まるので、続けて押した Enter や
+    // ボタンの連打で読み込まないように。早すぎる決定が来るたびに数え直すので、連打が止まるまで受けない
+    static constexpr uint64_t QUIET_MS = 300;
+    bool settled() {
+        const uint64_t now = host_.clockMs();
+        if (now == 0 || now - quietFrom_ >= QUIET_MS) return true;
+        quietFrom_ = now;
+        return false;
     }
     // ---- ページに分けるときの、使いやすさのための動き (#651) ----
     // 前に選んだ行を、ページごとに覚える (電源を切るまで)。続けて同じことをするとき、開いて Enter だけで済む。
     // 選ぶとすぐに X68000 か Raspberry Pi をやり直す項目と、閉じる / 戻るだけの項目は覚えない
-    // (開いてすぐの Enter でリセットしないように)。State のページは、続けて押した Enter で読み込んでしまわないように、いつも
-    // Save state から始める
+    // (開いてすぐの Enter でリセットしないように)。State のページは、読めるステートがあれば、いつも Load state から
+    // 始める (#788。続けて押した Enter では読み込まない: settled()。それでも読み込んだら Undo last load で戻せる)
     void rememberCursor(uint8_t u) {
         if (!paged() || prompt_ || !remembersCursor(page_)) return;
         const bool leaves = u == menu_key::ENTER || u == menu_key::KP_ENTER || u == menu_key::ESC || u == menu_key::BACKSPACE || isMenuKey(u, true);
@@ -2255,6 +2347,7 @@ private:
         if (page_ == ROLLBACK || page_ == UPDATE || page_ == PROFILE_ASK || page_ == SAVE_ASK) return true;
         if (page_ == STATE && c >= '0' && c <= '9') {
             slot_ = c - '0';
+            lookAtSlot();
             return true;
         }
         const int n = itemCount();
@@ -2293,6 +2386,8 @@ private:
         case I_SLOT: return "Keys 0-9 also select a slot";
         case I_SAVE_STATE: return "Save the X68000 to the slot below";
         case I_LOAD_STATE: return "Load the state in the slot below";
+        case I_SWAP_STATE: return "Swap the slot with its backup";
+        case I_UNDO_LOAD: return "Go back to before the last load";
         case I_RESET: return "Reset the X68000 now";
         case I_SAVE_SETTINGS: return "Keep these settings after power off";
         case I_UPDATE_CHECK: return "Look for a new pix68k version";
@@ -2325,6 +2420,7 @@ private:
         case I_CURVE: return "Curved picture like a CRT";
         case I_MASK: return "Color dots like a CRT";
         case I_ARCADE_CRT: return "Dots and soft light like a CRT";
+        case I_ARCADE_GLOW: return "Strength of the soft light";
         case I_BEZEL: return "Monitor frame around the picture";
         case I_VOL_OPM: case I_VOL_ADPCM: case I_VOL_MERCURY: case I_VOL_YMF288: case I_VOL_MIDI: case I_VOL_CD: case I_VOL_MASTER:
             return "%: peak level in the last 10 s";
@@ -2385,12 +2481,20 @@ private:
     }
 
     void activate(Item it) {
+        if (it == I_LOAD_STATE && paged()) {
+            if (!loadable()) return; // 空のスロット: 何もしない
+            if (!settled()) {
+                status_.clear();
+                status_.add("too soon; press again to load");
+                return;
+            }
+        }
         // ページを移るだけなら状態の行は残す (拡張ボードのページで出した案内を、戻ったあとも読めるように)
         if (it != I_BOARDS && it != I_BACK && it != I_DISPLAY && it != I_DISPLAY_BACK && it != I_MIXER && it != I_MIXER_BACK &&
             it != I_JOYSTICK && it != I_JOY_BACK && !(it >= I_DISKS && it <= I_PAGE_BACK))
             status_.clear();
         // ファイルの一覧を開くのは操作に数えない (FD の取り出しは一覧の中で選ぶ)。値を変える項目は change() が呼ぶ
-        if (it == I_SAVE_STATE || it == I_LOAD_STATE || it == I_RESET || it == I_SAVE_SETTINGS || it == I_CLOSE ||
+        if (it == I_SAVE_STATE || it == I_LOAD_STATE || it == I_SWAP_STATE || it == I_UNDO_LOAD || it == I_RESET || it == I_SAVE_SETTINGS || it == I_CLOSE ||
             it == I_FD0_DUMP || it == I_FD1_DUMP || it == I_ROLLBACK_NO || it == I_UPDATE_CHECK || it == I_UPDATE_NO || it == I_PROFILE_NO ||
             it == I_SAVE_OVER || it == I_SAVE_NEW || it == I_SAVE_BACK || it == I_REPLACE_NO || it == I_REPLACE_YES)
             host_.beginAction(MENU_ACTION_OTHER);
@@ -2518,6 +2622,17 @@ private:
             break;
         case I_SAVE_STATE:
             if (host_.saveState(slot_, status_) && status_.str()[0] == 0) status_.add("state saved");
+            lookAtSlot();
+            break;
+        case I_SWAP_STATE:
+            if (host_.swapState(slot_, status_) && status_.str()[0] == 0) status_.add("swapped with the backup");
+            lookAtSlot();
+            break;
+        case I_UNDO_LOAD:
+            if (host_.undoLoad(status_)) {
+                if (status_.str()[0] == 0) status_.add("load undone");
+                open_ = false;
+            }
             break;
         case I_LOAD_STATE:
             if (host_.loadState(slot_, status_)) {
@@ -2617,7 +2732,7 @@ private:
     // ディスクのイメージの入れ替え (FD、すぐ反映された CD。cdSwapped()) は数えない (入れ替えるたびに尋ねない)
     bool unsaved() const {
         if (host_.saveUncertain()) return true;
-        static const char* const kLive[] = {"osd", "osd_bars", "usb_audio", "video_scale", "scale_up", "scale_down", "video_filter", "vol_opm", "vol_adpcm",
+        static const char* const kLive[] = {"osd", "osd_bars", "usb_audio", "video_scale", "scale_up", "scale_down", "video_filter", "arcade_crt_glow", "vol_opm", "vol_adpcm",
                                             "vol_mercury", "vol_ymf288", "vol_midi", "vol_cd", "vol_master",
                                             "cyber_swap", "cyber_invert_y", "cursor_numpad"};
         for (int i = 0; i < kSettingKeyCount; i++) {
@@ -3406,6 +3521,11 @@ private:
     Page filePage_ = MAIN;             // ファイルの一覧を開いたページ
     const char* midiHint_ = nullptr;   // 状態の行に出した midiHint() の案内 (出していなければ nullptr)
     int slot_ = 0;
+    MenuTime stateTime_ = {};
+    bool hasStateTime_ = false;
+    bool quietUndrawn_ = false; // State のページに入ってから、まだ描いていない (drawn())
+    uint64_t quietFrom_ = 0; // settled() を数え始める時刻
+    unsigned stateFiles_ = 0; // slot_ の中身 (lookAtSlot())
     mutable char midiHelp_[40] = {};  // midiDeviceHelp() の文
     char midiDeviceOpened_[10] = {};   // 開いたときに保存してあった midi_usb_device= (stepMidiDevice())
     Settings running_, pending_;

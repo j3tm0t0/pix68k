@@ -199,6 +199,10 @@ bool saveState(Machine& m, uint8_t* out, size_t cap, size_t& written, uint32_t v
 // data から読んで m に戻す。ヘッダ、機種、CRC、中身の並びをすべて確かめてから戻す
 // (合わなければ m を変えずに false を返し、error に理由 (英語の短い文) を入れる)
 bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error);
+// loadState() が読めるかだけを同じように確かめる (m は変えない)
+bool checkState(Machine& m, const uint8_t* data, size_t size, const char*& error);
+// checkState() が真を返した data を、確かめ直さずに戻す (その間に m の機種とつないだ機器を変えないこと)
+bool loadCheckedState(Machine& m, const uint8_t* data, size_t size, const char*& error);
 // loadState() が真を返した直後の m と、そのとき読んだ data で、Machine::stateScsiViewUnknown() を調べる。真なら、環境が
 // STATE_SCSI_VIEW_NOTE をログに出す (internal_scsi= のある環境は STATE_SCSI_VIEW_HINT も続ける)
 bool stateScsiViewUnknown(const Machine& m, const uint8_t* data);

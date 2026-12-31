@@ -88,6 +88,18 @@ inline ResamplePick pickResample(int up, int down, int sw, int sh, int dw, int d
     return {up, false};
 }
 
+// arcade_crt_glow= の値 (video_filter=arcade_crt の、広い光の強さ)。増やすときは、crt_arcade.h の kArcadeGlowLevels にも足す
+enum ArcadeGlow : int {
+    ARCADE_GLOW_NORMAL = 0, // 既定
+    ARCADE_GLOW_STRONG = 1, // v0.2.15 までの強さ
+    ARCADE_GLOW_COUNT = 2,
+};
+static const char* const kArcadeGlowNames[] = {"normal", "strong", nullptr};
+static const int kArcadeGlowValues[] = {ARCADE_GLOW_NORMAL, ARCADE_GLOW_STRONG};
+static_assert(sizeof kArcadeGlowNames / sizeof kArcadeGlowNames[0] == ARCADE_GLOW_COUNT + 1, "arcade_crt_glow names");
+static_assert(sizeof kArcadeGlowValues / sizeof kArcadeGlowValues[0] == ARCADE_GLOW_COUNT, "arcade_crt_glow values");
+inline const char* arcadeGlowName(int v) { return v >= 0 && v < ARCADE_GLOW_COUNT ? kArcadeGlowNames[v] : "?"; }
+
 // 表を作って写す効果か (ゆがみかマスクがある。スキャンラインだけなら、整数倍では表を使わない)
 inline bool crtNeedsMap(int preset) { return (preset & (CRT_CURVE | CRT_MASK)) != 0; }
 

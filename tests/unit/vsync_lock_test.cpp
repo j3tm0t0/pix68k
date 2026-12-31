@@ -359,10 +359,106 @@ void testHeavyCompose() {
     }
 }
 
+// 大きさか写し方が変わるたびに番号が変わる。待ち時間と組にしても値が変わらない
+void testHeavyKey() {
+    printf("heavy key\n");
+    using platform::HeavyShape;
+    platform::HeavyKey k;
+    CHECK_EQ(k.key(), 0);
+    const HeavyShape shapes[] = {{768, 512, 1440, 1080, true}, {768, 512, 1920, 1080, true}, {768, 512, 1920, 1080, false},
+                                 {512, 512, 1920, 1080, false}, {512, 256, 1920, 1080, false}, {512, 256, 1920, 1050, false}};
+    int last = 0;
+    for (const HeavyShape& s : shapes) {
+        k.set(s);
+        const int now = k.key();
+        CHECK_EQ(now != 0 && now != last, true);
+        k.set(s); // 同じなら変わらない
+        CHECK_EQ(k.key(), now);
+        last = now;
+    }
+    k.set({});
+    CHECK_EQ(k.key(), 0);
+    k.set(shapes[0]);
+    CHECK_EQ(k.key() != 0 && k.key() != last, true);
+    for (int i = 0; i < 70000; i++) { // 番号がひと回りしても 0 にならない
+        k.set(shapes[i & 1]);
+        if (k.key() == 0) CHECK_EQ(i, -1);
+    }
+    const int32_t waits[] = {0, 1, -1, 8500000, -8500000, INT32_MIN, INT32_MAX};
+    for (int32_t ns : waits) {
+        const platform::VsyncReport r = platform::VsyncReport::unpack(platform::VsyncReport{ns, 65535, 40000}.pack());
+        CHECK_EQ(r.waitNs, ns);
+        CHECK_EQ(r.seq == 65535 && r.heavyKey == 40000, true);
+    }
+}
+
+// 重いフレームとの差: 1 回だけの外れ値は使わず、重いフレームが来なくなれば忘れる
+void testHeavyFrames() {
+    printf("heavy frames\n");
+    using platform::HeavyFrames;
+    HeavyFrames h;
+    CHECK_EQ(h.slackNs(600000), 0);
+    CHECK_EQ(h.slackNs(9000000), 0); // 外れ値 1 回
+    CHECK_EQ(h.slackNs(600000), 0);
+    CHECK_EQ(h.slackNs(4600000), 0); // 2 回目の重いフレーム
+    CHECK_EQ(h.slackNs(600000), 4000000);
+    CHECK_EQ(h.slackNs(8000000), 0);
+    CHECK_EQ(h.slackNs(600000), HeavyFrames::kMaxSlackNs);
+    unsigned n = 0; // 軽いフレームだけになったら、2 区切りのうちに 0 に戻る。1 区切りの間は残る
+    while (h.slackNs(600000) != 0 && n < 3 * HeavyFrames::kFrames) n++;
+    CHECK_EQ(n >= HeavyFrames::kFrames && n <= 2 * HeavyFrames::kFrames, true);
+}
+
+// 軽い場面 (1500 フレーム) と重い場面 (500 フレーム) を繰り返す。最初の 1 回のあと、窓に遅れたフレームの数を返す
+int lateInScenes(uint32_t key, int64_t light, int64_t heavy, int delay, int64_t& waitLight) {
+    VsyncPhaseLock l;
+    l.setHdmiPeriod(kHdmi);
+    for (unsigned i = 0; i < VsyncPhaseLock::kWarmupFrames; i++) l.updateGate(kHdmi);
+    int64_t start = 9000000, free = 0;
+    int32_t pending[4] = {0, 0, 0, 0};
+    int late = 0, n = 0;
+    waitLight = 0;
+    for (int f = 0; f < 20000; f++) {
+        l.updateGate(kHdmi);
+        const bool isHeavy = f % 2000 >= 1500;
+        const int64_t end = start + 1700000 + f * 7919 % 13 * 20000;
+        int64_t ready = end + (isHeavy ? heavy : light);
+        if (ready < free) ready = free;
+        const int64_t until = (kHdmi - ready % kHdmi) % kHdmi;
+        const bool waits = platform::vsyncShouldWait((int32_t)until, kHdmi);
+        const int32_t wait = waits ? (int32_t)until : -(int32_t)(kHdmi - until);
+        free = ready + (waits ? until : 0) + (isHeavy ? 11000000 : 3000000);
+        for (int i = 3; i > 0; i--) pending[i] = pending[i - 1];
+        pending[0] = wait;
+        if (f >= 2000 && wait < 0) late++;
+        if (f >= 2000 && f % 2000 >= 1000 && !isHeavy) waitLight += wait, n++;
+        l.adaptLead(pending[delay], key);
+        start += kHdmi + l.correction((int32_t)((kHdmi - end % kHdmi) % kHdmi));
+    }
+    waitLight /= n;
+    return late;
+}
+
+void testScenes() {
+    printf("scenes\n");
+    static const int kDelays[] = {0, 1, 3};
+    for (int delay : kDelays) {
+        int64_t w;
+        CHECK_EQ(lateInScenes(0, 600000, 4600000, delay, w) > 0, true); // 重いフレームの分を残さないと遅れる
+        CHECK_EQ(lateInScenes(1, 600000, 4600000, delay, w), 0);
+        CHECK_EQ(w > 4000000 && w < 6000000, true); // 軽い場面は、重い場面との差 (4ms) + 目標 (1ms) ほど待つ
+        CHECK_EQ(lateInScenes(1, 2000000, 2000000, delay, w), 0);
+        CHECK_EQ(w > 700000 && w < 1500000, true); // 差がなければ、目標のまま
+    }
+}
+
 } // namespace
 
 int main() {
     testHeavyCompose();
+    testHeavyKey();
+    testHeavyFrames();
+    testScenes();
     testFlipWait();
     testGate();
     testCorrection();

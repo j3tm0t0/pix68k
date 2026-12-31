@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
     W16(0xe80028) = W16(0xe80028) & 0x00ff; // R20: 実画面 512x512、16 色
     W16(0xe82400) = 0;
     for (i = 0; i < 4; i++) W16(0xe80018 + i * 4) = 0, W16(0xe8001a + i * 4) = 0; // R12-R19
-    for (i = 0; i < 512 * 512; i++) W16(0xc00000 + i * 2) = 0;
+    for (i = 0; i < 4 * 512 * 512; i++) W16(0xc00000 + i * 2) = 0; // 16 色の 4 ページ
 
     clearText();
     // パレット (GGGGGRRRRRBBBBBI)
@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
     W16(BGCTL) = 0;
     for (i = 0; i < 0x200; i++) W16(0xeb0000 + i * 2) = savedSpr[i];
     for (i = 0; i < 0x4000; i++) W16(PCG + i * 2) = savedPcg[i];
-    for (i = 0; i < 512 * 512; i++) W16(0xc00000 + i * 2) = 0;
+    for (i = 0; i < 4 * 512 * 512; i++) W16(0xc00000 + i * 2) = 0; // 16 色の 4 ページ
     for (i = 1; i < 5; i++) W16(BGCTL + i * 2) = savedCtl[i];
     for (i = 0; i < 4; i++) W16(BGCTL - 8 + i * 2) = savedScroll[i];
     W16(BGCTL) = savedCtl[0];

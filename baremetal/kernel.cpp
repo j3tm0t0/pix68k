@@ -932,6 +932,26 @@ bool CKernel::CanWriteNewFile(const char* path, unsigned size) {
            k->CheckUsbWrite(path + dn, platform::UsbWriteKind::NEW_FILE, size) == platform::UsbWriteCheck::OK;
 }
 
+// path (boot ドライブの名前で始まる) のファイルを消せば、size バイトの新しいファイルを書けるだけの空きができるか
+// (ステートの控えを先に消すか。platform/state_files.h)。空きを読めなければ false
+bool CKernel::RoomWithoutFile(const char* path, unsigned size) {
+    CKernel* k = s_pThis;
+    if (k == nullptr || k->m_BootDrive == nullptr) return false;
+    const size_t dn = strlen(k->m_BootDrive);
+    FILINFO fi;
+    if (strncmp(path, k->m_BootDrive, dn) != 0 || f_stat(path, &fi) != FR_OK || (fi.fattrib & AM_DIR)) return false;
+    DWORD clusters = 0;
+    FATFS* fs = nullptr;
+    if (f_getfree(k->m_BootDrive, &clusters, &fs) != FR_OK || fs == nullptr) return false;
+    const unsigned long long cluster = (unsigned long long)fs->csize * FF_MIN_SS;
+    unsigned long long old = 0, need = 0;
+    if (!platform::clusterRoundUp(fi.fsize, cluster, old) || !platform::clusterRoundUp(size, cluster, need)) return false;
+    const unsigned long long room = clusters * cluster + old;
+    if (!k->m_BootOnUsb) return room >= need;
+    return platform::checkUsbWrite(true, path + dn, platform::UsbWriteKind::NEW_FILE, size, true, room, kUsbDriveReserve,
+                                   k->m_UsbBudget.pending, cluster) == platform::UsbWriteCheck::OK;
+}
+
 // ネットワークの口: path を消してよいか (bytes が負)、path に bytes バイト (0 でもよい) のファイルを受け取り始めてよいか。
 // 受け取り始めるときは、使う大きさ (中身をクラスタに切り上げたものと、ディレクトリが伸びる分) を m_UsbBudget に足す (受け取りの途中のほかの保存の
 // 判定から引くため)。呼んだ側は、書いて減った分と、やめたときの残りを netWriteDone() で返す (platform::UploadPlan で数える)
@@ -2035,10 +2055,20 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
             in.maximum[a] = raw.axes[a].maximum;
         }
     }
-    // Start + Select (X68000 のリセット)。X68000 を動かす前と、設定メニューかミキサーを開いている間は扱わない。その間も状態は見ておき、
-    // 押したまま X68000 が動き出したり、メニューを閉じたりしても、両方を離して押し直すまではリセットしない
-    const bool reset =
-        k->m_PadReset[slot].update(in.known, in.buttons) && k->m_pEmulator != nullptr && !k->InputToMenu();
+    // Start → Select (X68000 のリセット) と Select → Start (ステートの保存)。順番がはっきりしなければ、何もせず案内を出す。X68000 を動かす前と、設定メニューかミキサーを
+    // 開いている間は扱わない。その間も状態は見ておき、押したまま X68000 が動き出したり、メニューを閉じたりしても、両方を
+    // 離して押し直すまでは受けない
+    const platform::PadResetCombo::Result combo =
+        k->m_PadReset[slot].update(in.known, in.buttons, CTimer::GetClockTicks64() / (CLOCKHZ / 1000));
+    const bool comboOk = k->m_pEmulator != nullptr && !k->InputToMenu();
+    const bool reset = platform::padResetAccepted(combo, k->m_pEmulator != nullptr, k->InputToMenu(), k->m_PadSaveActive);
+    if (combo != platform::PadResetCombo::NONE && k->m_pEmulator != nullptr) {
+        char text[96];
+        platform::MenuText t(text, sizeof text);
+        k->m_PadReset[slot].describe(combo, t);
+        k->m_Logger.Write(FromKernel, LogNotice, "gamepad %d: %s%s", slot + 1, text, comboOk || reset ? "" : " (menu open or saving)");
+    }
+    if (comboOk && combo == platform::PadResetCombo::UNCLEAR) k->m_PadComboHint = true; // 案内は主ループが出す
     if (reset) __atomic_store_n(&k->m_PadResetRequested, true, __ATOMIC_RELEASE);
     const u8 bits = platform::joystickBits(in);
     k->m_PadDirection[slot] = (bits & (platform::InputSink::JOY_UP | platform::InputSink::JOY_DOWN |
@@ -2051,10 +2081,18 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
         k->m_PadMenu[slot].update(in.known, in.buttons, bits, k->m_pEmulator == nullptr || k->InputToMenu(), out, events,
                                   nEvents);
     if (k->m_pEmulator == nullptr) k->m_PadMenu[slot].forgetHeld(); // 設定メニューの繰り返しには使わない
+    if (comboOk && combo == platform::PadResetCombo::SAVE) {
+        // 主ループ (ServicePadSave()) がコア 1 を止めて保存する。メニューを開くときと同じく、押しているものを離したことにする
+        // (押したままのキーや方向をステートに残さない。離したことが届くのは、主ループが待つ)
+        k->ReleaseInput();
+        __atomic_store_n(&k->m_TsToggleReq, 0u, __ATOMIC_RELAXED);
+        k->m_PadSaveActive = true;
+        return;
+    }
     if (k->m_pEmulator != nullptr) {
         switch (r) {
         case platform::PadMenuInput::OPEN: {
-            // 同じレポートで Start + Select も押していたら、リセットだけにする (ホスト版の platform::PadPairInput と同じ)
+            // 同じレポートでリセットも決まったら、リセットだけにする (ホスト版の platform::PadPairInput と同じ)
             if (reset) return;
             // キーボードのメニューのキーと同じく、押しているキーを離したことにしてから、主ループがコア 1 を止めて開く。
             // ジョイスティックは OpenMenu() が離したことにする

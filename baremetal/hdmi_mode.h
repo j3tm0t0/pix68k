@@ -13,6 +13,9 @@ struct HdmiMode {
     uint32_t clockKHz = 0;                                  // ピクセルクロック
     bool hSyncPositive = true, vSyncPositive = true;
     uint8_t vic = 0; // CEA-861 のモードの番号 (0 はなし)
+    // AVI InfoFrame の PB2 (CTA-861): 絵の形は信号と同じ (R = 8)。縦横比 (M) は、VIC がなく、形が 16:9 のときだけ書く (M = 2)。VIC があれば
+    // それで決まる。4:3 でも 16:9 でもない形は M では表せない。9 つの数で書いた試験用のモードも VIC がないので、16:9 なら書く (画素は正方形とみなす)
+    uint8_t aviAspect() const { return vic == 0 && width * 9 == height * 16 ? 0x28 : 0x08; }
     uint32_t hTotal() const { return width + hFront + hSync + hBack; }
     uint32_t vTotal() const { return height + vFront + vSync + vBack; }
     // 1 フレームの時間 (ns。四捨五入)
@@ -38,6 +41,12 @@ inline bool hdmiParseMode(const char* s, HdmiMode& m) {
         // 縦横比 2.4。帰線は同じ決め方。55.46Hz と、試験用の 50Hz (340MHz を超えない)
         {"3840x1600", {3840, 48, 32, 80, 1600, 3, 10, 29, 364247}, 0},
         {"3840x1600-50", {3840, 48, 32, 80, 1600, 3, 10, 25, 327600}, 0},
+        // 4K。帰線は CTA-861 の 3840x2160 60Hz (VIC 97) と同じで、ピクセルクロックだけを下げて 55.46Hz にする。帰線を詰めると (CVT の reduced
+        // blanking を目安にすると 491.8MHz) クロックは 1 割下がるが、1 行の時間はほとんど変わらないので、絵を読む速さは楽にならない。テレビや
+        // プロジェクターは、CTA のモードに合う行と画素の数しか受けないことがあるので、形を保つほうを選んだ
+        {"3840x2160", {3840, 176, 88, 296, 2160, 8, 10, 72, 549032}, 0},
+        // 試験用: 標準の 60Hz (VIC 97)。まだ実機で確かめていないので、映らなくてもモニターのせいとは決められない
+        {"3840x2160-60", {3840, 176, 88, 296, 2160, 8, 10, 72, 594000}, 97},
     };
     uint32_t v[9] = {0};
     bool found = false;
@@ -70,6 +79,18 @@ inline bool hdmiParseMode(const char* s, HdmiMode& m) {
     m.height = v[4], m.vFront = v[5], m.vSync = v[6], m.vBack = v[7];
     m.clockKHz = v[8];
     return true;
+}
+
+// ピクセルクロックを作る値 (Pi 5。クロック = F x 13.5MHz / (5 x D)。F は 20 ビットが小数)。作れなければ false。
+// D は、F x 13.5MHz が 4000MHz 以上になるいちばん小さい数にする。hdmi_signal.cpp の観測 A では、どのモードでも 4000〜5940MHz に入っていた
+inline bool hdmiClockFor(uint32_t kHz, uint32_t& f, uint32_t& d) {
+    for (d = 1; d < 16; d++) {
+        const uint64_t k = (uint64_t)kHz * 5 * d;
+        if (k < 4000000) continue;
+        f = (uint32_t)(((k << 20) + 6750) / 13500);
+        return k <= 5940000;
+    }
+    return false;
 }
 
 // pix68k.cfg の hdmi_mode= を初めて使うときの確かめ。映らないモニターで元に戻れるように、切り替える前に hdmi_mode.txt に

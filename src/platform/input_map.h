@@ -700,38 +700,101 @@ inline PadTraits padTraits(uint16_t vid, bool circleKnows, const PadLayout* layo
     return t;
 }
 
-// ゲームパッドの Start + Select (X68000 のリセット) を見つける。ゲームパッドごとに 1 つ持つ。
+// ゲームパッドの Start と Select を両方押したことを、押した順番で見分ける。ゲームパッドごとに 1 つ持つ。
+//   Start だけを押してから、CLEAR_MS 以上あとに Select: リセット (RESET)
+//   Select だけを押してから、CLEAR_MS 以上あとに Start: 選んでいるスロットにステートを保存 (SAVE。#788)
+//   同じレポートか、CLEAR_MS より短い: 順番がはっきりしないので、どちらもしない (UNCLEAR。呼ぶ側が押し方の案内を出す)。
+//     取り違えると、保存のつもりが進行を失うか、リセットのつもりがステートを上書きするため
+// CLEAR_MS (30 ms) は、1 フレームごとにボタンを見るホスト版 (55.46Hz で 18 ms) で、同時に押したものが 1 フレームずれて見えても
+// はっきりしたことにならず、順に押したつもりの間隔 (実機で試すと 150 ms より短いことがあった) は通る長さ。
+// 時刻は、USB ではレポートの割り込みのとき、Bluetooth では主ループが読んだとき。主ループが詰まると、Bluetooth の間隔は、2 つとも
+// 詰まりのあとに読めば縮み (UNCLEAR になる)、詰まりをまたげば伸びる (ほぼ同時でも、届いた順に SAVE か RESET になりうる)。順番は変わらない。
+// 変わったときだけレポートを送るゲームパッドもあるので、レポートの数ではなく時刻で測る
 // 見るのは Circle が配置を知っているゲームパッド (known) だけ。Start は TGamePadButton の Start (bit14) か Plus (bit19)、
 // Select は Select (bit11) か Minus (bit20)。Switch Pro コントローラは +、- を Plus、Minus で返す
-// (Circle は Switch Pro の Capture も Select と同じ bit11 で返すので、+ と Capture でもリセットになる)。
+// (Circle は Switch Pro の Capture も Select と同じ bit11 で返すので、Capture も Select と同じに働く)。
 // 配置が分からないゲームパッドでは何もしない (どのボタンが Start か分からないため)。
-// 両方を押したときに 1 回だけ true を返し、そのあとは両方を離すまで次を受けない (押しっぱなしで何度もリセットしない)。
+// 両方を押したときに 1 回だけ返し (UNCLEAR も)、そのあとは両方を離すまで次を受けない (押しっぱなしで繰り返さない)。
 // 最初も、両方を離した状態を一度見るまでは受けない (両方を押したままつないだときに、最初のレポートでリセットしない)
 class PadResetCombo {
 public:
+    enum Result { NONE, RESET, SAVE, UNCLEAR };
     static constexpr unsigned START_BITS = (1u << 14) | (1u << 19);
     static constexpr unsigned SELECT_BITS = (1u << 11) | (1u << 20);
+    static constexpr uint64_t CLEAR_MS = 30;
 
-    // ゲームパッドの状態を受け取る。Start + Select を新しく押したら true
-    bool update(bool known, unsigned buttons) {
+    // ゲームパッドの状態を受け取る。両方を新しく押したら NONE 以外。nowMs は減らない時刻 (ミリ秒)
+    Result update(bool known, unsigned buttons, uint64_t nowMs) {
         const bool start = known && (buttons & START_BITS) != 0;
         const bool select = known && (buttons & SELECT_BITS) != 0;
-        if (!start && !select) armed_ = true;
-        if (!start || !select || !armed_) return false;
-        armed_ = false;
-        return true;
+        held_ = start || select;
+        if (!held_) armed_ = true;
+        if (start && select) {
+            const Only first = only_;
+            only_ = NEITHER;
+            if (!armed_) return NONE;
+            armed_ = false;
+            first_ = first;
+            gapMs_ = first == NEITHER ? 0 : nowMs - since_;
+            if (first == NEITHER || gapMs_ < CLEAR_MS) return UNCLEAR;
+            return first == SELECT ? SAVE : RESET;
+        }
+        const Only only = start ? START : select ? SELECT : NEITHER;
+        if (only != only_) since_ = nowMs;
+        only_ = only;
+        return NONE;
     }
     // つないだとき、外したときに呼ぶ (両方を離すまで受けない)
-    void reset() { armed_ = false; }
+    void reset() {
+        armed_ = held_ = false;
+        only_ = NEITHER;
+    }
+    // 設定メニューやミキサーを閉じた: その中で押し始めたものは数えない。どちらかを押したままなら、両方を離すまで受けない
+    void closed() {
+        if (held_) armed_ = false;
+        only_ = NEITHER;
+    }
+    // ログの文: 最後に両方を押したときの、先に押したほうと間隔。r はそのときの update() の値
+    void describe(Result r, MenuText& t) const {
+        if (first_ == NEITHER) t.add("Start and Select in the same report");
+        else t.add(first_ == SELECT ? "Select first, Start " : "Start first, Select ").add((long)gapMs_).add(" ms later");
+        t.add(r == SAVE ? ": save" : r == RESET ? ": reset" : ": order unclear, ignored");
+    }
 
 private:
-    bool armed_ = false; // 両方を離したあと、まだリセットしていない
+    enum Only : uint8_t { NEITHER, START, SELECT };
+    bool armed_ = false;    // 両方を離したあと、まだ何も返していない
+    bool held_ = false;     // 前のレポートで、どちらかを押していた
+    Only only_ = NEITHER;   // 前のレポートで、片方だけ押していたボタン
+    Only first_ = NEITHER;  // 最後に両方を押したとき、先に押していたボタン (NEITHER なら同じレポート)
+    uint64_t since_ = 0;    // only_ だけを押し始めた時刻
+    uint64_t gapMs_ = 0;    // 最後に両方を押したときの間隔
 };
+
+// 順番がはっきりしなかったとき (UNCLEAR) に、画面の左上に出す案内 (osd_message.h。1 行 10 桁、4 行)
+inline constexpr const char* kPadComboHint = "SEL->START\n= save\nSTART->SEL\n= reset";
+
+// ゲームパッドのリセットを受けるか。running は X68000 を動かしているか、toMenu は入力をメニューなどに渡しているか、saving は
+// ゲームパッドでのステートの保存を受け付けてから終わるまでか。もう 1 台のパッドの保存の間のリセットは捨てない
+// (書き始める前なら保存をやめてリセットだけにし、書き始めていれば、保存し終えてからリセットする)
+inline bool padResetAccepted(PadResetCombo::Result combo, bool running, bool toMenu, bool saving) {
+    return combo == PadResetCombo::RESET && running && (!toMenu || saving);
+}
+
+// 主ループが、頼まれたリセット (requested) を取り出す。いまリセットするなら true。blocked はリセットを捨てる間 (メニューなど)。
+// 保存を受け付けている間 (saving) は取り出さず、次の回の保存の処理に見せる (保存をやめて、リセットだけにする)。
+// requested と saving は USB の割り込みが立てるので、割り込みを止めて呼ぶ (見てから取り出すまでの間に保存が入ると、リセットを
+// 捨てて保存だけをしてしまう)
+inline bool takePadReset(bool& requested, bool saving, bool blocked) {
+    if (!requested || saving) return false;
+    requested = false;
+    return !blocked;
+}
 
 // ゲームパッドで設定メニューを開き、操作する。ゲームパッドごとに 1 つ持つ。
 // 開く / 閉じる: Home (TGamePadButton の Home、bit0。PS ボタン、Xbox のガイドボタン、Switch Pro の Home) を押すか、
 // Select (bit11 か Minus の bit20。Circle は Switch Pro の Capture も bit11 で返す) を押しながら上を押す (Home のないパッド向け)。
-// どちらも Circle が配置を知っているゲームパッド (known) だけ。Start + Select はリセット (PadResetCombo) なので使わない。
+// どちらも Circle が配置を知っているゲームパッド (known) だけ。Start と Select はリセットと保存 (PadResetCombo) なので使わない。
 // Start を押している間は Select + 上で開かない (上と Start を押したまま Select を足したときは、リセットだけにする)。
 // Start を先に離しても、Select と上を離して押し直すまでは開かない
 // メニューの中は、キーボードのメニューのキーに置き換える: 上下左右 (十字キー、ハット、アナログ軸。joystickBits() の方向) は
@@ -855,7 +918,7 @@ inline void changePad(bool samePad, PadMenuInput& menu, PadResetCombo& reset, Cy
 // 2 台のゲームパッドの、1 回の入力の更新でのリセット (PadResetCombo) と設定メニュー (PadMenuInput) の判定 (ホスト版。
 // SDL のイベントを受けるたびに、2 台の今の状態をまとめて渡す)。リセットするかは、更新を始めたときにメニューを開いていたか
 // (menuOpen) で決める。同じ更新の中で 1 台目がメニューを閉じても、2 台目の Start + Select ではリセットしない。
-// リセットと開くが同じ更新で重なれば、リセットだけにする。メニューが閉じたら (キーボードで閉じたときも)、押していたボタンと
+// 同じ更新で重なれば、リセット、保存、開くの順に、先のものだけにする。メニューが閉じたら (キーボードで閉じたときも)、押していたボタンと
 // 方向は一度離すまで送らない (PadMenuInput::closed())
 class PadPairInput {
 public:
@@ -865,19 +928,26 @@ public:
         uint8_t bits = 0;     // ジョイスティックのビット
     };
     struct Result {
-        bool reset = false, open = false;
+        bool reset = false, save = false, open = false;
+        bool unclear = false; // Start と Select の順番がはっきりしなかった (案内を出す)
+        PadResetCombo::Result combo[2] = {PadResetCombo::NONE, PadResetCombo::NONE}; // パッドごとの判定 (ログ用。メニューを開いていても入る)
         uint8_t joy[2] = {0, 0}; // X68000 に送るジョイスティックのビット
         uint8_t events[2 * PadMenuInput::MAX_EVENTS]; // メニューに渡すキー (1 台目、2 台目の順)
         int nEvents = 0;
         int from = 0; // メニューを開いたか、最後のキーを出したパッド (操作の案内を合わせる)
     };
-    Result update(const Pad pads[2], bool menuOpen) {
+    // nowMs は減らない時刻 (ミリ秒)
+    Result update(const Pad pads[2], bool menuOpen, uint64_t nowMs) {
         Result r;
         if (menuWasOpen_ && !menuOpen)
-            for (int i = 0; i < 2; i++) menu_[i].closed();
+            for (int i = 0; i < 2; i++) menu_[i].closed(), reset_[i].closed();
         menuWasOpen_ = menuOpen;
         for (int i = 0; i < 2; i++) {
-            if (reset_[i].update(pads[i].present, pads[i].buttons) && !menuOpen) r.reset = true;
+            const PadResetCombo::Result combo = reset_[i].update(pads[i].present, pads[i].buttons, nowMs);
+            r.combo[i] = combo;
+            if (combo == PadResetCombo::UNCLEAR && !menuOpen) r.unclear = true;
+            if (combo == PadResetCombo::RESET && !menuOpen) r.reset = true;
+            if (combo == PadResetCombo::SAVE && !menuOpen) r.save = true;
             uint8_t out = 0;
             int n = 0;
             switch (menu_[i].update(pads[i].present, pads[i].buttons, pads[i].bits, menuOpen, out, r.events + r.nEvents, n)) {
@@ -892,7 +962,8 @@ public:
             case PadMenuInput::PASS: r.joy[i] = out; break;
             }
         }
-        if (r.reset) r.open = false;
+        if (r.reset) r.save = false;
+        if (r.reset || r.save) r.open = r.unclear = false;
         return r;
     }
     // ゲームパッド i をつないだ / 外した
@@ -900,6 +971,7 @@ public:
         reset_[i].reset();
         menu_[i].reset();
     }
+    void describe(int i, PadResetCombo::Result r, MenuText& t) const { reset_[i].describe(r, t); }
     bool holds(uint8_t u) const { return menu_[0].holds(u) || menu_[1].holds(u); }
 
 private:

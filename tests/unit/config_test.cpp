@@ -200,10 +200,10 @@ void testSettings() {
     CHECK_EQ((int)applySetting(s, "cpu32_core", "yac68k"), (int)SettingResult::OK);
     x68k::Config yacConfig; s.toConfig(yacConfig);
     CHECK_EQ(yacConfig.cpu32Core == x68k::Config::Cpu32Core::YAC, true);
-    CHECK_EQ(x68k::Config::yac060BlockKBFor(16384, 700ull << 20), 16384u);
-    CHECK_EQ(x68k::Config::yac060BlockKBFor(16384, 5u << 20), 4096u);
-    CHECK_EQ(x68k::Config::yac060BlockKBFor(4096, 256u << 10), 256u);
-    CHECK_EQ(x68k::Config::yac060BlockKBFor(4096, 255u << 10), 0u);
+    CHECK_EQ(x68k::Config::yacBlockKBFor(16384, 700ull << 20), 16384u);
+    CHECK_EQ(x68k::Config::yacBlockKBFor(16384, 5u << 20), 4096u);
+    CHECK_EQ(x68k::Config::yacBlockKBFor(4096, 256u << 10), 256u);
+    CHECK_EQ(x68k::Config::yacBlockKBFor(4096, 255u << 10), 0u);
     // MFP の待ちは、cpu32_core= のあとに読む設定 (bus_sync_sprite= など) がバスの表を作り直しても残る
     // (68060 では、cpu060_wait= の VRAM の時間)
     CHECK_EQ((int)applySetting(s, "cpu", "68030"), (int)SettingResult::OK);
@@ -420,6 +420,19 @@ void testSettings() {
         }
         CHECK_EQ((int)applySetting(v, "video_scale", "auto"), (int)SettingResult::BAD_VALUE);
         CHECK_EQ(v.videoScale, VIDEO_SCALE_FULL); // 変えない
+        // arcade_crt_glow= (video_filter=arcade_crt の、広い光の強さ)
+        {
+            Settings g;
+            CHECK_EQ(g.arcadeGlow, (int)ARCADE_GLOW_NORMAL);
+            CHECK_EQ((int)applySetting(g, "arcade_crt_glow", "strong"), (int)SettingResult::OK);
+            CHECK_EQ(g.arcadeGlow, (int)ARCADE_GLOW_STRONG);
+            CHECK_EQ(g.videoFilter, (int)CRT_OFF); // 効果は変えない
+            CHECK_EQ((int)applySetting(g, "arcade_crt_glow", "128"), (int)SettingResult::BAD_VALUE);
+            CHECK_EQ(g.arcadeGlow, (int)ARCADE_GLOW_STRONG);
+            char out[32];
+            formatSetting(g, *findSettingKey("arcade_crt_glow"), out, sizeof out);
+            CHECK_EQ(strcmp(out, "strong"), 0);
+        }
         // scale_up= と scale_down= (ホスト版の補間)。片方を変えても、もう片方は変わらない
         CHECK_EQ(v.scaleUp, (int)RESAMPLE_BEST); // 既定は sharp と area
         CHECK_EQ(v.scaleDown, (int)RESAMPLE_BEST);

@@ -15,12 +15,12 @@ class Cpu32 {
 public:
     Cpu32() = default;
     // コアを作る。Machine がこのクラスを (ポインタでなく) そのまま持つのは、読み書きのたびに時刻を見るときの間接参照を減らすため
-    // blocks060 は、yac68k の 68060 が読み終えた命令を置くメモリの大きさ (YacCpu32::For060)
-    void create(m68k::Bus* bus, m68k::CpuModel model, bool yac, bool fpu030, size_t blocks060) {
+    // blockBytes は、yac68k が読み終えた命令を置くメモリの大きさ (YacCpu32 の説明を参照)
+    void create(m68k::Bus* bus, m68k::CpuModel model, bool yac, bool fpu030, size_t blockBytes) {
         if (yac && model == m68k::CpuModel::M68060) {
-            yac_ = new YacCpu32(bus, YacCpu32::For060{blocks060});
+            yac_ = new YacCpu32(bus, YacCpu32::For060{blockBytes});
         } else if (yac) {
-            yac_ = new YacCpu32(bus, fpu030);
+            yac_ = new YacCpu32(bus, fpu030, blockBytes);
         } else {
             prev_ = new m68k::Cpu020(bus, model);
             if (prev_) prev_->fpuEnabled030_ = fpu030;

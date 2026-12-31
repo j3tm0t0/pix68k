@@ -310,7 +310,7 @@ void YacCpu32::state(StateIO& s) {
         if (s.applying()) {
             if (!load(*v)) s.fail("CPU state is not accepted by the yac68k core");
         } else {
-            YacCpu32* t = p060_ ? new YacCpu32(bus_, For060{0}) : new YacCpu32(bus_, hasFpu_);
+            YacCpu32* t = p060_ ? new YacCpu32(bus_, For060{0}) : new YacCpu32(bus_, hasFpu_, 0);
             if (!t || !t->ok() || !t->load(*v)) s.fail("CPU state is not accepted by the yac68k core");
             delete t;
         }

@@ -264,17 +264,7 @@ bool readSink(Sink& s) {
     return true;
 }
 
-// ---- 時計 ----
-// D は、F x 13.5MHz が 4000MHz 以上になるいちばん小さい数にする。観測 A では、どのモードでも 4000〜5940MHz に入っていた
-bool clockFor(u32 kHz, u32& f, u32& d) {
-    for (d = 1; d < 16; d++) {
-        const u64 k = (u64)kHz * 5 * d;
-        if (k < 4000000) continue;
-        f = (u32)(((k << 20) + 6750) / 13500);
-        return k <= 5940000;
-    }
-    return false;
-}
+// ---- 時計 ---- (F と D の決め方は platform::hdmiClockFor())
 // ファームウェアに、測ったピクセルクロックを聞く (番号 9 = PIXEL とバッファの並びは、raspberrypi/firmware の wiki の mailbox の説明。
 // 口の番地と使い方は Circle の bcm2835.h と bcmmailbox.cpp。観測 B: 1080p で 148.500MHz)。
 // 答えを待つ長さに上限を付けるので、Circle の CBcmPropertyTags は使わない
@@ -402,7 +392,7 @@ const char* CheckMode(unsigned fwWidth, unsigned fwHeight, const platform::HdmiM
         return "the timing is not supported";
     u32 f, d;
     // 222〜300MHz は、出力段の値 (観測 A) を書いて試していない
-    if (!clockFor(m.clockKHz, f, d) || (m.clockKHz > 222000 && m.clockKHz < 300000)) return "the pixel clock is not supported";
+    if (!platform::hdmiClockFor(m.clockKHz, f, d) || (m.clockKHz > 222000 && m.clockKHz < 300000)) return "the pixel clock is not supported";
     Sink s;
     if (!readSink(s)) return "cannot read the EDID";
     if (s.clockMHz == 0) return "the EDID has no range limits";
@@ -427,7 +417,7 @@ StartResult Start(const platform::HdmiMode& m, u32 frameBuffer) {
     const int link = s_Scdc ? scdcRead(kScdcStatus) : -1;
     s_SavedLink = link < 0 ? -1 : link & 15;
     u32 f, d;
-    if (s_SavedClockKHz == 0 || !clockFor(m.clockKHz, f, d)) {
+    if (s_SavedClockKHz == 0 || !platform::hdmiClockFor(m.clockKHz, f, d)) {
         s_ClockQuery.settle(s_ClockHw, kQueryUs); // 遅れて来た答えを、Circle の次の問い合わせに読ませない
         return START_KEPT;
     }
@@ -453,7 +443,8 @@ StartResult Start(const platform::HdmiMode& m, u32 frameBuffer) {
     const bool fast = m.clockKHz >= 300000, scramble = m.clockKHz > kScrambleKHz;
     u32* const v = s_Set;
     // 出力段の値。観測 A: 125〜222MHz の 9 モードと、300〜594MHz の 13 モードで、それぞれ共通だった値。低いほうは観測 B のファームウェアの
-    // 1080p とも同じ。観測 B: 198、209、327.6、364.2MHz で書いて試した。間の 224〜297MHz は別の値で、試していないので CheckMode() が断る
+    // 1080p とも同じ。観測 B: 198、209、327.6、364.2MHz で書いて試した。549MHz (4K の 55.46Hz) は
+    // C1 で書いて、プロジェクターに映った (2026-12-31)。594MHz はまだ。間の 224〜297MHz は別の値で、試していないので CheckMode() が断る
     v[DRIVE0] = v[DRIVE1] = v[DRIVE2] = fast ? 0x848f8700 : 0x80828700;
     v[DRIVE3] = fast ? 0x849f8f00 : 0x80828700;
     // 変えない桁は、ファームウェアの値のまま残す (CLOCK_D の下 5 ビットと SCRAMBLE の bit 0 だけを替える)
@@ -470,10 +461,10 @@ StartResult Start(const platform::HdmiMode& m, u32 frameBuffer) {
     v[OUT_H2] = m.hBack << 16 | m.hSync;
     v[OUT_V1] = v[OUT_V3] = m.vSync << 24 | m.height; // 観測 A の 28 モードと観測 B のどれも、bit 16〜23 は 0
     v[OUT_V2] = v[OUT_V4] = m.vBack; // OUT_V4 は、観測 A では上に横の合計の半分も入るが、観測 B では 0 なので、観測 B に合わせた
-    // AVI InfoFrame (CTA-861): RGB、絵の形は信号と同じ (R = 8)。縦横比は VIC で決まるか、4:3 でも 16:9 でもないので書かない。
+    // AVI InfoFrame (CTA-861): RGB、絵の形と縦横比は HdmiMode::aviAspect()。
     // PB3 はファームウェアと同じ (観測 B: 0x80。ITC = 1、Q は既定。色の範囲を選べると EDID に書いていないモニターには、既定でない Q を
     // 送れない)
-    const u32 pb1 = 0x10, pb2 = 0x08, pb3 = 0x80;
+    const u32 pb1 = 0x10, pb2 = m.aviAspect(), pb3 = 0x80;
     const u32 sum = (0u - (0x82 + 2 + 13 + pb1 + pb2 + pb3 + m.vic)) & 0xff;
     v[AVI0] = pb3 << 24 | pb2 << 16 | pb1 << 8 | sum;
     v[AVI1] = m.vic;

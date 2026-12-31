@@ -5103,15 +5103,16 @@ void romPatch060() {
     }
 }
 
-// 読み終えた命令を置くメモリ (yac060BlockKB) の有無で、結果も時刻も変わらない。古い命令を実行しやすい所を順に通し、
+// 読み終えた命令を置くメモリ (yac030BlockKB、yac060BlockKB) の有無で、結果も時刻も変わらない。古い命令を実行しやすい所を順に通し、
 // 段ごとにステートの全バイト (レジスタ、キャッシュ、メモリ、時刻) を比べる
-void blocks060() {
-    printf("68060 on the yac68k core: the same with and without the memory for decoded instructions\n");
+void blocks(int cpu) {
+    const bool is060 = cpu == 68060;
+    printf("%d on the yac68k core: the same with and without the memory for decoded instructions\n", cpu);
     static Rom rom, rom2;
     // $FE2000: ADDQ.L #1,D2 / RTS。差し替えたあとは ADDQ.L #2,D2 / RTS
     rom.put16(0x2000, 0x5282), rom.put16(0x2002, 0x4e75);
     rom2.put16(0x2000, 0x5482), rom2.put16(0x2002, 0x4e75);
-    static const uint16_t prog[] = {
+    static const uint16_t prog060[] = {
         0x4e7b, 0x0003,         //       MOVEC D0,TC (変換なし)
         0x4e7b, 0x7002,         //       MOVEC D7,CACR (EDC、ESB、EBC、EIC)
         0x4e7a, 0x4808,         //       MOVEC PCR,D4
@@ -5126,16 +5127,30 @@ void blocks060() {
         0x4e72, 0x2000,         //       STOP #$2000 (タイマ D で起きる)
         0x60dc,                 //       BRA.S loop
     };
+    static const uint16_t prog030[] = {
+        0x7a3f,                 // loop: MOVEQ #63,D5
+        0x4e7b, 0x7002,         // in:   MOVEC D7,CACR (両方のキャッシュを消して使う。68030 は、DMA が書いた所を自分では消さない)
+        0x4eb9, 0x0032, 0x0000, //       JSR $320000 (DMA で書き換える)
+        0x4eb9, 0x00fe, 0x2000, //       JSR $FE2000 (ROM。差し替える)
+        0x23c1, 0x0033, 0x0000, //       MOVE.L D1,$330000
+        0xd6b9, 0x0033, 0x0000, //       ADD.L $330000,D3
+        0x51cd, 0xffe2,         //       DBRA D5,in
+        0x4e72, 0x2000,         //       STOP #$2000 (タイマ D で起きる)
+        0x60d8,                 //       BRA.S loop
+    };
+    const uint16_t* const prog = is060 ? prog060 : prog030;
+    const size_t words = is060 ? sizeof prog060 / 2 : sizeof prog030 / 2;
     static const uint16_t sub[] = {0x5281, 0x4e75}, sub2[] = {0x5881, 0x4e75}; // ADDQ.L #1,D1 / ADDQ.L #4,D1
     static const uint16_t handler[] = {0x52b9, 0x0031, 0x0004, 0x4e73};       // ADDQ.L #1,$310004 / RTE
     x68k::Config config;
-    config.setCpu(68060);
-    config.localMemSize = 16u << 20;
+    config.setCpu(cpu);
+    if (is060) config.localMemSize = 16u << 20;
     config.setCpu32Core(x68k::Config::Cpu32Core::YAC);
     x68k::Config none = config;
-    none.yac060BlockKB = 0;
+    (is060 ? none.yac060BlockKB : none.yac030BlockKB) = 0;
+    const size_t full = is060 ? 16u << 20 : 2u << 20;
     // 確保できなければ半分ずつ減らし、それでもだめなら使わない
-    for (auto [limit, want] : {std::pair<size_t, size_t>{0, 16u << 20}, {5u << 20, 4u << 20}, {300u << 10, 256u << 10}, {1000, 0}}) {
+    for (auto [limit, want] : {std::pair<size_t, size_t>{0, full}, {full / 4 + 4096, full / 4}, {300u << 10, 256u << 10}, {1000, 0}}) {
         gNothrowLimit = limit;
         x68k::Machine* m = new x68k::Machine(config);
         gNothrowLimit = 0;
@@ -5165,10 +5180,10 @@ void blocks060() {
         m.getRegisters(r);
         r.d[0] = 0x0100;
         r.d[1] = r.d[2] = r.d[3] = 0;
-        r.d[7] = 0xa0808000;
+        r.d[7] = is060 ? 0xa0808000 : 0x2909; // 68030: WA、CD、ED、CI、EI
         m.setRegisters(r);
     }
-    for (Box* x : {&a, &b}) CHECK_EQ(scene::jumpTo(*x->m, prog, sizeof prog / 2), true);
+    for (Box* x : {&a, &b}) CHECK_EQ(scene::jumpTo(*x->m, prog, words), true);
     m68k::Registers was, r;
     auto compare = [&](Box& x, Box& y) {
         Blob p, q;
@@ -5236,6 +5251,108 @@ void blocks060() {
     CHECK_EQ(peek32(*a.m, 0x310004) > 10, true); // タイマ D で起きている
 }
 
+// 68030 のブロックを、DMA が実行中のコードを書き換える場面で確かめる。命令キャッシュが入なら、消すまでは実機と同じく古い命令を実行し続け、
+// 切なら、すぐ新しい命令になる。読み終えた命令を置くメモリの有無で、段ごとにステートの全バイトも比べる
+void blocksDma030() {
+    printf("68030 on the yac68k core: DMA over code, with the instruction cache on and off\n");
+    static const uint16_t prog[] = {
+        0x46fc, 0x2700,         //       MOVE #$2700,SR (割り込みの処理に、キャッシュの中の命令を追い出させない)
+        0x4e7b, 0x6002,         // loop: MOVEC D6,CACR
+        0x7a3f,                 //       MOVEQ #63,D5
+        0x4eb9, 0x0032, 0x0040, // in:   JSR $320040 (命令キャッシュで、このプログラムと重ならない番地)
+        0x5282,                 //       ADDQ.L #1,D2
+        0x51cd, 0xfff6,         //       DBRA D5,in
+        0x60ec,                 //       BRA.S loop
+    };
+    enum : uint32_t { OFF = 0, ON = 0x0001, CLEAR = 0x0009 }; // CACR: EI、CI
+    static const uint16_t sub[2][2] = {{0x5281, 0x4e75}, {0x5881, 0x4e75}}; // ADDQ.L #1,D1 / ADDQ.L #4,D1 と RTS
+    const uint32_t src[2] = {0x321000, 0x322000}, dst = 0x320040;
+    static Rom rom;
+    x68k::Config config;
+    config.setCpu(68030);
+    config.setCpu32Core(x68k::Config::Cpu32Core::YAC);
+    x68k::Config none = config;
+    none.yac030BlockKB = 0;
+    Box a(config), b(none);
+    CHECK_EQ(a.m->yacCpu32()->blockBytes() != 0 && b.m->yacCpu32()->blockBytes() == 0, true);
+    for (Box* x : {&a, &b}) {
+        x68k::Machine& m = *x->m;
+        m.setIplRom(rom.b, sizeof rom.b);
+        m.powerOn();
+        x->frames(2);
+        for (uint32_t i = 0; i < 2; i++) {
+            scene::poke16(m, dst + 2 * i, sub[0][i]);
+            for (int k = 0; k < 2; k++) scene::poke16(m, src[k] + 2 * i, sub[k][i]);
+        }
+        CHECK_EQ(scene::jumpTo(m, prog, sizeof prog / 2), true);
+    }
+    auto setCacr = [&](uint32_t v) {
+        for (Box* x : {&a, &b}) {
+            m68k::Registers r;
+            x->m->getRegisters(r);
+            r.d[6] = v;
+            x->m->setRegisters(r);
+        }
+    };
+    auto dma = [&](int k) {
+        const int sd = m68k::FC_SUPER_DATA;
+        const uint32_t ch = 0xe84080; // チャネル 2
+        for (Box* x : {&a, &b}) {
+            x68k::Machine& m = *x->m;
+            m.write8(ch, 0xff, sd); // 前の転送の終わりを消す
+            m.write16(ch + 0x04, 0x0811, sd);
+            m.write16(ch + 0x0a, 2, sd);
+            poke32(m, ch + 0x0c, src[k]);
+            poke32(m, ch + 0x14, dst);
+            m.write8(ch + 0x29, (uint8_t)sd, sd);
+            m.write8(ch + 0x31, (uint8_t)sd, sd);
+            m.write16(ch + 0x06, 0x0580, sd);
+        }
+    };
+    // 端数のある長さで進めて比べたあと、サブルーチン 1 回で D1 が add だけ増えていること。メモリには memory の命令がある
+    auto check = [&](uint32_t add, int memory) {
+        for (int64_t n : {1, 7, 101, 3333, 50000, 12345}) {
+            for (Box* x : {&a, &b}) x->m->run(n);
+            Blob p, q;
+            if (!save(*a.m, p) || !save(*b.m, q)) return;
+            CHECK_EQ(same(p, q), true);
+            if (!same(p, q)) reportDiff(p, q);
+            CHECK_EQ(a.m->cycles(), b.m->cycles());
+        }
+        for (Box* x : {&a, &b}) {
+            m68k::Registers was, r;
+            x->m->getRegisters(was);
+            x->m->run(50000);
+            x->m->getRegisters(r);
+            const uint32_t n = r.d[2] - was.d[2], got = r.d[1] - was.d[1];
+            CHECK_EQ(n > 100, true);
+            CHECK_EQ(got + add >= n * add && got <= (n + 1) * add, true); // 止めた所で、サブルーチンの前と後の 1 回分ずれる
+            CHECK_EQ(peek32(*x->m, dst), (uint32_t)sub[memory][0] << 16 | sub[memory][1]);
+            m68k::CpuState c;
+            x->m->yacCpu32()->core().saveState(c);
+            CHECK_EQ(c.cacr & 1, r.d[6] & 1); // D6 の値が CACR に入っている
+        }
+    };
+    setCacr(CLEAR);
+    check(1, 0);
+    setCacr(ON);
+    check(1, 0);
+    dma(1);
+    check(1, 1); // メモリは新しいが、キャッシュの古い命令のまま
+    setCacr(CLEAR);
+    check(4, 1);
+    setCacr(ON);
+    check(4, 1);
+    dma(0);
+    check(4, 0);
+    setCacr(OFF);
+    check(1, 0);
+    dma(1);
+    check(4, 1); // キャッシュを消さなくても新しい命令になる
+    dma(0);
+    check(1, 0);
+}
+
 // 68060 のステートは、同じコアどうしでだけ読める。もう一方のコアでは、理由を出して断り、Machine は変わらない
 void crossCore060() {
     printf("68060: a state of the other core is rejected\n");
@@ -5281,6 +5398,8 @@ void yacCore() {
     cpuTimeLimit();
     timeFraction(68030);
     dmaAndDataCache();
+    blocks(68030);
+    blocksDma030();
     printf("---- 68060 on the yac68k core\n");
     x68k::Config c060;
     c060.setCpu(68060);
@@ -5302,7 +5421,7 @@ void yacCore() {
     copybackShortDma060();
     openLocal060();
     romPatch060();
-    blocks060();
+    blocks(68060);
     gYac = false;
     crossCore060();
     crossCore();

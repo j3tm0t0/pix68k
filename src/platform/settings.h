@@ -243,6 +243,8 @@ struct Settings {
     // 読み終えてから resolveLegacySettings() がこの 2 つに読み替える
     // video_filter= (ブラウン管のように見せる効果。CRT_SCANLINE、CRT_CURVE、CRT_MASK を重ねた数。既定は効果なし)
     int videoFilter = 0;
+    // arcade_crt_glow= (video_filter=arcade_crt の、広い光の強さ。ArcadeGlow)
+    int arcadeGlow = ARCADE_GLOW_NORMAL;
     // video_scale= (VideoScale。off: 1 倍、integer: 整数倍、aspect: 4:3 で高さいっぱい、full: 画面全体)。
     // 既定は aspect (ベアメタル版の Pi 2 だけ integer。crt_preset.h の kDefaultVideoScale)
     int videoScale = kDefaultVideoScale;
@@ -273,7 +275,7 @@ struct Settings {
     // hdmi_rate= (ベアメタル版の Pi 2〜5。#504、#503)。1 auto なら、動いている最中に HDMI の周期を X68000 の画面モードの
     // 周期 (31kHz は 55.46Hz、15kHz は 61.46Hz) に切り替える (platform/hdmi_rate.h)。0 off (既定)
     int hdmiRate = 0;
-    // hdmi_mode= (ベアメタル版の Pi 5 だけ)。横に広いモニターに、ファームウェアが選ばない解像度で出す
+    // hdmi_mode= (ベアメタル版の Pi 5 だけ)。横に広いモニターや 4K に、ファームウェアが選ばない解像度で出す
     // (baremetal/hdmi_mode.cpp)。0 off (既定。ファームウェアのまま)、ほかは kHdmiModeChoices の番号
     int hdmiMode = 0;
     // 起動の組み合わせ (platform/boot_profile.h)
@@ -377,8 +379,8 @@ static const char* const kOsdChoices[] = {"off", "on", "fps", nullptr};
 static const int kOsdValues[] = {0, 2, 1};
 static const char* const kHdmiRateChoices[] = {"off", "auto", nullptr};
 static const int kHdmiRateValues[] = {0, 1};
-static const char* const kHdmiModeChoices[] = {"off", "2560x1080", "2880x1200", "3840x1600", nullptr};
-static const int kHdmiModeValues[] = {0, 1, 2, 3};
+static const char* const kHdmiModeChoices[] = {"off", "2560x1080", "2880x1200", "3840x1600", "3840x2160", nullptr};
+static const int kHdmiModeValues[] = {0, 1, 2, 3, 4};
 // fpu_board= は on / off のほか、2 で 2 枚目のボード ($E9E080) もつなぐ。1 と 0 も受け付ける (書くときは on / off)
 static const char* const kFpuBoardChoices[] = {"off", "on", "2", "0", "1", nullptr};
 static const int kFpuBoardValues[] = {0, 1, 2, 0, 1};
@@ -500,6 +502,7 @@ static const SettingKey kSettingKeys[] = {
     {"mdns",         SettingKey::ONOFF,  PIX68K_OFF(mdns),            0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"vnc",          SettingKey::ONOFF,  PIX68K_OFF(vnc),             0, 1,   nullptr, nullptr, nullptr,                                                          true,  false},
     {"video_filter", SettingKey::FLAGS,  PIX68K_OFF(videoFilter),     0, 0,   nullptr, kVideoFilterNames, kVideoFilterBits, false, true, kVideoFilterExclusive},
+    {"arcade_crt_glow", SettingKey::CHOICE, PIX68K_OFF(arcadeGlow),   0, 0,   nullptr, kArcadeGlowNames, kArcadeGlowValues,                                      false, true},
     {"video_scale",  SettingKey::CHOICE, PIX68K_OFF(videoScale),      0, 0,   nullptr, settings_detail::kVideoScaleChoices, settings_detail::kVideoScaleValues,   false, true},
     {"scale_up",     SettingKey::CHOICE, PIX68K_OFF(scaleUp),         0, 0,   nullptr, kScaleUpNames,   kResampleValues,                                          false, true},
     {"scale_down",   SettingKey::CHOICE, PIX68K_OFF(scaleDown),       0, 0,   nullptr, kScaleDownNames, kResampleValues,                                          false, true},

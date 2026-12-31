@@ -475,9 +475,11 @@ public:
     unsigned vsyncLockSerial() const { return __atomic_load_n(&vsyncEngaged_, __ATOMIC_ACQUIRE); }
     // 写すコア (コア 0 か合成するコア。同時には写さない) が、窓を待った時間を返す (早く着いて待ったら正、遅れたら負。ns)
     void reportVsyncWait(int32_t ns) {
-        const uint64_t v = (uint64_t)(uint32_t)ns | (uint64_t)(++vsyncReportSeq_) << 32;
-        __atomic_store_n(&vsyncReport_, v, __ATOMIC_RELEASE);
+        __atomic_store_n(&vsyncReport_, platform::VsyncReport{ns, ++vsyncReportSeq_, vsyncHeavy_.key()}.pack(), __ATOMIC_RELEASE);
     }
+    // 写すコアが、窓を待つ前に呼ぶ。このフレームの大きさと写し方 (platform::VsyncPhaseLock::adaptLead() の heavyKey の元)。
+    // 番号にして、待ち時間と一緒に reportVsyncWait() で渡す
+    void setVsyncHeavy(const platform::HeavyShape& shape) { vsyncHeavy_.set(shape); }
     // ログ用。起動してからの、合わせたフレームの数、ずらした量の合計 (ns、正なら遅らせた)、X68000 の 1 フレームの時間の
     // 平均 (ns。コア 1 が最後に見た値)
     // lead は、X68000 のフレームを終えてから窓までの時間 (ns。platform::VsyncPhaseLock::lead())
@@ -656,13 +658,14 @@ private:
     platform::VsyncPhaseLock vsyncLock_;
     unsigned vsyncEngaged_ = 0;      // コア 1 が書く (合わせている間の番号。0 なら合わせていない)
     unsigned vsyncEngageSerial_ = 0; // コア 1 だけが使う
-    uint32_t vsyncReportSeq_ = 0;    // 写すコアだけが書く
-    uint64_t vsyncReport_ = 0;       // 上位 32 ビットが番号、下位が待ち時間 (ns)。写すコアが書き、コア 1 が読む
+    uint16_t vsyncReportSeq_ = 0;    // 写すコアだけが書く
+    uint64_t vsyncReport_ = 0;       // platform::VsyncReport::pack()。写すコアが書き、コア 1 が読む
+    platform::HeavyKey vsyncHeavy_;  // 写すコアだけが触る
     uint32_t vsyncLockedFrames_ = 0; // ログ用。コア 1 が書く
     int64_t vsyncShiftNs_ = 0;
     uint32_t vsyncFrameNs_ = 0;
     int32_t vsyncLeadNs_ = 0;
-    uint32_t vsyncSeenSeq_ = 0;          // コア 1 だけが使う
+    uint16_t vsyncSeenSeq_ = 0;          // コア 1 だけが使う
     platform::NsAccumulator vsyncAcc_;   // 同じ
     uintptr_t vsyncReg_ = 0;             // setVsyncLock() で決める
     ScanLineFn vsyncScanLine_ = nullptr; // 同じ (hdmi_mode= のときだけ)

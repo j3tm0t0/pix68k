@@ -276,8 +276,11 @@ if cmp -s "$TIMERCPP.tmp" "$TIMERCPP"; then rm "$TIMERCPP.tmp"; else mv "$TIMERC
 # そのときは 1 つもないことを確かめる。ただし今のカーネルは 2MB を超えるので、最後の _end の検査で必ず失敗する
 KERNEL_MAX_SIZE_MB=12
 KERNEL_MAX_SIZE=$((KERNEL_MAX_SIZE_MB * 0x100000))
-# コア 1 つ分のスタック (Circle の KERNEL_STACK_SIZE。既定は 128KB)。コア 0 では、main() の枠 (CKernel。約 100KB) のほかに、Circle の sysinit()
-# が約 10KB、main() の中から呼ぶ処理が 14KB まで使う (Pi 5 で測った。設定の保存がいちばん深い)。128KB では残りが 1.4KB だったので、256KB にする
+# コア 1 つ分のスタック (Circle の KERNEL_STACK_SIZE。既定は 128KB)。使った量は、動いている間に CKernel::WatchStack() がログに出す (コア 0 と 1)
+# - コア 0 では、main() の枠 (CKernel。約 100KB) のほかに、Circle の sysinit() が約 10KB、main() の中から呼ぶ処理が 14KB まで使う
+#   (Pi 5 で測った。設定の保存がいちばん深い)。128KB では残りが 1.4KB だったので、256KB にする
+# - コア 1 (X68000) では、yac68k の 68030 と 68060 が、読み終えた命令を置くメモリを使うときにスタックを最大で約 64KB 多く使う (yac68k の README。
+#   pix68k 全体で測った最大は、1.4.0 で 61KB、1.5.0 で 18KB)。4 つのコアのスタックは続けて並ぶので、あふれると、すぐ下の CKernel が何も表示されずに壊れる
 KERNEL_STACK_KB=256
 # Pi Zero / Pi 1 (BCM2835) はコアが 1 つなので --multicore を付けない
 if [ "$N" = 1 ]; then MULTICORE=; else MULTICORE=--multicore; fi

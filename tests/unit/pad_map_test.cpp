@@ -202,9 +202,9 @@ static void testApply() {
             want.hat = hat;
             CHECK(bits(m, raw, hat) == joystickBits(want));
             PadResetCombo c1, c2;
-            c1.update(true, 0);
-            c2.update(true, 0);
-            CHECK(c1.update(true, applyPadMap(m, raw, hat).buttons) == c2.update(true, want.buttons));
+            c1.update(true, 0, 0);
+            c2.update(true, 0, 0);
+            CHECK(c1.update(true, applyPadMap(m, raw, hat).buttons, 10) == c2.update(true, want.buttons, 10));
         }
     // Home でメニュー
     CHECK(parse("1:1", m) == PadLineResult::BAD_ID);

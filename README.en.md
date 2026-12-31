@@ -66,7 +66,7 @@ seconds. Opening the settings menu writes them without that wait.
 | A prompt to insert a disk | Open **FD0**, select a bootable image and choose **Reset**. An empty `fd0=` line disables automatic detection. |
 | The arrow keys do nothing in a game | Try the numeric keypad or set `cursor_numpad=on` to send keypad directions. |
 
-If you [report a problem](https://github.com/j3tm0t0/pix68k/issues), include
+If you [report a problem](../../issues), include
 the release version, Pi model, emulated CPU, disk format and steps to reproduce it.
 Remove passwords and tokens from any settings or logs you share.
 

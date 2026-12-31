@@ -175,7 +175,7 @@ inline bool profileTitle(const char* data, size_t n, char* out, size_t size, boo
 inline bool isCommonSettingKey(const char* key) {
     static const char* const kCommon[] = {"net",       "net_ip",    "net_gw",           "net_dns",    "net_name",
                                           "net_allow", "net_token", "wifi", "syslog",           "keyboard",   "cursor_numpad", "hat",       "pad_log",
-                                          "video_filter", "video_scale", "scale_up", "scale_down", "osd",       "osd_bars",    "usb_audio",   "vsync_lock",  "hdmi_rate", "hdmi_mode", "render_core", "sound_core",
+                                          "video_filter", "arcade_crt_glow", "video_scale", "scale_up", "scale_down", "osd",       "osd_bars",    "usb_audio",   "vsync_lock",  "hdmi_rate", "hdmi_mode", "render_core", "sound_core",
                                           "midi_uart", "midi_uart_family", "midi_usb_device", "midi_usb_cable", "midi_sync", "midi_delay", "write_back", "boot_warn", "experimental_usb_fdd_write",
                                           "sram",      "sram_dir",
                                           "profile_wait", "mdns", "bluetooth", "vnc",

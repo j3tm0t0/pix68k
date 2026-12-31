@@ -1,4 +1,4 @@
-// Pi 5: 横に広いモニターに、ファームウェアが選ばない大きさで画面を出す (pix68k.cfg の hdmi_mode= と、試験用の cmdline.txt の
+// Pi 5: 横に広いモニターや 4K のモニターに、ファームウェアが選ばない大きさで画面を出す (pix68k.cfg の hdmi_mode= と、試験用の cmdline.txt の
 // pix68k_hdmi_mode=)。信号を出すのは hdmi_signal.cpp で、ここはその前後:
 //   - 初めてのモードの確かめと、映らなかったときの自動の戻し
 //   - 出す大きさのフレームバッファの用意。Circle にもそれを使わせる (tools/circle_fb_patch.sh) ので、写す側から見れば、ふつうの

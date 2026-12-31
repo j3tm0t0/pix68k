@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-#include "platform/crt_arcade.h"
+#include "crt_gpu_reference.h"
 
 int main(int argc, char** argv) {
     using namespace platform;
@@ -34,8 +34,11 @@ int main(int argc, char** argv) {
         double* v;
     } keys[] = {{"gapX", &p.gapX},     {"dotWidth", &p.dotWidth}, {"mix", &p.mix},           {"beam", &p.beam},
                 {"beamGrow", &p.beamGrow}, {"fill", &p.fill},     {"near", &p.near},         {"nearGain", &p.nearGain},
-                {"gain0", &p.gain0},   {"gain1", &p.gain1},       {"haloGain0", &p.haloGain0}, {"haloGain1", &p.haloGain1}};
+                {"gain0", &p.gain0},   {"gain1", &p.gain1},       {"haloGain0", &p.haloGain0}, {"haloGain1", &p.haloGain1}, {"glow", &p.glow}, {"share", &p.share}};
     bool help = false;
+    int fine = 2; // gpu=1 のときの、にじみの表の細かさ
+    for (int i = 7; i < argc; i++)
+        if (!strncmp(argv[i], "fine=", 5)) fine = atoi(argv[i] + 5);
     for (int i = 7; i < argc; i++) help = help || !strcmp(argv[i], "help=1");
     for (int i = 7; i < argc; i++)
         for (const auto& k : keys)
@@ -76,6 +79,9 @@ int main(int argc, char** argv) {
     if (help) helper.join();
     printf("%s %dx%d -> %dx%d: %.2f ms (halo %.2f ms, helped %.1f / %u)\n", argv[1], w, h, dw, dh, best, bestHalo,
            (double)pool.helped / n, kArcadeCrtChunks);
+    // gpu=1 は同じ入力と halo を使い QPU の計算結果を予測する。上の計測は CPU 版の時間。
+    for (int i = 7; i < argc; ++i)
+        if (!strcmp(argv[i], "gpu=1")) gpuReference(m, src.data(), fb.data(), p, fine);
     f = fopen(argv[2], "wb");
     if (!f) return 1;
     fprintf(f, "P6\n%d %d\n255\n", dw, dh);

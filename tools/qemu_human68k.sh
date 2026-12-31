@@ -603,11 +603,25 @@ print("%d pixels changed after clearing, %dx%d x%d" % (diff, w, h, k))
       sleep 1
     fi
     # 変更があると Restart の行は「Save and restart」になり、s で先に当たるので、いちばん上から探す
-    keys home s ret ret # State のページの Save state
+    keys home s ret ret # State のページ。スロットが空なので、Save state から始まる
     wait_for 'menu: state saved to' "$MARK" || fail=1
-    keys down ret
+    keys up ret
     wait_for 'menu: state loaded from' "$MARK" || fail=1
     wait_for 'menu: closed' "$MARK" || fail=1
+    # 開くと State から始まり、入ると Load state から始まる。読み込んでから、Undo last load で戻す。入って 0.3 秒は決定を受けないので、
+    # 待ってから押す
+    MARK=$(lines)
+    keys scroll_lock
+    wait_for 'menu: opened' "$MARK" || fail=1
+    keys ret
+    sleep 2
+    keys ret
+    wait_for 'menu: closed (state 0 loaded' "$MARK" || fail=1
+    MARK=$(lines)
+    keys scroll_lock
+    wait_for 'menu: opened' "$MARK" || fail=1
+    keys ret down down down ret
+    wait_for 'menu: closed (load undone' "$MARK" || fail=1
     # 閉じたあとはキーが X68000 に届く (X68000 が動いている)
     sleep 1
     MARK=$(lines)

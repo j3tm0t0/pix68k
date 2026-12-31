@@ -11,7 +11,7 @@
 #include <thread>
 #include <vector>
 
-#include "platform/crt_arcade.h"
+#include "../../tools/crt_gpu_reference.h"
 
 using namespace platform;
 
@@ -286,7 +286,115 @@ static const double kCells[10][48] = {
      167.71, 176.24, 145.43, 158.22, 151.88, 163.45, 194.94, 162.83, 150.35, 176.54, 163.11, 125.95, 132.16, 162.03, 173.77, 130.94},
 };
 #endif
+// 端数のレーンを含め、QPU の読み出し範囲と、余白や重ね描きへの書き出しを確認する。
+static void testGpu() {
+    using namespace crt_gpu;
+    constexpr int w = 257, h = 193, dw = 531, dh = 397, fbW = dw + 11;
+    Screen screen(fbW, dh + 2, w, h);
+    std::vector<uint64_t> mem(arcadeCrtBytes(dw, dh, w) / 8 + 1);
+    ArcadeCrtMap m;
+    arcadeCrtInit(m, mem.data(), dw, dh, w);
+    CHECK(arcadeCrtBuild(m, w, h, dw, dh));
+    std::vector<Column> xs(stride(dw));
+    std::vector<Row> ys(dh);
+    columns(xs.data(), m);
+    rows(ys.data(), m, 0, 0, w * 4);
+    for (const Column& x : xs) {
+        CHECK(x.offset <= 4 * (w - 2) && x.offset % 4 == 0 && x.right <= 256);
+        CHECK(x.glow < 8u * m.gw);
+    }
+    for (const Row& y : ys) {
+        CHECK(y.top <= 4 * (h - 1) * w && y.bottom <= 4 * (h - 1) * w);
+        CHECK(y.glow <= 8u * m.gw * (2 * m.gh - 1));
+    }
+    FrameScale s;
+    s.srcW = w, s.srcH = h, s.dstW = dw, s.dstH = dh, s.dstX = 3, s.dstY = 1;
+    std::vector<uint32_t> src(w * h), line(dw + 16), gpu(stride(dw) * dh, 0xdeadbeef), ref(dw * dh);
+    const uint32_t mark[] = {0xff00ff00, 0xff112233};
+    FrameOverlay ov{mark, 18, 12, 2, 1};
+    for (int pass = 0; pass < 4; ++pass) {
+        if (pass == 1) src[w * h / 2] = 0xff0000;
+        if (pass == 3) screen.cache.force(12, 13);
+        arcadeCrtPrepare(src.data(), w, s, m, screen.shown, &screen.cache, false);
+        gpuReference(m, src.data(), ref.data());
+        for (int y = 0; y < dh; ++y)
+            memcpy(&gpu[y * stride(dw)], &ref[y * dw], dw * 4);
+        stores = 0;
+        presentArcadeCrt<CountStore>(src.data(), w, (uint8_t*)screen.fb.data(), fbW * 4, s, m, screen.shown, line.data(),
+                                     pass == 3 ? nullptr : &ov, &screen.cache, nullptr, nullptr, nullptr, nullptr, nullptr, gpu.data());
+        if (pass == 2) CHECK(stores == 0);
+        for (int y = 0; y < dh + 2; ++y) {
+            for (int x = 0; x < fbW; ++x) {
+                uint32_t pixel = 0x12345678;
+                if (x >= 3 && x < dw + 3 && y >= 1 && y <= dh) {
+                    pixel = ref[(y - 1) * dw + x - 3];
+                    CHECK((pixel & 0xff00ffff) == 0xff000000);
+                    if (!pass) CHECK(pixel == 0xff000000);
+                }
+                if (pass != 3 && y == 12 && x >= 18 && x < 20) pixel = mark[x - 18];
+                if (screen.fb[y * fbW + x] != pixel) {
+                    CHECK(false);
+                    return;
+                }
+            }
+        }
+    }
+    CHECK(ref[dw * dh / 2] & 0xff0000);
+}
+
+// arcade_crt_glow= の normal は、黒地に出る広い光が strong の半分ほど。CPU 版と GPU 版の平均がほぼ同じ
+static void testGlow() {
+    using namespace crt_gpu;
+    const int w = 256, h = 256, dw = 1024, dh = 768;
+    std::vector<uint32_t> src((size_t)w * h), line((size_t)dw + 8), fb((size_t)dw * dh), gpu((size_t)dw * dh);
+    for (int y = 100; y < 130; y++)
+        for (int x = 80; x < 180; x++) src[(size_t)y * w + x] = 0xffffff;
+    std::vector<uint64_t> mem(arcadeCrtBytes(dw, dh, w) / 8 + 1), sm(arcadeCrtShownBytes(h) / 8 + 1);
+    ArcadeCrtMap m;
+    ArcadeCrtShown shown;
+    arcadeCrtInit(m, mem.data(), dw, dh, w);
+    arcadeCrtShownInit(shown, sm.data(), h);
+    FrameScale s;
+    s.kx = s.ky = 0;
+    s.srcW = w, s.srcH = h, s.dstW = dw, s.dstH = dh;
+    double cpu[ARCADE_GLOW_COUNT], qpu[ARCADE_GLOW_COUNT];
+    for (int g = 0; g < ARCADE_GLOW_COUNT; g++) {
+        CHECK(arcadeCrtBuild(m, w, h, dw, dh, arcadeCrtParams(g)));
+        presentArcadeCrt<CountStore>(src.data(), w, (uint8_t*)fb.data(), (size_t)dw * 4, s, m, shown, line.data());
+        for (int fine = 2; fine <= 4; fine *= 2) {
+            gpuReference(m, src.data(), gpu.data(), {}, fine);
+            cpu[g] = qpu[g] = 0;
+            int n = 0;
+            for (int y = 0; y < 280; y++) // 白い四角から 5 ドット以上離れた、上の黒地
+                for (int x = 0; x < dw; x++, n++) {
+                    cpu[g] += fb[(size_t)y * dw + x] >> 8 & 0xff;
+                    qpu[g] += gpu[(size_t)y * dw + x] >> 8 & 0xff;
+                }
+            cpu[g] /= n;
+            qpu[g] /= n;
+            CHECK(g != ARCADE_GLOW_NORMAL || (cpu[g] - qpu[g] < 1.5 && qpu[g] - cpu[g] < 1.5));
+        }
+    }
+    CHECK(qpu[0] > qpu[1] * 0.4 && qpu[0] < qpu[1] * 0.6 && cpu[0] > cpu[1] * 0.4 && cpu[0] < cpu[1] * 0.65);
+}
+
+static void testTrim() {
+    const struct {
+        int kx, srcW, dstX, dstW, x, w;
+    } cases[] = {{0, 768, 853, 2133, 856, 2128}, {0, 768, 240, 1440, 240, 1440}, {0, 768, 140, 1400, 144, 1392}, {0, 512, 0, 1000, 0, 1000}, {0, 768, 480, 2880, 480, 2880},
+                 {3, 555, 0, 1665, 0, 1665}, {0, 1601, 0, 1610, 0, 1610}};
+    for (const auto& c : cases) {
+        FrameScale s;
+        s.kx = c.kx, s.srcW = c.srcW, s.dstX = c.dstX, s.dstW = c.dstW;
+        crt_gpu::trimBox(s);
+        CHECK(s.dstX == c.x && s.dstW == c.w);
+    }
+}
+
 int main() {
+    testGpu();
+    testTrim();
+    testGlow();
     // ハッシュは、x86 と aarch64、Clang と GCC で同じ (固定小数の版)
     const struct {
         int w, h, dw, dh;

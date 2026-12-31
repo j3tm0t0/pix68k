@@ -30,7 +30,8 @@ Machine::Machine(const Config& config)
     if (config_.cpuModel != m68k::CpuModel::M68000) {
         const bool is060 = config_.cpuModel == m68k::CpuModel::M68060;
         bool yac = config_.cpu32Core == Config::Cpu32Core::YAC;
-        cpu020_.create(this, config_.cpuModel, yac, config_.fpu030, (size_t)config_.yac060BlockKB << 10);
+        cpu020_.create(this, config_.cpuModel, yac, config_.fpu030,
+                       (size_t)(is060 ? config_.yac060BlockKB : config_.yac030BlockKB) << 10);
         if (cpu020_ && !cpu020_.ok()) { // 作業域を確保できなかった
             cpu020_.destroy();
         }

@@ -148,8 +148,10 @@ struct Config {
     Wait060 wait060 = WAIT060_ESTIMATE;
     // yac68k の 68060 が、読み終えた命令を置くメモリ (KB)。256 より小さければ使わない。結果は変わらず、速さだけが変わる
     uint32_t yac060BlockKB = 16384;
-    // 使えるメモリが room バイトのときに yac060BlockKB に入れる値。want から半分ずつ減らし、256 より小さくなれば 0
-    static constexpr uint32_t yac060BlockKBFor(uint32_t want, uint64_t room) {
+    // yac68k の 68030 の、同じもの (KB)。16MB にしても速さは変わらなかった (Pi 3B+、Pi 4、Pi 5 で測った)
+    uint32_t yac030BlockKB = 2048;
+    // 使えるメモリが room バイトのときに yac060BlockKB と yac030BlockKB に入れる値。want から半分ずつ減らし、256 より小さくなれば 0
+    static constexpr uint32_t yacBlockKBFor(uint32_t want, uint64_t room) {
         while (want >= 256 && (uint64_t)want * 1024 > room) want /= 2;
         return want >= 256 ? want : 0;
     }

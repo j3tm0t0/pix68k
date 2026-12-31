@@ -1,6 +1,8 @@
 // src/platform/input_map.h のテスト: USB マウスのレポートの溜め方 (送り先が満杯のとき、短いクリック)、
 // USB ゲームパッドの状態からジョイスティックのビットへの対応 (配置が分かるもの、ハット、アナログ軸の遊び)、
 // ゲームパッドの Start + Select (リセット) の見つけ方、ゲームパッドでの設定メニューの操作
+#include <initializer_list>
+#include <string.h>
 #include <limits.h>
 
 #include "platform/input_map.h"
@@ -464,50 +466,237 @@ void testGamePad() {
     CHECK_EQ(platform::joystickBits(in), 0);
 }
 
-void testPadResetCombo() {
-    printf("gamepad Start + Select\n");
-    const unsigned START = 1u << 14, SELECT = 1u << 11, PLUS = 1u << 19, MINUS = 1u << 20, A = 1u << 9;
+// 呼ぶたびに dt ミリ秒 (既定は、ステートの保存になる長さより長い) 進む時計で動かす
+struct Combo {
     platform::PadResetCombo c;
-    CHECK_EQ(c.update(true, 0), 0);
+    uint64_t now = 1000;
+    platform::PadResetCombo::Result update(bool known, unsigned buttons, unsigned dt = 200) {
+        now += dt;
+        return c.update(known, buttons, now);
+    }
+    void reset() { c.reset(); }
+};
+struct Pair {
+    platform::PadPairInput p;
+    uint64_t now = 1000;
+    platform::PadPairInput::Result update(const platform::PadPairInput::Pad pads[2], bool menuOpen) {
+        now += 200;
+        return p.update(pads, menuOpen, now);
+    }
+    void reset(int i) { p.reset(i); }
+    bool holds(uint8_t u) const { return p.holds(u); }
+};
+
+// 先に押したほうと、30 ms 以上離れているかで決める。はっきりしなければ、どちらもしない (#788)
+void testPadComboOrder() {
+    printf("gamepad Start and Select order\n");
+    typedef platform::PadResetCombo C;
+    const unsigned START = 1u << 14, SELECT = 1u << 11, A = 1u << 9;
+    CHECK_EQ(C::CLEAR_MS, 30u);
+    char text[96];
+    auto log = [&](const Combo& c, C::Result r) {
+        platform::MenuText t(text, sizeof text);
+        c.c.describe(r, t);
+        return text;
+    };
+    for (int selectFirst = 0; selectFirst < 2; selectFirst++) {
+        const unsigned first = selectFirst ? SELECT : START;
+        const C::Result want = selectFirst ? C::SAVE : C::RESET;
+        for (unsigned ms : {0u, 1u, 16u, 29u, 30u, 31u, 60u, 149u, 5000u}) {
+            Combo c;
+            c.update(true, 0);
+            CHECK_EQ(c.update(true, first), C::NONE);
+            CHECK_EQ(c.update(true, SELECT | START, ms), ms < 30 ? C::UNCLEAR : want);
+            // どの判定でも、両方を離すまで次は受けない (片方を離して押し直しても)
+            CHECK_EQ(c.update(true, SELECT | START, 1000), C::NONE);
+            CHECK_EQ(c.update(true, SELECT, 1000), C::NONE);
+            CHECK_EQ(c.update(true, SELECT | START, 1000), C::NONE);
+            CHECK_EQ(c.update(true, START, 1000), C::NONE);
+            CHECK_EQ(c.update(true, SELECT | START, 1000), C::NONE);
+            c.update(true, 0);
+            c.update(true, SELECT);
+            CHECK_EQ(c.update(true, SELECT | START), C::SAVE);
+        }
+        // 毎回レポートを送るゲームパッドでも、押し始めから数える (ほかのボタンが変わっても)
+        for (int n : {7, 8}) {
+            Combo c;
+            c.update(true, 0);
+            c.update(true, first);
+            for (int i = 1; i < n; i++) CHECK_EQ(c.update(true, first | (i & 1 ? A : 0), 4), C::NONE);
+            CHECK_EQ(c.update(true, SELECT | START, 4), n < 8 ? C::UNCLEAR : want);
+        }
+        // 離して押し直せば、数え直す
+        Combo c;
+        c.update(true, 0);
+        c.update(true, first);
+        c.update(true, 0, 1000);
+        c.update(true, first, 10);
+        CHECK_EQ(c.update(true, SELECT | START, 20), C::UNCLEAR);
+    }
+    // 同じレポート
+    Combo c;
+    c.update(true, 0);
+    CHECK_EQ(c.update(true, SELECT | START), C::UNCLEAR);
+    CHECK_EQ(strcmp(log(c, C::UNCLEAR), "Start and Select in the same report: order unclear, ignored"), 0);
+    // 片方からもう片方に、離さずに移った: あとのほうから数える
+    c.update(true, 0);
+    c.update(true, SELECT, 100);
+    c.update(true, START, 100);
+    CHECK_EQ(c.update(true, SELECT | START, 45), C::RESET);
+    CHECK_EQ(strcmp(log(c, C::RESET), "Start first, Select 45 ms later: reset"), 0);
+    c.update(true, 0);
+    c.update(true, SELECT);
+    CHECK_EQ(c.update(true, SELECT | START, 72), C::SAVE);
+    CHECK_EQ(strcmp(log(c, C::SAVE), "Select first, Start 72 ms later: save"), 0);
+    c.update(true, 0);
+    c.update(true, SELECT);
+    CHECK_EQ(c.update(true, SELECT | START, 12), C::UNCLEAR);
+    CHECK_EQ(strcmp(log(c, C::UNCLEAR), "Select first, Start 12 ms later: order unclear, ignored"), 0);
+}
+
+// 1 台が保存、もう 1 台がリセット: どちらが先でも、リセットは捨てない (ベアメタル版の割り込みの判定)
+void testPadSaveAndReset() {
+    printf("gamepad save and reset from two pads\n");
+    typedef platform::PadResetCombo C;
+    const unsigned START = 1u << 14, SELECT = 1u << 11;
+    for (int resetFirst = 0; resetFirst < 2; resetFirst++) {
+        Combo a, b;
+        a.update(true, 0), b.update(true, 0);
+        a.update(true, SELECT), b.update(true, START);
+        bool saving = false, reset = false;
+        for (int step = 0; step < 2; step++) {
+            if (step == resetFirst) {
+                if (a.update(true, SELECT | START) == C::SAVE) saving = true; // 受け付けてから終わるまで、入力はメニュー側 (InputToMenu())
+            } else {
+                reset |= platform::padResetAccepted(b.update(true, START | SELECT), true, saving, saving);
+            }
+        }
+        CHECK_EQ(saving && reset, true);
+    }
+    CHECK_EQ(platform::padResetAccepted(C::RESET, true, true, false), false); // メニューを開いている
+    CHECK_EQ(platform::padResetAccepted(C::RESET, false, false, false), false);
+    CHECK_EQ(platform::padResetAccepted(C::SAVE, true, false, false), false);
+    CHECK_EQ(platform::padResetAccepted(C::NONE, true, false, true), false);
+}
+
+// 主ループの 1 回 (保存の処理 → リセットの取り出し) のどこに割り込みが入っても、リセットは捨てず、保存だけにもしない
+// (ベアメタル版の ServicePadSave() と takePadReset() の順番)
+void testPadRequestRaces() {
+    printf("gamepad save and reset requests, interrupts between steps\n");
+    typedef platform::PadResetCombo C;
+    for (int saveAt = 0; saveAt < 6; saveAt++)
+        for (int resetAt = 0; resetAt < 6; resetAt++)
+            for (int resetFirst = 0; resetFirst < 2; resetFirst++) {
+                bool saving = false, requested = false;
+                int saves = 0, resets = 0, point = 0, savesAfterReset = 0;
+                auto irq = [&]() { // ここで割り込みが入る
+                    for (int i = 0; i < 2; i++) {
+                        if (i == resetFirst && point == saveAt) saving = true;
+                        if (i != resetFirst && point == resetAt) requested |= platform::padResetAccepted(C::RESET, true, saving, saving);
+                    }
+                    point++;
+                };
+                for (int loop = 0; loop < 4; loop++) {
+                    irq();
+                    if (saving) { // ServicePadSave()
+                        const bool reset = requested;
+                        irq();
+                        // リセットの直後は、3 秒の保護 (padSaveReady()) で保存しない
+                        if (!reset && !requested && resets == 0) saves++;
+                        else if (!reset && !requested) savesAfterReset++;
+                        saving = false;
+                    }
+                    irq();
+                    if (platform::takePadReset(requested, saving, saving)) resets++;
+                }
+                CHECK_EQ(resets, 1);
+                CHECK_EQ(requested || saving, false);
+                // 同じ所で両方が入ったら、リセットだけ
+                if (saveAt == resetAt) CHECK_EQ(saves, 0);
+                CHECK_EQ(saves + savesAfterReset <= 1, true);
+            }
+    // メニューを開いている間などのリセットは捨てる
+    bool requested = true;
+    CHECK_EQ(platform::takePadReset(requested, false, true), false);
+    CHECK_EQ(requested, false);
+    // 保存の受付中は残す
+    requested = true;
+    CHECK_EQ(platform::takePadReset(requested, true, true), false);
+    CHECK_EQ(requested, true);
+}
+
+void testPadResetCombo() {
+    printf("gamepad Start and Select\n");
+    typedef platform::PadResetCombo C;
+    const unsigned START = 1u << 14, SELECT = 1u << 11, PLUS = 1u << 19, MINUS = 1u << 20, A = 1u << 9;
+    Combo c;
+    CHECK_EQ(c.update(true, 0), C::NONE);
     // 片方だけでは何もしない
-    CHECK_EQ(c.update(true, START), 0);
-    CHECK_EQ(c.update(true, 0), 0);
-    CHECK_EQ(c.update(true, SELECT | A), 0);
-    // 別々のレポートで押しても、両方そろったときに 1 回
-    CHECK_EQ(c.update(true, SELECT | START), 1);
+    CHECK_EQ(c.update(true, START), C::NONE);
+    CHECK_EQ(c.update(true, 0), C::NONE);
+    CHECK_EQ(c.update(true, SELECT | A), C::NONE);
+    // Select を押しながら Start: 保存。そろったときに 1 回
+    CHECK_EQ(c.update(true, SELECT | START), C::SAVE);
     // 押しっぱなしでは 2 回目はない (ほかのボタンを押しても)
-    CHECK_EQ(c.update(true, SELECT | START), 0);
-    CHECK_EQ(c.update(true, SELECT | START | A), 0);
-    // 片方を離して押し直しても、両方を離すまでは受けない
-    CHECK_EQ(c.update(true, SELECT), 0);
-    CHECK_EQ(c.update(true, SELECT | START), 0);
-    // 両方を離せば、次を受ける
-    CHECK_EQ(c.update(true, A), 0);
-    CHECK_EQ(c.update(true, SELECT | START), 1);
-    CHECK_EQ(c.update(true, 0), 0);
+    CHECK_EQ(c.update(true, SELECT | START), C::NONE);
+    CHECK_EQ(c.update(true, SELECT | START | A), C::NONE);
+    // 片方を離して押し直しても、両方を離すまでは受けない (保存のあとにリセットもしない)
+    CHECK_EQ(c.update(true, SELECT), C::NONE);
+    CHECK_EQ(c.update(true, SELECT | START), C::NONE);
+    CHECK_EQ(c.update(true, START), C::NONE);
+    CHECK_EQ(c.update(true, SELECT | START), C::NONE);
+    // 両方を離せば、次を受ける。同じレポートで両方が立ったら、どちらもしない
+    CHECK_EQ(c.update(true, A), C::NONE);
+    CHECK_EQ(c.update(true, SELECT | START), C::UNCLEAR);
+    CHECK_EQ(c.update(true, SELECT | START), C::NONE);
+    CHECK_EQ(c.update(true, 0), C::NONE);
+    // Start を押しながら Select: リセット。そのあと保存はしない
+    CHECK_EQ(c.update(true, START), C::NONE);
+    CHECK_EQ(c.update(true, START), C::NONE);
+    CHECK_EQ(c.update(true, START | SELECT), C::RESET);
+    CHECK_EQ(c.update(true, SELECT), C::NONE);
+    CHECK_EQ(c.update(true, START | SELECT), C::NONE);
+    CHECK_EQ(c.update(true, 0), C::NONE);
+    // Select を離してから Start、そのあと Select: リセット
+    CHECK_EQ(c.update(true, SELECT), C::NONE);
+    CHECK_EQ(c.update(true, START), C::NONE);
+    CHECK_EQ(c.update(true, START | SELECT), C::RESET);
+    CHECK_EQ(c.update(true, 0), C::NONE);
+    CHECK_EQ(c.update(true, SELECT), C::NONE);
+    CHECK_EQ(c.update(true, 0), C::NONE);
+    CHECK_EQ(c.update(true, START | SELECT), C::UNCLEAR);
+    CHECK_EQ(c.update(true, 0), C::NONE);
     // Switch Pro コントローラの + と -
-    CHECK_EQ(c.update(true, PLUS | MINUS), 1);
-    CHECK_EQ(c.update(true, 0), 0);
+    CHECK_EQ(c.update(true, PLUS | MINUS), C::UNCLEAR);
+    CHECK_EQ(c.update(true, 0), C::NONE);
+    CHECK_EQ(c.update(true, MINUS), C::NONE);
+    CHECK_EQ(c.update(true, PLUS | MINUS), C::SAVE);
+    CHECK_EQ(c.update(true, 0), C::NONE);
+    CHECK_EQ(c.update(true, PLUS), C::NONE);
+    CHECK_EQ(c.update(true, PLUS | MINUS), C::RESET);
+    CHECK_EQ(c.update(true, 0), C::NONE);
     // 配置の分からないゲームパッドでは何もしない
-    CHECK_EQ(c.update(false, SELECT | START), 0);
-    CHECK_EQ(c.update(false, 0xffffffffu), 0);
+    CHECK_EQ(c.update(false, SELECT), C::NONE);
+    CHECK_EQ(c.update(false, SELECT | START), C::NONE);
+    CHECK_EQ(c.update(false, 0xffffffffu), C::NONE);
     // ゲームパッドごとに別に見る: 1 台目の Start と 2 台目の Select では何もしない
-    platform::PadResetCombo pads[2];
-    CHECK_EQ(pads[0].update(true, START), 0);
-    CHECK_EQ(pads[1].update(true, SELECT), 0);
-    // 両方を押したままつないだ: 最初のレポートではリセットせず、両方を離して押し直したら受ける
-    platform::PadResetCombo d;
-    CHECK_EQ(d.update(true, SELECT | START), 0);
-    CHECK_EQ(d.update(true, START), 0);
-    CHECK_EQ(d.update(true, SELECT | START), 0);
-    CHECK_EQ(d.update(true, 0), 0);
-    CHECK_EQ(d.update(true, SELECT | START), 1);
+    Combo pads[2];
+    CHECK_EQ(pads[0].update(true, START), C::NONE);
+    CHECK_EQ(pads[1].update(true, SELECT), C::NONE);
+    // 両方か片方を押したままつないだ: 両方を離して押し直したら受ける
+    Combo d;
+    CHECK_EQ(d.update(true, SELECT | START), C::NONE);
+    CHECK_EQ(d.update(true, SELECT), C::NONE);
+    CHECK_EQ(d.update(true, SELECT | START), C::NONE);
+    CHECK_EQ(d.update(true, 0), C::NONE);
+    CHECK_EQ(d.update(true, SELECT | START), C::UNCLEAR);
     // reset() (つなぎ直した) のあとも同じ
-    CHECK_EQ(d.update(true, 0), 0);
+    CHECK_EQ(d.update(true, 0), C::NONE);
+    CHECK_EQ(d.update(true, SELECT), C::NONE);
     d.reset();
-    CHECK_EQ(d.update(true, SELECT | START), 0);
-    CHECK_EQ(d.update(true, 0), 0);
-    CHECK_EQ(d.update(true, SELECT | START), 1);
+    CHECK_EQ(d.update(true, SELECT | START), C::NONE);
+    CHECK_EQ(d.update(true, 0), C::NONE);
+    CHECK_EQ(d.update(true, SELECT | START), C::UNCLEAR);
 }
 
 void testPadMenuInput() {
@@ -617,7 +806,7 @@ void testPadMenuStart() {
     int n = 0;
     P p;
     p.reset();
-    platform::PadResetCombo c;
+    Combo c;
     c.reset();
     CHECK_EQ(c.update(true, 0), 0);
     // 上と Start を押したまま Select を足す: リセットだけで、メニューは開かない
@@ -642,7 +831,7 @@ void testPadPairInput() {
     typedef platform::PadPairInput PP;
     const unsigned HOME = 1u << 0, SELECT = 1u << 11, START = 1u << 14;
     const uint8_t U = InputSink::JOY_UP, A = InputSink::JOY_A, B = InputSink::JOY_B;
-    PP pp;
+    Pair pp;
     PP::Pad in[2];
     in[0].present = in[1].present = true;
     pp.reset(0);
@@ -685,11 +874,26 @@ void testPadPairInput() {
     // 閉じたあとも、押したままの Start + Select ではリセットしない (離して押し直せばする)
     r = pp.update(in, false);
     CHECK_EQ(r.reset, 0);
+    CHECK_EQ(r.unclear, 0); // メニューを開いている間に押したものでは、案内も出さない
     in[0].buttons = in[1].buttons = 0;
+    r = pp.update(in, false);
+    // 同じ更新で両方が立てば、順番が分からないので何もしない (案内を出す)
+    in[1].buttons = START | SELECT;
+    r = pp.update(in, false);
+    CHECK_EQ(r.reset || r.save || r.open, 0);
+    CHECK_EQ(r.unclear, 1);
+    CHECK_EQ(r.combo[0], platform::PadResetCombo::NONE);
+    CHECK_EQ(r.combo[1], platform::PadResetCombo::UNCLEAR);
+    r = pp.update(in, false);
+    CHECK_EQ(r.unclear, 0);
+    in[1].buttons = 0;
+    r = pp.update(in, false);
+    in[1].buttons = START;
     r = pp.update(in, false);
     in[1].buttons = START | SELECT;
     r = pp.update(in, false);
     CHECK_EQ(r.reset, 1);
+    CHECK_EQ(r.unclear, 0);
     in[1].buttons = 0;
     r = pp.update(in, false);
     // メニューの中で押していた A は、閉じたあと離すまで送らない (キーボードで閉じたときも)
@@ -716,6 +920,8 @@ void testPadPairInput() {
     in[0].bits = 0;
     r = pp.update(in, false);
     // 同じ更新で、1 台目が Start + Select、2 台目が Home: リセットだけ
+    in[0].buttons = START;
+    r = pp.update(in, false);
     in[0].buttons = START | SELECT;
     in[1].buttons = HOME;
     r = pp.update(in, false);
@@ -732,6 +938,82 @@ void testPadPairInput() {
     CHECK_EQ(r.reset, 1);
     CHECK_EQ(r.open, 0);
     CHECK_EQ(r.joy[0], U);
+    in[0] = in[1] = PP::Pad();
+    in[0].present = in[1].present = true;
+    r = pp.update(in, false);
+    // Select を押しながら Start: 保存だけ。2 台目が同時に Home を押しても、メニューは開かない
+    in[0].buttons = SELECT;
+    r = pp.update(in, false);
+    CHECK_EQ(r.reset || r.save || r.open, 0);
+    in[0].buttons = SELECT | START;
+    in[0].bits = A;
+    in[1].buttons = HOME;
+    r = pp.update(in, false);
+    CHECK_EQ(r.save, 1);
+    CHECK_EQ(r.reset || r.open, 0);
+    // 保存の間は、メニューを開いているのと同じに呼ぶ。終わったあと、押したままの A は一度離すまで送らず、保存も繰り返さない
+    r = pp.update(in, true);
+    CHECK_EQ(r.nEvents, 0);
+    r = pp.update(in, false);
+    CHECK_EQ(r.save || r.open, 0);
+    CHECK_EQ(r.joy[0], 0);
+    in[0].bits = 0;
+    r = pp.update(in, false);
+    in[0].bits = A;
+    r = pp.update(in, false);
+    CHECK_EQ(r.joy[0], A);
+    in[0] = in[1] = PP::Pad();
+    in[0].present = in[1].present = true;
+    r = pp.update(in, false);
+    // メニューを開いている間の Select → Start では保存せず、閉じたあとも押し直すまでしない
+    in[0].buttons = SELECT;
+    r = pp.update(in, true);
+    in[0].buttons = SELECT | START;
+    r = pp.update(in, true);
+    CHECK_EQ(r.save || r.reset, 0);
+    r = pp.update(in, false);
+    CHECK_EQ(r.save || r.reset, 0);
+    in[0].buttons = 0;
+    r = pp.update(in, false);
+    // メニューの中で押し始めた Start を持ったまま閉じ、Select を足しても、リセットしない (案内も出さない)。逆の順でも、保存しない
+    for (const unsigned held : {START, SELECT}) {
+        in[0].buttons = held;
+        r = pp.update(in, true);
+        r = pp.update(in, false);
+        in[0].buttons = START | SELECT;
+        r = pp.update(in, false);
+        CHECK_EQ(r.reset || r.save || r.unclear, 0);
+        in[0].buttons = held;
+        r = pp.update(in, false);
+        in[0].buttons = START | SELECT;
+        r = pp.update(in, false);
+        CHECK_EQ(r.reset || r.save || r.unclear, 0);
+        in[0].buttons = 0; // 両方を離せば、また受ける
+        r = pp.update(in, false);
+        in[0].buttons = held;
+        r = pp.update(in, false);
+        in[0].buttons = START | SELECT;
+        r = pp.update(in, false);
+        CHECK_EQ(held == START ? r.reset : r.save, 1);
+        in[0].buttons = 0;
+        r = pp.update(in, false);
+    }
+    // 何も押さずに閉じたら、すぐ受ける (変わったときだけレポートを送るゲームパッドでは、離したレポートは来ない)
+    {
+        Combo c;
+        c.update(true, 0);
+        c.c.closed();
+        c.update(true, SELECT);
+        CHECK_EQ(c.update(true, SELECT | START), platform::PadResetCombo::SAVE);
+    }
+    // 1 台目が保存、2 台目がリセット: リセットだけ
+    in[0].buttons = SELECT;
+    in[1].buttons = START;
+    r = pp.update(in, false);
+    in[0].buttons = in[1].buttons = SELECT | START;
+    r = pp.update(in, false);
+    CHECK_EQ(r.reset, 1);
+    CHECK_EQ(r.save, 0);
 }
 
 void testPadMenuHold() {
@@ -811,8 +1093,9 @@ void testPadLayout() {
     in.buttons = platform::remapPadButtons(*h, (1u << 2) | (1u << 1));
     CHECK_EQ(platform::joystickBits(in), InputSink::JOY_A | InputSink::JOY_B);
     // + と - でリセット、Home でメニュー
-    platform::PadResetCombo c;
+    Combo c;
     CHECK_EQ(c.update(true, 0), 0);
+    CHECK_EQ(c.update(true, platform::remapPadButtons(*h, 1u << 9)), 0);
     CHECK_EQ(c.update(true, platform::remapPadButtons(*h, (1u << 8) | (1u << 9))), 1);
     platform::PadMenuInput m;
     uint8_t out = 0, ev[platform::PadMenuInput::MAX_EVENTS];
@@ -854,8 +1137,9 @@ void testPadLayout() {
     pi.buttons = platform::remapPadButtons(*p, 1u << 1);
     CHECK_EQ(platform::joystickBits(pi), InputSink::JOY_B);
     // RUN + SELECT でリセット、SELECT + 上でメニュー
-    platform::PadResetCombo c2;
+    Combo c2;
     CHECK_EQ(c2.update(true, 0), 0);
+    CHECK_EQ(c2.update(true, platform::remapPadButtons(*p, 1u << 9)), 0);
     CHECK_EQ(c2.update(true, platform::remapPadButtons(*p, (1u << 8) | (1u << 9))), 1);
     platform::PadMenuInput m2;
     CHECK_EQ(m2.update(true, platform::remapPadButtons(*p, 1u << 8), 0, false, out, ev, n), platform::PadMenuInput::PASS);
@@ -1376,6 +1660,9 @@ int main() {
     testLedSender();
     testGamePad();
     testPadResetCombo();
+    testPadComboOrder();
+    testPadSaveAndReset();
+    testPadRequestRaces();
     testPadMenuInput();
     testPadMenuStart();
     testPadPairInput();

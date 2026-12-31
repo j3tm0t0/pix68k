@@ -648,6 +648,76 @@ static void testUnset() {
         for (int64_t ahead = -20000000; ahead <= 20000000; ahead += 5000000) CHECK_EQ(l.scheduleUntil(until, ahead), until);
 }
 
+// 3840x2160: 帰線の形は CTA-861 の 60Hz (VIC 97) と同じ。周期は X68000 の 31kHz のモード
+static void test4K() {
+    HdmiMode m, s;
+    CHECK(platform::hdmiParseMode("3840x2160", m));
+    CHECK(platform::hdmiParseMode("3840x2160-60", s));
+    CHECK(within(m.periodNs(), 18031746, 10));
+    CHECK_EQ(s.periodNs(), 16666667u);
+    CHECK_EQ((unsigned)m.vic, 0u); // 60Hz ではないので、番号を名乗らない
+    CHECK_EQ((unsigned)s.vic, 97u);
+    CHECK_EQ(m.width, 3840u);
+    CHECK_EQ(m.height, 2160u);
+    CHECK_EQ(m.hTotal(), 4400u);
+    CHECK_EQ(m.vTotal(), 2250u);
+    CHECK_EQ(m.hFront, s.hFront);
+    CHECK_EQ(m.hSync, s.hSync);
+    CHECK_EQ(m.hBack, s.hBack);
+    CHECK_EQ(m.vFront, s.vFront);
+    CHECK_EQ(m.vSync, s.vSync);
+    CHECK_EQ(m.vBack, s.vBack);
+    // 55.46Hz を試したプロジェクター (#785) の EDID の範囲: 垂直 49〜65Hz、水平 30〜250kHz、600MHz まで (HF-VSDB)
+    for (const HdmiMode* p : {&m, &s}) {
+        const uint32_t hHz = p->clockKHz * 1000 / p->hTotal(), vHz = hHz / p->vTotal();
+        CHECK(hHz >= 30000 && hHz <= 250000);
+        CHECK(vHz >= 49 && vHz <= 65);
+        CHECK(p->clockKHz > 340000 && p->clockKHz <= 600000);
+    }
+    // 記録は別のモードとして扱う
+    CHECK_EQ((int)platform::hdmiTrialState(platform::HDMI_RECORD_READ, "trying 3840x2160-60 60ed3081\n", "3840x2160 60ed3081"),
+             (int)platform::HDMI_TRIAL_NEW);
+    CHECK_EQ((int)platform::hdmiGuardPlan(platform::HDMI_RECORD_READ, "ok 3840x2160 60ed3081\n", "3840x2160").what,
+             (int)platform::HDMI_GUARD_ARM);
+
+    // AVI の縦横比は、VIC がなくて 16:9 のときだけ書く
+    CHECK_EQ((unsigned)m.aviAspect(), 0x28u);
+    CHECK_EQ((unsigned)s.aviAspect(), 0x08u);
+    for (const char* name : {"2560x1080", "2880x1200", "3840x1600", "3840x1600-50"}) {
+        CHECK(platform::hdmiParseMode(name, m));
+        CHECK_EQ((unsigned)m.aviAspect(), 0x08u);
+    }
+
+    // 9 つの数で書いたモードには VIC がないので、16:9 ちょうどなら書く。1 画素でも違えば書かない
+    static const struct {
+        const char* text;
+        unsigned pb2;
+    } kNumbers[] = {{"1920,88,44,148,1080,4,5,36,148500", 0x28},       {"2560,48,32,80,1440,3,5,33,241500", 0x28},
+                    {"3840,176,88,296,2160,8,10,72,549032", 0x28},     {"1922,88,44,146,1080,4,5,36,148500", 0x08},
+                    {"1920,88,44,148,1200,4,5,36,148500", 0x08},       {"1600,88,44,148,1200,4,5,36,148500", 0x08},
+                    {"3840,48,32,80,1600,3,10,29,364247", 0x08}};
+    for (const auto& c : kNumbers) {
+        CHECK(platform::hdmiParseMode(c.text, m));
+        CHECK_EQ((unsigned)m.vic, 0u);
+        CHECK_EQ((unsigned)m.aviAspect(), c.pb2);
+    }
+
+    // クロックを作る値: できるクロックとの差は 1kHz まで。594MHz は範囲の上の端
+    static const struct {
+        uint32_t kHz, d;
+    } kClocks[] = {{198000, 5}, {209054, 4}, {327600, 3}, {364247, 3}, {491799, 2}, {549032, 2}, {593952, 2}, {594000, 2}};
+    for (const auto& c : kClocks) {
+        uint32_t f, d;
+        CHECK(platform::hdmiClockFor(c.kHz, f, d));
+        CHECK_EQ(d, c.d);
+        CHECK(f < 1u << 29);
+        const uint32_t made = (uint32_t)(((uint64_t)f * 13500 / (5 * d) + (1u << 19)) >> 20);
+        CHECK(made + 1 >= c.kHz && made <= c.kHz + 1);
+    }
+    uint32_t f, d;
+    CHECK(!platform::hdmiClockFor(594001, f, d));
+}
+
 static platform::HdmiTrial trialOf(const char* text, const char* name) {
     return platform::hdmiTrialState(platform::HDMI_RECORD_READ, text, name);
 }
@@ -680,6 +750,7 @@ int main() {
     CHECK(platform::hdmiParseMode("3840x1600-50", m));
     CHECK(within(m.periodNs(), 20000000, 100));
     CHECK(m.clockKHz <= 340000);
+    test4K();
 
     static const char* const kBad[] = {"", "off", "2560x1081", "2560x10801", "2560x108", "1920,88,44,148,1080,4,5,36",
                                        "1920,88,44,148,1080,4,5,36,148500,1", "1920,0,44,148,1080,4,5,36,148500",

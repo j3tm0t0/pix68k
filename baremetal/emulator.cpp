@@ -517,13 +517,12 @@ int64_t Emulator::vsyncStep(uint64_t frameCycles, uint64_t hz, int32_t untilWind
         if (on && ++vsyncEngageSerial_ == 0) vsyncEngageSerial_ = 1;
         __atomic_store_n(&vsyncEngaged_, on ? vsyncEngageSerial_ : 0u, __ATOMIC_RELEASE);
     }
-    const uint64_t report = __atomic_load_n(&vsyncReport_, __ATOMIC_ACQUIRE);
-    const uint32_t seq = (uint32_t)(report >> 32);
-    const bool fresh = seq != vsyncSeenSeq_;
-    vsyncSeenSeq_ = seq;
+    const platform::VsyncReport report = platform::VsyncReport::unpack(__atomic_load_n(&vsyncReport_, __ATOMIC_ACQUIRE));
+    const bool fresh = report.seq != vsyncSeenSeq_;
+    vsyncSeenSeq_ = report.seq;
     if (!on) return 0;
     if (fresh) {
-        vsyncLock_.adaptLead((int32_t)(uint32_t)report);
+        vsyncLock_.adaptLead(report.waitNs, report.heavyKey);
         __atomic_store_n(&vsyncLeadNs_, vsyncLock_.lead(), __ATOMIC_RELAXED);
     }
     const int32_t ns = vsyncLock_.correction(untilWindowNs);

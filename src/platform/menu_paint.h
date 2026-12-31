@@ -63,7 +63,7 @@ inline MenuIcon menuIconFor(int item) {
     case M::I_SCANLINE: return MenuIcon::SCANLINE;
     case M::I_CURVE: return MenuIcon::CURVE;
     case M::I_MASK: return MenuIcon::MASK;
-    case M::I_ARCADE_CRT: return MenuIcon::ARCADE;
+    case M::I_ARCADE_CRT: case M::I_ARCADE_GLOW: return MenuIcon::ARCADE;
     case M::I_BEZEL: return MenuIcon::FRAME;
     case M::I_OSD: case M::I_OSD_BARS: return MenuIcon::OSD;
     case M::I_MIXER: return MenuIcon::MIXER;
@@ -73,7 +73,7 @@ inline MenuIcon menuIconFor(int item) {
     case M::I_STATE: case M::I_SLOT: return MenuIcon::SLOT;
     case M::I_SAVE_STATE: case M::I_UPDATE_CHECK: case M::I_UPDATE_APPLY: return MenuIcon::SAVE;
     case M::I_LOAD_STATE: return MenuIcon::LOAD;
-    case M::I_RESET: case M::I_ROLLBACK: return MenuIcon::RESET;
+    case M::I_RESET: case M::I_ROLLBACK: case M::I_SWAP_STATE: case M::I_UNDO_LOAD: return MenuIcon::RESET;
     case M::I_SAVE_SETTINGS: return MenuIcon::CHECK;
     case M::I_PROFILE: case M::I_SAVE_NEW: return MenuIcon::FILE;
     case M::I_SAVE_OVER: return MenuIcon::CHECK;
@@ -300,7 +300,7 @@ private:
         }
         for (int i = 0; i < v.count; i++) {
             const R& r = v.rows[i];
-            num((int)r.kind), num(r.item), num(r.changed);
+            num((int)r.kind), num(r.item), num(r.changed), num(r.dim);
             str(r.label), str(r.value);
         }
         return h;
@@ -568,7 +568,7 @@ private:
         if (r.kind == R::INPUT) return input(r, x, y, w, h);
         if (r.kind == R::KEYS || r.kind == R::BUTTONS) return keys(r, x, y, w, h);
         if (r.selected) box(x, y, w, h, dots() ? 0 : h / 4, dots() ? Color{0x2050b0, 256} : kSelected);
-        const Color& fg = r.selected ? kWhite : kText;
+        const Color& fg = r.dim ? kDim : r.selected ? kWhite : kText;
         int lx = x + m_.pad * xs, right = x + w - m_.pad * xs;
         // Restart で反映する変更は、名前の左に橙の「*」
         const int star = m_.px * xs / 2;
@@ -580,7 +580,7 @@ private:
                             : r.kind == R::FOLDER ? MenuIcon::FOLDER
                             : r.kind == R::FILE ? MenuIcon::FILE : MenuIcon::NONE;
         if (id != MenuIcon::NONE && !dots()) {
-            icon(id, lx, y + (h - m_.icon) / 2, r.selected ? kWhite : kIcon);
+            icon(id, lx, y + (h - m_.icon) / 2, r.dim ? kDim : r.selected ? kWhite : kIcon);
             lx += (m_.icon + m_.px / 2) * xs;
         }
         char label[Menu::LINE_BYTES];
@@ -630,7 +630,7 @@ private:
             const int maxW = room - nameW - m_.px * xs;
             const int vw = mini(measure(val, m_.px), maxW);
             // ファイルの名前は、後ろの (2) や拡張子が分かるように、真ん中を省く
-            text(val, right - vw, y, h, m_.px, r.selected ? kWhite : kDim, maxW, menuOpensPage(r.item) ? CUT_MIDDLE : CUT_TAIL);
+            text(val, right - vw, y, h, m_.px, r.selected && !r.dim ? kWhite : kDim, maxW, menuOpensPage(r.item) ? CUT_MIDDLE : CUT_TAIL);
             right -= vw + m_.px * xs / 2;
         }
         text(name, lx, y, h, m_.px, fg, right - lx, r.kind == R::FILE || r.kind == R::FOLDER ? CUT_MIDDLE : CUT_TAIL);

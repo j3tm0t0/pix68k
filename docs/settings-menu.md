@@ -12,8 +12,10 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
 - 操作: ↑↓ で項目を選ぶ、←→ で値を変える、Enter で決める、Esc (か Backspace) で戻る / 閉じる。↑↓←→ と PageUp / PageDown は押し続けると繰り返す。
   PageUp / PageDown は、項目のページでは先頭 / 最後に、ファイルの一覧では 10 行ずつ動く
   英数字のキーは、その字で始まる次の項目かファイルに動く (System なら S を 3 回)。State のページでは数字のキーでスロットを選ぶ
-- 前に選んだ行は、ページごとに電源を切るまで覚えている。同じ操作を繰り返すときは、開いて Enter を続けて押せばよい (前に選んだのが State の Save state なら、開いて Enter 2 回で保存)。
-  Reset、Restart、Save settings、Close、Back などは覚えない。State のページは、うっかり読み込まないように、いつも Save state から始まる
+- 前に選んだ行は、ページごとに電源を切るまで覚えている。同じ操作を繰り返すときは、開いて Enter を続けて押せばよい。
+  Reset、Restart、Save settings、Close、Back などは覚えない。State のページは、いつも Load state (スロットが空なら Save state) から始まる (前に選んだのが State なら、開いて Enter 2 回で読み込み)
+- State のページに入った直後の 0.3 秒は、Load state の Enter を受けない (続けて押した Enter やボタンの連打で読み込まないように。その間に押すたびに数え直すので、連打が止まるまで受けない)。
+  それでも、うっかり読み込んだら、Undo last load で読み込む前に戻せる ([うっかり読み込んだとき](#うっかり読み込んだとき))
 - 見出しの右に「* restart to apply」と出ていれば、再起動しないと反映されない変更がある (その項目の左に「*」が付く)。下には、選んでいる項目の短い説明と、使えるキーが出る。
   キーの名前は、最後に使った機器 (キーボード、ゲームパッド、ソニーのゲームパッド) に合わせる
 - ページ (#651):
@@ -21,10 +23,10 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   | ページ | 項目 |
   |---|---|
   | 最初のページ | FD0、FD1、State、Disks / SCSI、Input、Display、Sound、System、Save settings、Reset、Restart、Close |
-  | State | Save state、Load state、State slot |
+  | State | Load state、Save state、State slot、Undo last load、Undo last save |
   | Disks / SCSI | HD0、CD-ROM、SCSI board、SC0〜SC6、Save FD0 image / Save FD1 image、Write XDF |
   | Input | Joystick 1 / 2、Cyber Stick の設定、Cursor keys as numpad、Gamepad setup |
-  | Display | Scale、Scale up / down、Scanlines、Curve、Mask、Arcade CRT、Bezel、OSD、OSD bars |
+  | Display | Scale、Scale up / down、Scanlines、Curve、Mask、Arcade CRT、CRT glow、Bezel、OSD、OSD bars |
   | Sound | Sound mixer、USB audio、MIDI board、MIDI out、MIDI device |
   | System | Boot profile、CPU、Clock、RAM、High memory、Local memory、Max speed、Boards (FPU board、Mercury Unit、Neptune-X、Sprite RAM)、Wi-Fi、Bluetooth、Check for update、Update、Roll back、Restart |
 
@@ -35,7 +37,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
 - 字: 英数字は M PLUS 1p、日本語のファイル名は CGROM の字を大きさに合わせて伸ばしたもの。縦が 400 本より少ない出力 (15kHz の 240 本など) では、にじまないように、アイコンを
   出さずにドットの字 (英数字は Spleen 8x16) だけで描き、ブラウン管で端が切れないよう上下と左右を空ける。メモリが足りないときもドットの字になる
 - ゲームパッド: Home (PS ボタン、Xbox のガイドボタン、Switch Pro の Home) か、Select を押しながら上で開く / 閉じる (Home のないゲームパッド向け。
-  Switch Pro は - か Capture を押しながら上。Start + Select はリセットなので使わない)。開けるのは、ベアメタル版では Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S、PCEngine PAD、USB の DualSense。[baremetal.md](baremetal.md)) か、`pads.txt` に Home、または Select を割り当てたゲームパッド ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。
+  Switch Pro は - か Capture を押しながら上。Start と Select はリセットとステートの保存なので使わない)。開けるのは、ベアメタル版では Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S、PCEngine PAD、USB の DualSense。[baremetal.md](baremetal.md)) か、`pads.txt` に Home、または Select を割り当てたゲームパッド ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。
   メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc、L1 / R1 が PageUp / PageDown になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock、DualSense など) では、○ が Enter、× が Esc になる。
   上下左右は押し続けると繰り返す。Select + 上は Select を先に押す (上を先に押すと、開くまでの間だけ上が X68000 に届く)。配置の分からないゲームパッドでも、キーボードで開いたメニューの中ではハット、軸、ボタン 1 / 2 で操作できる。
   ホスト版は SDL のゲームコントローラの Guide と Back で同じように動く
@@ -88,7 +90,8 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
       その機種で選べない組み合わせ (Raspberry Pi 3 の Curve など) は選ばない。Scale はその値を飛ばし、効果は変えずに
       「not available on this machine」と出す (README の「画面の出し方」)
     - Arcade CRT: 光の点と、まわりに広がる光 (`video_filter` の `arcade_crt`)。on にすると Scanlines、Curve、Mask は off になり、そのどれかを on にすると off になる。
-      Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) のホスト版だけに出す
+      Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) のホスト版に出す。Raspberry Pi 3 / 4 系は、[GPU 版の試作](gpu-crt.md) (`pix68k_gpu_crt=1`) が使えるときだけ出す
+    - CRT glow: Arcade CRT の、まわりに広がる光の強さ (`arcade_crt_glow`、normal / strong)。Arcade CRT が on のときだけ出す
     - Bezel: モニタの枠 (`video_filter` の `cz-600de` / `cz-600db`)。off、cz-600de (グレー)、cz-600db (黒) の順に替える。ベアメタル版だけに出す。
       初めて選んだときに起動したドライブの `/pix68k/bezel-cz-600de.bin` などを読み、読めなければ選ばない。枠があるときは、主のページの Display は
       「cz-600de + scanline,curve,mask」のように、拡大の代わりに枠の名前を出す (枠はガラスの部分に写し、Scale を使わない)
@@ -135,7 +138,9 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     - Restart、Back
 
     置くファイルと注意は [bluetooth.md](bluetooth.md)。
-  - State slot、Save state、Load state: ステートの保存と読み込み (下を参照)
+  - Load state、Save state、State slot、Undo last load、Undo last save: ステートの読み込みと保存、読み込む前に戻す、上書きする前に戻す (下を参照)。
+    Load state の右には、スロットの番号と保存した日時が `0 (2026-01-02 03:04)` のように出る。日時が分からなければ `0 (saved)`、空なら `0 (empty)` で、空のスロットの行は暗く、Enter を押しても何も起きない。
+    Raspberry Pi には時計がないので、ベアメタル版で保存したステートは日時が出ない (saved になる)
   - Reset: X68000 をリセットする (電源を入れ直したときと同じ)
   - Save settings: pix68k.cfg に書く。変えた項目の行だけを書き換え (なければ最後に足す)、ほかの行、注釈、知らないキー、改行の形 (CRLF) はそのまま残す。
     書いている途中で電源が切れても前の設定が残るよう、`pix68k.new` に書いてから `pix68k.cfg` と置き換える
@@ -268,7 +273,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   Save の行で Enter を押すと、音量 (`vol_*`) だけを pix68k.cfg に書く (起動の組み合わせで動いていれば、その組み合わせの `pix68k-<名前>.cfg` に書く)。テンキーの Enter でもよい。設定メニューで変えて保存していないほかの項目は書かない。保存しなければ、電源を切ると元の音量に戻る
 - 入力: 開いている間、X68000 と音は動き続けるが、キーボード、マウス、ゲームパッドは X68000 に送らない。開くときに、押しているキー、マウスのボタン、ゲームパッドの方向とボタンを
   すべて離したと X68000 に送り、閉じたときに押したままのものは、一度離すまで送らない (設定メニューを閉じたときも同じ)。
-  ゲームパッドからは開けないが、開いている間は設定メニューと同じ割り当てで操作できる (十字キーで ↑↓←→、A で Enter、B で Esc、Home か Select + 上で閉じる)。Start + Select のリセットは受け付けない。
+  ゲームパッドからは開けないが、開いている間は設定メニューと同じ割り当てで操作できる (十字キーで ↑↓←→、A で Enter、B で Esc、Home か Select + 上で閉じる)。Start と Select のリセットとステートの保存は受け付けない。
   `POST /key` と `POST /type` は、設定メニューと同じく USB キーボードと同じ経路なので、X68000 ではなくミキサーに届く。`autotype` は、閉じるまで待つ。ファイルの `PUT` などは、設定メニューと違い X68000 が動いているので断らない
 - 各行の右の棒は、その音源の音の大きさ (その音源の音量を掛けたあと、Master を掛ける前。Master の行は、全部を足して Master を掛けたあと)。左の端が -40 dB、右の端が 16 ビットの上限で、1 段 2 dB。
   0.1 秒ごとの最大を出し、下がるときは 0.1 秒に 1 段ずつ下げる。16 ビットを超えた間は赤くする。つないでいない音源と、音を作らない MIDI の行き先 (UART / none) は「-」。MIDI の音源を用意できなければ、棒の代わりに理由 (no ROM、no SF2、failed。#362) を出す
@@ -281,6 +286,44 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   コマンドラインの `--type` は、閉じるまで待つ
 
 ## ステート
+
+### 上書きする前のステート
+
+中身のあるスロットに保存しても、確認は出さない。代わりに、上書きする前のステートをスロットごとに 1 つ、`state0.bak` のような名前で残す (設定メニューから保存しても、ゲームパッドから保存しても同じ。#788)。
+State の Undo last save で、いまのステートと控えを入れ替える。もう一度選べば元に戻る。右には、控えがあれば backup、なければ (no backup) と出る。
+入れ替えるのはファイルだけで、動いている X68000 は変えない。戻したステートから続けるには、そのあと Load state で読む。
+
+- 1 つのスロットに、ステート 2 つ分の空きを使う (保存している間は 3 つ分)
+- 3 つ分の空きがなければ、2 つ前のステート (前の控え) を先に消してから書く。上書きする前のステートは控えに残る。消しても足りないと分かれば保存をやめ (disk full)、いまのステートも控えもそのままにする。消したあとの書き込みにも失敗したときは、いまのステートは残るが控えはなくなる (backup lost / no backup と出す)
+- いまのステートがなく控えだけが残っているスロットでは、控えをいまのステートに戻してから保存を始める (空きが足りなくても、そのステートは消さない)
+- いまのステートがあるスロットなら、書いている途中や入れ替えている途中で電源が切れても、前のステートか新しいステートのどちらかが読める (途中の名前は `.new` と `.swp`。次に保存するか入れ替えるときに片付ける)。守るのはいまのステートで、保存の途中で切れると、2 つ前のステート (前の控え) はなくなることがある。
+  次の場合は、この限りではない
+  - はじめて保存するスロット: 書きかけが残ることがある。読み込むと断る (中身の CRC が合わない)。次に保存すると、書きかけが控えになる
+  - FAT の名前の変更の途中: ごく短い間に切れると、2 つの名前が同じ中身を指すことがある。ベアメタル版はこれを見つけると、ほかのファイルを壊さないように、そのスロットの保存と入れ替えを断る (check disk on PC。ログに `share the same clusters`)。読み込みとほかのスロットは使える。PC でディスクの検査 (chkdsk、fsck) をすれば直る
+  - SD カードや USB メモリそのものの故障
+
+### うっかり読み込んだとき
+
+Load state で読み込むたびに、読み込む前の X68000 をメモリに 1 つ覚えておく。State の Undo last load で、そこに戻って続けられる。もう一度選べば、戻す前に戻る。右には、戻せれば ready、なければ (no load) と出る。
+
+- 覚えているのは、電源を切るか Restart するまで。SD カードには書かない。ディスクのイメージの中身は戻らない (読み込んだあとに書いた内容はそのまま)
+- 読み込めなかったとき (壊れたステートなど) は、前に覚えたものを残す
+- メモリが足りなければ、覚えずに読み込み、左上に「State loaded, no undo (low memory)」と出す
+
+### ゲームパッドで保存する
+
+Select を押しながら Start を押すと、設定メニューを開かずに、State slot で選んでいるスロット (電源を入れたときは 0) に保存する。Switch Pro は - を押しながら +。
+逆に Start を押しながら Select を押すとリセットになる。
+同時に押したとき (間隔が 0.03 秒より短く、順番がはっきりしないとき) は、どちらもしない。左上に押し方の案内 (`SEL->START = save`、`START->SEL = reset`) が出るので、両方を離して、順に押し直す。どちらが先で、何ミリ秒離れていたかはログに出る。
+
+- 保存できると、画面の左上に「State 0 saved」のように出る。できなければ「State 0 not saved」と短い理由 (disk full、disk error、check disk on PC、no memory、FUK in use、busy) が出て、前のステートは残る。saved? check disk と出たときは、保存できたかを確かめられなかった。busy のときにほかの案内 (前の保存の結果を除く) が出ていれば、そちらを残す
+- 保存している間は、設定メニューを開いたときと同じく X68000 と音が止まり、終わると続きから動く (外の MIDI 音源で鳴っている音も止める)
+- 押しているキー、方向、ボタンは、離したことにしてから保存する。保存のあとも押したままのものは、一度離すまで X68000 に送らない。押したままで何度も保存することはない
+- X68000 が動き始めてから 3 秒の間と、リセットかステートの読み込みから 3 秒の間は保存しない (busy。X68000 の時間で数える。X68000 のキーボードの CTRL + OPT.1 + DEL など、X68000 の中でのリセットは数え直さない)。FUK のディスクを読み出している間など、X68000 が止まっているときも busy になる。設定メニューやミキサーを開いている間も保存しない
+- 2 台のゲームパッドで保存とリセットが重なったら、リセットを優先する (保存を書き始めたあとなら、保存し終えてからリセットする)
+- 読み込みは、Select + 上で設定メニューを開き、State の Load state から。スロットは State slot で、十字キーの左右で選べる
+
+### ファイル
 
 ステート: X68000 の実行状態 (CPU (68000 / 68030 / 68060 と FPU)、メモリ、SRAM、画面、音、周辺機器、外付け SCSI ボード、数値演算プロセッサボード (2 枚まで)、まーきゅりーゆにっと、Neptune-X) を `/pix68k/state0.p68` から `state9.p68` に保存する
 (ホスト版は `--state-dir`、既定 `~/.cache/pix68k`)。ファイルの頭に版番号 (`src/x68k/state.h` の `STATE_VERSION`) と機種の組み合わせ (CPU、メモリの容量、クロック、

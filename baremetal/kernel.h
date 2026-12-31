@@ -36,6 +36,10 @@
 #include "platform/bezel.h"
 #include "platform/crt_effect.h"
 #include "platform/crt_arcade.h"
+#if RASPPI >= 3 && !defined(PIX68K_QEMU)
+#include "gpu_crt.h"
+#define PIX68K_GPU_CRT 1
+#endif
 #include "platform/display_select.h"
 #include "platform/ts6bga_output.h"
 #include "platform/boot_profile.h"
@@ -75,6 +79,7 @@
 #include "platform/sample_clock.h"
 #include "platform/sound_info.h"
 #include "platform/stack_watch.h"
+#include "platform/state_files.h"
 #include "platform/uart_midi.h"
 #include "x68k/sram_file.h"
 
@@ -224,6 +229,7 @@ public:
     // path に size バイトの新しいファイルを書いてよいか (boot ドライブが USB メモリのときの制限。kernel.cpp)
     static bool CanWriteNewFile(const char* path, unsigned size);
     static bool CanRenameFile(const char* path);
+    static bool RoomWithoutFile(const char* path, unsigned size);
 
 private:
     void ReportBenchmark();
@@ -511,6 +517,8 @@ private:
     // そのあとの m_RowCache、右上の数字などの状態、m_ShownScale、m_BezelShown は dest の中身を表すので、呼ぶ側は
     // dest をフレームバッファにすべて写し、m_RowCache.valid を false にする (DrawMenu())
     void ShowFrame(const Emulator::Frame& frame, bool stopped = false, u8* dest = nullptr);
+    // ShowFrame() の中身。base に描く。途中で GPU が失敗したら false で、呼んだ側がもう一度呼ぶ (GPU を使わずに描き直す)
+    bool PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u8* base, bool flip);
     void DumpText();
     void ReportSpeed();
     void ReportMaxSpeed(); // 最高速モードの CPU の速さをログに出す (2 秒ごと)
@@ -571,6 +579,7 @@ private:
     void ReleaseInput();
     const char* SavePadMap(const platform::PadMap& map, int slot);
     void OpenMenu();
+    bool PauseWithoutInput(const char* what);
     void CloseMenu();
     void DrawMenu();
     bool DrawMenuMoved(); // 選んでいる行だけが変わったとき。描けなければ false
@@ -608,6 +617,27 @@ private:
 #endif
     bool saveState(int slot, platform::MenuText& msg) override;
     bool loadState(int slot, platform::MenuText& msg) override;
+    unsigned stateFiles(int slot) override;
+    bool stateTime(int slot, platform::MenuTime& t) override;
+    bool hasLoadUndo() override { return m_StateUndo.size != 0; }
+    bool undoLoad(platform::MenuText& msg) override;
+    uint64_t clockMs() override { return CTimer::GetClockTicks64() / (CLOCKHZ / 1000) + 1; }
+    bool swapState(int slot, platform::MenuText& msg) override;
+    platform::StateSave SaveStateSlot(int slot);
+    // ステートの置き場 (machine_menu.cpp。使い回す)
+    struct StateBuffer {
+        u8* data = nullptr;
+        unsigned cap = 0, size = 0; // 確保した大きさと、入っているステートの大きさ (0 なら、ない)
+    };
+    StateBuffer m_StateWork, m_StateUndo; // 保存と読み込みに使うものと、最後に読み込む前の X68000 (Undo last load)
+    bool ReserveState(StateBuffer& b, unsigned size, unsigned keep);
+    bool MakeState(StateBuffer& b, unsigned keep);
+    FRESULT ReadStateFile(const char* path);
+    bool ApplyState(const StateBuffer& b, const char* path, platform::MenuText& msg);
+    void WriteStateFile(int slot, const void* data, unsigned size, platform::StateSave& out);
+    void ServicePadSave();
+    void ServicePadHint();
+    void HoldPadSave();
     bool saveSettings(const platform::Settings& s, platform::MenuText& msg) override;
     bool restart(const platform::Settings& s, platform::MenuText& msg) override;
     bool FlushForRestart(int action, const char* again, platform::MenuText& msg);
@@ -634,7 +664,7 @@ private:
     const char* netDrive() override { return m_BootDrive; }
     platform::ImageCheck netSecretFile(const char* path) override;
     platform::ImageCheck netImageInUse(const char* const* paths, int count) override;
-    bool netBusy() override { return m_MenuActive; }
+    bool netBusy() override { return m_MenuActive || m_PadSaveActive; }
     bool netCanWrite(const char* path, long long bytes, const char*& why) override;
     void netWriteDone(unsigned long long bytes) override;
     unsigned long long netClusterBytes() override;
@@ -700,21 +730,25 @@ private:
     // この機種で選べない組み合わせは使わない (メニューは選ばないが、念のため)
     bool hasVideo() const override { return true; }
     bool hasBezel() const override { return true; }
-    bool hasArcadeCrt() const override { return m_ArcadeCrtReady; } // Pi 5 だけ (StartCrt())
+    bool hasArcadeCrt() const override { return __atomic_load_n(&m_ArcadeCrtReady, __ATOMIC_ACQUIRE); }
     // CRT_ARCADE を選べない機種では、設定に残っていても写すときに外すので、ないものとして答える
     bool videoAllowed(int scale, int filter) const override {
-        return VideoAllowed(scale, platform::videoFilterDrawn(filter, m_ArcadeCrtReady));
+        return VideoAllowed(scale, platform::videoFilterDrawn(filter, hasArcadeCrt()));
     }
     // 枠 (video_filter= の cz-600de / cz-600db) は、絵を読めたときだけ選べる (初めて聞かれたときに起動したドライブから読む。
     // LoadBezel())。メニューが聞くのは、Bezel で枠を替えるときだけ (platform::MenuHost::bezelAvailable())
     bool bezelAvailable(int filter) const override { return const_cast<CKernel*>(this)->LoadBezel(filter) != nullptr; }
     void videoChanged(int scale, int filter) override {
-        const int drawn = platform::videoFilterDrawn(filter, m_ArcadeCrtReady);
+        const int drawn = platform::videoFilterDrawn(filter, hasArcadeCrt());
         if (!VideoAllowed(scale, drawn)) return;
         m_Settings.videoScale = scale;
         m_Settings.videoFilter = filter;
         __atomic_store_n(&m_Video, scale << 16 | drawn, __ATOMIC_RELAXED);
         UpdateStereoDisplay(scale);
+    }
+    void arcadeGlowChanged(int glow) override {
+        m_Settings.arcadeGlow = glow;
+        __atomic_store_n(&m_ArcadeGlow, glow, __ATOMIC_RELAXED);
     }
     // 画面の隅の数字も同じ。数字は数え直す (前に出していた数字は出さない)
     void osdChanged(int osd) override {
@@ -914,7 +948,7 @@ private:
     u32 ReadPixelClockHz(); // Pi 2 / Pi 3 だけ
     u32 SyncHdmiAudio(const platform::HdmiTimings& t, bool rateOk); // Pi 2 / Pi 3 だけ
     void SetupVsyncLock();
-    void WaitVsyncWindow();
+    void WaitVsyncWindow(bool early = false); // early: 窓の少し前から書いてよい (kVsyncEarly)
     void AddVsyncWait(s32 waitNs, u64 serial);
     u32 VsyncLine() const; // hdmi_mode= のとき: 画面のいまの行 (hdmi_signal::ScanLine())
     bool TakeVsyncStats();
@@ -987,9 +1021,16 @@ private:
     u8 m_PadWant[2] = {0, 0};            // ゲームパッドのジョイスティックのビット
     int m_PadSent[2] = {0, 0};           // コア 1 に送ったビット (-1 はまだ送っていない)
     platform::HatDecoder m_PadHat[2];    // ハットの値の直し方 (論理範囲が 0-7 か 1-8 か)
-    platform::PadResetCombo m_PadReset[2]; // Start + Select (X68000 のリセット) を見つける
+    platform::PadResetCombo m_PadReset[2]; // Start と Select (リセットか、ステートの保存) を見つける
     platform::PadMenuInput m_PadMenu[2]; // Home か Select + 上で設定メニューを開き、メニューのキーに置き換える
-    bool m_PadResetRequested = false;    // Start + Select を押した (USB の割り込みが立て、コア 0 の主ループが受け取る)
+    bool m_PadResetRequested = false;    // Start → Select を押した (USB の割り込みが立て、コア 0 の主ループが受け取る)
+    // Select → Start を押した (#788)。USB の割り込みが立て、主ループ (ServicePadSave()) が保存し終えてから下ろす。
+    // 立っている間は、メニューを開いているときと同じく、入力を X68000 に送らない
+    volatile bool m_PadSaveActive = false;
+    uint64_t m_PadSaveBase = 0;          // リセットかステートの読み込みをしたときの Emulator::stats() のサイクル数 (platform::padSaveReady())
+    volatile bool m_PadComboHint = false; // Start と Select の順番がはっきりしなかった (USB の割り込みが立て、主ループが案内を出す)
+    bool m_PadSaveMsg = false;           // 左上に出ている (最後に出した) 文は、ゲームパッドでの保存の結果か、押し方の案内
+    bool m_PausedInLoop = false;         // 主ループのこの回の中で X68000 を止めて動かした (止めていた時間を数えないため)
     bool m_FrameTimingPending = false;   // フレームの時間の区間を頼んで、まだ受け取っていない
     int m_HatBase = -1;                  // pix68k.cfg の hat=: 0 (0-7)、1 (1-8)、-1 (auto)
 
@@ -1171,7 +1212,7 @@ private:
     bool m_PadRawValid[2] = {false, false};
     bool m_PadDirection[2] = {false, false}; // そのレポートで、X68000 に送る上下左右のどれかを押していた
     u64 m_PadSetupTicks = 0;              // 最後に画面の文字を作った時刻
-    bool InputToMenu() const { return m_MenuActive || m_MixerActive || m_PadSetupActive; } // 入力を X68000 に送らない
+    bool InputToMenu() const { return m_MenuActive || m_MixerActive || m_PadSetupActive || m_PadSaveActive; } // 入力を X68000 に送らない
     platform::MouseButtonMask m_MouseMask; // USB の割り込みか、割り込みを止めて触る
     platform::Mixer m_Mixer{*this};
     u64 m_MixerTicks = 0;                 // 最後に Mixer::tick() を呼んだ時刻
@@ -1193,9 +1234,17 @@ private:
     alignas(16) uint32_t m_ScaleLine[4096];      // 拡大した 1 行 (platform/frame_scale.h の presentScaled())
     alignas(16) uint32_t m_ScaleLine2[4096];     // もう 1 行 (platform/crt_effect.h の presentCrt() がにじませるときに使う)
     // 画面の出し方 (video_scale=、video_filter=。platform/crt_effect.h)
+    int m_ArcadeGlow = platform::ARCADE_GLOW_NORMAL; // arcade_crt_glow= (m_Video と同じ読み書き)
     int m_Video = platform::kDefaultVideoScale << 16; // video_scale << 16 | video_filter (コア 0 が書き、写す役のコアが読む)
     bool m_VideoAll = false;                // pix68k_crt_all=1 (Pi 3 でもどの組み合わせも選べる。VideoAllowed())
-    // video_filter=arcade_crt (platform/crt_arcade.h)。Pi 5 だけ (ほかは 1 フレームに収まらない)。メモリは StartCrt() で取る
+    // video_filter=arcade_crt (platform/crt_arcade.h)。メモリは StartCrt() で取る
+#ifdef PIX68K_GPU_CRT
+    GpuCrt m_GpuCrt;
+    bool m_GpuCrtFailed = false;
+    bool m_GpuCrtCopied = false; // GPU 版を、フレームバッファに直接書かずに使っている (写す役のコアが書く)
+    bool m_GpuCrtSlow = false;   // それをログに出した (Pi 4 では間に合わない。コア 0 だけが触る)
+    bool m_GpuLoose = false;     // 失敗した GPU を止められなかった (コア 0 が案内を出し続ける)
+#endif
     platform::ArcadeCrtMap m_ArcadeCrtMap;
     platform::ArcadeCrtShown m_ArcadeCrtShown;        // 前に写したときの広い光 (m_RowCache と組。フレームバッファが 2 枚なら入れ替える)
     bool m_ArcadeCrtReady = false;                  // メモリが取れて選べるか (StartCrt() が決める)

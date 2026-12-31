@@ -1162,6 +1162,24 @@ void testBgBlockColorSpecial() {
     CHECK_EQ(S.at(4, 0), paletteToRgb(mix(c2, 0)));
     CHECK_EQ(S.at(20, 0), paletteToRgb(mix(c2, 0x4210)));
     S.palette(256, 0);
+    // テキストもスプライトも手前の並びでも、ブロックの色 $0000 と混ざる (推測)
+    for (uint16_t ranks : {0x06, 0x12}) {
+        S.vc(1, (uint16_t)(ranks << 8 | 0xe4));
+        CHECK_EQ(S.at(4, 0), paletteToRgb(mix(c2, 0)));
+        CHECK_EQ(S.at(20, 0), paletteToRgb(c2)); // 色コード 0 とは混ざらない
+    }
+    // 手前のスプライトやテキストのドットの色が $0000 なら、混ぜない (実機で見ておらず、前のまま)
+    S.pcg8(8, 0, 0x11111111); // 16x16 ドットのパターン 2
+    S.sprite(0, 0, 0, 0x0302, 3);
+    S.palette(256 + 0x31, 0);
+    S.vc(1, 0x09e4);
+    CHECK_EQ(S.at(4, 0), paletteToRgb(c2));
+    S.sprite(0, 0, 0, 0x0302, 0);
+    S.tdot(4, 0, 1);
+    S.palette(256 + 1, 0);
+    S.vc(1, 0x21e4); // テキスト、グラフィック、スプライト
+    CHECK_EQ(S.at(4, 0), paletteToRgb(c2));
+    S.tdot(4, 0, 0);
     // グラフィックが手前なら、ブロックの色と混ざる
     S.vc(1, 0x24e4);
     for (uint16_t color : {z, (uint16_t)0}) {
@@ -1179,6 +1197,37 @@ void testBgBlockColorSpecial() {
     S.palette(256 + 0x20, 0);
     CHECK_EQ(S.at(4, 0), paletteToRgb(c2));
     CHECK_EQ(S.at(8, 0), paletteToRgb(c2));
+}
+
+// ブロックの色とテキストパレット 0 が $0000 なら、ブロックが 0 のときと同じ画面になる (敷くのを省略してよい)。
+// テキストを端数でスクロールしたときと、幅が 8 の倍数でないときも、テキストのドットの所だけテキストが出る
+void testBgBlockColorOmit() {
+    S.init();
+    S.mode256x256();
+    S.vc(2, 0x006f);
+    S.sp16(0x808, 0x0200 | 0x01 | 0x10);
+    for (int x = 0; x < 32; x += 2) S.gword(x, 0, 0x0001);
+    for (int x : {4, 5, 12, 13, 20, 21}) S.tdot(x, 0, 1);
+    S.palette(256 + 0x20, 0);
+    for (int ranks : {0x01, 0x05, 0x06, 0x09, 0x12, 0x21, 0x24}) for (int scroll : {0, 3}) {
+        S.vc(1, (uint16_t)(ranks << 8 | 0xe4));
+        S.crtc(10, (uint16_t)scroll);
+        uint32_t expected[256];
+        for (int block : {0, 2}) {
+            for (int column = 0; column < 32; column++) S.bgCell(0, column, 0, (uint16_t)(block << 8));
+            S.r.renderLine(0);
+            if (!block) memcpy(expected, S.px, sizeof expected);
+        }
+        CHECK_EQ(memcmp(expected, S.px, sizeof expected), 0);
+    }
+    // スプライト、グラフィック、テキストの順。ブロックの色が出るとき、テキストのドットの所はグラフィックかテキスト
+    S.palette(256 + 0x20, 0x1234);
+    S.vc(1, 0x09e4);
+    S.crtc(10, 3);
+    for (int x = 0; x < 32; x++) {
+        const bool text = x == 1 || x == 2 || x == 9 || x == 10 || x == 17 || x == 18;
+        CHECK_EQ(S.at(x, 0), !text ? paletteToRgb(0x1234) : x & 1 ? S.T(1) : S.G(1));
+    }
 }
 
 // ブロックだけの色コードを、色コードのまま渡す経路 (IndexedLineSink) と、フレームの途中や次のフレームでの書き換えで描く
@@ -1238,9 +1287,14 @@ void testBgBlockColorPaths() {
         write(direct);
         write(source);
     };
-    for (int f = 0; f < 2; f++) {
-        const uint16_t color = f ? 0x0ff0 : 0x1234; // 2 フレーム目は、パレットだけを変えて描き直す
+    for (int f = 0; f < 3; f++) {
+        const uint16_t color = f == 0 ? 0x1234 : f == 1 ? 0x0ff0 : 0x5554; // 2 フレーム目は、パレットだけを変えて描き直す
         both([&](Screen& s) { s.palette(256 + 0x20, color); });
+        if (f == 2) { // 3 フレーム目の前に、パレットを変えただけで 1 ラインも描かないフレームをはさむ
+            direct.r.onFrameEnd();
+            journal.push(x68k::VideoJournal::make(x68k::VideoJournal::OP_CONTROL, x68k::VideoJournal::CTL_FRAME_END, 0));
+            pump();
+        }
         for (int raster = 0; raster < 512; raster++) {
             if (raster == 100) both([](Screen& s) { s.sp16(0x808, 0x0200 | 0x01 | 0x08 | 0x10); }); // BG1 を ON
             if (raster == 200) both([](Screen& s) { s.sp16(0x808, 0x0200 | 0x01 | 0x10); });        // BG1 を OFF
@@ -2411,6 +2465,7 @@ int main() {
     testBgBlockColor();
     testBgBlockColorWide();
     testBgBlockColorSpecial();
+    testBgBlockColorOmit();
     testBgBlockColorPaths();
     testLayerPriority();
     testTransparency();

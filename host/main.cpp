@@ -73,8 +73,8 @@
 //   --window-size WxH  起動時のウィンドウの大きさ (画素。例: 1280x960。既定は 768x512。320x240 から 7680x4320)。起動後は
 //                    ふつうに大きさを変えられる
 //   --fullscreen     枠なしのフルスクリーンで起動する (Alt + Enter で切り替え)
-//   --video-scale S / --video-filter F / --osd M / --cyber-usb-deadzone N / --fuk-lead US
-//                    設定ファイルの video_scale= / video_filter= / osd= / cyber_usb_deadzone= / fuk_lead= と同じ値
+//   --video-scale S / --video-filter F / --arcade-crt-glow G / --osd M / --cyber-usb-deadzone N / --fuk-lead US
+//                    設定ファイルの video_scale= / video_filter= / arcade_crt_glow= / osd= / cyber_usb_deadzone= / fuk_lead= と同じ値
 //   --cpu32-core C   68030 / 68060 のコア (設定ファイルの cpu32_core= と同じ値。prev (既定) か yac68k)
 //   --cpu060-wait W  yac68k の 68060 のバスの時間 (設定ファイルの cpu060_wait= と同じ値。estimate (既定)、none、
 //                    ns の値 7 つを , で区切ったもの)
@@ -159,6 +159,8 @@
 //                    16 進: menu f12 up down left right enter esc home end pgup pgdn、例 menu,down,enter) を
 //                    2 回に 1 つずつ押して離す。shift+ か alt+ を前に付けると、左 Shift か左 Alt を押しながら押す (例 shift+f12)。
 //                    メニューを開いている間も数える
+//   --pad-press LIST 試験用。仮想のゲームパッドをつなぎ、LIST (コンマで区切った 回:ボタン) のとおりに押す。その回から、書いた
+//                    ボタンだけを押したままにする (ボタンは back start a up down を + でつなぐ。- は全部離す。例 200:back,240:back+start,250:-)
 // 設定メニュー: F12 (か Scroll Lock、Application) で開く (platform/menu.h)。開いている間は X68000 を止める。
 // 音を鳴らしたまま変えるミキサー (#364): Shift + F12 (か Scroll Lock、Application) で開く / 閉じる (platform/mixer.h)。
 // X68000 は止めないが、開いている間、キー、マウス、ゲームコントローラは X68000 に送らない。
@@ -212,10 +214,12 @@ static inline char* realpath(const char* p, char* out) {
 #include <sys/stat.h>
 #include <limits.h>
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <new>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "host_ether.h"
@@ -252,6 +256,7 @@ static inline char* realpath(const char* p, char* out) {
 #include "platform/uart_midi.h"
 #include "platform/time_arg.h"
 #include "platform/sound_info.h"
+#include "platform/state_files.h"
 #include "platform/stereo_sbs.h"
 #include "platform/wav_file.h"
 #include "platform/test_pattern.h"
@@ -374,8 +379,9 @@ public:
     void setMixer(const platform::MixerView* v) { mixer_ = v; }
     // 画面の出し方 (video_scale= の VideoScale と、video_filter= の CrtPreset のビット)。次の present() から使う
     // モニタの枠 (cz-600de、cz-600db) はホスト版では使わない (起動するときにログで知らせる)
-    void setVideo(int scale, int filter) {
+    void setVideo(int scale, int filter, int glow) {
         scale_ = scale;
+        arcadeGlow_ = glow;
         arcadeCrt_ = platform::kArcadeCrtOnHost && (filter & platform::CRT_ARCADE) != 0;
         crt_ = arcadeCrt_ ? 0 : filter & platform::CRT_EFFECT_BITS; // arcade_crt とほかの効果は一緒に掛けない
     }
@@ -684,7 +690,8 @@ private:
             if (!arcadeCrtShownMem_) return false;
             platform::arcadeCrtShownInit(arcadeCrtShown_, arcadeCrtShownMem_.get(), platform::kCrtMaxSrc);
         }
-        if (!arcadeCrtMap_.tried(sw, sh, cw, ch)) platform::arcadeCrtBuild(arcadeCrtMap_, sw, sh, cw, ch);
+        const platform::ArcadeCrtParams look = platform::arcadeCrtParams(arcadeGlow_);
+        if (!arcadeCrtMap_.tried(sw, sh, cw, ch) || arcadeCrtMap_.glow != look.glow) platform::arcadeCrtBuild(arcadeCrtMap_, sw, sh, cw, ch, look);
         return arcadeCrtMap_.valid;
     }
 
@@ -854,6 +861,7 @@ private:
     std::vector<uint32_t> shrinkSum_;
     platform::CrtMap crtMap_;
     bool arcadeCrt_ = false;
+    int arcadeGlow_ = platform::ARCADE_GLOW_NORMAL; // arcade_crt_glow=
     platform::ArcadeCrtMap arcadeCrtMap_;
     platform::ArcadeCrtShown arcadeCrtShown_;
     std::unique_ptr<uint64_t[]> arcadeCrtMem_, arcadeCrtShownMem_;
@@ -897,6 +905,32 @@ bool pollEvents(platform::InputSink& input) {
             input.onKey((uint8_t)e.key.keysym.scancode, e.type == SDL_KEYDOWN);
     }
     return quit;
+}
+
+// ゲームパッドとメニューの操作の間隔を見る時計 (ミリ秒。0 にはならない)。--pad-press を使っている間は、実時間ではなく、1 回回るたびに
+// 18 ms 進む (試験の結果が、機械の速さや混み具合で変わらないように)。環境変数 PIX68K_TEST_SLOW_DRAW=回:ミリ秒 は、その回の
+// メニューを描くのにかかったことにする時間
+struct ScriptClock {
+    bool on = false;
+    uint64_t ms = 0;
+    long slowFrame = -1;
+    uint64_t slowMs = 0;
+    void start() {
+        *this = ScriptClock();
+        on = true;
+        if (const char* e = getenv("PIX68K_TEST_SLOW_DRAW")) {
+            char* end = nullptr;
+            const long at = strtol(e, &end, 10);
+            if (*end == ':') slowFrame = at, slowMs = strtoul(end + 1, nullptr, 10);
+        }
+    }
+    void menuDrawn(long frame) {
+        if (on && frame == slowFrame) ms += slowMs;
+    }
+};
+static ScriptClock scriptClock;
+static uint64_t inputClockMs() {
+    return (scriptClock.on ? scriptClock.ms : SDL_GetPerformanceCounter() / (SDL_GetPerformanceFrequency() / 1000)) + 1;
 }
 
 // X68000 を動かすときの入力: キー、マウス (捕まえている間だけ)、ゲームコントローラ、ジョイスティックにするキー。
@@ -1178,6 +1212,8 @@ public:
     void setCyberUsbDeadzone(int percent) { cyberUsbDeadzone_ = percent; } // cyber_usb_deadzone=
     // ゲームコントローラの Start + Select (Back) を押したときに呼ぶもの (X68000 のリセット)
     void setPadReset(std::function<void()> onReset) { onPadReset_ = onReset; }
+    void setPadSave(std::function<void()> onSave) { onPadSave_ = onSave; }
+    void setPadHint(std::function<void()> onHint) { onPadHint_ = onHint; }
     // Alt + Enter を押したときに呼ぶもの (フルスクリーンの切り替え)。このキーは X68000 に送らない
     void setMousePackets(std::function<uint32_t()> f) { mousePackets_ = std::move(f); }
     void setFullscreenToggle(std::function<void()> onToggle) { onFullscreen_ = onToggle; }
@@ -1192,7 +1228,7 @@ private:
     }
 
     bool mixerOpen() const { return mixer_ && mixer_->isOpen(); }
-    bool inputToMenu() const { return menuOpen() || mixerOpen(); }
+    bool inputToMenu() const { return menuOpen() || mixerOpen() || saving_; }
 
     // ミキサーに渡す。閉じたときに押したままのマウスのボタンは、一度離すまで X68000 に送らない
     // (キーは押したと送っていないので、離しても何も送らない。ゲームコントローラは platform::PadPairInput が同じことをする)
@@ -1411,8 +1447,9 @@ private:
         if (!p) return 0;
         unsigned v = 0;
         if (padPressed(p, tap, SDL_CONTROLLER_BUTTON_GUIDE)) v |= platform::PadMenuInput::HOME_BITS;
-        // Back と Start は、いま押しているかだけを見る (同時に押したときのリセットと、Back + 上に使う。短い押下を覚えた分を
-        // 入れると、Back を離してから Start を押しても、同じ poll() に収まれば同時に押したことになってしまう)
+        // Back と Start は、いま押しているかだけを見る (リセット、保存、Back + 上に使う。短い押下を覚えた分を入れると、Back を
+        // 離してから Start を押しても、同じ poll() に収まれば同時に押したことになってしまう)。1 回の poll() で両方が立てば、
+        // 順番が分からないので何もしない (SDL のイベントの順は、1 つのレポートの中ではボタンの番号の順で、押した順ではない)
         if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_BACK)) v |= platform::PadMenuInput::SELECT_BITS;
         if (SDL_GameControllerGetButton(p, SDL_CONTROLLER_BUTTON_START)) v |= platform::PadResetCombo::START_BITS;
         if (padPressed(p, tap, SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) v |= platform::PadMenuInput::PAGE_UP_BITS;
@@ -1542,9 +1579,9 @@ private:
     }
 
     // メニューを開いている間は、ジョイスティックを離したことにする。
-    // Start + Select (Back) を押したら X68000 をリセットする (ベアメタル版と同じ判定。メニューを開いている間は扱わない)
     // Guide (Home) か、Back (Select) を押しながら上で、設定メニューを開く / 閉じる。メニューの中では、十字キーと左スティックを
-    // ↑↓←→、A / Y を Enter、B / X を Esc にする。Start + Back で X68000 をリセットする (メニューを開いている間は扱わない)。
+    // ↑↓←→、A / Y を Enter、B / X を Esc にする。Start を押しながら Back で X68000 をリセットし、Back を押しながら Start で
+    // ステートを保存する (メニューを開いている間は扱わない)。
     // 判定はベアメタル版と同じ platform::PadResetCombo と PadMenuInput (2 台をまとめて platform::PadPairInput)
     void updateJoysticks() {
         const bool wasOpen = inputToMenu();
@@ -1565,7 +1602,15 @@ private:
                 joyTurbo_[i] = 0;
             }
         }
-        const platform::PadPairInput::Result r = padInput_.update(in, wasOpen);
+        const platform::PadPairInput::Result r = padInput_.update(in, wasOpen, inputClockMs());
+        for (int i = 0; i < 2; i++) {
+            if (r.combo[i] == platform::PadResetCombo::NONE) continue;
+            char text[96];
+            platform::MenuText t(text, sizeof text);
+            padInput_.describe(i, r.combo[i], t);
+            printf("gamepad %d: %s%s\n", i + 1, text, wasOpen ? " (menu open)" : "");
+        }
+        if (r.unclear && onPadHint_) onPadHint_();
         if (r.open || r.nEvents > 0) {
             // 操作の案内は、メニューを操作したパッドに合わせる
             const int from = r.from;
@@ -1637,7 +1682,20 @@ private:
             }
         }
         if (r.reset && onPadReset_) onPadReset_();
+        if (r.save && onPadSave_ && !inputToMenu()) padSave();
         if (r.open && menu_ && !inputToMenu()) openMenu();
+    }
+    // Back → Start: ステートを保存する (ベアメタル版の CKernel::ServicePadSave() と同じ)。押しているキー、マウスのボタン、
+    // ジョイスティックをすべて離したことにしてから保存し、押したままのものは一度離すまで X68000 に送らない
+    void padSave() {
+        releaseKeys();
+        releaseMouse();
+        saving_ = true;
+        updateJoysticks();
+        onPadSave_();
+        saving_ = false;
+        mouseMask_.closed();
+        updateJoysticks();
     }
     // --cyber-debug の 1 行を出す。st はゲームに渡す値
     void cyberDebugOut(int slot, const Sink::AnalogStick& st) {
@@ -1727,6 +1785,9 @@ private:
     bool altEnter_ = false;    // フルスクリーンを切り替えた Enter を押したまま (離すまで、どこにも渡さない)
     std::function<void()> onOpen_;
     std::function<void()> onPadReset_;
+    std::function<void()> onPadSave_;
+    std::function<void()> onPadHint_;
+    bool saving_ = false;            // ゲームパッドでステートを保存している (padSave())
     std::function<void()> onFullscreen_;
     platform::PadPairInput padInput_;
     platform::MenuGuide guide_ = platform::MENU_GUIDE_KEYBOARD; // 最後にメニューを操作した機器
@@ -1869,6 +1930,27 @@ uint8_t* loadRom(const char* path, size_t& size, bool (*sizeOk)(uint64_t)) {
     return buf;
 }
 
+// path のあるディレクトリを書き終える (名前の変更を、電源が切れても残す)。書けなければ false。
+// Windows では何もしない (ディレクトリは open で開けない)。ディレクトリの fsync() がないファイルシステムでは、確かめようがないので true
+bool syncDirOf(const char* path) {
+#ifdef _WIN32
+    (void)path;
+    return true;
+#else
+    char dir[1200];
+    snprintf(dir, sizeof dir, "%s", path);
+    char* slash = strrchr(dir, '/');
+    if (slash == dir) slash[1] = 0;
+    else if (slash) *slash = 0;
+    else snprintf(dir, sizeof dir, ".");
+    int dfd = open(dir, O_RDONLY);
+    if (dfd < 0) return false;
+    const bool ok = fsync(dfd) == 0 || errno == EINVAL || errno == ENOTSUP || errno == ENOSYS;
+    close(dfd);
+    return ok;
+#endif
+}
+
 // 書いている途中で止まっても元のファイルが壊れないよう、同じディレクトリの一時ファイルに書いて
 // fsync してから rename で置き換え、ディレクトリも fsync する
 bool saveFile(const char* path, const uint8_t* buf, size_t size) {
@@ -1910,20 +1992,7 @@ bool saveFile(const char* path, const uint8_t* buf, size_t size) {
         errno = e;
         return false;
     }
-#ifdef _WIN32
-    return true; // ディレクトリは open で開けない (MOVEFILE_WRITE_THROUGH で書き終えている)
-#endif
-    char dir[1200];
-    snprintf(dir, sizeof dir, "%s", path);
-    char* slash = strrchr(dir, '/');
-    if (slash == dir) slash[1] = 0;
-    else if (slash) *slash = 0;
-    else snprintf(dir, sizeof dir, ".");
-    int dfd = open(dir, O_RDONLY);
-    if (dfd >= 0) {
-        fsync(dfd);
-        close(dfd);
-    }
+    (void)syncDirOf(path); // ステートは、あとの名前の変更で確かめる (HostStateFs::rename())
     return true;
 }
 
@@ -2020,6 +2089,7 @@ struct Options {
     int scaleDown = platform::RESAMPLE_BEST;  // scale_down= / --scale-down (縮小して出すときの補間)
     int videoScale = platform::VIDEO_SCALE_ASPECT; // video_scale= (メニューで変えるとすぐに反映する。既定は hostDefaultSettings())
     int videoFilter = 0;                            // video_filter= (同じ)
+    int arcadeGlow = platform::ARCADE_GLOW_NORMAL;  // arcade_crt_glow= (同じ)
     char sramFile[1024] = {0};  // --sram (空ならなし)
     char sramDir[1024] = {0};   // --sram-dir (空ならなし。設定ファイルの sram= と sram_dir= は fileSettings にある)
     bool sramSettingBad = false; // 設定ファイルに、使えない sram= か sram_dir= がある
@@ -2034,6 +2104,7 @@ struct Options {
     char stateDir[1024] = {0};  // --state-dir
     char press[32768] = {0};    // --press (PressScript は 4096 個まで)
     long pressAfter = 60;
+    const char* padPress = nullptr; // --pad-press
     // 設定ファイルを読んだときの値 (メニューの「Save settings」は、これと違う項目だけを書く)
     platform::Settings fileSettings = hostDefaultSettings();
     // 設定ファイルの値にコマンドラインの指定を重ねたもの (rememberCommandLine())。fromCommandLine[] は、コマンドラインで
@@ -2375,6 +2446,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     opt.scaleUp = s.scaleUp;
     opt.scaleDown = s.scaleDown;
     opt.videoFilter = s.videoFilter;
+    opt.arcadeGlow = s.arcadeGlow;
     opt.fixSramMemorySize = s.fixSramMemsize != 0;
     platform::copyString(opt.sramBoot, sizeof opt.sramBoot, s.sramBoot);
     opt.bootWarn = s.bootWarn != 0;
@@ -2575,6 +2647,7 @@ platform::Settings runningSettings(const Options& opt) {
     s.scaleUp = opt.scaleUp;
     s.scaleDown = opt.scaleDown;
     s.videoFilter = opt.videoFilter;
+    s.arcadeGlow = opt.arcadeGlow;
     s.fixSramMemsize = opt.fixSramMemorySize;
     platform::copyString(s.sramBoot, sizeof s.sramBoot, opt.sramBoot);
     s.bootWarn = opt.bootWarn ? 1 : 0;
@@ -2628,7 +2701,7 @@ platform::Settings runningSettings(const Options& opt) {
 // すぐに反映する項目。メニューはいまの値を出し (Menu::open())、Save settings はその値を書く
 bool isLiveSettingKey(const char* key) {
     static const char* const kLive[] = {"fd0",       "fd1",        "osd",      "osd_bars",   "usb_audio",  "video_scale",
-                                        "video_filter", "scale_up", "scale_down", "cyber_swap", "cyber_invert_y",
+                                        "video_filter", "arcade_crt_glow", "scale_up", "scale_down", "cyber_swap", "cyber_invert_y",
                                         "cursor_numpad"};
     for (const char* k : kLive)
         if (strcmp(k, key) == 0) return true;
@@ -2785,6 +2858,56 @@ void composeMenu(const uint32_t* screen, int w, int h, uint32_t* out, const plat
     painter.draw(out, kMenuWidth, kMenuWidth, kMenuHeight, view, &glyphs, 0, cgrom, cgromSize);
 }
 
+// --pad-press: 仮想のゲームパッドのボタンを、決めた回に押す (SDL 2.0.14 から)
+class PadScript {
+public:
+    explicit PadScript(const char* list) : next_(list) {
+        if (!next_) return;
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        const int index = SDL_JoystickAttachVirtual(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, 0);
+        if (index >= 0) pad_ = SDL_JoystickOpen(index);
+#endif
+        if (pad_) scriptClock.start();
+        else printf("--pad-press: no virtual gamepad\n");
+    }
+    ~PadScript() {
+        if (pad_) SDL_JoystickClose(pad_);
+        scriptClock.on = false;
+    }
+    PadScript(const PadScript&) = delete;
+    PadScript& operator=(const PadScript&) = delete;
+    // 毎回、入力を読む前に呼ぶ
+    void step(long frame) {
+        scriptClock.ms += 18;
+        while (pad_ && next_ && *next_) {
+            char* end = nullptr;
+            const long at = strtol(next_, &end, 10);
+            if (end == next_ || *end != ':') {
+                printf("--pad-press: bad list: %s\n", next_);
+                next_ = nullptr;
+                return;
+            }
+            if (frame < at) return;
+            const char* p = end + 1;
+            const size_t len = strcspn(p, ",");
+            const std::string names = "+" + std::string(p, len) + "+";
+            static const struct {
+                const char* name;
+                int button;
+            } kButtons[] = {{"+back+", SDL_CONTROLLER_BUTTON_BACK}, {"+start+", SDL_CONTROLLER_BUTTON_START}, {"+a+", SDL_CONTROLLER_BUTTON_A}, {"+up+", SDL_CONTROLLER_BUTTON_DPAD_UP}, {"+down+", SDL_CONTROLLER_BUTTON_DPAD_DOWN}};
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+            for (const auto& b : kButtons) SDL_JoystickSetVirtualButton(pad_, b.button, names.find(b.name) != std::string::npos);
+#endif
+            next_ = p + len + (p[len] == ',');
+        }
+    }
+
+private:
+    const char* next_;
+    SDL_Joystick* pad_ = nullptr;
+};
+
 // --press: 決めた回から、キーを 2 回に 1 つずつ押して離す (試験用)
 class PressScript {
 public:
@@ -2934,6 +3057,42 @@ bool loadCdImage(const char* path, uint8_t*& data, size_t& size, x68k::CdToc*& t
 }
 
 // メニューから頼まれたことをする (ホスト版)
+// ステートのファイルの操作 (platform/state_files.h)
+struct HostStateFs {
+    bool full = false; // 直前の write() が空き不足で失敗した
+    platform::FsResult exists(const char* path) {
+        struct stat st;
+        if (stat(path, &st) != 0) return errno == ENOENT ? platform::FsResult::NO_FILE : platform::FsResult::ERROR;
+        return S_ISDIR(st.st_mode) ? platform::FsResult::ERROR : platform::FsResult::OK;
+    }
+    platform::FsResult write(const char* path, const void* data, unsigned size) {
+        errno = 0;
+        const bool ok = saveFile(path, (const uint8_t*)data, size);
+        full = !ok && errno == ENOSPC;
+        return ok ? platform::FsResult::OK : platform::FsResult::ERROR;
+    }
+    platform::FsResult remove(const char* path) {
+        const platform::FsResult r = exists(path);
+        if (r != platform::FsResult::OK) return r;
+        return unlink(path) == 0 ? platform::FsResult::OK : platform::FsResult::ERROR;
+    }
+    platform::FsResult rename(const char* from, const char* to) {
+        if (exists(to) != platform::FsResult::NO_FILE) return platform::FsResult::ERROR; // FatFs と同じく上書きしない
+        if (::rename(from, to) != 0) return platform::FsResult::ERROR;
+        // 名前は変わったが、電源を切っても残るか分からなければ ERROR (platform/state_files.h が確かめ直し、最後なら UNKNOWN にする)
+        return syncDirOf(to) ? platform::FsResult::OK : platform::FsResult::ERROR;
+    }
+    bool noRoom() const { return full; }
+    platform::FsResult sameData(const char*, const char*) { return platform::FsResult::NO_FILE; } // 名前の変更は OS に任せる
+    bool roomWithout(const char* bak, unsigned size) {
+        if (!full) return false;
+        struct stat st;
+        std::error_code ec;
+        const std::filesystem::space_info room = std::filesystem::space(std::filesystem::path(bak).parent_path(), ec);
+        return !ec && stat(bak, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)room.available + (uint64_t)st.st_size >= size;
+    }
+};
+
 class HostMenu : public platform::MenuHost, public platform::MixerControl {
 public:
     HostMenu(Options& opt, x68k::Machine& m, Disk* disks, ScsiUnit* units) : opt_(opt), m_(m), disks_(disks), units_(units) {}
@@ -3065,28 +3224,64 @@ public:
     }
     // メニューでリセットしたか、ステートを読んだ (stereo=sbs で、前の目の絵を捨てる。閉じたときに下ろす)
     bool machineChanged = false;
+    uint64_t padSaveBase = 0; // 動かし始めたか、リセットしたか、ステートを読んだときの totalCycles() (platform::padSaveReady())
     void resetMachine() override {
         m_.powerOn();
+        padSaveBase = m_.totalCycles();
         if (m_.neptune()) hostEtherDropConnections(m_.neptune()->link()); // NAT の古い接続を捨てる
         machineChanged = true;
         printf("menu: reset\n");
     }
-    bool saveState(int slot, platform::MenuText& msg) override {
-        char path[1100];
-        statePath(slot, path, sizeof path);
+    // ステートのファイルの名前 (platform/state_files.h)
+    struct StatePaths {
+        std::string path, tmp, bak, swp;
+        platform::StateFileNames names() const { return {path.c_str(), tmp.c_str(), bak.c_str(), swp.c_str()}; }
+    };
+    StatePaths statePaths(int slot) const {
+        const std::string s = std::string(opt_.stateDir) + "/state" + std::to_string(slot);
+        return {s + ".p68", s + ".new", s + ".bak", s + ".swp"};
+    }
+    platform::StateSave saveStateSlot(int slot) {
+        platform::StateSave out;
+        const StatePaths p = statePaths(slot);
+        if (m_.fuk()) {
+            out.result = platform::StateSave::FUK;
+            fprintf(stderr, "menu: cannot save %s: FUK in use\n", p.path.c_str());
+            return out;
+        }
+        const uint64_t t0 = SDL_GetPerformanceCounter();
         const size_t cap = x68k::stateSize(m_);
         uint8_t* buf = (uint8_t*)malloc(cap);
         size_t n = 0;
-        bool ok = buf && x68k::saveState(m_, buf, cap, n) && saveFile(path, buf, n);
-        free(buf);
-        if (!ok) {
-            msg.add("cannot save state ").add((long)slot);
-            fprintf(stderr, "menu: cannot save %s\n", path);
-            return false;
+        if (buf && x68k::saveState(m_, buf, cap, n)) {
+            HostStateFs fs;
+            platform::saveStateFile(fs, p.names(), buf, (unsigned)n, out);
+        } else {
+            out.result = platform::StateSave::NO_MEMORY;
         }
-        printf("menu: state saved to %s (%zu bytes)\n", path, n);
-        msg.add("state ").add((long)slot).add(" saved");
-        return true;
+        free(buf);
+        if (out.result == platform::StateSave::OK)
+            printf("menu: state saved to %s (%zu bytes, %.1f ms)\n", p.path.c_str(), n,
+                   (double)(SDL_GetPerformanceCounter() - t0) * 1000 / (double)SDL_GetPerformanceFrequency());
+        else fprintf(stderr, "menu: cannot save %s%s\n", p.path.c_str(), out.noBackup ? "; backup removed" : "");
+        return out;
+    }
+    bool saveState(int slot, platform::MenuText& msg) override {
+        const platform::StateSave r = saveStateSlot(slot);
+        platform::stateSaveText(r, slot, msg);
+        return r.result == platform::StateSave::OK;
+    }
+    unsigned stateFiles(int slot) override {
+        HostStateFs fs;
+        return platform::stateFilesPresent(fs, statePaths(slot).names());
+    }
+    bool swapState(int slot, platform::MenuText& msg) override {
+        HostStateFs fs;
+        bool linked = false;
+        const platform::FsResult r = platform::swapStateFile(fs, statePaths(slot).names(), linked);
+        platform::stateSwapText(r, linked, slot, msg);
+        printf("menu: %s\n", msg.str());
+        return r == platform::FsResult::OK;
     }
     bool loadState(int slot, platform::MenuText& msg) override {
         char path[1100];
@@ -3094,23 +3289,95 @@ public:
         size_t size = 0;
         uint8_t* data = loadWhole(path, size);
         if (!data) {
+            // 保存か、控えとの入れ替えの途中で止まった (platform/state_files.h)
+            HostStateFs fs;
+            const StatePaths p = statePaths(slot);
+            for (const std::string* f : {&p.tmp, &p.swp})
+                if (!data && fs.exists(p.path.c_str()) == platform::FsResult::NO_FILE && fs.exists(f->c_str()) == platform::FsResult::OK)
+                    data = loadWhole(f->c_str(), size);
+        }
+        if (!data) {
             msg.add("no state ").add((long)slot);
             return false;
         }
+        // 読めると分かってから、Undo last load の分を替える (読めなければ、前の分を残す)
         const char* err = nullptr;
-        machineChanged = true; // 読めなかったときも、途中まで書き換えていることがある
-        bool ok = x68k::loadState(m_, data, size, err);
-        const bool scsiViewUnknown = ok && x68k::stateScsiViewUnknown(m_, data);
+        const bool good = x68k::checkState(m_, data, size, err);
+        if (good) {
+            std::vector<uint8_t>().swap(loadUndo_); // 新しい分のために、先に空ける
+            loadUndo_ = snapshot();
+            undoMissed = loadUndo_.empty();
+        }
+        const bool ok = applyState(good, err, data, size, path, slot, msg);
         free(data);
-        if (m_.neptune()) hostEtherDropConnections(m_.neptune()->link()); // NAT の古い接続を捨てる (読めなかったときも)
+        return ok;
+    }
+    bool stateTime(int slot, platform::MenuTime& t) override {
+        struct stat st;
+        struct tm tm;
+        if (stat(statePaths(slot).path.c_str(), &st) != 0) return false;
+        const time_t saved = st.st_mtime;
+#ifdef _WIN32
+        if (localtime_s(&tm, &saved) != 0) return false;
+#else
+        if (!localtime_r(&saved, &tm)) return false;
+#endif
+        t = {tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min};
+        return true;
+    }
+    // --press のキーは 1 回の更新ごとに押すので、時刻では待たない
+    uint64_t clockMs() override { return opt_.press[0] ? 0 : inputClockMs(); }
+    bool hasLoadUndo() override { return !loadUndo_.empty(); }
+    bool undoLoad(platform::MenuText& msg) override {
+        if (loadUndo_.empty()) {
+            msg.add("no load to undo");
+            return false;
+        }
+        const char* err = nullptr;
+        const bool good = x68k::checkState(m_, loadUndo_.data(), loadUndo_.size(), err);
+        std::vector<uint8_t> now;
+        if (good) now = snapshot();
+        if (!applyState(good, err, loadUndo_.data(), loadUndo_.size(), "memory (undo last load)", -1, msg)) return false;
+        loadUndo_.swap(now); // もう一度選べば、戻す前に戻る
+        return true;
+    }
+    // 今の X68000 のステート (作れないか、メモリが足りなければ空)
+    std::vector<uint8_t> snapshot() {
+        std::vector<uint8_t> v;
+        if (m_.fuk()) return v;
+        try {
+            v.resize(x68k::stateSize(m_));
+        } catch (const std::bad_alloc&) {
+            fprintf(stderr, "menu: no memory for Undo last load\n");
+            return v;
+        }
+        size_t n = 0;
+        if (!x68k::saveState(m_, v.data(), v.size(), n)) n = 0;
+        v.resize(n);
+        return v;
+    }
+    std::vector<uint8_t> loadUndo_; // 最後に読み込む前の X68000
+    bool undoMissed = false;        // 読み込めたが、loadUndo_ を作れなかった (閉じたあとに知らせる)
+    // good と err は x68k::checkState() の結果。slot が負なら、読み込む前に戻す
+    bool applyState(bool good, const char* err, const uint8_t* data, size_t size, const char* path, int slot, platform::MenuText& msg) {
+        // 確かめて断っただけなら、X68000 は変わっていない (パッドの保存も禁止しない)
+        const bool ok = good && x68k::loadCheckedState(m_, data, size, err);
+        if (good) {
+            machineChanged = true;
+            padSaveBase = m_.totalCycles();
+            if (m_.neptune()) hostEtherDropConnections(m_.neptune()->link()); // NAT の古い接続を捨てる
+        }
+        const bool scsiViewUnknown = ok && x68k::stateScsiViewUnknown(m_, data);
         if (!ok) {
-            msg.add("state ").add((long)slot).add(": ").add(err ? err : "error");
+            if (slot >= 0) msg.add("state ").add((long)slot).add(": ");
+            msg.add(err ? err : "error");
             printf("menu: cannot load %s: %s\n", path, err ? err : "error");
             return false;
         }
         printf("menu: state loaded from %s\n", path);
         if (scsiViewUnknown) printf("menu: %s%s\n", x68k::STATE_SCSI_VIEW_NOTE, x68k::STATE_SCSI_VIEW_HINT);
-        msg.add("state ").add((long)slot).add(" loaded");
+        if (slot >= 0) msg.add("state ").add((long)slot).add(" loaded");
+        else msg.add("load undone");
         return true;
     }
     bool saveSettings(const platform::Settings& s, platform::MenuText& msg) override {
@@ -3322,6 +3589,7 @@ public:
         opt_.videoScale = scale;
         opt_.videoFilter = filter;
     }
+    void arcadeGlowChanged(int glow) override { opt_.arcadeGlow = glow; }
     bool hasResample() const override { return true; }
     void resampleChanged(int up, int down) override {
         opt_.scaleUp = up;
@@ -4036,13 +4304,16 @@ int runMachine(Options& opt) {
 
     // 起動にかかわる書き換えの警告 (platform/boot_warn.h)。--message と同じ場所に出す
     platform::BootWarnSeen bootWarnSeen;
-    auto showWarn = [&](const char* text) {
+    bool padSaveMessage = false; // 出ている (最後に出した) 文は、ゲームパッドでの保存の結果か、押し方の案内
+    auto showMessage = [&](const char* text, unsigned sec) {
+        padSaveMessage = false;
         static platform::MessageLayout lay;
         platform::layoutMessage(text, strlen(text), lay);
         platform::rasterMessage(lay, haveCg ? cg : nullptr, haveCg ? sizeof cg : 0, message);
         messageGen++;
-        messageDeadline = (uint64_t)SDL_GetTicks() + (uint64_t)platform::BOOT_WARN_SEC * 1000;
+        messageDeadline = (uint64_t)SDL_GetTicks() + (uint64_t)sec * 1000;
     };
+    auto showWarn = [&](const char* text) { showMessage(text, platform::BOOT_WARN_SEC); };
     if (sramBootWarn) showWarn(platform::kBootWarnSram);
     else if (scsiBootWarnId >= 0 && !opt.messageText[0]) { // --message の文を優先する
         char text[64];
@@ -4051,6 +4322,7 @@ int runMachine(Options& opt) {
     }
 
     HostMenu menuHost(opt, *m, disks, units);
+    menuHost.padSaveBase = startCycles;
     menuHost.midiFault = midiFault;
     platform::Menu menu(menuHost);
     platform::Mixer mixer(menuHost);
@@ -4074,10 +4346,40 @@ int runMachine(Options& opt) {
     });
     input.setPadReset([&]() {
         m->powerOn();
+        menuHost.padSaveBase = m->totalCycles();
         if (m->neptune()) hostEtherDropConnections(m->neptune()->link()); // NAT の古い接続を捨てる
-        printf("gamepad Start+Select: reset\n");
+        printf("gamepad Start, Select: reset\n");
+    });
+    input.setPadHint([&]() {
+        // ほかの案内が出ていれば消さない (ベアメタル版の CKernel::ServicePadHint() と同じ)
+        if (!padSaveMessage && platform::messageVisible(message, messageDeadline, (uint64_t)SDL_GetTicks())) return;
+        showMessage(platform::kPadComboHint, platform::STATE_MESSAGE_SEC);
+        padSaveMessage = true;
+    });
+    bool padSaved = false; // ゲームパッドでステートを保存した (止まっていた時間を数えないため)
+    input.setPadSave([&]() {
+        const int slot = menu.stateSlot();
+        platform::StateSave r;
+        r.result = platform::StateSave::BUSY;
+        if (platform::padSaveReady(m->totalCycles(), menuHost.padSaveBase, m->cpuHz())) {
+            // メニューを開いたときと同じく、止めている間に外の音源を鳴らし続けない
+            if (hostMidi) (void)hostMidi->requestSilence();
+            if (alsaMidi) alsaMidi->midiReset();
+            r = menuHost.saveStateSlot(slot);
+            padSaved = true;
+        }
+        // 断っただけなら、出ている案内 (起動の警告など) を消さない。前の保存の結果 (saved など) は置き換える
+        if (r.result != platform::StateSave::BUSY || padSaveMessage || !platform::messageVisible(message, messageDeadline, (uint64_t)SDL_GetTicks())) {
+            char text[64];
+            platform::MenuText t(text, sizeof text);
+            platform::stateSaveMessage(r, slot, t);
+            showMessage(text, platform::STATE_MESSAGE_SEC);
+            padSaveMessage = true;
+        }
+        printf("gamepad Select, Start: state %d %s\n", slot, r.result == platform::StateSave::OK ? "saved" : "not saved");
     });
     PressScript press(opt.press, opt.pressAfter);
+    PadScript padPress(opt.padPress);
     int shownLeds = -1;
     char shownSources[48] = {};
     bool shownCapture = false;
@@ -4096,6 +4398,7 @@ int runMachine(Options& opt) {
     long osdFrame = 0;
     for (; !quit && (opt.maxFrames < 0 || frame < opt.maxFrames); frame++) {
         const uint64_t frameTicks = SDL_GetPerformanceCounter(), frameCycles = m->totalCycles();
+        padPress.step(frame);
         quit = input.poll();
         press.step(frame, input);
         input.setCyberFlags(cyberFlagsOf(opt)); // 設定メニューで変えたら、すぐに反映する
@@ -4129,7 +4432,7 @@ int runMachine(Options& opt) {
             video->setTitle(title);
         }
         // 効果は、メニューを開いている間も掛ける (メニューで変えると、すぐに見た目が変わる)
-        video->setVideo(opt.videoScale, opt.videoFilter);
+        video->setVideo(opt.videoScale, opt.videoFilter, opt.arcadeGlow);
         video->setScaleFilter(opt.scaleUp, opt.scaleDown);
         // Linux の midi_out=host: 出しきれずに残ったイベントを出し直す (X68000 を止めている間も。host/alsa_midi.cpp)
         if (alsaMidi) alsaMidi->idleWork();
@@ -4167,6 +4470,8 @@ int runMachine(Options& opt) {
                 video->setStereo(false);
                 video->present(overlay, kMenuWidth, kMenuHeight, kMenuWidth);
             }
+            scriptClock.menuDrawn(frame);
+            menu.drawn(); // Load state の決定よけは、State のページを描き終えたときから数える
             if (!opt.noWait) SDL_Delay(16);
             continue;
         }
@@ -4179,6 +4484,11 @@ int runMachine(Options& opt) {
             // 左右の目に画面の別々の半分が見える)
             if (menuHost.machineChanged) stereo.sbs.reset(1);
             menuHost.machineChanged = false;
+            if (menuHost.undoMissed) {
+                showMessage(platform::kNoLoadUndo, platform::STATE_MESSAGE_SEC);
+                padSaveMessage = true;
+                menuHost.undoMissed = false;
+            }
             stereo.takeReady();
             printf("menu: closed (%s)\n", menu.status());
             input.refresh();
@@ -4193,6 +4503,15 @@ int runMachine(Options& opt) {
             osdCycles = baseCycles;
             osdFrame = frame;
             osdValue = platform::OsdValue(); // 数え直すまで出さない (ベアメタル版と同じ)
+        }
+        if (padSaved) { // 止まっていた間は数えない (メニューを閉じたときと同じ)
+            padSaved = false;
+            baseTicks = SDL_GetPerformanceCounter();
+            baseCycles = m->totalCycles();
+            osdTicks = baseTicks;
+            osdCycles = baseCycles;
+            osdFrame = frame;
+            osdValue = platform::OsdValue();
         }
         if (typing && frame >= opt.typeAfter && !mixer.isOpen()) {
             while (*typing && m->keyboard().queued() < x68k::Keyboard::QUEUE_SIZE / 2) m->keyboard().typeAscii(*typing++);
@@ -4459,13 +4778,13 @@ void usage(const char* argv0) {
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut] [--internal-scsi auto|on|off] [--ts6bga 0|1|2] [--ts6bga-screenshot out.ppm]\n"
-            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--window-size WxH] [--fullscreen] [--video-scale off|integer|aspect|full] [--video-filter none|scanline,curve,mask|" PIX68K_ARCADE_CRT_VALUE "] [--osd on|fps|off] [--boot-warn | --no-boot-warn] [--fpu | --no-fpu] [--cursor-numpad | --no-cursor-numpad] [--cyber-usb-deadzone percent] [--fuk-lead us] [--scale-up nearest|linear|sharp] [--scale-down nearest|linear|area] [--config file] [--profile name] [--image-dir dir]\n"
+            "          [--sc id file]... [--cd file] [--cd-id id] [--fpu-board [1|2]] [--mercury] [--mercury-rhythm dir] [--sprite-ram 32k|64k] [--stereo off|sbs] [--stereo-swap | --no-stereo-swap] [--window-size WxH] [--fullscreen] [--video-scale off|integer|aspect|full] [--arcade-crt-glow normal|strong] [--video-filter none|scanline,curve,mask|" PIX68K_ARCADE_CRT_VALUE "] [--osd on|fps|off] [--boot-warn | --no-boot-warn] [--fpu | --no-fpu] [--cursor-numpad | --no-cursor-numpad] [--cyber-usb-deadzone percent] [--fuk-lead us] [--scale-up nearest|linear|sharp] [--scale-down nearest|linear|area] [--config file] [--profile name] [--image-dir dir]\n"
             "          [--neptune] [--neptune-link echo|loopback|pcap:IF|tap:NAME|nat] [--neptune-mac MAC]\n"
             "          [--rs232c off|tcp:PORT|tcp:ADDR:PORT] [--fuk off|on|PORT_A,PORT_B] [--fuk-read drive out.xdf]\n"
             "          [--midi] [--midi-sf2 file.sf2] [--midi-voices N] [--midi-out sf2|mt32|sc55|host|none] [--vol name=dB]...\n"
             "          [--midi-mt32-ctrl control.rom] [--midi-mt32-pcm pcm.rom] [--midi-sc55 dir] [--midi-host-port list|N|name]\n"
             "          [--midi-uart-family gs|mt32] [--midi-delay ms] [--midi-dump file]\n"
-            "          [--state-dir dir] [--press keys] [--press-after N]\n",
+            "          [--state-dir dir] [--press keys] [--press-after N] [--pad-press list]\n",
             argv0);
 }
 
@@ -4508,9 +4827,9 @@ static int runWithArgs(int argc, char** argv, const char* profile, char* nextPro
     static const char* const kTakesValue[] = {
         "--frames", "-r", "-0", "-1", "-h", "--sram", "--sram-dir", "--screenshot", "--type", "--type-after", "--wav", "--time",
         "--sram-memsize", "--sram-boot", "--cpu", "--ipl", "--high-mem", "--local-mem", "--ram", "--clock", "--scsi-ex-rom",
-        "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
+        "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--pad-press", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
-        "--max-speed-limit", "--scale-up", "--scale-down", "--video-filter", "--video-scale", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram", "--ts6bga",
+        "--max-speed-limit", "--scale-up", "--scale-down", "--video-filter", "--video-scale", "--arcade-crt-glow", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram", "--ts6bga",
         "--ts6bga-screenshot", "--internal-scsi", "--cpu32-core", "--cpu060-wait"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
@@ -4557,6 +4876,8 @@ static int runWithArgs(int argc, char** argv, const char* profile, char* nextPro
             snprintf(opt.stateDir, sizeof opt.stateDir, "%s", argv[++i]);
         } else if (!strcmp(a, "--press") && hasArg) {
             snprintf(opt.press, sizeof opt.press, "%s", argv[++i]);
+        } else if (!strcmp(a, "--pad-press") && hasArg) {
+            opt.padPress = argv[++i];
         } else if (!strcmp(a, "--press-after") && hasArg) {
             if (!parseCount(argv[++i], opt.pressAfter)) {
                 fprintf(stderr, "--press-after: not a number: %s\n", argv[i]);
@@ -4678,7 +4999,7 @@ static int runWithArgs(int argc, char** argv, const char* profile, char* nextPro
             opt.windowH = h;
         } else if (!strcmp(a, "--fullscreen")) {
             opt.fullscreen = true;
-        } else if ((!strcmp(a, "--video-filter") || !strcmp(a, "--video-scale") || !strcmp(a, "--osd") ||
+        } else if ((!strcmp(a, "--video-filter") || !strcmp(a, "--video-scale") || !strcmp(a, "--arcade-crt-glow") || !strcmp(a, "--osd") ||
                     !strcmp(a, "--cyber-usb-deadzone") || !strcmp(a, "--fuk-lead")) &&
                    hasArg) {
             // 設定ファイルと同じ値。キーはオプション名の「-」を「_」にしたもの (video_filter、cyber_usb_deadzone など)
@@ -4692,6 +5013,7 @@ static int runWithArgs(int argc, char** argv, const char* profile, char* nextPro
                 return 2;
             }
             if (!strcmp(key, "video_filter")) opt.videoFilter = tmp.videoFilter;
+            else if (!strcmp(key, "arcade_crt_glow")) opt.arcadeGlow = tmp.arcadeGlow;
             else if (!strcmp(key, "video_scale")) opt.videoScale = tmp.videoScale;
             else if (!strcmp(key, "osd")) opt.osd = tmp.osd;
             else if (!strcmp(key, "cyber_usb_deadzone")) opt.cyberUsbDeadzone = tmp.cyberUsbDeadzone;

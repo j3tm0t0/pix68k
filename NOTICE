@@ -340,3 +340,56 @@ Copyright (C) 2012 Stephen Warren
 SPDX-License-Identifier: GPL-2.0+
 
 GPLv3 の本文は LICENSE にある。
+
+----------------------------------------------------------------------
+baremetal/v3d_compute.h (Pi 3 / 4 / 5 の GPU を動かす部分)、tools/crt_qpu.py と tools/crt_schedule.py (GPU の命令列を作る
+道具。結果は baremetal/crt_vc4.inc、crt_vc6.inc、crt_vc7.inc) は、次のものを参考にした。
+v3d_compute.h は GPLv3 で配る版だけで使う。
+
+- EwokOS (ewokos.hardwares) の raspix と raspi5 の system/libs/videocore/src/v3d_g2d.c
+  https://github.com/MisaZhu/ewokos.hardwares (main。参考にしたときのコミットは記録がない)
+  リポジトリのライセンスは Apache License 2.0。このファイルにライセンスの表記はなく、レジスタの定義は Linux の
+  v3d ドライバに従うと書いてある
+- Linux の drivers/gpu/drm/v3d
+  https://github.com/raspberrypi/linux (rpi-6.12.y。参考にしたときのコミットは記録がない)
+  GPL-2.0-or-later
+- Broadcom の VideoCore IV 3D Architecture Reference Guide
+  https://docs.broadcom.com/doc/12358545
+- Mesa の src/broadcom と src/gallium/drivers/v3d
+  https://gitlab.freedesktop.org/mesa/mesa (コミット 466b755bf3df)
+  MIT License。参考にしたファイルの著作権表示:
+  Copyright © 2010 Intel Corporation
+  Copyright © 2014 Broadcom
+  Copyright © 2014-2017 Broadcom
+  Copyright © 2016 Broadcom
+  Copyright © 2023 Raspberry Pi Ltd
+- Idein の QPU のアセンブラ (命令列を作り直すときに使う。このリポジトリには入れていない)。アセンブラは MIT License
+  https://github.com/Idein/py-videocore (コミット 43fbb6b6b447b91c200aaf84e6d0cd2a765964e4)
+  Copyright (c) 2015 Koichi Nakamura
+  https://github.com/Idein/py-videocore6 (コミット 175741a389348a739a7d2bf559b9d302d7e390a9) の assembler.py
+  Copyright (c) 2016 Broadcom
+  Copyright (c) 2019-2020 Idein Inc.
+  https://github.com/Idein/py-videocore7 (コミット 4707e67fcba62217293a5bb155bfd594d97d8eb3) の assembler.py
+  Copyright (c) 2016 Broadcom
+  Copyright (c) 2025- Idein Inc.
+
+Mesa と Idein のアセンブラの MIT License:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice (including the next
+paragraph) shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

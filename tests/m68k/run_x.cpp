@@ -75,7 +75,7 @@ uint32_t nextPc(const m68k::Cpu020& cpu) { return cpu.pc_; }
 
 struct YacRun {
     x68k::YacCpu32 cpu;
-    explicit YacRun(m68k::Bus* bus) : cpu(bus, true) {}
+    explicit YacRun(m68k::Bus* bus) : cpu(bus, true, 0) {}
     void step() { cpu.run(1); }
     bool halted() const { return cpu.halted(); }
     void getRegisters(m68k::Registers& r) const { cpu.getRegisters(r); }

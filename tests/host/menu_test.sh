@@ -49,16 +49,90 @@ run 200 menu,0c,enter,down,down,down,down,right,esc,end,up,up,up,enter,esc
 wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^cursor_numpad=on$' images/pix68k.cfg || { echo "NG: cursor_numpad=on not written"; cat images/pix68k.cfg; exit 1; }
 
-# Save state、Load state
-run 200 menu,16,enter,enter,down,enter
+# State のページ: Load-state Save-state State-slot Undo-last-load Undo-last-save Back。空のスロットなら Save state から始まる。
+# 空の Load state では何も起きない。保存してから読み込み、開き直して Enter 2 回でもう一度読み込み、Undo last load で戻す
+run 200 menu,16,enter,up,enter,down,enter,up,enter,menu,enter,enter,menu,enter,down,down,down,enter
+[ "$(grep -c '^menu: state loaded from ./state0.p68' out.txt)" = 2 ] || { echo "NG: Load state"; exit 1; }
+want 'menu: closed (load undone)'
+grep -q 'no state 0' out.txt && { echo "NG: loaded an empty slot"; exit 1; }
 want 'menu: state saved to ./state0.p68'
 want 'menu: state loaded from ./state0.p68'
 want 'menu: closed (state 0 loaded)'
+# 読み込みに失敗しても、前の Undo last load は残る (スロット 1 は壊れたステート。1e は 1)
+head -c 5000 state0.p68 > state1.p68
+run 200 menu,16,enter,enter,menu,enter,1e,enter,down,down,down,enter
+grep -q '^menu: cannot load ./state1.p68' out.txt || { echo "NG: broken state 1"; exit 1; }
+want 'menu: closed (load undone)'
+rm -f state1.p68
 # 壊したステートは読まない
 printf 'X' | dd of=state0.p68 bs=1 seek=100 conv=notrunc 2>/dev/null
-run 200 menu,16,enter,down,enter,esc,esc
+run 200 menu,16,enter,enter,esc,esc
 grep -qF 'state loaded' out.txt && { echo "NG: broken state was loaded"; exit 1; }
 want 'menu: closed'
+
+# 上書きする前のステートを控え (state0.bak) に残し、Undo last save で入れ替える (#788)。壊したステートの上に保存して確かめる
+cp state0.p68 broken.p68
+run 200 menu,16,enter,down,enter,esc,esc
+want 'menu: state saved to ./state0.p68'
+cmp state0.bak broken.p68 || { echo "NG: no backup"; exit 1; }
+cp state0.p68 good.p68
+run 200 menu,16,enter,down,down,down,down,enter,enter,enter,esc,esc
+[ "$(grep -c '^menu: state 0 swapped with its backup' out.txt)" = 3 ] || { echo "NG: swap"; exit 1; }
+cmp state0.p68 broken.p68 && cmp state0.bak good.p68 || { echo "NG: not swapped"; exit 1; }
+[ ! -e state0.new ] && [ ! -e state0.swp ] || { echo "NG: work files left"; exit 1; }
+
+# ゲームパッドの Select (Back) → Start で保存する (#788)。仮想のゲームパッドを、実時間で動かしながら押す。動かし始めとリセットの直後は
+# 保存しない。押しっぱなしでは 1 回だけ。Start が先ならリセット、同じ回に両方を押せば
+# どちらもしない
+rm -f state0.p68 state0.bak
+"$PIX68K" -r "$ROM_DIR" --config images/pix68k.cfg --no-sram --frames 580 --state-dir . \
+  --pad-press '20:back,60:back+start,70:-,200:back+a,240:back+start+a,280:back+a,290:back+start,300:-,310:back,350:back+start,355:-,370:back+start,375:-,390:start,430:back+start,435:-,450:back,490:back+start,495:-' \
+  > out.txt 2>&1 || { cat out.txt; echo "NG: gamepad save"; exit 1; }
+cat out.txt
+if grep -q 'no virtual gamepad' out.txt; then
+  echo "skipped: gamepad save"
+else
+  grep '^gamepad [SA]' out.txt > got.txt || true
+  [ "$(grep -c '^gamepad 1: Select first, Start [0-9]* ms later: save' out.txt)" = 4 ] || { echo "NG: gamepad order (Select first)"; exit 1; }
+  grep -q '^gamepad 1: Start first, Select [0-9]* ms later: reset' out.txt || { echo "NG: gamepad order (Start first)"; exit 1; }
+  want 'gamepad 1: Start and Select in the same report: order unclear, ignored'
+  printf 'gamepad Select, Start: state 0 %s\n' 'not saved' saved saved > want.txt
+  printf 'gamepad Start, Select: reset\ngamepad Select, Start: state 0 not saved\n' >> want.txt
+  cmp got.txt want.txt || { cat got.txt; echo "NG: gamepad save"; exit 1; }
+  [ -f state0.p68 ] && [ -f state0.bak ] || { echo "NG: gamepad save files"; exit 1; }
+fi
+rm -f state0.p68 state0.bak; cp good.p68 state0.p68
+# State に入った直後 (72 ms) の A では読み込まない。描くのに時間がかかっても (75 回目に 400 ms)、描き終えたときから数える。Select + 上で閉じる。
+# --pad-press の時計は 1 回に 18 ms 進み、実時間によらない
+for slow in 0:0 75:400; do
+export PIX68K_TEST_SLOW_DRAW=$slow
+"$PIX68K" -r "$ROM_DIR" --config images/pix68k.cfg --no-sram --frames 120 --state-dir . \
+  --pad-press '20:back,40:back+up,50:-,55:down,60:-,65:down,70:-,75:a,77:-,79:a,81:-,90:back,95:back+up,100:-' > out.txt 2>&1 || { cat out.txt; echo "NG: gamepad early load"; exit 1; }
+cat out.txt
+if ! grep -q 'no virtual gamepad' out.txt; then
+  want 'menu: closed (too soon; press again to load)'
+  grep -q '^menu: state loaded' out.txt && { echo "NG: loaded too soon"; exit 1; }
+fi
+done
+unset PIX68K_TEST_SLOW_DRAW
+# 壊れたステートの読み込みを断っただけなら、すぐに保存できる (3 秒の禁止を数え直さない)
+cp broken.p68 state0.p68
+"$PIX68K" -r "$ROM_DIR" --config images/pix68k.cfg --no-sram --frames 310 --state-dir . \
+  --pad-press '200:back,205:back+up,210:-,215:down,220:-,225:down,230:-,235:a,238:-,260:a,263:-,270:back,275:back+up,280:-,285:back,290:back+start,295:-' \
+  > out.txt 2>&1 || { cat out.txt; echo "NG: save after a refused load"; exit 1; }
+cat out.txt
+if ! grep -q 'no virtual gamepad' out.txt; then
+  want 'menu: cannot load ./state0.p68'
+  want 'gamepad Select, Start: state 0 saved'
+fi
+rm -f state0.bak; cp good.p68 state0.p68
+# ゲームパッドの Select + 上で開いて State に入り、Load state を A で読み込む。A を連打していても、連打が止まるまでは読み込まない
+"$PIX68K" -r "$ROM_DIR" --config images/pix68k.cfg --no-sram --frames 300 --state-dir . \
+  --pad-press '20:back,40:back+up,50:-,55:down,60:-,65:down,70:-,75:a,78:-,81:a,84:-,87:a,90:-,150:a,155:-' > out.txt 2>&1 || { cat out.txt; echo "NG: gamepad load"; exit 1; }
+cat out.txt
+if ! grep -q 'no virtual gamepad' out.txt; then
+  [ "$(grep -c '^menu: state loaded from' out.txt)" = 1 ] || { echo "NG: gamepad load"; exit 1; }
+fi
 
 # 続けて開いたり閉じたりする
 run 200 menu,esc,menu,esc,menu,down,esc,menu,menu,esc,menu,esc

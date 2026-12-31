@@ -45,6 +45,9 @@ static constexpr bool kArcadeCrtOnHost = false;
 // 見た目の強さ (調整するときは、ここだけを変える)
 struct ArcadeCrtParams {
     double halo = 0.19;       // 広い光の強さ (見本の「弱」は 0.12、「中」は 0.28)。0.5 まで
+    // 広い光だけを弱める倍率 (arcadeCrtParams() が決める)。glow は見え方 (8 ビットの値) での比で、光の量は glow^2.2 倍。
+    // share は CPU 版だけの調整 (GPU 版 (crt_gpu.h) の、黒地に出る光の平均に合わせる)
+    double glow = 1, share = 1;
     double haloSigma[3] = {3, 10, 24};         // 広い光の 3 つの幅 (表示の幅の 1/256 を 1 とする)
     double haloWeight[3] = {.45, .33, .22};    // その重み
     double gapX = 0.60;       // 光の点のすき間の明るさ
@@ -60,6 +63,16 @@ struct ArcadeCrtParams {
     double nearGain = 0.70;   // 狭いにじみの元にする絵の明るさ (点に分けて暗くなったぶん。ガンマの掛かった値で)
     double haloGain0 = 0.91, haloGain1 = 0.28; // 広い光の元にする絵の明るさ (上と同じ形)
 };
+
+// arcade_crt_glow= の値ごとの倍率 (crt_preset.h の kArcadeGlowNames と同じ順)。strong は v0.2.15 までの絵
+static constexpr struct { double glow, share; } kArcadeGlowLevels[ARCADE_GLOW_COUNT] = {{0.5, 1.26}, {1, 1}};
+inline ArcadeCrtParams arcadeCrtParams(int glow) {
+    ArcadeCrtParams p;
+    const auto& v = kArcadeGlowLevels[glow >= 0 && glow < ARCADE_GLOW_COUNT ? glow : ARCADE_GLOW_NORMAL];
+    p.glow = v.glow;
+    p.share = v.share;
+    return p;
+}
 
 static constexpr int kArcadeCrtGrid = 128;   // 広い光の縮めた絵の、縦と横の大きさの目安
 static constexpr int kArcadeCrtMaxGrid = 200;
@@ -174,6 +187,7 @@ struct ArcadeCrtMap {
     int16_t* rowC = nullptr;     // [行][8] c0 と c1 (4 行分。Q14)
     int16_t* rowT = nullptr;     // [行] near と halo の、次の行の重み (Q15)
     // 広い光
+    double glow = 1, share = 1; // ArcadeCrtParams の値
     int gw = 0, gh = 0, kx = 1, ky = 1;
     int32_t cellRecip = 0;
     arcade_crt_detail::Box box[3][2][3]; // [幅][横、縦][回]
@@ -483,6 +497,8 @@ inline void makeBox(Box& b, double sigma) {
 inline bool arcadeCrtBuild(ArcadeCrtMap& m, int srcW, int srcH, int dstW, int dstH, const ArcadeCrtParams& p = ArcadeCrtParams()) {
     using namespace arcade_crt_detail;
     m.valid = m.prepared = false;
+    m.glow = p.glow;
+    m.share = p.share;
     m.srcW = srcW;
     m.srcH = srcH;
     m.dstW = dstW;
@@ -601,7 +617,7 @@ inline bool arcadeCrtBuild(ArcadeCrtMap& m, int srcW, int srcH, int dstW, int ds
             makeBox(m.box[i][0][k], vx > 0 ? powd(vx, 0.5) : 0);
             makeBox(m.box[i][1][k], vy > 0 ? powd(vy, 0.5) : 0);
         }
-        m.weight[i] = (int32_t)(p.haloWeight[i] / sumW * p.halo / 4 * 2147483647.0); // Q20 -> Q18
+        m.weight[i] = (int32_t)(p.haloWeight[i] / sumW * p.halo * p.share * powd(p.glow, 2.2) / 4 * 2147483647.0); // Q20 -> Q18
     }
     {
         int cur = 0;
@@ -1230,6 +1246,23 @@ inline FrameRowCache* usableCache(FrameRowCache* cache, const FrameScale& s) {
 }
 } // namespace arcade_crt_detail
 
+// 1 行を、重ねる絵のところだけ絵にして dst に書く。書き終えた幅を返す (残りの line は呼んだ側が書く)
+template <class Store>
+inline int overlayRow(uint32_t* dst, const uint32_t* line, int fy, const FrameScale& s, const frame_scale_detail::OverlaySpan* spans, int nspans) {
+    int x = 0;
+    for (int i = 0; i < nspans; i++) {
+        const frame_scale_detail::OverlaySpan& sp = spans[i];
+        if (fy < sp.img->y || fy >= sp.img->y + sp.img->h) continue;
+        const int x0 = sp.x0 > x ? sp.x0 : x;
+        if (x0 >= sp.x1) continue;
+        const uint32_t* o = sp.img->pixels + (size_t)(fy - sp.img->y) * sp.img->w + (s.dstX + x0 - sp.img->x - sp.shift);
+        frame_scale_detail::storeRow<Store>(dst + x, line + x, x0 - x);
+        frame_scale_detail::storeRow<Store>(dst + x0, o, sp.x1 - x0);
+        x = sp.x1;
+    }
+    return x;
+}
+
 // 変わった元の行を調べ、広い光を作る (フレームバッファには書かない)。引数は presentArcadeCrt() と同じ。
 // 時間がかかる (元の絵の大きさによる) ので、vsync を待ってから書くときは、待つ前に呼んでおく。呼んだら、同じフレームを
 // 必ず presentArcadeCrt() で写す。呼ばなければ presentArcadeCrt() が呼ぶ。all が true なら、すべての行を書く
@@ -1288,7 +1321,8 @@ template <class Store = DeviceStore>
 inline void presentArcadeCrt(const uint32_t* src, int srcPitch, uint8_t* fb, size_t fbPitch, const FrameScale& s, ArcadeCrtMap& m,
                         ArcadeCrtShown& shown, uint32_t* line, const FrameOverlay* ov = nullptr, FrameRowCache* cache = nullptr,
                         const FrameOverlay* ov2 = nullptr, const CrtBezel* bezel = nullptr, const FrameOverlay* ov3 = nullptr,
-                        const FrameOverlay* ov4 = nullptr, ArcadeCrtPool* pool = nullptr) {
+                        const FrameOverlay* ov4 = nullptr, ArcadeCrtPool* pool = nullptr,
+                        const uint32_t* gpuFrame = nullptr) {
     using namespace arcade_crt_detail;
     if (bezel != nullptr && bezel->pixels == nullptr) bezel = nullptr;
     using Span = frame_scale_detail::OverlaySpan;
@@ -1322,24 +1356,22 @@ inline void presentArcadeCrt(const uint32_t* src, int srcPitch, uint8_t* fb, siz
             // 書き終わるのを待つが、少しずつなら次の計算をしている間に進む (Pi 5)
             bool plain = bezel == nullptr;
             for (int i = 0; i < nspans; i++) plain = plain && (fy < spans[i].img->y || fy >= spans[i].img->y + spans[i].img->h);
-            if (plain) {
+            // QPU の出力も従来と同じ行キャッシュ、重ね描き、枠を通す。
+            if (gpuFrame) {
+                const uint32_t* in = gpuFrame + (size_t)y * ((s.dstW + 15) & ~15);
+                if (plain) {
+                    frame_scale_detail::storeRow<Store>(dst, in, s.dstW);
+                    continue;
+                }
+                frame_scale_detail::copyPixels(line, in, s.dstW);
+            } else if (plain) {
                 renderRow(m, origin, srcPitch, y, line, [&](int x, int n) {
                     frame_scale_detail::storeRow<Store>(dst + x, line + x, n);
                 });
                 continue;
             }
-            renderRow(m, origin, srcPitch, y, line, [](int, int) {});
-            int x = 0;
-            for (int i = 0; i < nspans; i++) {
-                const Span& sp = spans[i];
-                if (fy < sp.img->y || fy >= sp.img->y + sp.img->h) continue;
-                const int x0 = sp.x0 > x ? sp.x0 : x;
-                if (x0 >= sp.x1) continue;
-                const uint32_t* o = sp.img->pixels + (size_t)(fy - sp.img->y) * sp.img->w + (s.dstX + x0 - sp.img->x - sp.shift);
-                frame_scale_detail::storeRow<Store>(dst + x, line + x, x0 - x);
-                frame_scale_detail::storeRow<Store>(dst + x0, o, sp.x1 - x0);
-                x = sp.x1;
-            }
+            if (!gpuFrame) renderRow(m, origin, srcPitch, y, line, [](int, int) {});
+            int x = overlayRow<Store>(dst, line, fy, s, spans, nspans);
             if (bezel != nullptr) {
                 const uint32_t* b = bezel->pixels + (size_t)y * bezel->pitch;
                 int l = bezel->left[y], r = bezel->right[y];
@@ -1389,6 +1421,21 @@ inline void presentArcadeCrt(const uint32_t* src, int srcPitch, uint8_t* fb, siz
     if (cache != nullptr) {
         cache->valid = true;
         cache->clearForce();
+    }
+}
+
+// QPU が別の場所に描いた y0〜y1 行 (写す範囲の上端から数える) を、絵を重ねて fb に写す。rows は y0 行目の先頭
+template <class Store = DeviceStore>
+inline void presentOverlayRows(const uint32_t* rows, int y0, int y1, uint8_t* fb, size_t fbPitch, const FrameScale& s, uint32_t* line,
+                               const FrameOverlay* const* ovs, int n) {
+    frame_scale_detail::OverlaySpan spans[frame_scale_detail::MAX_SPANS];
+    const int nspans = frame_scale_detail::overlaySpans(ovs, n, s, spans);
+    for (int y = y0; y < y1; y++, rows += (s.dstW + 15) & ~15) {
+        const int fy = s.dstY + y;
+        uint32_t* const dst = (uint32_t*)(fb + (size_t)fy * fbPitch) + s.dstX;
+        frame_scale_detail::copyPixels(line, rows, s.dstW);
+        const int x = overlayRow<Store>(dst, line, fy, s, spans, nspans);
+        frame_scale_detail::storeRow<Store>(dst + x, line + x, s.dstW - x);
     }
 }
 

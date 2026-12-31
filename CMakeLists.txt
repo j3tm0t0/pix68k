@@ -127,8 +127,7 @@ set_tests_properties(m68882_fputest PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME m68882_fputest_hard COMMAND sh ${CMAKE_SOURCE_DIR}/tests/m68k/xeij_test.sh $<TARGET_FILE:run_x> 68030
   ${XEIJ_DIR}/misc/fputest.x --allow 438 hard fetoxm1 ftanh fasin fatanh fsinh fsin fcos ftan fsincos)
 set_tests_properties(m68882_fputest_hard PROPERTIES SKIP_RETURN_CODE 77)
-# yac68k の 68030 と 68882 (#723)。FMOVECR の実機と違う 40 件と、FATANH の ±1 の 48 件が前のコアより多く、FCOSH の 12 件が少ない。
-# CHK2 / CMP2 の hard は、未定義の N と V が実機と違うので入れない (docs/yac68k-cpu32.md)
+# yac68k の 68030 と 68882 (#723)。違うのは FMOVECR の 10 件と FCOSH の 12 件が前のコアより少ないことだけ。
 # 項目は前のコアの試験と同じで、ctest -j で同時に動かせるように分ける。--tested は結果の件数。分け方を変えて項目が抜けると失敗する。
 # 分けた件数の合計は、分けずに動かしたときと同じ (命令 39、fputest 338480、hard 426768)。
 # fputest.x は名前の先頭が同じものをまとめて動かす (fsin で fsinh と fsincos も動く) ので、それらは同じ組に入れる
@@ -144,15 +143,17 @@ yac68k_xeij_test(m68030_instructiontest_yac68k_bfextu instructiontest.x --tested
 yac68k_xeij_test(m68030_instructiontest_yac68k_cas2_chk2_pack instructiontest.x --tested 7 cas2.l chk2.l pack unpk rtd)
 yac68k_xeij_test(m68030_instructiontest_yac68k_div instructiontest.x --tested 8 divs.l divu.l)
 yac68k_xeij_test(m68030_instructiontest_yac68k_mul instructiontest.x --tested 8 mulu.l muls.l)
+# 未定義の N と V の違いは easy では出ず、hard で出る
+yac68k_xeij_test(m68030_instructiontest_hard_yac68k instructiontest.x --tested 12 hard chk2 cmp2)
 set_tests_properties(m68030_instructiontest_yac68k_bfins PROPERTIES COST 90)
 endif()
 if(EXISTS "${XEIJ_DIR}/misc/fputest.x")
 yac68k_xeij_test(m68882_fputest_yac68k_fsin fputest.x --allow 168 --tested 133320 fsin)
 yac68k_xeij_test(m68882_fputest_yac68k_fsqrt_fetox_flogn fputest.x --allow 114 --tested 202344 fsqrt fetox flogn)
-yac68k_xeij_test(m68882_fputest_yac68k_fmovecr_fbcc fputest.x --allow 114 --tested 2816 fmovecr fbcc)
+yac68k_xeij_test(m68882_fputest_yac68k_fmovecr_fbcc fputest.x --allow 64 --tested 2816 fmovecr fbcc)
 yac68k_xeij_test(m68882_fputest_hard_yac68k_fsin fputest.x --allow 168 --tested 133320 hard fsinh fsin fsincos)
 yac68k_xeij_test(m68882_fputest_hard_yac68k_fcos_ftan fputest.x --allow 108 --tested 172896 hard ftanh fcos ftan)
-yac68k_xeij_test(m68882_fputest_hard_yac68k_fetoxm1_fasin_fatanh fputest.x --allow 198 --tested 120552 hard fetoxm1 fasin fatanh)
+yac68k_xeij_test(m68882_fputest_hard_yac68k_fetoxm1_fasin_fatanh fputest.x --allow 150 --tested 120552 hard fetoxm1 fasin fatanh)
 endif()
 # 68060。run_x には 060SP がないので、68060 にない命令はその場で実行する (Cpu020::ASSIST_ALWAYS)
 add_test(NAME m68060_instructiontest COMMAND sh ${CMAKE_SOURCE_DIR}/tests/m68k/xeij_test.sh $<TARGET_FILE:run_x> 68060
@@ -662,6 +663,18 @@ if(PIX68K_HAS_ASAN)
   target_link_options(usb_audio_asan_test PRIVATE -fsanitize=address,undefined)
   add_test(NAME usb_audio_asan_test COMMAND usb_audio_asan_test)
 endif()
+# 壊れた pix68k.cfg と profile.sel を読ませる試験。上と同じく ASan / UBSan でも動かす
+add_executable(config_garbage_test tests/unit/config_garbage_test.cpp)
+target_link_libraries(config_garbage_test x68k)
+target_compile_options(config_garbage_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+add_test(NAME config_garbage_test COMMAND config_garbage_test)
+if(PIX68K_HAS_ASAN)
+  add_executable(config_garbage_asan_test tests/unit/config_garbage_test.cpp)
+  target_link_libraries(config_garbage_asan_test x68k)
+  target_compile_options(config_garbage_asan_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti -g -fsanitize=address,undefined -fno-sanitize-recover=all)
+  target_link_options(config_garbage_asan_test PRIVATE -fsanitize=address,undefined)
+  add_test(NAME config_garbage_asan_test COMMAND config_garbage_asan_test)
+endif()
 # 起動にかかわる書き換えの警告 (platform/boot_warn.h)
 add_executable(boot_warn_test tests/unit/boot_warn_test.cpp)
 target_include_directories(boot_warn_test PRIVATE src)
@@ -776,7 +789,7 @@ add_test(NAME host_real_floppy_test COMMAND host_real_floppy_test)
 # ベアメタル版のネットワークの口の部品 (platform/net_*.h、key_type.h)、読み書きするドライブの選び方 (platform/boot_drive.h)、
 # 起動の組み合わせ (platform/boot_profile.h)、実物のフロッピーディスクドライブからの読み出し (platform/real_floppy.h)、
 # Bluetooth の HID ホスト (platform/bt_host.h、bt_h4.h、bt_ds4.h、bt_dualsense.h。#525、#548)、内蔵のチップにファームウェアを読ませる手順 (platform/bt_bcm.h)
-foreach(t config_test menu_test file_replace_test net_test boot_drive_test boot_profile_test real_floppy_test display_select_test ts6bga_output_test sha256_test ufi_disk_test ufd_driver_test floppy_restore_test floppy_write_text_test wifi_config_test wifi_menu_test
+foreach(t config_test menu_test file_replace_test state_files_test net_test boot_drive_test boot_profile_test real_floppy_test display_select_test ts6bga_output_test sha256_test ufi_disk_test ufd_driver_test floppy_restore_test floppy_write_text_test wifi_config_test wifi_menu_test
           config_kernel_test update_rollback_test floppy_image_save_test mixer_test zip_entry_test ota_release_test ota_apply_test vnc_test bt_host_test bt_bcm_test bt_menu_test bt_keys_test sony_pad_test pad_ports_test touch_mouse_test)
   add_executable(${t} tests/unit/${t}.cpp)
   target_link_libraries(${t} x68k)
@@ -934,11 +947,27 @@ set(X68030_IPLROM "${XEIJ_DIR}/data/IPLROM30.DAT" CACHE FILEPATH "X68030 の IPL
 add_test(NAME x68k_boot_x68030 COMMAND x68k_boot --cpu 68030 --ipl ${X68030_IPLROM} -0 ${HUMAN68K_DISK} -f 900 -o ""
   --type "dir\\n" --expect "A>dir" --expect "COMMAND            X")
 set_tests_properties(x68k_boot_x68030 PROPERTIES SKIP_RETURN_CODE 77)
+# yac68k の 68030 / 68060 が読み終えた命令を置くメモリの有無で変わらないこと (乱数のプログラム。長く動かすときは
+# tests/bench/block_lockstep.cpp の説明を参照)。動かすのは下で、ROM とディスクがあるときだけ
+if(PIX68K_BUILD_CPU020)
+  add_executable(block_lockstep tests/bench/block_lockstep.cpp)
+  target_link_libraries(block_lockstep x68k)
+  target_compile_options(block_lockstep PRIVATE -Wall -Wextra)
+endif()
 # yac68k の 68030 (#723)。ROM とディスクがなければ、上の x68k_boot_x68030 が飛ばされて分かるので、こちらは登録しない
 if(EXISTS "${X68030_IPLROM}" AND EXISTS "${HUMAN68K_DISK}")
   add_test(NAME x68k_boot_x68030_yac68k COMMAND x68k_boot --cpu 68030 --yac68k --ipl ${X68030_IPLROM} -0 ${HUMAN68K_DISK} -f 900 -o ""
     --type "dir\\n" --expect "A>dir" --expect "COMMAND            X")
   set_tests_properties(x68k_boot_x68030_yac68k PROPERTIES SKIP_RETURN_CODE 77)
+  if(TARGET block_lockstep)
+  foreach(args "68030;on" "68030;off" "68060;on")
+    list(GET args 0 cpu)
+    list(GET args 1 cache)
+    add_test(NAME yac68k_block_lockstep_${cpu}_cache_${cache} COMMAND block_lockstep --cpu ${cpu} --cache ${cache} --seconds 0.5 --programs 3000
+      --ipl ${X68030_IPLROM} -0 ${HUMAN68K_DISK})
+    set_tests_properties(yac68k_block_lockstep_${cpu}_cache_${cache} PROPERTIES SKIP_RETURN_CODE 77)
+  endforeach()
+  endif()
 endif()
 # 060turbo (68060)。IPL ROM は ~/.cache/pix68k/rom/IPLROM060.DAT (68060 で動く IPL ROM) と ROM30_060.DAT が両方あれば
 # IPLROM060.DAT を、なければ X68030 の IPL ROM を使う (テストを動かすときに tests/x68k/boot_060turbo.sh が決める)

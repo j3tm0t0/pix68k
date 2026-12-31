@@ -1576,7 +1576,7 @@ void Machine::state(StateIO& s) {
             if (s.version() >= 9) import->stateTlb(r);
             if (s.version() >= 10) import->stateTiming060(r);
             if (s.version() >= STATE_MMU030) import->stateMmu030(r);
-            YacCpu32* trial = new YacCpu32(this, config_.fpu030);
+            YacCpu32* trial = new YacCpu32(this, config_.fpu030, 0);
             why = trial && trial->ok() ? trial->importPrev(*import, nullptr) : "no memory to read the state";
             delete trial;
         }
@@ -1728,7 +1728,7 @@ bool stateScsiViewUnknown(const Machine& m, const uint8_t* data) {
     return Machine::stateScsiViewUnknown(get32(data + 8), m.config().cpuModel, m.scsiRom() != nullptr, m.iplModel(), m.romBootInFcArea());
 }
 
-bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error) {
+bool checkState(Machine& m, const uint8_t* data, size_t size, const char*& error) {
     error = nullptr;
     if (!m.ok()) {
         error = "machine is not ready";
@@ -1790,7 +1790,16 @@ bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error)
             return false;
         }
     }
-    StateIO s(StateIO::LOAD, (uint8_t*)body, (size_t)payload, version);
+    return true;
+}
+
+bool loadState(Machine& m, const uint8_t* data, size_t size, const char*& error) {
+    return checkState(m, data, size, error) && loadCheckedState(m, data, size, error);
+}
+
+bool loadCheckedState(Machine& m, const uint8_t* data, size_t size, const char*& error) {
+    error = nullptr;
+    StateIO s(StateIO::LOAD, (uint8_t*)data + STATE_HEADER_SIZE, size - STATE_HEADER_SIZE, get32(data + 8));
     m.state(s);
     if (!s.ok()) { // CHECK が通っていれば起きない
         error = s.why() ? s.why() : "state file layout does not match";

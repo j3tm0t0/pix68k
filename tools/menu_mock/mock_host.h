@@ -65,6 +65,11 @@ public:
     void resetMachine() override { resets++; }
     bool saveState(int, MenuText&) override { return true; }
     bool loadState(int, MenuText&) override { return true; }
+    bool stateTime(int, platform::MenuTime& t) override {
+        t = {2026, 1, 2, 3, 4};
+        return true;
+    }
+    unsigned stateFiles(int slot) override { return slot == 0 ? STATE_KNOWN | STATE_USED | STATE_BACKUP : (unsigned)STATE_KNOWN; }
     bool saveSettings(const Settings&, MenuText&) override { return true; }
     bool restart(const Settings&, MenuText&) override { return true; }
     bool restartSaves() const override { return true; }

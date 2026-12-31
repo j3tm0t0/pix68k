@@ -359,6 +359,7 @@ FRESULT CKernel::ReadFileChecked(const char* path, u8*& data, unsigned& size) {
 // (手順は platform/file_replace.h)。読む側は ReadWithFallback() を使う
 struct CFatOps {
     FRESULT last = FR_OK; // 最後に失敗した操作の値 (ログ用)
+    bool full = false;    // 直前の write() が空き不足で失敗した
     platform::FsResult conv(FRESULT r) {
         if (r == FR_OK) return platform::FsResult::OK;
         if (r == FR_NO_FILE || r == FR_NO_PATH) return platform::FsResult::NO_FILE;
@@ -375,8 +376,10 @@ struct CFatOps {
     // 新しいファイルを書く (ステート、pix68k.cfg、フロッピーディスクのイメージの .new)。boot ドライブが USB メモリの
     // ときは、/pix68k の下で、書いたあとも空きが残るときだけ書く (CKernel::CanWriteNewFile())。だめなら FR_DENIED
     platform::FsResult write(const char* path, const void* data, unsigned size) {
+        full = false;
         if (!CKernel::CanWriteNewFile(path, size)) {
             last = FR_DENIED;
+            full = true;
             return platform::FsResult::ERROR;
         }
         FIL f;
@@ -387,7 +390,7 @@ struct CFatOps {
         }
         UINT written = 0;
         r = f_write(&f, data, size, &written);
-        if (r == FR_OK && written != size) r = FR_DENIED; // SD カードがいっぱい
+        if (r == FR_OK && written != size) r = FR_DENIED, full = true; // SD カードがいっぱい
         if (r == FR_OK) r = f_sync(&f);
         FRESULT rc = f_close(&f);
         if (r == FR_OK) r = rc;
@@ -420,6 +423,27 @@ struct CFatOps {
     // 途中で止まった置き換えを戻す名前の変更の前に、platform::replaceFile() が聞く。boot ドライブが USB メモリのときは、
     // ディレクトリが伸びても空きが残るときだけ (CKernel::CanRenameFile())
     bool canRename(const char*, const char* to) { return CKernel::CanRenameFile(to); }
+    // ステートの控え (platform/state_files.h)
+    bool noRoom() const { return full; }
+    bool roomWithout(const char* bak, unsigned size) { return full && CKernel::RoomWithoutFile(bak, size); }
+    // 先頭のクラスタが同じなら、同じ中身を指している (名前の変更の途中で電源が切れた)
+    platform::FsResult sameData(const char* a, const char* b) {
+        DWORD start[2] = {0, 0};
+        for (int i = 0; i < 2; i++) {
+            FIL f;
+            const FRESULT r = f_open(&f, i == 0 ? a : b, FA_READ);
+            if (r != FR_OK) {
+                last = r;
+                return platform::FsResult::ERROR;
+            }
+            start[i] = f.obj.sclust;
+            f_close(&f);
+        }
+        if (start[0] == 0 || start[0] != start[1]) return platform::FsResult::NO_FILE; // 0 は空のファイル
+        last = FR_INT_ERR;
+        CLogger::Get()->Write(FromMachine, LogError, "%s and %s share the same clusters; check the disk on a PC", a, b);
+        return platform::FsResult::OK;
+    }
 };
 
 // ディスクの書き戻しと大きなイメージの読み込み (platform/disk_sync.h の Fs)
@@ -589,6 +613,54 @@ FRESULT CKernel::WriteFileReplacing(const char* path, const char* tmp, const voi
     if (unknown != nullptr) *unknown = r == platform::FsResult::UNKNOWN;
     if (r == platform::FsResult::OK) return FR_OK;
     return fs.last != FR_OK ? fs.last : FR_DENIED;
+}
+
+// ステートのファイル (platform/state_files.h)。どれも X68000 を止めている間に、コア 0 の主ループから呼ぶ
+struct CStatePaths {
+    CString path, tmp, bak, swp;
+    CStatePaths(const char* drive, int slot) {
+        path.Format("%s/pix68k/state%d.p68", drive, slot);
+        tmp.Format("%s/pix68k/state%d.new", drive, slot);
+        bak.Format("%s/pix68k/state%d.bak", drive, slot);
+        swp.Format("%s/pix68k/state%d.swp", drive, slot);
+    }
+    platform::StateFileNames names() const { return {path, tmp, bak, swp}; }
+};
+
+// USB メモリでは、書いたあとも空きが残るときだけ書く (CKernel::CanWriteNewFile()。足りなければ NO_ROOM で、前のステートは残る)
+void CKernel::WriteStateFile(int slot, const void* data, unsigned size, platform::StateSave& out) {
+    CFatOps fs;
+    const CStatePaths p(m_BootDrive, slot);
+    platform::saveStateFile(fs, p.names(), data, size, out);
+    if (out.result != platform::StateSave::OK)
+        m_Logger.Write(FromMachine, LogWarning, "%s: cannot save the state (FRESULT %d, %u bytes%s)", (const char*)p.path, (int)fs.last,
+                       size, out.noBackup ? ", backup removed" : "");
+}
+
+unsigned CKernel::stateFiles(int slot) {
+    if (m_BootDrive == nullptr) return STATE_KNOWN; // 置き場がない: 空
+    CFatOps fs;
+    const CStatePaths p(m_BootDrive, slot);
+    return platform::stateFilesPresent(fs, p.names());
+}
+
+// Raspberry Pi には時計がなく、書いた日時は付かない (0)。PC で写したファイルなどに日時があれば出す
+bool CKernel::stateTime(int slot, platform::MenuTime& t) {
+    FILINFO fi;
+    const CStatePaths p(m_BootDrive, slot);
+    if (f_stat(p.path, &fi) != FR_OK || fi.fdate == 0) return false;
+    t = {1980 + (fi.fdate >> 9), fi.fdate >> 5 & 15, fi.fdate & 31, fi.ftime >> 11, fi.ftime >> 5 & 63};
+    return true;
+}
+
+bool CKernel::swapState(int slot, platform::MenuText& msg) {
+    CFatOps fs;
+    const CStatePaths p(m_BootDrive, slot);
+    bool linked = false;
+    const platform::FsResult r = platform::swapStateFile(fs, p.names(), linked);
+    platform::stateSwapText(r, linked, slot, msg);
+    m_Logger.Write(FromMachine, r == platform::FsResult::OK || r == platform::FsResult::NO_FILE ? LogNotice : LogWarning, "%s", msg.str());
+    return r == platform::FsResult::OK;
 }
 
 // POST /reboot?profile= と設定メニューの Boot profile の要求を profile.sel に once 付きで書く / 取り消す (platform::ProfileChoiceStore)
@@ -836,11 +908,14 @@ void CKernel::ApplySettings() {
         m_Settings.cpu = 68000;
     }
     m_Settings.toConfig(m_Config);
-    if (m_Config.cpuModel == m68k::CpuModel::M68060 && m_Config.cpu32Core == x68k::Config::Cpu32Core::YAC) {
+    if (m_Config.cpuModel != m68k::CpuModel::M68000 && m_Config.cpu32Core == x68k::Config::Cpu32Core::YAC) {
         // 確保に失敗すると Circle は全体を止めるので、空きから先に決める。X68000 のメモリと、読み終えたあとに残す分を引く
         const uint64_t freeBytes = CMemorySystem::Get()->GetHeapFreeSpace(HEAP_LOW);
-        const uint64_t need = (uint64_t)m_Config.ramSize + m_Config.localMemSize + kHeapReserve;
-        m_Config.yac060BlockKB = x68k::Config::yac060BlockKBFor(RASPPI <= 3 ? 4096 : 16384, freeBytes > need ? freeBytes - need : 0);
+        const bool is060 = m_Config.cpuModel == m68k::CpuModel::M68060;
+        const uint64_t need = (uint64_t)m_Config.ramSize + (is060 ? m_Config.localMemSize : m_Config.highMemSize) + kHeapReserve;
+        const uint64_t room = freeBytes > need ? freeBytes - need : 0;
+        if (is060) m_Config.yac060BlockKB = x68k::Config::yacBlockKBFor(RASPPI <= 3 ? 4096 : 16384, room);
+        else m_Config.yac030BlockKB = x68k::Config::yacBlockKBFor(2048, room);
     }
     m_MaxSpeed = m_Settings.maxSpeed != 0;
     m_RenderCore = m_Settings.renderCore != 0;
@@ -2803,9 +2878,16 @@ TShutdownMode CKernel::RunMachine() {
         // 設定メニューの Restart も、読み出しをやめ、戻し終えてから
         if (m_RebootRequested && (m_FukReading || m_FukReadRequest >= 0)) netFukCancel();
         ServiceFukRead();
-        // ゲームパッドの Start + Select。設定メニューを開いている間と、deploy の再起動を待たせている間 (X68000 を止めている) は捨てる
-        if (__atomic_exchange_n(&m_PadResetRequested, false, __ATOMIC_ACQ_REL) && !InputToMenu() && !m_DeployHeld && !m_FukReading)
-            ResetFromGamePad();
+        ServicePadSave(); // ゲームパッドの Select → Start (ステートの保存)
+        // ゲームパッドの Start → Select (リセット)。設定メニューを開いている間と、deploy の再起動を待たせている間 (X68000 を止めている) は捨てる
+        // 順番: ServicePadSave() のあとに見る。重なったときに、ServicePadSave() がリセットの要求を見て保存をやめ、ここでリセットする。
+        // 先に取り出すと、リセットのあとに保存の要求が残る。ServicePadSave() のあとに割り込みで保存が入ったら、リセットの要求は
+        // 取り出さずに次の回に回す (platform::takePadReset())
+        EnterCritical();
+        const bool padReset = platform::takePadReset(m_PadResetRequested, m_PadSaveActive, InputToMenu() || m_DeployHeld || m_FukReading);
+        LeaveCritical();
+        if (padReset) ResetFromGamePad();
+        ServicePadHint();
         // 試している更新を本採用にしてから再起動するので、ほかの更新のタスク (HTTP の版の確認など) が終わるまで待つ (RestartMustWait())
         if (m_RebootRequested && !m_FukReading && !RestartMustWait()) {
             m_Logger.Write(FromMachine, LogNotice, "restarting (requested in the settings menu)");
@@ -2871,7 +2953,8 @@ TShutdownMode CKernel::RunMachine() {
         // ミキサーの画面の直近 10 秒 (TakeSoundLevels()) は、X68000 が動いていた時間の 1 秒ごとに進める
         // (platform::SoundRunClock。X68000 を止めている間 (メニュー、deploy の再起動待ち、ほかの理由でコア 1 が止まって
         // いるとき) と、止めていた次の回の時間は数えない)
-        const bool soundPaused = m_MenuActive || m_DeployHeld || m_FukReading || m_pEmulator->paused();
+        const bool soundPaused = m_MenuActive || m_DeployHeld || m_FukReading || m_PausedInLoop || m_pEmulator->paused();
+        m_PausedInLoop = false;
         if (soundClock.update(now, soundPaused, CLOCKHZ)) {
             TakeSoundLevels();
             m_SoundWindow.tick();
@@ -3622,6 +3705,27 @@ void CKernel::WaitComposerPresent(void* ctx) {
 // 最初の画面を出した時刻をログに出す (1 回だけ。合成するコアが写したときは、その時刻を取ってある)
 // 画面の大きさが変わっていれば、それもログに出す。コア 0 が写す役を持っているときに呼ぶ
 void CKernel::LogShownScreen() {
+#ifdef PIX68K_GPU_CRT
+    if (__atomic_exchange_n(&m_GpuCrtFailed, false, __ATOMIC_ACQUIRE)) {
+        static const char* const kHow[] = {"the GPU is stopped", "could not stop the GPU, but it can no longer write to the screen",
+                                           "could not stop the GPU; repainting every frame, please restart"};
+        const V3dCompute::Stop how = m_GpuCrt.stopped();
+        m_GpuLoose = how == V3dCompute::LOOSE;
+        m_Logger.Write(FromMachine, LogWarning, "screen: V3D CRT failed at %s, GPU disabled until reboot (%s)", m_GpuCrt.lastStage(), kHow[how]);
+    }
+    // ほかのメッセージが消えたら、また出す
+    static const char kLoose[] = "GPU error:\nplease restart";
+    if (m_GpuLoose && !MessageShown()) netMessage(kLoose, sizeof kLoose - 1, 0);
+#if RASPPI == 4
+    // 直接書けない組み合わせで使い始めたとき (起動時と、設定メニューで選んだとき) に 1 回出す
+    const bool slow = __atomic_load_n(&m_GpuCrtCopied, __ATOMIC_RELAXED);
+    if (slow && !m_GpuCrtSlow)
+        m_Logger.Write(FromMachine, LogWarning,
+                       "screen: video_filter=arcade_crt with a bezel, or with a width that is not a multiple of 16, is too slow on "
+                       "Raspberry Pi 4; the X68000 may run below 100%%");
+    m_GpuCrtSlow = slow;
+#endif
+#endif
     if (m_ScreenModeChanged) {
         m_ScreenModeChanged = false;
         // kx と ky が 0 なら、整数倍でない枠 (video_scale=aspect、full。platform::videoFrameScale())
@@ -3716,7 +3820,7 @@ bool CKernel::VideoAllowed(int scale, int filter) const {
     const bool needsMap = platform::crtNeedsMap(filter) || scale == platform::VIDEO_SCALE_ASPECT ||
                           scale == platform::VIDEO_SCALE_FULL || (filter & platform::CRT_BEZEL_BITS) != 0;
     if (needsMap && m_CrtMap.sx == nullptr) return false;
-    if ((filter & platform::CRT_ARCADE) != 0 && !m_ArcadeCrtReady) return false; // Pi 5 だけ (StartCrt())
+    if ((filter & platform::CRT_ARCADE) != 0 && !hasArcadeCrt()) return false;
 #if RASPPI <= 3
     if (m_VideoAll) return true;
     return platform::videoAllowedPi3(scale, filter);
@@ -3767,8 +3871,18 @@ void CKernel::StartCrt() {
         m_Logger.Write(FromMachine, LogWarning, "screen: out of memory; video_scale=aspect and full, and video_filter=curve and mask are not available");
 #if RASPPI >= 5
     SetupHdmiFlip(); // hdmi_mode=
+#endif
+#if defined(PIX68K_GPU_CRT) || RASPPI >= 5
+    bool gpuReady = false;
+#ifdef PIX68K_GPU_CRT
+    if (mem && m_Options.GetAppOptionDecimal("pix68k_gpu_crt", 0) == 1) {
+        gpuReady = m_GpuCrt.start();
+        if (gpuReady) m_Logger.Write(FromMachine, LogNotice, "screen: V3D CRT probe passed");
+        else m_Logger.Write(FromMachine, LogWarning, "screen: V3D CRT probe failed at %s", m_GpuCrt.lastStage());
+    }
+#endif
     // video_filter=arcade_crt の作業場所。広い光の控えは、フレームバッファ 1 枚に 1 つ
-    if (mem != nullptr) {
+    if (mem != nullptr && (RASPPI >= 5 || gpuReady)) {
         const int srcMax = x68k::Renderer::MAX_WIDTH;
         uint32_t* gm = new uint32_t[platform::arcadeCrtBytes(maxW, maxH, srcMax) / 4 + 1];
         const size_t shownWords = platform::arcadeCrtShownBytes(x68k::Renderer::MAX_HEIGHT) / 4 + 1;
@@ -3778,7 +3892,8 @@ void CKernel::StartCrt() {
             platform::arcadeCrtInit(m_ArcadeCrtMap, gm, maxW, maxH, srcMax);
             platform::arcadeCrtShownInit(m_ArcadeCrtShown, gs, x68k::Renderer::MAX_HEIGHT);
             if (gs2 != nullptr) platform::arcadeCrtShownInit(m_PaintOther.arcade, gs2, x68k::Renderer::MAX_HEIGHT);
-            m_ArcadeCrtReady = true;
+            __atomic_store_n(&m_ArcadeCrtReady, true, __ATOMIC_RELEASE);
+#if RASPPI >= 5
             // 取れなければ、写す役のコアが 1 つで計算する
             platform::ArcadeCrtPool* const pool = new platform::ArcadeCrtPool;
             uint32_t* const gp = new uint32_t[platform::arcadeCrtPoolBytes(maxW, srcMax) / 4 + 1];
@@ -3790,6 +3905,7 @@ void CKernel::StartCrt() {
                 delete[] gp;
                 m_Logger.Write(FromMachine, LogWarning, "screen: out of memory; video_filter=" PIX68K_ARCADE_CRT_VALUE " runs on one core");
             }
+#endif
         } else {
             delete[] gm;
             delete[] gs;
@@ -3821,6 +3937,7 @@ void CKernel::StartCrt() {
     // 枠の絵を先に読む (読めなければログに理由を出し、枠なしで写す。設定は変えない)
     if ((filter & platform::CRT_BEZEL_BITS) != 0) LoadBezel(filter);
     __atomic_store_n(&m_Video, scale << 16 | filter, __ATOMIC_RELAXED);
+    __atomic_store_n(&m_ArcadeGlow, m_Settings.arcadeGlow, __ATOMIC_RELAXED);
     // stereo=sbs (#541): 左右の目の絵を並べて出せる表示かを確かめ、表示の大きさを合成するコアに伝える
     if (m_Settings.stereo == platform::STEREO_SBS && m_pEmulator != nullptr && m_pEmulator->stereoEnabled()) {
         const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
@@ -3938,6 +4055,11 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     // BeginFlip() が 2 枚をやめたら、このフレームから 1 枚に直接描く
     u8* base = dest != nullptr ? dest : m_Flip.on ? BeginFlip() : FrontBuffer();
     const bool flip = dest == nullptr && m_Flip.on;
+    if (!PaintFrame(frame, stopped, dest, base, flip)) PaintFrame(frame, stopped, dest, base, flip);
+}
+
+bool CKernel::PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u8* base, bool flip) {
+    CBcmFrameBuffer* const fb = m_Screen.GetFrameBuffer();
     const unsigned pitch = fb->GetPitch();
     const int sw = (int)m_Screen.GetWidth(), sh = (int)m_Screen.GetHeight();
     // 画面の出し方 (video_scale= は上の 16 ビット、video_filter= は下の 16 ビット。CKernel::videoChanged())
@@ -3987,12 +4109,20 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         platform::bezelSkipCode(video & 0xffff, bezelLoaded, bezel != nullptr, m_GpuScaleX != 1 || m_GpuScaleY != 1);
     // video_filter=arcade_crt (platform/crt_arcade.h) は自分の表で写す。左右に並べたフレームには掛けない (上で外してある)。
     // 表を作れなければ、効果なしで写す
-    bool useArcadeCrt = (video & platform::CRT_ARCADE) != 0 && m_ArcadeCrtReady;
+    bool useArcadeCrt = (video & platform::CRT_ARCADE) != 0 && hasArcadeCrt();
     if (useArcadeCrt) {
         crt = platform::CRT_OFF; // ほかの効果とは一緒に掛けない
-        if (target.dstW * target.dstH > kArcadeCrtMaxPixels) useArcadeCrt = false;
-        else if (!m_ArcadeCrtMap.tried(target.srcW, target.srcH, target.dstW, target.dstH))
-            platform::arcadeCrtBuild(m_ArcadeCrtMap, target.srcW, target.srcH, target.dstW, target.dstH);
+        int most = kArcadeCrtMaxPixels;
+#ifdef PIX68K_GPU_CRT
+        if (m_GpuCrt.active()) { // GPU をやめたら、CPU で間に合わない大きさには掛けない
+            most = GpuCrt::maxPixels;
+            if (RASPPI >= 4 && bezel == nullptr) platform::crt_gpu::trimBox(target);
+        }
+#endif
+        const platform::ArcadeCrtParams look = platform::arcadeCrtParams(__atomic_load_n(&m_ArcadeGlow, __ATOMIC_RELAXED));
+        if (target.dstW * target.dstH > most) useArcadeCrt = false;
+        else if (!m_ArcadeCrtMap.tried(target.srcW, target.srcH, target.dstW, target.dstH) || m_ArcadeCrtMap.glow != look.glow)
+            platform::arcadeCrtBuild(m_ArcadeCrtMap, target.srcW, target.srcH, target.dstW, target.dstH, look);
         if (useArcadeCrt) useArcadeCrt = m_ArcadeCrtMap.valid;
         if (useArcadeCrt) scale = target;
     }
@@ -4037,13 +4167,25 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     // (左半分に置き、右半分の同じ位置にも描く。platform::osdStereoHalf())。並べた絵か、幅いっぱいかが変わったときも、
     // 枠の外を塗り直し、隅の表示を置き直す
     const int stereoHalf = frame.stereo && scale.dstX == 0 && scale.dstW == sw ? platform::osdStereoHalf(sw) : 0;
-    const bool modeChanged = frame.width != m_ShownWidth || frame.height != m_ShownHeight || scale != m_ShownScale ||
+    // GPU が失敗したあとは、書きかけの行が残らないように描き直す
+#ifdef PIX68K_GPU_CRT
+    const bool gpuRepaint = dest == nullptr && m_GpuCrt.repaint();
+#else
+    const bool gpuRepaint = false;
+#endif
+    const bool shapeChanged = frame.width != m_ShownWidth || frame.height != m_ShownHeight || scale != m_ShownScale ||
                              bezelShown != m_BezelShown || stereoHalf != m_ShownStereoHalf;
+    const bool modeChanged = shapeChanged || gpuRepaint;
     const bool scanline = !useMap && !useArcadeCrt && crt == platform::CRT_SCANLINE;
     // 効果か写し方を切り替えたときは、すべての行を写し直す
     const int shownKey = useArcadeCrt ? (int)platform::CRT_ARCADE : (useMap ? kCrtShownMap : 0) | crt;
-    if (shownKey != m_CrtLast) {
-        m_CrtLast = shownKey;
+    int paintKey = shownKey;
+    if (useArcadeCrt) paintKey |= platform::arcade_crt_detail::roundd(m_ArcadeCrtMap.glow * 64) << 16; // 強さを変えたら、すべての行を写し直す
+#ifdef PIX68K_GPU_CRT
+    if (useArcadeCrt && m_GpuCrt.active()) paintKey |= 1 << 30; // GPU をやめたら、CPU ですべての行を写し直す
+#endif
+    if (paintKey != m_CrtLast) {
+        m_CrtLast = paintKey;
         m_RowCache.valid = false;
     }
     // ログ用 (コア 0 が読む)。表で写したか、掛けた効果 (スキャンラインだけのときは、暗くする行を入れたときだけ)
@@ -4051,17 +4193,51 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
                      __ATOMIC_RELAXED);
     // video_filter=arcade_crt の広い光は、フレームバッファに書く前に作る。待ったあとに作ると、書き始めが遅れる
     const u32 rowsBefore = m_RowCache.copied;
+    const uint32_t* gpuFrame = nullptr; // QPU が別の場所に描いた絵
+    bool gpuDirect = false;             // QPU がフレームバッファに直接書く
+#ifdef PIX68K_GPU_CRT
+    // このフレームから GPU をやめる。Pi 3 / 4 の CPU では 1 フレームの時間に終わらないので、効果なしにする
+    const auto gpuFailed = [&] {
+        if (RASPPI < 5) __atomic_store_n(&m_ArcadeCrtReady, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&m_GpuCrtFailed, true, __ATOMIC_RELEASE);
+        m_ArcadeCrtMap.prepared = false;
+        return false;
+    };
+#endif
     u64 prepTicks = 0;
     if (useArcadeCrt) {
         const u64 p0 = CTimer::GetClockTicks64();
         platform::arcadeCrtPrepare(frame.pixels, m_pEmulator->framePitch(), scale, m_ArcadeCrtMap, m_ArcadeCrtShown,
                                    m_RowCache.pixels != nullptr ? &m_RowCache : nullptr, modeChanged);
+#ifdef PIX68K_GPU_CRT
+        m_GpuCrt.newFrame();
+        if (m_GpuCrt.fits(scale, m_ArcadeCrtMap)) {
+            // 枠があるときと、幅が 16 の倍数でないとき (と Pi 3) は、ここで別の場所にすべてを描いておき、窓を待ったあとは CPU が写すだけにする
+            gpuDirect = dest == nullptr && bezelShown == 0 && m_GpuCrt.canDirect(scale, base, pitch, fb->GetHeight());
+            if (m_GpuCrt.active() && (m_ArcadeCrtMap.preparedAll || m_ArcadeCrtMap.srcDirty[scale.srcH] != 0)) {
+                m_GpuCrt.upload(frame.pixels, m_pEmulator->framePitch(), scale, m_ArcadeCrtMap, &m_RowCache);
+                if (m_GpuCrt.active() && !gpuDirect) m_GpuCrt.drawAll(scale);
+            }
+            if (!m_GpuCrt.active()) return gpuFailed();
+        }
+#endif
         prepTicks = CTimer::GetClockTicks64() - p0;
     }
     // vsync_lock=on: 画面の行が読み出されていない区間まで待ってから写す。時間のかかる表の作り進めを済ませてから、
     // フレームバッファに書く (枠の外を塗る、右上の数字などを消す、行を写す) 前に待つ。このあと行を写し始めるまでに、
     // 右上の数字などの準備 (フレームバッファには書かない、数 us) をはさむ。止まっているとき (メニュー) は待たない
-    if (dest == nullptr && !stopped && !flip) WaitVsyncWindow(); // 2 枚なら、書き終えてから切り替える (EndFlip())
+#ifdef PIX68K_GPU_CRT
+    // GPU 版は、変わる行の多いフレームほど写す前の準備が長い (platform::HeavyFrames)
+    if (dest == nullptr) {
+        const bool gpu = useArcadeCrt && m_GpuCrt.fits(scale, m_ArcadeCrtMap);
+        m_pEmulator->setVsyncHeavy(gpu ? platform::HeavyShape{scale.srcW, scale.srcH, scale.dstW, scale.dstH, gpuDirect} : platform::HeavyShape{});
+        __atomic_store_n(&m_GpuCrtCopied, gpu && !gpuDirect, __ATOMIC_RELAXED);
+    }
+    const bool early = gpuDirect && RASPPI == 4 && m_GpuCrt.uploaded();
+#else
+    const bool early = false;
+#endif
+    if (dest == nullptr && !stopped && !flip) WaitVsyncWindow(early); // 2 枚なら、書き終えてから切り替える (EndFlip())
     const u32 writeLine = dest == nullptr && m_HdmiOutW != 0 && m_Vsync.on ? VsyncLine() : 0;
     const bool shownAtStart = flip && WritingShown();
     if (modeChanged) {
@@ -4079,8 +4255,8 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         m_MixerState.invalidate();
         m_RowCache.valid = false; // 写しを作り直す (すべての行を写す)
         // 2 枚なら、もう 1 枚を同じ大きさに変えたときは知らせない
-        if (!flip || m_PaintOther.width != frame.width || m_PaintOther.height != frame.height || m_PaintOther.scale != scale ||
-            m_PaintOther.bezel != bezelShown)
+        if (shapeChanged && (!flip || m_PaintOther.width != frame.width || m_PaintOther.height != frame.height || m_PaintOther.scale != scale ||
+            m_PaintOther.bezel != bezelShown))
             m_ScreenModeChanged = true; // ログはコア 0 が出す (LogShownScreen())。合成するコアからはログに書かない
         m_ShownWidth = frame.width;
         m_ShownHeight = frame.height;
@@ -4235,12 +4411,47 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
         cb.left = shownBezel->left;
         cb.right = shownBezel->right;
     }
-    if (useArcadeCrt)
+#ifdef PIX68K_GPU_CRT
+    if (useArcadeCrt && m_GpuCrt.fits(scale, m_ArcadeCrtMap)) {
+        const bool cached = m_RowCache.pixels != nullptr;
+        // 絵も重ねる絵も変わっていなければ描かない
+        const bool paint = !cached || m_GpuCrt.uploaded() || m_RowCache.forced(scale.dstY, scale.dstY + scale.dstH);
+        // 重ねる絵だけが変わったとき。直接書かないなら前に描いたものを写す (2 枚なら、もう 1 枚の絵かもしれないので描き直す。窓は待っていない)
+        const bool again = paint && !m_GpuCrt.uploaded() && (gpuDirect || flip || !m_GpuCrt.kept());
+        if (again) m_GpuCrt.upload(frame.pixels, m_pEmulator->framePitch(), scale, m_ArcadeCrtMap, &m_RowCache);
+        if (!m_GpuCrt.active()) return gpuFailed();
+        if (gpuDirect) {
+            if (paint) {
+                // 重ねる絵がかかる行は、絵のない途中の画面が見えないように、別の場所に描いてから絵と一緒に写す
+                GpuCrt::Overlap lap;
+                if (m_OsdState.overlaid()) lap.add(ov, scale);
+                if (m_MsgState.overlaid()) lap.add(ovMsg, scale);
+                if (m_BarsState.overlaid()) lap.add(ovBars, scale);
+                if (m_MixerState.overlaid()) lap.add(ovMixer, scale);
+                const auto copyRows = [&](const u32* rows, int y0, int y1) {
+                    platform::presentOverlayRows((const uint32_t*)rows, y0, y1, base, pitch, scale, m_ScaleLine, lap.over, lap.overlays);
+                };
+                if (!m_GpuCrt.draw(scale, base + (size_t)scale.dstY * pitch + scale.dstX * 4, pitch, lap, copyRows)) return gpuFailed();
+            }
+            m_ArcadeCrtMap.prepared = false;
+            if (cached) {
+                m_RowCache.valid = true;
+                m_RowCache.clearForce();
+            }
+        } else {
+            if (again && !m_GpuCrt.drawAll(scale)) return gpuFailed();
+            gpuFrame = (const uint32_t*)m_GpuCrt.output();
+        }
+    }
+#endif
+    if (gpuDirect) {
+        // もう書いてある
+    } else if (useArcadeCrt)
         platform::presentArcadeCrt(frame.pixels, m_pEmulator->framePitch(), base, pitch, scale, m_ArcadeCrtMap, m_ArcadeCrtShown, m_ScaleLine,
                               m_OsdState.overlaid() ? &ov : nullptr, m_RowCache.pixels != nullptr ? &m_RowCache : nullptr,
                               m_MsgState.overlaid() ? &ovMsg : nullptr, shownBezel != nullptr ? &cb : nullptr,
                               m_BarsState.overlaid() ? &ovBars : nullptr, m_MixerState.overlaid() ? &ovMixer : nullptr,
-                              m_pArcadeCrtPool);
+                              m_pArcadeCrtPool, gpuFrame);
     else if (useMap)
         platform::presentCrt(frame.pixels, m_pEmulator->framePitch(), base, pitch, scale, m_CrtMap, m_ScaleLine, m_ScaleLine2,
                              m_OsdState.overlaid() ? &ov : nullptr, m_RowCache.pixels != nullptr ? &m_RowCache : nullptr,
@@ -4302,6 +4513,7 @@ void CKernel::ShowFrame(const Emulator::Frame& frame, bool stopped, u8* dest) {
     __atomic_store_n(&m_CopyTotalUs, m_CopyTotalUs + us, __ATOMIC_RELAXED);
     if (us > __atomic_load_n(&m_CopyMaxUs, __ATOMIC_RELAXED)) __atomic_store_n(&m_CopyMaxUs, (uint32_t)us, __ATOMIC_RELAXED);
     __atomic_store_n(&m_CopyCount, m_CopyCount + 1, __ATOMIC_RELAXED);
+    return true;
 }
 
 // フレームバッファの y0 行目から y1 行目の手前までに重なる X68000 の画面の行を、次に写すときに変わっていなくても写す
@@ -4509,6 +4721,7 @@ void CKernel::ExpireOsd() {
 // メモリを確保できなければ false
 bool CKernel::netMessage(const char* text, unsigned n, unsigned sec) {
     m_PadOfferMsg = false;
+    m_PadSaveMsg = false;
     // 試験用: 「HDMI ok」で始まれば、hdmi_mode= の確かめにする
     if (n >= 7 && memcmp(text, "HDMI ok", 7) == 0) ConfirmHdmiMode();
     MessageMem* mm = s_pMsg;
@@ -5868,7 +6081,10 @@ void CKernel::SetupVsyncLock() {
 // のも止まり、コア 1 が測る位相に待った時間が混ざる
 // m_Vsync を読むのは、ShowFrame() が m_ScreenBusy を立てている間だけ (hdmi_rate=auto で、コア 0 が m_Vsync を書き換える
 // 間は呼ばれない。HoldScreen())
-void CKernel::WaitVsyncWindow() {
+// early: QPU がフレームバッファに書くとき。1 画面を上から順に、走査の 2 倍ほどの速さで書くので、走査が kVsyncEarly % の行まで進んだら
+// 上から書き始めてよい (下の行に着く前に走査が終わる)。Pi 4 だけで確かめた。窓まで待つと、QPU が書き始めるまでの間に上端の数行を読まれる
+static constexpr u32 kVsyncEarly = 90;
+void CKernel::WaitVsyncWindow(bool early) {
     if (m_pEmulator == nullptr) return;
     if (m_pEmulator->vsyncLockSerial() == 0 || m_pEmulator->vsyncStopped()) return;
     const bool ownSignal = m_HdmiOutW != 0; // hdmi_mode=: 窓は、絵の行が出ていない間 (VsyncLine() が絵の高さ以上)
@@ -5877,6 +6093,7 @@ void CKernel::WaitVsyncWindow() {
     if (CMultiCoreSupport::ThisCore() == 1) return;
     platform::VsyncWindow w = m_Vsync.window;
     if (ownSignal) w = {m_Vsync.maxLine, 0};
+    if (early && w.endLine == m_Vsync.maxLine) w.endLine = m_Vsync.maxLine * kVsyncEarly / 100;
     const auto readLine = [&] { return ownSignal ? VsyncLine() : readScanLine(m_Vsync.reg); };
     const u64 t0 = CTimer::GetClockTicks64();
     u32 line = readLine();

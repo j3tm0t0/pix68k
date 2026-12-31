@@ -192,11 +192,18 @@ void testAssignment() {
         CHECK_EQ(opens(usbInput(r.usb)), c.open);
         CHECK_EQ(opens(btInput(r.bt)), c.open);
     }
-    // OPTIONS + CREATE (Start + Select) でリセット
+    // OPTIONS を押しながら CREATE (Start → Select) でリセット
     PadResetCombo reset;
-    CHECK_EQ(reset.update(true, 0), false);
+    CHECK_EQ(reset.update(true, 0, 0), PadResetCombo::NONE);
+    const GamePadInput options = in(DS4_OPTIONS);
+    CHECK_EQ(reset.update(options.known, options.buttons, 10), PadResetCombo::NONE);
     const GamePadInput both = in(DS4_OPTIONS | DS4_SHARE);
-    CHECK_EQ(reset.update(both.known, both.buttons), true);
+    CHECK_EQ(reset.update(both.known, both.buttons, 60), PadResetCombo::RESET);
+    // CREATE を押しながら OPTIONS で、ステートの保存
+    const GamePadInput first = in(DS4_SHARE);
+    CHECK_EQ(reset.update(true, 0, 70), PadResetCombo::NONE);
+    CHECK_EQ(reset.update(first.known, first.buttons, 80), PadResetCombo::NONE);
+    CHECK_EQ(reset.update(both.known, both.buttons, 130), PadResetCombo::SAVE);
 }
 
 // 指 1 本分の 4 バイト
@@ -330,12 +337,12 @@ void testChangePad() {
         b.change(same);
         CHECK_EQ(b.update(DS4_PS, false), same ? PadMenuInput::PASS : PadMenuInput::OPEN);
 
-        SlotInput c; // OPTIONS + CREATE を押し続ける: リセットは 1 回だけ
+        SlotInput c; // OPTIONS + CREATE を押し続ける: 判定は 1 回だけ
         const GamePadInput both = usbInput(receive(8, DS4_OPTIONS | DS4_SHARE).usb);
-        CHECK_EQ(c.reset.update(true, 0), false);
-        CHECK_EQ(c.reset.update(both.known, both.buttons), true);
+        CHECK_EQ(c.reset.update(true, 0, 0), PadResetCombo::NONE);
+        CHECK_EQ(c.reset.update(both.known, both.buttons, 10), PadResetCombo::UNCLEAR);
         c.change(same);
-        if (same) CHECK_EQ(c.reset.update(both.known, both.buttons), false);
+        if (same) CHECK_EQ(c.reset.update(both.known, both.buttons, 20), PadResetCombo::NONE);
 
         SlotInput d; // サイバースティックの抑え、タッチパッドの押し込みと位置
         S::AnalogStick held;
@@ -406,7 +413,7 @@ struct SwapRig {
                 in.maximum[a] = raw.axes[a].maximum;
             }
         }
-        reset = slot.reset.update(in.known, in.buttons);
+        reset = slot.reset.update(in.known, in.buttons, 0) != PadResetCombo::NONE; // 両方を押したと見た
         uint8_t ev[PadMenuInput::MAX_EVENTS];
         return slot.menu.update(in.known, in.buttons, joystickBits(in), menuOpen, slot.out, ev, nEvents);
     }

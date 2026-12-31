@@ -21,7 +21,16 @@ bool deviceArea(uint32_t a) {
 }
 } // namespace
 
-YacCpu32::YacCpu32(m68k::Bus* machine, bool fpu) : bus_(machine), cpu_(this), hasFpu_(fpu) {
+// 読み終えた命令を置くメモリを cpu に渡す。least は、使える最小の大きさ
+template <class CPU> size_t YacCpu32::giveBlocks(CPU& cpu, size_t n, size_t least) {
+    while (n >= least && !blocks_) {
+        blocks_ = TRY_NEW uint8_t[n];
+        if (!blocks_) n /= 2;
+    }
+    return blocks_ && cpu.setBlockMemory(blocks_, n) ? n : 0;
+}
+
+YacCpu32::YacCpu32(m68k::Bus* machine, bool fpu, size_t blockBytes) : bus_(machine), cpu_(this), hasFpu_(fpu) {
     if (!cpu_.setModel(m68k::Model::M68030) || !cpu_.setExtension(ext_, sizeof ext_)) return;
     m68k::BusClass io;
     io.portWidth = 16;
@@ -30,6 +39,7 @@ YacCpu32::YacCpu32(m68k::Bus* machine, bool fpu) : bus_(machine), cpu_(this), ha
           cpu_.setPageClass(0xc0, 0x28, CLASS_VRAM) && cpu_.setPageClass(0xe8, 0x08, CLASS_IO);
     fpu_.setTiming(true);
     setWaits(Waits{0, 0, 0, 0, 0});
+    blockBytes_ = giveBlocks(cpu_, blockBytes, m68k::Cpu::MIN_BLOCK_MEMORY);
 }
 
 // $FC0000 からの ROM は、Bus を通ることがある (Machine::updateFastPages())。本体の 16MB が繰り返して見える番地
@@ -41,12 +51,7 @@ YacCpu32::YacCpu32(m68k::Bus* machine, const For060& opt) : bus_(machine), cpu_(
     if (!cpu_.set68060(&p060_->unit, &p060_->fpu) || !cpu_.setModel(m68k::Model::M68060) ||
         !cpu_.setExtension(p060_->ext, sizeof p060_->ext))
         return;
-    size_t n = opt.blockBytes;
-    while (n >= m68k::M68060Unit::MIN_BLOCK_MEMORY && !p060_->blocks) {
-        p060_->blocks = TRY_NEW uint8_t[n];
-        if (!p060_->blocks) n /= 2;
-    }
-    if (p060_->blocks && p060_->unit.setBlockMemory(p060_->blocks, n)) blockBytes_ = n;
+    blockBytes_ = giveBlocks(p060_->unit, opt.blockBytes, m68k::M68060Unit::MIN_BLOCK_MEMORY);
     m68k::BusClass device;
     device.cacheInhibit = 2;
     ok_ = cpu_.setBusClass(CLASS_VRAM, device) && cpu_.setBusClass(CLASS_IO, device) && cpu_.setPageClass(0x00, 0xc0, CLASS_RAM) &&
@@ -55,7 +60,10 @@ YacCpu32::YacCpu32(m68k::Bus* machine, const For060& opt) : bus_(machine), cpu_(
     setWaits060(Waits060{0, 0, 0, 0, 0, 0, 0, 0});
 }
 
-YacCpu32::~YacCpu32() { delete p060_; }
+YacCpu32::~YacCpu32() {
+    delete p060_;
+    delete[] blocks_;
+}
 
 void YacCpu32::setWaits060(const Waits060& w) {
     if (!p060_) return;

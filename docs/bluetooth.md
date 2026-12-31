@@ -38,7 +38,7 @@ curl -T BCM4345C5.hcd -H "X-Pix68k-Token: ..." http://<アドレス>/files/pix68
 4. `Find a pad` を選ぶ。約 60 秒探し、見つけたゲームパッドを登録する。登録できると一覧にアドレスが出て、ライトバーが点灯する (1 台目は青、2 台目は赤)。DualSense は、タッチパッドの下のプレイヤーの LED も点く (1 台目は真ん中の 1 つ、2 台目はその両隣の 2 つ)。
 5. 次からは、PS ボタンを押すだけでつながる。
 
-つながったゲームパッドは、USB のゲームパッドと同じに使える (空いているジョイスティックのポートに入る。PS ボタンで設定メニューを開く。OPTIONS + SHARE で X68000 をリセット。[settings-menu.md](settings-menu.md))。ボタンの並びはソニーの配置で、○ がトリガ A (決定)、× がトリガ B、△ と □ がその連射 ([baremetal.md](baremetal.md))。DualSense の CREATE は SHARE と同じ扱い。タッチパッドは X68000 のマウスになる ([baremetal.md](baremetal.md) の「タッチパッドのマウス」)。`joy1=cyber` / `joy2=cyber` にしたポートでは、サイバースティックのスロットルになる ([cyberstick.md](cyberstick.md))。DualSense のマイクのミュートボタンは使わない。
+つながったゲームパッドは、USB のゲームパッドと同じに使える (空いているジョイスティックのポートに入る。PS ボタンで設定メニューを開く。OPTIONS を押しながら SHARE で X68000 をリセット、SHARE を押しながら OPTIONS でステートの保存。[settings-menu.md](settings-menu.md))。ボタンの並びはソニーの配置で、○ がトリガ A (決定)、× がトリガ B、△ と □ がその連射 ([baremetal.md](baremetal.md))。DualSense の CREATE は SHARE と同じ扱い。タッチパッドは X68000 のマウスになる ([baremetal.md](baremetal.md) の「タッチパッドのマウス」)。`joy1=cyber` / `joy2=cyber` にしたポートでは、サイバースティックのスロットルになる ([cyberstick.md](cyberstick.md))。DualSense のマイクのミュートボタンは使わない。
 
 登録を消すには、Bluetooth のページの一覧でそのゲームパッドを選び、Enter を 2 回押す。登録は SD カードの `/pix68k/bt_keys.txt` に入っている (8 台まで。HTTP からは読むことも書くこともできない)。
 

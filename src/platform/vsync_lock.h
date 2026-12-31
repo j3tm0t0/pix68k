@@ -44,6 +44,40 @@ inline VsyncWindow vsyncWindowFor(unsigned maxLine, uint32_t idleNs) {
     return w;
 }
 
+// フレームを終えてから写せるまで (合成と、写す前の準備) の時間のうち、重いフレームのものを覚える。VsyncPhaseLock::adaptLead() が、
+// 軽いフレームが続いても重いフレームの分の lead を残すのに使う。
+// 覚えるのは 2 番目に長かった時間 (1 回だけの外れ値は使わない)。kFrames フレームごとに区切り、前の区切りと今の区切りの長いほうを
+// 使うので、重いフレームが来なくなれば、kFrames〜2 * kFrames フレーム (55Hz で 1〜2 分) で忘れる
+class HeavyFrames {
+public:
+    static constexpr int32_t kMaxSlackNs = 5000000; // 残す分の上限 (5ms)
+    static constexpr unsigned kFrames = 3600;
+    // このフレームの時間を足し、重いフレームとの差を返す (0〜kMaxSlackNs)。learn が false なら、覚えずに差だけ返す
+    int32_t slackNs(int32_t ns, bool learn = true) {
+        if (!learn) return slack(ns);
+        if (++n_ > kFrames) {
+            n_ = 1;
+            before_ = second_;
+            first_ = second_ = 0;
+        }
+        if (ns > first_) {
+            second_ = first_;
+            first_ = ns;
+        } else if (ns > second_) {
+            second_ = ns;
+        }
+        return slack(ns);
+    }
+
+private:
+    int32_t slack(int32_t ns) const {
+        const int32_t d = (second_ > before_ ? second_ : before_) - ns;
+        return d <= 0 ? 0 : d < kMaxSlackNs ? d : kMaxSlackNs;
+    }
+    int32_t first_ = 0, second_ = 0, before_ = 0;
+    unsigned n_ = 0;
+};
+
 class VsyncPhaseLock {
 public:
     // 合わせ始める差と、やめる差。ずらす量の上限 (kMaxStepPpm) より小さくして、周期の差をずらして埋められるときだけ合わせる。
@@ -128,7 +162,8 @@ public:
     int32_t correction(int32_t untilWindowNs) {
         if (hdmiNs_ == 0) return 0;
         const int64_t period = hdmiNs_;
-        int64_t step = wrap((int64_t)untilWindowNs - lead_) / (1 << kGainShift);
+        error_ = (int32_t)wrap((int64_t)untilWindowNs - lead_);
+        int64_t step = (int64_t)error_ / (1 << kGainShift);
         const int64_t most = period * kMaxStepPpm / 1000000;
         const int dir = step > most ? 1 : step < -most ? -1 : 0;
         if (dir != 0 && dir == saturatedDir_) {
@@ -153,8 +188,19 @@ public:
     // 遅れたときは、合成が急に重くなった (画面モードやフィルタの切り替え、コア 0 の主ループが止まった) とみて kLeadLateStepNs まで
     // 位相を寄せている途中 (pulling()) は変えない: 寄せる間に窓をまたいで遅れたフレームで lead を延ばすと、寄せ終えたあとに
     // 長すぎる lead を少しずつ縮めることになり、合わせ終えるのが遅れる (Pi 4 で lead が 8.5ms まで延びた)
-    void adaptLead(int32_t waitNs) {
+    // heavyKey: 0 でなければ、軽いフレームでも重いフレームの分を残す (HeavyFrames。GPU 版の video_filter=arcade_crt)。動きの少ない
+    // 場面で lead が縮んだあと、場面が変わったときの重いフレームが窓に遅れるのを防ぐ。値 (画面の大きさと写し方ごとの番号。HeavyKey) が変わったら覚え直す
+    void adaptLead(int32_t waitNs, uint32_t heavyKey = 0) {
         if (hdmiNs_ == 0 || pulling_ || two_) return;
+        if (heavyKey != heavyKey_) {
+            heavyKey_ = heavyKey;
+            heavy_ = HeavyFrames();
+        }
+        if (heavyKey != 0) {
+            // 時間は lead と待ち時間の差で測る。位相が lead に追いついていない間は、差が長く出るので覚えない
+            const int32_t slack = heavy_.slackNs(lead_ - waitNs, error_ < kSettledNs && error_ > -kSettledNs);
+            if (waitNs >= 0) waitNs -= slack;
+        }
         // 待ち時間は ±半周期に収まっていて、正なら早い、負なら遅いと決まっているので、折り返さずに目標との差を使う
         int64_t d = ((int64_t)waitNs - kTargetWaitNs) / (1 << kLeadGainShift);
         if (d > kLeadStepNs) d = kLeadStepNs;
@@ -181,6 +227,10 @@ private:
         return e;
     }
     bool two_ = false; // setTwoBuffers()
+    static constexpr int32_t kSettledNs = 300000;
+    int32_t error_ = 0; // 最後の correction() の、位相と lead の差
+    HeavyFrames heavy_;
+    uint32_t heavyKey_ = 0;
     uint32_t hdmiNs_ = 0;
     uint64_t avgNs16_ = 0; // 1 フレームの時間の平均の 16 倍
     unsigned samples_ = 0;
@@ -194,6 +244,36 @@ private:
     bool pulling_ = false;   // 位相を寄せている途中 (correction())
     unsigned saturated_ = 0; // 同じ向きに上限までずらしたフレームが続いた数 (kPullFrames まで)
     int saturatedDir_ = 0;   // 最後に上限までずらした向き (0 なら上限でなかった)
+};
+
+// 写すフレームの大きさと写し方。写す前の準備の時間がこれで変わる。srcW が 0 なら、覚えない (GPU 版の video_filter=arcade_crt でない)
+struct HeavyShape {
+    int srcW = 0, srcH = 0, dstW = 0, dstH = 0;
+    bool direct = false; // GPU がフレームバッファに直接書く
+    bool operator==(const HeavyShape& o) const {
+        return srcW == o.srcW && srcH == o.srcH && dstW == o.dstW && dstH == o.dstH && direct == o.direct;
+    }
+};
+// HeavyShape が変わるたびに変わる番号 (adaptLead() の heavyKey)。覚えないときは 0
+class HeavyKey {
+public:
+    void set(const HeavyShape& s) {
+        if (s == shape_) return;
+        shape_ = s;
+        if (s.srcW != 0 && ++serial_ == 0) serial_ = 1;
+    }
+    uint16_t key() const { return shape_.srcW != 0 ? serial_ : 0; }
+
+private:
+    HeavyShape shape_;
+    uint16_t serial_ = 0;
+};
+// 写すコアがコア 1 に渡す待ち時間。同じフレームの組だと分かるように、番号と heavyKey を 1 つの 64 ビットで渡す
+struct VsyncReport {
+    int32_t waitNs;
+    uint16_t seq, heavyKey;
+    uint64_t pack() const { return (uint64_t)(uint32_t)waitNs | (uint64_t)seq << 32 | (uint64_t)heavyKey << 48; }
+    static VsyncReport unpack(uint64_t v) { return {(int32_t)(uint32_t)v, (uint16_t)(v >> 32), (uint16_t)(v >> 48)}; }
 };
 
 // HVS の行の番号 (line、0〜maxLine) から、次の窓 (行の番号が maxLine になるとき) までの時間を見積もる。lineNs は 1 行の時間。

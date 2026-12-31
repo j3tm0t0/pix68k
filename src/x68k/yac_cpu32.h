@@ -29,11 +29,12 @@ public:
     static constexpr int SUB = 12800;
     static constexpr int SPEED_MAX = 6400, SPEED060_MIN = 5;
 
+    // blockBytes は、読み終えた命令を置くメモリ。確保できなければ半分ずつ減らし、それでもだめなら使わない (遅くなるだけ)
     // 68030。fpu なら 68882 も
-    YacCpu32(m68k::Bus* machine, bool fpu);
+    YacCpu32(m68k::Bus* machine, bool fpu, size_t blockBytes);
     // 68060
     struct For060 {
-        size_t blockBytes; // 読み終えた命令を置くメモリ。確保できなければ半分ずつ減らし、それでもだめなら使わない (遅くなるだけ)
+        size_t blockBytes;
     };
     YacCpu32(m68k::Bus* machine, const For060& opt);
     ~YacCpu32();
@@ -130,6 +131,7 @@ private:
     bool load(const Saved& v);
     void setSubCycles(uint64_t sub, uint32_t rest);
     enum : int { CLASS_RAM = 1, CLASS_VRAM = 2, CLASS_IO = 3, CLASS_LOCAL = 4, CLASS_TVRAM = 5 };
+    template <class CPU> size_t giveBlocks(CPU& cpu, size_t n, size_t least);
     enum Where060 { MAIN, LOCAL, NONE };
     Where060 before060(uint32_t a, uint32_t n, bool write);
 
@@ -159,6 +161,7 @@ private:
     alignas(void*) unsigned char ext_[m68k::Cpu::extensionSize(1)]; // 細かく分ける 16MB は、ハイメモリの 1 つだけ (68030)
     Part060* p060_ = nullptr;
     size_t blockBytes_ = 0;
+    uint8_t* blocks_ = nullptr; // 読み終えた命令を置くメモリ
 };
 
 } // namespace x68k

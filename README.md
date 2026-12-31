@@ -171,8 +171,9 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `scale_up` | `nearest`、`linear`、`sharp` | `sharp` | ホスト版だけ。画面を拡大して出すときの補間の仕方 (下の「画面の出し方」) | ○ |
 | `scale_down` | `nearest`、`linear`、`area` | `area` | ホスト版だけ。画面を縮小して出すときの補間の仕方 (下の「画面の出し方」) | ○ |
 | `video_filter` | `scanline`、`curve`、`mask`、`arcade_crt`、`cz-600de`、`cz-600db` を `,` で並べる。`none` | `none` | ブラウン管のように見せる効果と、モニタの枠 (同上) | ○ |
+| `arcade_crt_glow` | `normal`、`strong` | `normal` | `video_filter=arcade_crt` の、明るい所のまわりに広がる光の強さ。`strong` は v0.2.15 までの強さ | ○ |
 | `osd` | `on`、`fps`、`off` | `on` | 画面の右上に fps、速さ、温度、IP アドレスなどを出す。ベアメタル版は余白が足りなければ `on` でも画面に重ねる。ホスト版は `fps` のときだけ重ねる | ○ |
-| `hdmi_mode` | `off`、`2560x1080`、`2880x1200`、`3840x1600` | `off` | ウルトラワイドのモニターに合わせた解像度で出す。Raspberry Pi 5 で、モニターを 1 台だけ HDMI0 につないだときに使える ([baremetal.md](docs/baremetal.md) の「ウルトラワイドのモニターに出す」) | - |
+| `hdmi_mode` | `off`、`2560x1080`、`2880x1200`、`3840x1600`、`3840x2160` | `off` | ウルトラワイドや 4K のモニターに合わせた解像度で出す。Raspberry Pi 5 で、モニターを 1 台だけ HDMI0 につないだときに使える ([baremetal.md](docs/baremetal.md) の「ウルトラワイドと 4K のモニターに出す」) | - |
 | `hdmi_rate` | `off`、`auto` | `off` | `auto` で、HDMI の周期を X68000 の画面モードに合わせて切り替える。Raspberry Pi 5 では、モニターを 1 台だけ HDMI0 につないだときに使える ([baremetal.md](docs/baremetal.md) の「動いている最中に HDMI の周期を切り替える」) | - |
 | `vsync_lock` | `on`、`off` | `off` | HDMI の周期が X68000 とほぼ同じとき、画面を写すのを HDMI の vsync に合わせる。Raspberry Pi 5 で使える条件は `hdmi_rate` と同じ ([baremetal.md](docs/baremetal.md) の「`vsync_lock=on` のときの動き」) | - |
 | `usb_audio` | `on`、`off` | `off` | `on` で、USB DAC をつないでいる間、音を HDMI の代わりに USB DAC に出す。Raspberry Pi 4 / 400 / 5 だけ ([baremetal.md](docs/baremetal.md) の「USB DAC」) | - |
@@ -213,17 +214,17 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `scanline` | スキャンライン (元の 1 行から作る表示の行のうち、最後の 1 行を半分の明るさにする。縦 2 倍以上に拡大したときだけ) |
 | `curve` | たる型のゆがみ (四隅が内側に寄り、外は黒) と、四隅を暗くする |
 | `mask` | アパーチャーグリル (横 3 画素ごとの R、G、B の縦じま) と、横の少しのにじみ |
-| `arcade_crt` | 80 年代のアーケードのモニタのように、光の点と、明るい所のまわりに広がる光を出す。Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) のホスト版だけ。下の説明と [video.md](docs/video.md) を参照 |
+| `arcade_crt` | 80 年代のアーケードのモニタのように、光の点と、明るい所のまわりに広がる光を出す。Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) のホスト版。Raspberry Pi 3 / 4 系は [GPU 版の試作](docs/gpu-crt.md) を使うときだけ。下の説明と [video.md](docs/video.md) を参照 |
 | `cz-600de` | モニタの枠 (グレー)。下の「モニタの枠」 |
 | `cz-600db` | モニタの枠 (黒) |
 
 `video_filter=scanline,curve,mask` のように `,` で並べる (順番は問わない)。`none` か空なら効果なし (既定)。知らない名前は飛ばして、知っている名前だけを使い、ログに `video_filter=scanline,foo: unknown names ignored` のように出す (後の版で名前が増えても、そのファイルを前の版で読めるように)。
-`arcade_crt` (設定メニューでは「Arcade CRT」) は、`scanline`、`curve`、`mask` とは一緒に掛けない (両方書いてあれば `arcade_crt` だけを掛ける)。モニタの枠とは一緒に使える。画面を並べて出しているとき (`stereo=sbs`) と、枠が元の画面より小さいときは掛けない。ベアメタル版では、枠が 1920x1200 の画素数を超えるときも掛けない。
-ほかの Raspberry Pi、x86 の Mac と PC (Windows、Linux)、aarch64 の Linux では、計算が 1 フレームの時間に収まらないので選べない。設定に書いてあっても `arcade_crt` は掛けず、ベアメタル版はログに知らせ、ホスト版は `video_filter=arcade_crt: too slow on this CPU; ignored` と出す。設定メニューでほかの項目を保存しても、`pix68k.cfg` の `arcade_crt` は消さない。
+`arcade_crt` (設定メニューでは「Arcade CRT」) は、`scanline`、`curve`、`mask` とは一緒に掛けない (両方書いてあれば `arcade_crt` だけを掛ける)。モニタの枠とは一緒に使える。画面を並べて出しているとき (`stereo=sbs`) と、枠が元の画面より小さいときは掛けない。ベアメタル版では、枠の画素数が 1920x1200 を超えるときも掛けない (Raspberry Pi 5 の [GPU 版の試作](docs/gpu-crt.md) では 2880x2160)。Raspberry Pi 4 で使えるウルトラワイドは 2560x1080 まで ([設定](docs/baremetal.md#raspberry-pi-4-で-2560x1080-のウルトラワイドに出す))。それより大きい解像度は Raspberry Pi 5 で使う。広がる光の強さは `arcade_crt_glow` で選ぶ。
+ほかの Raspberry Pi、x86 の Mac と PC (Windows、Linux)、aarch64 の Linux では、計算が 1 フレームの時間に収まらないので選べない (Raspberry Pi 3 / 4 系は、`cmdline.txt` に `pix68k_gpu_crt=1` を書いて GPU 版の試作が動けば選べる。Raspberry Pi 4 では間に合わないので、モニタの枠とは一緒に使わない)。設定に書いてあっても `arcade_crt` は掛けず、ベアメタル版はログに知らせ、ホスト版は `video_filter=arcade_crt: too slow on this CPU; ignored` と出す。設定メニューでほかの項目を保存しても、`pix68k.cfg` の `arcade_crt` は消さない。
 
 X68000 の画面の中身は変えないので、`/screen.ppm`、`--screenshot`、ステートには入らない。右上の数字 (`osd=`) と左上のメッセージには掛けない。右上の数字と左上のメッセージは、`video_scale=` の枠の外の余白に置く (余白が足りないとき、ベアメタル版は X68000 の画面に重ねる。`full` には余白がない)。
 
-`aspect` と `full` の高さは、ベアメタル版では 1200 ラインまで (3840x2160 では `aspect` が 1600x1200、`full` が 2133x1200)。枠が元の画面より小さくなるとき (`pix68k_gpu_scale=2` でフレームバッファが 960x540 のときの 768 ドットの画面など) と、`pix68k_gpu_scale` の縦と横の倍率が違うときは、整数倍にする。
+`aspect` と `full` の高さは、ベアメタル版では 1200 ラインまで (3840x2160 では `aspect` が 1600x1200、`full` が 2133x1200。Raspberry Pi 5 の `hdmi_mode=` で出すときは、高さいっぱいまで)。枠が元の画面より小さくなるとき (`pix68k_gpu_scale=2` でフレームバッファが 960x540 のときの 768 ドットの画面など) と、`pix68k_gpu_scale` の縦と横の倍率が違うときは、整数倍にする。
 整数倍でない枠では横の倍率も整数にならない (768 ドットを 1440 にすると 1.875 倍) ので、`mask` (にじみ) がなければ、元の 1 ドットが表示の 1 ドットと 2 ドットに分かれる。スキャンラインは整数でない倍率でも暗い行が元の 1 行に 1 行だけなので、縞 (モアレ) は出ない。
 
 ホスト版も同じ枠でウィンドウの中に出す。既定は `aspect` で、ウィンドウに入る最大の 4:3 にする (既定の 768x512 のウィンドウなら 682x512)。`aspect` と `full` は、ウィンドウが X68000 の画面より小さくても縮めて出し、切らない (`integer` と `off` は、ベアメタル版と同じく真ん中を切り出す)。前の版のホスト版は、ウィンドウに入る最大の 3:2 に引き伸ばしていた (768x512 のウィンドウなら 768x512)。ウィンドウいっぱいに出すなら `full` にする。
@@ -337,7 +338,9 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
   英語 (US) 版と日本語版は自動で見分ける (日本語版では 半角/全角 のキーが 全角 になる)。ほかの国の配列の Pi 400 は US 版として扱う
 - マウスとゲームパッド: USB マウスは X68000 のマウス、USB ゲームパッドはジョイスティック 1、2 になる。DualShock 4 と DualSense のタッチパッドも、X68000 のマウスになる。
   `joy1=cyber` / `joy2=cyber` で、そのポートをサイバースティックのアナログモードにし、ゲームパッドの右スティック (スロットルは左スティックの上下など) で操作する ([docs/cyberstick.md](docs/cyberstick.md))。
-  ゲームパッドの Start と Select を同時に押すと、X68000 をリセットする (設定メニューの Reset と同じ。ベアメタル版では、Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S と PCEngine PAD) か、`pads.txt` に Start と Select を割り当てたゲームパッドで使える。`pads.txt` は設定メニューの Gamepad setup で作れる ([docs/settings-menu.md](docs/settings-menu.md)))
+  ゲームパッドの Start を押しながら Select を押すと、X68000 をリセットする。Select を押しながら Start を押すと、選んでいるスロットにステートを保存する。同時に押すと、どちらもせずに押し方の案内を出す
+  (前は押す順番に関係なくリセットだったが、**Select を先に押すか同時に押すと、リセットではなくなった**。上書きする前のステートは 1 つ残り、設定メニューの State で戻せる。読み込みも State から。[docs/settings-menu.md](docs/settings-menu.md#ゲームパッドで保存する))。
+  リセットは設定メニューの Reset と同じ (どちらも、ベアメタル版では、Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S と PCEngine PAD) か、`pads.txt` に Start と Select を割り当てたゲームパッドで使える。`pads.txt` は設定メニューの Gamepad setup で作れる ([docs/settings-menu.md](docs/settings-menu.md)))
   ホスト版では、ウィンドウの中を左クリックするとマウスを取り込み、中ボタンのクリックか Ctrl + Alt で戻す ([build-and-test.md](docs/build-and-test.md))
 
 ## ネットワークの口

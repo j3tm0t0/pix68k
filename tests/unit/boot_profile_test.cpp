@@ -175,6 +175,26 @@ bool same(const ConfigText& t, const char* want) {
     return ok;
 }
 
+// hdmi_mode= の選択肢は、番号が並びのとおりで、off のほかはモードとして読めて、クロックを作れる
+void testHdmiChoices() {
+    const char* const* const names = settings_detail::kHdmiModeChoices;
+    int n = 0;
+    for (; names[n] != nullptr; n++) {
+        CHECK_EQ(settings_detail::kHdmiModeValues[n], n);
+        HdmiMode m;
+        uint32_t f, d;
+        CHECK_EQ(hdmiParseMode(names[n], m), n != 0);
+        if (n != 0) CHECK_EQ(hdmiClockFor(m.clockKHz, f, d), true);
+    }
+    CHECK_EQ(n, (int)(sizeof settings_detail::kHdmiModeValues / sizeof(int)));
+    ConfigText base;
+    load(base, "hdmi_mode = 3840x2160\n");
+    Settings s;
+    readProfileSettings(base, nullptr, s, true, [](bool, const char*, const char*, SettingResult) { CHECK_EQ(1, 0); },
+                        [](bool, const char*) { CHECK_EQ(1, 0); });
+    CHECK_EQ(strcmp(names[s.hdmiMode], "3840x2160"), 0);
+}
+
 // hdmi_mode= をどこにも書いていないとき: モードを選ばず、設定を保存しても行が増えない
 void testHdmiModeUnset() {
     ConfigText base, profile;
@@ -1635,6 +1655,7 @@ int main() {
     testNames();
     testTitle();
     testTitleSjis();
+    testHdmiChoices();
     testHdmiModeUnset();
     testMerge();
     testWriteSplit();

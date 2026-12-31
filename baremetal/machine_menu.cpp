@@ -10,6 +10,7 @@
 //   - 画面は、最後に受け取った X68000 の画面をフレームバッファに写し、その上にメニューを描く (コア 0)。
 //     コア 2 の合成とフレームの受け渡し (RenderLink / VideoJournal) には手を入れないので、フレームは飛ばさない
 // 閉じるときは、押したままのキーを一度離すまで X68000 に送らないようにしてから、コア 1 を再開する
+#include <circle/memory.h>
 #include <circle/bcmframebuffer.h>
 #include <circle/string.h>
 #include <circle/synchronize.h>
@@ -101,6 +102,7 @@ void CKernel::ServiceMenu() {
         if (m_Menu.tick()) redraw = true, moved = false;
     }
     if (redraw && !(moved && DrawMenuMoved())) DrawMenu();
+    if (redraw) m_Menu.drawn();
 #ifndef PIX68K_OTA
     m_Menu.takeUpdateCheck();
 #endif
@@ -111,13 +113,16 @@ void CKernel::ClosedPadMenu() {
     m_MouseMask.closed();
     for (int s = 0; s < 2; s++) {
         m_PadMenu[s].closed();
+        m_PadReset[s].closed();
         m_PadWant[s] = 0;
         ReleaseAnalogStick(s);
         ResumeCyberStick(s); // 最後に受け取った値から見直す (手を離していれば、次の押下から渡る)
     }
 }
 
-void CKernel::OpenMenu() {
+// 押しているものをすべて離したことにし、X68000 に届くのを待ってから、コア 1 を止める (設定メニューを開くときと、
+// ゲームパッドでステートを保存するとき)。止められなければ、理由と what をログに出して false (X68000 は動いたまま)
+bool CKernel::PauseWithoutInput(const char* what) {
     Emulator* emu = m_pEmulator;
     // マウスのボタンとジョイスティックを離したことにする (押していたキーは、割り込みがもう離している)
     // 入力のキューが満杯で送れなかった分は、コア 1 が読んで空くまで送り直す。すべて届けてから止める
@@ -137,14 +142,8 @@ void CKernel::OpenMenu() {
         LeaveCritical();
         if (done) break;
         if (CTimer::GetClockTicks64() - t0 > 2 * CLOCKHZ) {
-            m_Logger.Write(FromMenu, LogWarning, "input queue stays full; menu not opened");
-            EnterCritical();
-            m_MenuKeys.closed(m_LastMods);
-            ClosedPadMenu();
-            m_MenuKeyHead = m_MenuKeyTail = 0;
-            m_MenuActive = false;
-            LeaveCritical();
-            return;
+            m_Logger.Write(FromMenu, LogWarning, "input queue stays full; %s", what);
+            return false;
         }
         CoreSev();
     }
@@ -153,17 +152,99 @@ void CKernel::OpenMenu() {
     while (!emu->paused()) {
         CoreSev();
         if (CTimer::GetClockTicks64() - t0 > 5 * CLOCKHZ) {
-            // 止まらない (コア 1 が動いていない) なら、メニューを開かない
-            m_Logger.Write(FromMenu, LogWarning, "core 1 did not pause; menu not opened");
+            // 止まらない (コア 1 が動いていない)
+            m_Logger.Write(FromMenu, LogWarning, "core 1 did not pause; %s", what);
             emu->requestPause(false);
-            EnterCritical();
-            m_MenuKeys.closed(m_LastMods);
-            ClosedPadMenu();
-            m_MenuKeyHead = m_MenuKeyTail = 0;
-            m_MenuActive = false;
-            LeaveCritical();
-            return;
+            return false;
         }
+    }
+    return true;
+}
+
+// リセットしたか、ステートを読んだ (X68000 を止めている間に呼ぶ)。動かし直してからしばらくは、ゲームパッドでは保存しない
+void CKernel::HoldPadSave() {
+    uint64_t us, frames;
+    m_pEmulator->stats(m_PadSaveBase, us, frames);
+}
+
+// ゲームパッドの Select → Start (#788): 設定メニューの Save state と同じ手順で、選んでいるスロットに保存する。
+// コア 0 の主ループから毎回呼ぶ
+void CKernel::ServicePadSave() {
+    if (!m_PadSaveActive) return;
+    const int slot = m_Menu.stateSlot();
+    platform::StateSave r;
+    r.result = platform::StateSave::BUSY;
+    // もう 1 台のパッドがリセットも頼んでいれば、リセットだけにする
+    // (リセットは、このあと主ループがする。保存を始めたあとに頼まれたら、保存し終えてからリセットになる)
+    bool reset = __atomic_load_n(&m_PadResetRequested, __ATOMIC_ACQUIRE);
+    uint64_t cycles, us, frames;
+    m_pEmulator->stats(cycles, us, frames);
+    // X68000 を止める経路は、どれも主ループの中で動かし直すか、下の条件かメニューなので、一瞬だけ止まっているところは来ない
+    const bool blocked = reset || m_DeployHeld || m_FukReading || m_FukReadRequest >= 0 || m_RebootRequested || m_pEmulator->paused() ||
+                         !platform::padSaveReady(cycles, m_PadSaveBase, m_pEmulator->cpuHz());
+    bool paused = false;
+    const u64 t0 = CTimer::GetClockTicks64();
+    if (!blocked) {
+        m_Logger.Write(FromMenu, LogNotice, "gamepad Select, Start: saving state %d", slot);
+        paused = PauseWithoutInput("state not saved");
+        reset = __atomic_load_n(&m_PadResetRequested, __ATOMIC_ACQUIRE); // 止まるのを待つ間に頼まれた
+        if (paused) {
+            SilenceMidiUart(0); // メニューを開いたときと同じ
+            if (!reset) r = SaveStateSlot(slot);
+        }
+    }
+    // 押したままのものは、一度離すまで X68000 に送らない (CloseMenu() と同じ)
+    EnterCritical();
+    m_MenuKeys.closed(m_LastMods);
+    ClosedPadMenu();
+    m_MenuKeyHead = m_MenuKeyTail = 0;
+    m_PadSaveActive = false;
+    LeaveCritical();
+    if (paused) {
+        // 止めていた間は数えない (CloseMenu() と同じ)
+        PublishOsd(platform::OsdValue());
+        m_OsdTicks = 0;
+        m_PausedInLoop = true;
+        // コア 1 が動き出すまで待つ
+        m_pEmulator->requestPause(false);
+        const u64 t1 = CTimer::GetClockTicks64();
+        while (m_pEmulator->paused() && CTimer::GetClockTicks64() - t1 < CLOCKHZ) CoreSev();
+        m_LastPollTicks = CTimer::GetClockTicks64();
+        m_Logger.Write(FromMenu, LogNotice, "gamepad save: X68000 was paused for %u ms", (unsigned)((t1 - t0) / (CLOCKHZ / 1000)));
+    }
+    if (reset) {
+        m_Logger.Write(FromMenu, LogNotice, "gamepad save: state %d not saved (reset requested)", slot);
+        return;
+    }
+    // 断っただけなら、出ている案内 (FUK の読み出し中など) を消さない。前の保存の結果 (saved など) は、紛れないように置き換える
+    if (r.result == platform::StateSave::BUSY && MessageShown() && !m_PadSaveMsg) {
+        m_Logger.Write(FromMenu, LogNotice, "gamepad save: busy");
+        return;
+    }
+    char text[64];
+    platform::MenuText t(text, sizeof text);
+    platform::stateSaveMessage(r, slot, t);
+    m_PadSaveMsg = netMessage(text, strlen(text), platform::STATE_MESSAGE_SEC);
+}
+
+// ゲームパッドの Start と Select の順番がはっきりしなかった: 押し方を左上に出す (ほかの案内が出ていれば消さない)
+void CKernel::ServicePadHint() {
+    if (!m_PadComboHint) return;
+    m_PadComboHint = false;
+    if (InputToMenu() || (MessageShown() && !m_PadSaveMsg)) return;
+    m_PadSaveMsg = netMessage(platform::kPadComboHint, strlen(platform::kPadComboHint), platform::STATE_MESSAGE_SEC);
+}
+
+void CKernel::OpenMenu() {
+    const u64 t0 = CTimer::GetClockTicks64();
+    if (!PauseWithoutInput("menu not opened")) {
+        EnterCritical();
+        m_MenuKeys.closed(m_LastMods);
+        ClosedPadMenu();
+        m_MenuKeyHead = m_MenuKeyTail = 0;
+        m_MenuActive = false;
+        LeaveCritical();
+        return;
     }
     m_Logger.Write(FromMenu, LogNotice, "opened (X68000 paused, %u ms)",
                    (unsigned)((CTimer::GetClockTicks64() - t0) / (CLOCKHZ / 1000)));
@@ -582,7 +663,7 @@ const char* CKernel::SavePadMap(const platform::PadMap& map, int slot) {
         const platform::GamePadInput in = platform::applyPadMap(*found, m_PadRaw[s], hat0);
         u8 out = 0, events[platform::PadMenuInput::MAX_EVENTS];
         int nEvents = 0;
-        m_PadReset[s].update(in.known, in.buttons);
+        m_PadReset[s].update(in.known, in.buttons, CTimer::GetClockTicks64() / (CLOCKHZ / 1000));
         m_PadMenu[s].update(in.known, in.buttons, platform::joystickBits(in), true, out, events, nEvents);
         m_PadMenu[s].forgetHeld();
     }
@@ -642,6 +723,7 @@ void CKernel::resetMachine() {
     // リセットしてもイメージはメモリに残るので、書けなくても続ける (あとで書き直す)
     FlushDisks();
     m_pEmulator->machine().powerOn();
+    HoldPadSave();
     // hdmi_rate=auto: 動かし始めて最初のフレームを終えるまで、リセットの前の画面モードの周期を見せない。主ループの
     // 1 周の中で止めて動かし始める経路 (ゲームパッドからのリセット) でも、落ち着いた時間を数え直させる
     m_pEmulator->forgetX68kFramePeriod();
@@ -653,66 +735,165 @@ static void StatePath(CString& path, const char* drive, int slot, const char* ex
     path.Format("%s/pix68k/state%d.%s", drive, slot, ext);
 }
 
-// 書くのに失敗しても前のステートが残るよう、state<N>.new に書き終えてから置き換える
-bool CKernel::saveState(int slot, platform::MenuText& msg) {
+// X68000 を止めている間に、スロットに保存する。書くのに失敗しても前のステートが残るよう、state<N>.new に書き終えてから
+// 置き換え、上書きする前のステートを state<N>.bak に残す (platform/state_files.h)
+// ステートの置き場は、確保したら使い回す (Circle は 512KB を超えるブロックを解放しても使い回さないので、保存と読み込みのたびに
+// 確保するとメモリが減っていく)。確保したあとに、ヒープにこれだけ残す
+// (イメージのキャッシュが残す 32MB (machine_run.cpp の kHeapReserve) は、こういう確保のための分。保存のあとにも 32MB を求めると、
+// 大きなイメージをつないでいるときに保存できなくなるので、USB の確保などに要る分だけを残す)
+static const unsigned kStateKeep = 8u * 1024 * 1024;
+static const unsigned kUndoKeep = 32u * 1024 * 1024; // Undo last load の分。足りなければ、戻せないだけ
+
+platform::StateSave CKernel::SaveStateSlot(int slot) {
+    platform::StateSave out;
+    const u64 t0 = CTimer::GetClockTicks64();
     x68k::Machine& m = m_pEmulator->machine();
+    if (m.fuk()) {
+        out.result = platform::StateSave::FUK;
+        m_Logger.Write(FromMenu, LogWarning, "state %d: states cannot be saved with FUK", slot);
+        return out;
+    }
     // ステートにディスクの中身は入らないので、イメージのファイルを今の内容にしておく
-    const bool flushed = FlushDisks();
+    out.disksUnwritten = !FlushDisks();
+    const u64 t1 = CTimer::GetClockTicks64();
+    if (!MakeState(m_StateWork, kStateKeep)) {
+        out.result = platform::StateSave::NO_MEMORY;
+        m_Logger.Write(FromMenu, LogWarning, "state %d: not saved", slot);
+        return out;
+    }
+    const unsigned n = m_StateWork.size;
+    const u64 t2 = CTimer::GetClockTicks64();
+    WriteStateFile(slot, m_StateWork.data, n, out);
+    const unsigned ms = CLOCKHZ / 1000;
+    if (out.result == platform::StateSave::OK)
+        m_Logger.Write(FromMenu, LogNotice, "state saved to %s/pix68k/state%d.p68 (%u bytes; disks %u ms, state %u ms, write %u ms)",
+                       m_BootDrive, slot, n, (unsigned)((t1 - t0) / ms), (unsigned)((t2 - t1) / ms),
+                       (unsigned)((CTimer::GetClockTicks64() - t2) / ms));
+    return out;
+}
+
+bool CKernel::saveState(int slot, platform::MenuText& msg) {
+    const platform::StateSave r = SaveStateSlot(slot);
+    platform::stateSaveText(r, slot, msg);
+    return r.result == platform::StateSave::OK;
+}
+
+bool CKernel::ReserveState(StateBuffer& b, unsigned size, unsigned keep) {
+    if (size <= b.cap) return true;
+    b.size = 0;
+    // 次に少し大きくなっても確保し直さないよう、余分に取る。確保に失敗すると Circle は全体を止めるので、先に空きを見る
+    const unsigned MB = 1024 * 1024, wide = (size + size / 4 + MB - 1) / MB * MB;
+    const size_t freeBytes = CMemorySystem::Get()->GetHeapFreeSpace(HEAP_LOW);
+    const size_t room = freeBytes > keep + 4096u ? freeBytes - keep - 4096u : 0;
+    const unsigned cap = wide >= size && wide <= room ? wide : size <= room ? size : 0;
+    if (cap == 0) return false;
+    delete[] b.data;
+    b.data = new u8[cap];
+    b.cap = b.data != nullptr ? cap : 0;
+    return b.data != nullptr;
+}
+
+// いまの X68000 のステートを b に作る。X68000 を止めている間に呼ぶ
+bool CKernel::MakeState(StateBuffer& b, unsigned keep) {
+    b.size = 0;
+    x68k::Machine& m = m_pEmulator->machine();
+    if (m.fuk()) return false;
     m_pEmulator->prepareSave();
-    const size_t cap = x68k::stateSize(m);
-    u8* buf = new u8[cap];
+    const size_t need = x68k::stateSize(m);
     size_t n = 0;
-    CString path, tmp;
-    StatePath(path, m_BootDrive, slot);
-    StatePath(tmp, m_BootDrive, slot, "new");
-    bool ok = buf != nullptr && x68k::saveState(m, buf, cap, n);
-    // USB メモリでは、書いたあとも空きが残るときだけ書く (CKernel::CanWriteNewFile()。足りなければ FR_DENIED で、
-    // 前のステートは残る)
-    bool unknown = false;
-    FRESULT r = ok ? WriteFileReplacing(path, tmp, buf, (unsigned)n, &unknown) : FR_NOT_ENOUGH_CORE;
-    delete[] buf;
-    if (r != FR_OK) {
-        m_Logger.Write(FromMenu, LogWarning, "%s: cannot save the state (FRESULT %d, %u bytes)", (const char*)path,
-                       (int)r, (unsigned)cap);
-        if (unknown) msg.add(platform::SAVE_UNKNOWN_TEXT);
-        else msg.add("cannot save state ").add((long)slot);
+    if (need > 0x7fffffffu || !ReserveState(b, (unsigned)need, keep) || !x68k::saveState(m, b.data, b.cap, n)) {
+        m_Logger.Write(FromMenu, LogWarning, "cannot make a state in memory (%u bytes)", (unsigned)need);
         return false;
     }
-    m_Logger.Write(FromMenu, LogNotice, "state saved to %s (%u bytes)", (const char*)path, (unsigned)n);
-    msg.add("state ").add((long)slot).add(" saved");
-    if (!flushed) msg.add("; disks not written");
+    b.size = (unsigned)n;
     return true;
 }
 
+// ステートのファイルを m_StateWork に読む
+FRESULT CKernel::ReadStateFile(const char* path) {
+    m_StateWork.size = 0;
+    FIL f;
+    FRESULT r = f_open(&f, path, FA_READ | FA_OPEN_EXISTING);
+    if (r != FR_OK) return r;
+    const FSIZE_t size = f_size(&f);
+    UINT got = 0;
+    if (size == 0 || size > 0x7fffffffu) r = FR_INT_ERR;
+    else if (!ReserveState(m_StateWork, (unsigned)size, kStateKeep)) r = FR_NOT_ENOUGH_CORE;
+    else if ((r = f_read(&f, m_StateWork.data, (UINT)size, &got)) == FR_OK && got != size) r = FR_INT_ERR;
+    f_close(&f);
+    if (r == FR_OK) m_StateWork.size = (unsigned)size;
+    return r;
+}
+
 bool CKernel::loadState(int slot, platform::MenuText& msg) {
-    CString path, tmp;
-    StatePath(path, m_BootDrive, slot);
-    StatePath(tmp, m_BootDrive, slot, "new");
-    unsigned size = 0;
-    u8* data = nullptr;
-    // 置き換えの途中で止まったときは .new だけが残っている (.p68 がないときだけ .new を読む)
-    const platform::ReadFrom<FRESULT> from = ReadWithFallback(path, tmp, data, size);
-    const FRESULT r = from.result;
-    if (from.usedTmp) path = tmp;
-    if (r != FR_OK || data == nullptr) {
+    // 置き換えの途中で止まったときは .new だけが、控えとの入れ替えの途中で止まったときは .swp だけが残っている
+    // (platform/state_files.h。前の名前がないときだけ、次を読む)
+    CString path;
+    FRESULT r = FR_NO_FILE;
+    static const char* const kExt[] = {"p68", "new", "swp"};
+    for (const char* ext : kExt) {
+        StatePath(path, m_BootDrive, slot, ext);
+        r = ReadStateFile(path);
+        if (r != FR_NO_FILE && r != FR_NO_PATH) break;
+    }
+    if (r != FR_OK) {
         if (r == FR_NO_FILE || r == FR_NO_PATH) msg.add("no state ").add((long)slot);
+        else if (r == FR_NOT_ENOUGH_CORE) msg.add("not enough memory for state ").add((long)slot);
         else msg.add("cannot read state ").add((long)slot);
-        delete[] data;
         return false;
     }
+    // 読めると分かってから、Undo last load の分を替える (読めなければ、前の分を残す)
     const char* error = nullptr;
-    const bool ok = x68k::loadState(m_pEmulator->machine(), data, size, error);
-    const bool scsiViewUnknown = ok && x68k::stateScsiViewUnknown(m_pEmulator->machine(), data);
-    delete[] data;
-    if (!ok) {
+    if (!x68k::checkState(m_pEmulator->machine(), m_StateWork.data, m_StateWork.size, error)) {
         m_Logger.Write(FromMenu, LogWarning, "%s: not loaded: %s", (const char*)path, error ? error : "?");
         msg.add(error ? error : "cannot load state");
         return false;
     }
+    // 読み込む前の X68000 を覚えておく。メモリが足りなければ、覚えずに読み込んで知らせる
+    const u64 t0 = CTimer::GetClockTicks64();
+    const bool undo = MakeState(m_StateUndo, kUndoKeep);
+    if (undo)
+        m_Logger.Write(FromMenu, LogNotice, "kept the running X68000 for Undo last load (%u bytes, %u ms)", m_StateUndo.size,
+                       (unsigned)((CTimer::GetClockTicks64() - t0) / (CLOCKHZ / 1000)));
+    if (!ApplyState(m_StateWork, path, msg)) return false;
+    msg.add("state ").add((long)slot).add(undo ? " loaded" : " loaded; no memory for undo");
+    if (!undo) m_PadSaveMsg = netMessage(platform::kNoLoadUndo, strlen(platform::kNoLoadUndo), platform::STATE_MESSAGE_SEC);
+    return true;
+}
+
+bool CKernel::undoLoad(platform::MenuText& msg) {
+    if (m_StateUndo.size == 0) {
+        msg.add("no load to undo");
+        return false;
+    }
+    const char* error = nullptr;
+    if (!x68k::checkState(m_pEmulator->machine(), m_StateUndo.data, m_StateUndo.size, error)) {
+        msg.add(error ? error : "cannot load state");
+        return false;
+    }
+    MakeState(m_StateWork, kStateKeep); // もう一度選べば、戻す前に戻る (作れなければ、戻すだけ)
+    if (!ApplyState(m_StateUndo, "memory (undo last load)", msg)) return false;
+    const StateBuffer t = m_StateUndo;
+    m_StateUndo = m_StateWork;
+    m_StateWork = t;
+    msg.add("load undone");
+    return true;
+}
+
+// b は x68k::checkState() で確かめてあること
+bool CKernel::ApplyState(const StateBuffer& b, const char* path, platform::MenuText& msg) {
+    const char* error = nullptr;
+    const bool ok = x68k::loadCheckedState(m_pEmulator->machine(), b.data, b.size, error);
+    if (!ok) {
+        m_Logger.Write(FromMenu, LogWarning, "%s: not loaded: %s", path, error ? error : "?");
+        msg.add(error ? error : "cannot load state");
+        return false;
+    }
+    const bool scsiViewUnknown = x68k::stateScsiViewUnknown(m_pEmulator->machine(), b.data);
     m_pEmulator->resyncAfterLoad();
-    m_Logger.Write(FromMenu, LogNotice, "state loaded from %s", (const char*)path);
+    HoldPadSave();
+    m_Logger.Write(FromMenu, LogNotice, "state loaded from %s", path);
     if (scsiViewUnknown) m_Logger.Write(FromMenu, LogNotice, "%s%s", x68k::STATE_SCSI_VIEW_NOTE, x68k::STATE_SCSI_VIEW_HINT);
-    msg.add("state ").add((long)slot).add(" loaded");
     return true;
 }
 

@@ -1,5 +1,7 @@
 // src/platform/cyber_usb.h のテスト: USB の CYBER STICK (XE1AJ-USB) のレポートから、サイバースティックの軸とボタン、
 // ふつうのジョイスティックのビットを作る。レポートの値は、Raspberry Pi 3 の Linux につないだ実物から取ったもの (#591)
+#include <initializer_list>
+
 #include "platform/cyber_usb.h"
 #include "test_check.h"
 
@@ -81,7 +83,7 @@ void testAnalogAxes() {
     CHECK_EQ(st.ch[2], 0x80);
 }
 
-// 実物がまれに送る、中身の違うレポートは捨てる (START + SELECT が立っているので、渡すとリセットになる)
+// 実物がまれに送る、中身の違うレポートは捨てる (START と SELECT が立っているので、渡すとリセットか保存になる)
 void testInvalidReport() {
     printf("invalid report\n");
     static const uint8_t odd[7] = {0xc0, 0x46, 0x0b, 0x17, 0x80, 0xff, 0xff};
@@ -93,6 +95,37 @@ void testInvalidReport() {
     const CyberUsbReport i = fromRaw(idle);
     CHECK_EQ(platform::cyberUsbReportValid(i.buttons, i.hat), true);
     CHECK_EQ(platform::cyberUsbReportValid(0xff, 8), true); // A〜START を全部押している
+}
+
+// 中身の違うレポートが 1 回混ざっても、保存にもリセットにもならない (ベアメタル版の CKernel::HandlePadState() と同じ順番:
+// 使ってよいレポートだけを判定に渡す)。START か SELECT だけを押しているときも、何も押していないときも
+void testInvalidReportCombo() {
+    printf("invalid report and Start / Select\n");
+    typedef platform::PadResetCombo C;
+    static const uint8_t odd[7] = {0xc0, 0x46, 0x0b, 0x17, 0x80, 0xff, 0xff};
+    for (const uint8_t held : {0x00, 0x40, 0x80}) { // なし、SELECT、START
+        C combo;
+        const uint8_t raw[7] = {held, 0x00, 0x08, 0x86, 0x7b, 0x80, 0x7c};
+        static const uint8_t idle[7] = {0x00, 0x00, 0x08, 0x86, 0x7b, 0x80, 0x7c};
+        auto feed = [&](const uint8_t* bytes, uint64_t ms) {
+            const CyberUsbReport r = fromRaw(bytes);
+            if (!platform::cyberUsbReportValid(r.buttons, r.hat)) return C::NONE; // 捨てる
+            const platform::GamePadInput in = platform::cyberUsbPadInput(r);
+            return combo.update(in.known, in.buttons, ms);
+        };
+        CHECK_EQ(feed(idle, 0), C::NONE);
+        CHECK_EQ(feed(raw, 10), C::NONE);
+        CHECK_EQ(feed(odd, 500), C::NONE);
+        CHECK_EQ(feed(raw, 510), C::NONE);
+        // そのあとの操作には影響しない
+        const uint8_t both[7] = {0xc0, 0x00, 0x08, 0x86, 0x7b, 0x80, 0x7c};
+        CHECK_EQ(feed(both, 520), held == 0x40 ? C::SAVE : held == 0x80 ? C::RESET : C::UNCLEAR);
+    }
+    // 捨てる目印のない形で両方が一度に立っても、何も押していなければ、どちらにもならない
+    C combo;
+    combo.update(true, 0, 0);
+    CHECK_EQ(combo.update(true, C::START_BITS | C::SELECT_BITS, 1000), C::UNCLEAR);
+    CHECK_EQ(combo.update(true, 0, 1010), C::NONE);
 }
 
 // スティックの遊び (cyber_usb_deadzone=)。既定 12% は中央から 15 段まで $80。外は端が端のままになるよう伸ばす
@@ -192,12 +225,20 @@ void testDigital() {
     r.buttons = (1u << 2) | (1u << 3);
     CHECK_EQ(platform::joystickBits(platform::cyberUsbPadInput(r)), 0);
     CHECK_EQ(platform::joystickTurboBits(platform::cyberUsbPadInput(r)), 0);
-    // START と SELECT は、Start + Select (リセット) の判定に入る
+    // START と SELECT は、リセットと保存の判定に入る
     r.buttons = (1u << 6) | (1u << 7);
     const platform::GamePadInput in = platform::cyberUsbPadInput(r);
     platform::PadResetCombo combo;
-    CHECK_EQ(combo.update(in.known, 0), false);
-    CHECK_EQ(combo.update(in.known, in.buttons), true);
+    CHECK_EQ(combo.update(in.known, 0, 0), platform::PadResetCombo::NONE);
+    CHECK_EQ(combo.update(in.known, in.buttons, 10), platform::PadResetCombo::UNCLEAR);
+    CHECK_EQ(combo.update(in.known, 0, 20), platform::PadResetCombo::NONE);
+    r.buttons = 1u << 6; // SELECT が先
+    CHECK_EQ(combo.update(true, platform::cyberUsbPadInput(r).buttons, 30), platform::PadResetCombo::NONE);
+    CHECK_EQ(combo.update(in.known, in.buttons, 80), platform::PadResetCombo::SAVE);
+    CHECK_EQ(combo.update(in.known, 0, 90), platform::PadResetCombo::NONE);
+    r.buttons = 1u << 7; // START が先
+    CHECK_EQ(combo.update(true, platform::cyberUsbPadInput(r).buttons, 100), platform::PadResetCombo::NONE);
+    CHECK_EQ(combo.update(in.known, in.buttons, 150), platform::PadResetCombo::RESET);
 }
 
 // 本体の MODE スイッチを DIGITAL にしたとき: USB はつなぎ直されず、軸が 0 / 128 / 255 の 3 つの値になる (実物の記録)。
@@ -267,6 +308,7 @@ int main() {
     testAnalogButtons();
     testAnalogAxes();
     testInvalidReport();
+    testInvalidReportCombo();
     testDeadzone();
     testSdlAxis();
     testDigital();

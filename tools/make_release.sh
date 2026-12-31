@@ -361,7 +361,7 @@ for e in $LIST; do
   [ -n "$ok" ] || BAD="$BAD $e"
   lower=$(echo "$e" | tr 'A-Z' 'a-z')
   case $lower in
-    *iplrom*|*cgrom*|*scsiexrom*|*scsiinrom*|*rom30*|*sram*|*.rom|*.sf2|*.sf3|*.xdf|*.dim|*.d88|*.hdm|*.2hd|*.hdf|*.hds|*.iso|*.cue|*.p68|*control*|*pcm*|*.wav|*brcmfmac*|*.clm_blob|*wifi.cfg*|*wpa_supplicant.conf*|*.hcd|*bt_keys*)
+    *iplrom*|*cgrom*|*scsiexrom*|*scsiinrom*|*rom30*|*sram*|*.rom|*.sf2|*.sf3|*.xdf|*.dim|*.d88|*.hdm|*.2hd|*.hdf|*.hds|*.iso|*.cue|*.p68|state[0-9].*|*/state[0-9].*|*control*|*pcm*|*.wav|*brcmfmac*|*.clm_blob|*wifi.cfg*|*wpa_supplicant.conf*|*.hcd|*bt_keys*)
       BAD="$BAD $e" ;;
     *.dat) case $lower in fixup*.dat) ;; *) BAD="$BAD $e" ;; esac ;;
   esac

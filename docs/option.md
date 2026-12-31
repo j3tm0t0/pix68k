@@ -41,7 +41,7 @@ pix68k [-r ROM のディレクトリ] [-0 FD0] [-1 FD1] [-h HDF] [その他]
 | `--cd FILE` | `cd` | CD-ROM のイメージ (ISO、または CUE シートと BIN / WAV) を SCSI の CD-ROM 装置としてつなぐ (読み出しだけ)。つなぐ先は `--sc` と同じ。CUE のオーディオのトラックは PLAY AUDIO で再生できる |
 | `--cd-id N` | `cd_id` | `--cd` の SCSI ID (0〜6、既定 6) |
 | `--image-dir DIR` | - | メニューでディスクのイメージを選ぶディレクトリ (既定は `--config` のディレクトリ、なければ `~/.cache/pix68k/disk`) |
-| `--state-dir DIR` | - | ステートのファイル (`state0.p68`〜`state9.p68`) の場所 (既定 `~/.cache/pix68k`) |
+| `--state-dir DIR` | - | ステートのファイル (`state0.p68`〜`state9.p68` と、上書きする前の控え `state0.bak`〜`state9.bak`) の場所 (既定 `~/.cache/pix68k`) |
 | `--fuk SPEC` | `fuk` | FUK (USB でつなぐ実物の FDC と FDD) を内蔵の FDC の代わりに使う。`on` で Linux のポートの名前から探し、`PORT_A,PORT_B` でシリアルポートの名前を指定。使っている間は `-0` / `-1` のイメージを使わず、ステートは保存できない ([fuk.md](fuk.md)) |
 | `--fuk-lead US` | `fuk_lead` | FUK から読んだデータを X68000 に渡し始めるまでの時間 (マイクロ秒、0〜200000。既定の 0 は自動。[fuk.md](fuk.md)) |
 | `--fuk-read N FILE` | - | FUK のドライブ N (0〜3) のディスク (2HD) を XDF の FILE に読み出して終わる (`--fuk` も要る。ディスクには書かない。FILE があれば上書きしない) |
@@ -116,6 +116,7 @@ SRAM を保存しない場合 (どれも警告を出す):
 | `--fullscreen` | - | 枠なしのフルスクリーンで起動する。動いている間は Alt + Enter (Mac は option + return) で切り替える (下の「フルスクリーン」) |
 | `--video-scale S` | `video_scale` | X68000 の画面の拡大の仕方。`off`、`integer`、`aspect` (既定)、`full` ([README の「画面の出し方」](../README.md#画面の出し方-video_scalevideo_filter)) |
 | `--video-filter F` | `video_filter` | ブラウン管のように見せる効果。`scanline`、`curve`、`mask` を `,` でつなぐか、`arcade_crt` (Mac の Apple シリコンだけ。[video.md](video.md))。`none` (既定) で効果なし。モニタの枠 (`cz-600de`、`cz-600db`) はベアメタル版だけ |
+| `--arcade-crt-glow G` | `arcade_crt_glow` | `video_filter=arcade_crt` の、明るい所のまわりに広がる光の強さ。`normal` (既定)、`strong` ([video.md](video.md)) |
 | `--scale-up F` | `scale_up` | 拡大して出すときの補間。`nearest`、`linear`、`sharp` (既定) |
 | `--scale-down F` | `scale_down` | 縮小して出すときの補間。`nearest`、`linear`、`area` (既定) |
 | `--osd M` | `osd` | 画面の右上の数字 (fps、速さなど)。`on` (既定) は X68000 の画面の外の余白に入るときだけ出し、`fps` は余白がなければ重ねて出す。`off` は出さない |
@@ -194,7 +195,7 @@ SRAM を保存しない場合 (どれも警告を出す):
 | Sound mixer | `vol_*` | ミキサーのページを開く |
 | USB audio | `usb_audio` | USB DAC に音を出す (ベアメタル版の Raspberry Pi 4 / 400 / 5 だけ) |
 | OSD | `osd` | 画面の右上の数字。`off`、`on`、`fps` |
-| State slot、Save state、Load state | - | ステートの保存と読み込み (スロット 0〜9) |
+| Load state、Save state、State slot | - | ステートの保存と読み込み (スロット 0〜9) |
 | Reset | - | X68000 をリセットする |
 | Save settings | - | 設定ファイルに保存する |
 | Boot profile | - | 起動の組み合わせを選んで再起動する。ホスト版では、`--config` のディレクトリに `pix68k-NAME.cfg` があるときに出る。`--profile` をその組み合わせに替えて起動し直すので、ほかのコマンドラインの指定は組み合わせより優先する。設定は保存しない (残すなら、先に Save settings) |
@@ -233,6 +234,7 @@ SRAM を保存しない場合 (どれも警告を出す):
 | `--message-dump FILE` | `--message` の字の絵 (1 倍) を PPM で書き出す |
 | `--press KEYS` | `--press-after` 回 (既定 60) 回ってから、KEYS (コンマで区切ったキーの名前か usage の 16 進。例 `menu,down,enter`) を 2 回に 1 つずつ押して離す。`shift+` か `alt+` を前に付けると、左 Shift か左 Alt を押しながら押す |
 | `--press-after N` | `--press` を始めるまでの回数 |
+| `--pad-press LIST` | 仮想のゲームパッドをつなぎ、LIST (コンマで区切った `回:ボタン`) のとおりに押す。その回から、書いたボタン (`back`、`start`、`a`、`up`、`down` を `+` でつなぐ。`-` は全部離す) だけを押したままにする。例 `200:back,240:back+start,250:-` (SDL 2.0.14 から) |
 | `--hold-key U:N` | N 回めから、usage が U (16 進) のキーを押したままにする (`e3` は OPT.1) |
 | `--cyber-test P:Y,X,T,B` | サイバースティックにしたポート P (1 か 2) の軸 (0〜255) とボタン (16 進) を、この値に固定する |
 

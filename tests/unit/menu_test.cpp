@@ -86,7 +86,19 @@ public:
     bool loadState(int slot, MenuText& msg) override {
         loads++;
         lastSlot = slot;
+        if (loadsOk) return true;
         msg.add("version mismatch");
+        return false;
+    }
+    bool loadsOk = false;
+    int swaps = 0, looks = 0;
+    unsigned slotFiles[10] = {}; // 0 なら分からない
+    unsigned stateFiles(int slot) override { return looks++, slotFiles[slot]; }
+    bool swapState(int slot, MenuText& msg) override {
+        swaps++;
+        lastSlot = slot;
+        if (slotFiles[slot] & STATE_BACKUP) return true;
+        msg.add("no backup");
         return false;
     }
     bool saveSettings(const Settings& s, MenuText& msg) override {
@@ -1099,6 +1111,52 @@ void testResample() {
     CHECK_EQ(host.down, (int)RESAMPLE_NEAREST);
     CHECK_EQ(host.calls, 3);
     // 保存していないので、閉じる前に尋ねる
+    m.key(mk::ESC);
+    m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), true);
+}
+
+// arcade_crt_glow= (CRT glow)。Arcade CRT が on のときだけ、そのすぐ下に出す。変えたらすぐに知らせ、保存していなければ尋ねる
+void testArcadeGlow() {
+    printf("arcade crt glow\n");
+    using namespace platform;
+    struct GlowHost : FakeHost {
+        int glow = -1, calls = 0;
+        bool hasVideo() const override { return true; }
+        bool hasArcadeCrt() const override { return true; }
+        void arcadeGlowChanged(int g) override {
+            glow = g;
+            calls++;
+        }
+    } host;
+    Menu m(host);
+    Settings s;
+    char buf[64];
+    m.open(s, s);
+    if (!moveTo(m, "Display")) return;
+    m.key(mk::ENTER);
+    if (!moveTo(m, PIX68K_ARCADE_CRT_LABEL)) return;
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(m.currentLabel(), "Back"), 0); // off の間は出さない
+    m.key(mk::UP);
+    m.key(mk::RIGHT);
+    CHECK_EQ(strcmp(m.currentLabel(), PIX68K_ARCADE_CRT_LABEL), 0);
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(m.currentLabel(), "CRT glow"), 0);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "normal"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "strong"), 0);
+    CHECK_EQ(host.glow, (int)ARCADE_GLOW_STRONG);
+    m.key(mk::RIGHT); // 最後の値の次は最初
+    CHECK_EQ(host.glow, (int)ARCADE_GLOW_NORMAL);
+    m.key(mk::LEFT);
+    CHECK_EQ(host.glow, (int)ARCADE_GLOW_STRONG);
+    CHECK_EQ(host.calls, 3);
+    // Arcade CRT を off に戻しても値は残る。glow だけが違っていても、閉じる前に尋ねる
+    m.key(mk::UP);
+    m.key(mk::RIGHT);
+    CHECK_EQ(m.pending().videoFilter, (int)CRT_OFF);
+    CHECK_EQ(m.pending().arcadeGlow, (int)ARCADE_GLOW_STRONG);
     m.key(mk::ESC);
     m.key(mk::ESC);
     CHECK_EQ(m.inLeavePrompt(), true);
@@ -4561,11 +4619,134 @@ void testPaintNameEditor() {
     }
 }
 
+// State のページの Load state (#788)
+void testLoadState() {
+    printf("load state row\n");
+    struct Host : PagedHost {
+        uint64_t now = 0;
+        bool dated = false, undo = false;
+        int undos = 0;
+        uint64_t clockMs() override { return now; }
+        bool stateTime(int, MenuTime& t) override {
+            t = {2026, 1, 2, 3, 4};
+            return dated;
+        }
+        bool hasLoadUndo() override { return undo; }
+        bool undoLoad(MenuText&) override { return undos++, undo; }
+    };
+    static Menu::View v;
+    const unsigned KNOWN = MenuHost::STATE_KNOWN, USED = KNOWN | MenuHost::STATE_USED;
+    const auto openState = [](Menu& m) {
+        pagedOpen(m);
+        moveTo(m, "State");
+        m.key(mk::ENTER);
+    };
+    const auto row = [](Menu& m, int item) -> const Menu::ViewRow& {
+        m.buildView(v);
+        for (int i = 0; i < v.count; i++)
+            if (v.rows[i].item == item) return v.rows[i];
+        failures++;
+        return v.rows[0];
+    };
+    {
+        Host h;
+        Menu m(h);
+        h.now = 1000;
+        h.slotFiles[0] = KNOWN;
+        pagedOpen(m);
+        m.buildView(v);
+        for (int i = 0; i < v.count; i++) CHECK_EQ(v.rows[i].item == Menu::I_LOAD_STATE, false); // 最初のページにはない
+        moveTo(m, "State");
+        m.key(mk::ENTER);
+        CHECK_EQ(strcmp(m.currentLabel(), "Save state"), 0); // 空のスロット
+        m.buildView(v);
+        CHECK_EQ(v.rows[0].item, Menu::I_LOAD_STATE); // 一番上
+        CHECK_EQ(v.rows[0].dim, true);
+        CHECK_EQ(strcmp(v.rows[0].value, "0 (empty)"), 0);
+        m.key(mk::UP); // 空: 決定しても何も起きない
+        CHECK_EQ(strcmp(m.currentLabel(), "Load state"), 0);
+        for (h.now = 5000; h.now < 9000; h.now += 1000) m.key(mk::ENTER);
+        CHECK_EQ(h.loads, 0);
+        CHECK_EQ(m.isOpen(), 1);
+        m.buildView(v);
+        CHECK_EQ(v.status[0], 0);
+        m.key(mk::SCROLL_LOCK);
+        h.slotFiles[0] = USED;
+        openState(m);
+        CHECK_EQ(row(m, Menu::I_LOAD_STATE).dim, false);
+        CHECK_EQ(strcmp(row(m, Menu::I_LOAD_STATE).value, "0 (saved)"), 0); // 日時が分からない
+        m.key(mk::SCROLL_LOCK);
+        h.dated = true;
+        openState(m);
+        CHECK_EQ(strcmp(row(m, Menu::I_LOAD_STATE).value, "0 (2026-01-02 03:04)"), 0);
+        m.key(mk::SCROLL_LOCK);
+        h.slotFiles[0] = 0; // SD カードを読めず分からない: 選べる
+        openState(m);
+        CHECK_EQ(row(m, Menu::I_LOAD_STATE).dim, false);
+        CHECK_EQ(strcmp(m.currentLabel(), "Load state"), 0);
+    }
+    // State のページに入る前からの連打では、止まるまで読み込まない
+    {
+        Host h;
+        Menu m(h);
+        h.slotFiles[0] = USED;
+        h.loadsOk = true;
+        h.now = 1000;
+        openState(m);
+        CHECK_EQ(strcmp(m.currentLabel(), "Load state"), 0);
+        for (int i = 0; i < 20; i++) {
+            h.now += i % 2 ? 100 : 299;
+            m.key(mk::ENTER);
+        }
+        CHECK_EQ(h.loads, 0);
+        CHECK_EQ(m.isOpen(), 1);
+        h.now += 300;
+        m.key(mk::ENTER);
+        CHECK_EQ(h.loads, 1);
+        CHECK_EQ(m.isOpen(), 0);
+        // 描くのに時間がかかったら、入ってはじめて描き終えたときから数える。そのあと描き直しても、数え直さない
+        openState(m);
+        h.now += 500;
+        m.drawn();
+        m.key(mk::ENTER);
+        CHECK_EQ(h.loads, 1);
+        h.now += 299;
+        m.drawn();
+        h.now += 1;
+        m.key(mk::ENTER);
+        CHECK_EQ(h.loads, 2);
+    }
+    // Undo last load: 読み込んでいなければ暗い。戻したら閉じる
+    {
+        Host h;
+        Menu m(h);
+        h.slotFiles[0] = USED;
+        openState(m);
+        static const int kOrder[] = {Menu::I_LOAD_STATE, Menu::I_SAVE_STATE, Menu::I_SLOT, Menu::I_UNDO_LOAD, Menu::I_SWAP_STATE, Menu::I_PAGE_BACK};
+        m.buildView(v);
+        CHECK_EQ(v.count, 6);
+        for (int i = 0; i < 6; i++) CHECK_EQ(v.rows[i].item, kOrder[i]);
+        CHECK_EQ(row(m, Menu::I_UNDO_LOAD).dim, true);
+        CHECK_EQ(row(m, Menu::I_SWAP_STATE).dim, true);
+        moveTo(m, "Undo last load");
+        m.key(mk::ENTER);
+        CHECK_EQ(m.isOpen(), 1);
+        h.undo = true;
+        CHECK_EQ(row(m, Menu::I_UNDO_LOAD).dim, false);
+        m.key(mk::ENTER);
+        CHECK_EQ(h.undos, 2);
+        CHECK_EQ(m.isOpen(), 0);
+    }
+}
+
 // 行を覚える、頭文字での移動、数字でのスロットの選択
 void testPaged() {
     PagedHost host;
     Menu m(host);
     const auto at = [&m](const char* label) { return strcmp(m.currentLabel(), label) == 0; };
+    const unsigned KNOWN = MenuHost::STATE_KNOWN, USED = KNOWN | MenuHost::STATE_USED;
+    host.loadsOk = true;
+    for (unsigned& f : host.slotFiles) f = KNOWN;
     pagedOpen(m);
     CHECK_EQ(at("FD0"), 1);
     m.key(0x16); // S
@@ -4581,7 +4762,7 @@ void testPaged() {
     m.key(0x1d); // Z で始まる項目はない
     CHECK_EQ(at("State"), 1);
     m.key(mk::ENTER);
-    CHECK_EQ(at("Save state"), 1);
+    CHECK_EQ(at("Save state"), 1); // 空のスロット: 保存から
     m.key(0x22); // 5
     m.key(mk::ENTER);
     CHECK_EQ(host.saves, 1);
@@ -4589,31 +4770,74 @@ void testPaged() {
     CHECK_EQ(m.isOpen(), 1);
     m.key(mk::SCROLL_LOCK);
     CHECK_EQ(m.isOpen(), 0);
-    // 開き直すと State、Save state から始まる。スロットは 5 のまま
+    // 開き直すと、前に選んだ State から。ステートがあれば、State のページは Load state から。スロットは 5 のまま
+    host.slotFiles[5] = USED;
     pagedOpen(m);
     CHECK_EQ(at("State"), 1);
     m.key(mk::ENTER);
-    CHECK_EQ(at("Save state"), 1);
-    m.key(mk::DOWN);
+    CHECK_EQ(at("Load state"), 1);
     m.key(mk::ENTER);
     CHECK_EQ(host.loads, 1);
     CHECK_EQ(host.lastSlot, 5);
-    // State のページは、読み込んだあとも、Load state や State slot に置いたまま戻ったり閉じたりしたあとも、Save state から始める
+    CHECK_EQ(m.isOpen(), 0);
     pagedOpen(m);
     CHECK_EQ(at("State"), 1);
     m.key(mk::ENTER);
+    CHECK_EQ(at("Load state"), 1);
+    m.key(mk::DOWN);
     CHECK_EQ(at("Save state"), 1);
-    for (const char* leave : {"Load state", "State slot"})
-        for (uint8_t key : {mk::ESC, mk::SCROLL_LOCK}) {
-            CHECK_EQ(moveTo(m, leave), true);
-            m.key(key);
-            if (!m.isOpen()) pagedOpen(m);
-            CHECK_EQ(at("State"), 1);
-            m.key(mk::ENTER);
-            CHECK_EQ(at("Save state"), 1);
-        }
-    m.key(mk::SCROLL_LOCK);
-    CHECK_EQ(host.loads, 1);
+    m.key(mk::ESC);
+    CHECK_EQ(at("State"), 1); // 開いている間は、元の行に戻る
+    m.key(mk::ENTER);
+    CHECK_EQ(at("Load state"), 1);
+    m.key(mk::ENTER);
+    CHECK_EQ(host.loads, 2);
+    CHECK_EQ(m.isOpen(), 0);
+    testLoadState();
+    for (unsigned& f : host.slotFiles) f = KNOWN;
+    // スロットの中身と控え (#788)。上下左右と Enter だけで、スロットを選び、保存し、上書きする前に戻せる
+    {
+        PagedHost h;
+        Menu s(h);
+        char val[64];
+        h.slotFiles[0] = MenuHost::STATE_KNOWN | MenuHost::STATE_USED;
+        h.slotFiles[1] = MenuHost::STATE_KNOWN;
+        h.slotFiles[2] = 7;
+        pagedOpen(s);
+        moveTo(s, "State");
+        CHECK_EQ(h.looks, 0); // State のページを開くまで SD カードを読まない
+        s.key(mk::ENTER);
+        CHECK_EQ(h.looks, 1);
+        CHECK_EQ(strcmp(s.currentLabel(), "Load state"), 0);
+        s.key(mk::DOWN);
+        s.key(mk::DOWN);
+        CHECK_EQ(strcmp(s.currentLabel(), "State slot"), 0);
+        CHECK_EQ(strcmp(s.currentValue(val, sizeof val), "0 (saved)"), 0);
+        s.key(mk::RIGHT);
+        CHECK_EQ(strcmp(s.currentValue(val, sizeof val), "1 (empty)"), 0);
+        s.key(mk::DOWN);
+        s.key(mk::DOWN);
+        CHECK_EQ(strcmp(s.currentLabel(), "Undo last save"), 0);
+        CHECK_EQ(strcmp(s.currentValue(val, sizeof val), "(no backup)"), 0);
+        s.key(mk::ENTER);
+        CHECK_EQ(h.swaps, 1);
+        CHECK_EQ(strcmp(s.status(), "no backup"), 0);
+        s.key(0x1f); // 2
+        CHECK_EQ(strcmp(s.currentLabel(), "Undo last save"), 0);
+        CHECK_EQ(strcmp(s.currentValue(val, sizeof val), "backup"), 0);
+        s.key(mk::ENTER);
+        CHECK_EQ(h.swaps, 2);
+        CHECK_EQ(h.lastSlot, 2);
+        CHECK_EQ(strcmp(s.status(), "swapped with the backup"), 0);
+        CHECK_EQ(s.isOpen(), 1);
+        // 中身のあるスロットへの保存でも尋ねない (Enter 1 回)。保存したら中身を見直す
+        moveTo(s, "Save state");
+        const int before = h.looks;
+        s.key(mk::ENTER);
+        CHECK_EQ(h.saves, 1);
+        CHECK_EQ(h.looks, before + 1);
+        s.key(mk::SCROLL_LOCK);
+    }
     // 覚えた項目が、次に開いたときにない: 先頭から (Clock は 68030 では出ない)
     pagedOpen(m);
     moveTo(m, "System");
@@ -5416,6 +5640,7 @@ int main() {
     testFitPages();
     testScale();
     testResample();
+    testArcadeGlow();
     testMixer();
     testSoundWindow();
     testOsdSound();
