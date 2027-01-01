@@ -177,7 +177,7 @@ inline bool isCommonSettingKey(const char* key) {
                                           "net_allow", "net_token", "wifi", "syslog",           "keyboard",   "cursor_numpad", "hat",       "pad_log",
                                           "video_filter", "arcade_crt_glow", "video_scale", "scale_up", "scale_down", "osd",       "osd_bars",    "usb_audio",   "vsync_lock",  "hdmi_rate", "hdmi_mode", "render_core", "sound_core",
                                           "midi_uart", "midi_uart_family", "midi_usb_device", "midi_usb_cable", "midi_sync", "midi_delay", "write_back", "boot_warn", "experimental_usb_fdd_write",
-                                          "sram",      "sram_dir",
+                                          "sram",      "sram_dir", "joy_menu_ok",
                                           "profile_wait", "mdns", "bluetooth", "vnc",
                                           // 前の書き方 (v0.1.0 の scale= と scanline= は読み替え、crt= は知らせて無視する)。
                                           // pix68k.cfg に残っていても受け継ぐ

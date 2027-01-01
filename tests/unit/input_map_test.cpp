@@ -702,6 +702,12 @@ void testPadResetCombo() {
 void testPadMenuInput() {
     printf("gamepad settings menu\n");
     namespace mk = platform::menu_key;
+    // joy_menu_ok=cross: ○ の決定は戻るに、× の戻るは決定になる。△ と □ の分 (○ と × を押していない) は変わらない
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::ENTER, true, false), mk::ESC);
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::ESC, false, true), mk::ENTER);
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::ENTER, false, false), mk::ENTER);
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::ESC, false, false), mk::ESC);
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::UP, true, true), mk::UP);
     typedef platform::PadMenuInput P;
     const unsigned HOME = 1u << 0, SELECT = 1u << 11, MINUS = 1u << 20;
     const uint8_t U = InputSink::JOY_UP, D = InputSink::JOY_DOWN, R = InputSink::JOY_RIGHT, A = InputSink::JOY_A,

@@ -57,7 +57,7 @@ inline MenuIcon menuIconFor(int item) {
     case M::I_RAM: case M::I_HIGH_MEM: case M::I_LOCAL_MEM: case M::I_SPRITE_RAM: return MenuIcon::MEMORY;
     case M::I_MAX_SPEED: return MenuIcon::SPEED;
     case M::I_JOYSTICK: case M::I_JOY1: case M::I_JOY2: case M::I_PAD_SETUP: return MenuIcon::JOYSTICK;
-    case M::I_CYBER_SWAP: case M::I_CYBER_INVERT_Y: case M::I_CURSOR_NUMPAD: return MenuIcon::SWAP;
+    case M::I_CYBER_SWAP: case M::I_CYBER_INVERT_Y: case M::I_CURSOR_NUMPAD: case M::I_JOY_MENU_OK: return MenuIcon::SWAP;
     case M::I_BOARDS: case M::I_FPU_BOARD: case M::I_MERCURY: case M::I_NEPTUNE: case M::I_MIDI: return MenuIcon::BOARD;
     case M::I_DISPLAY: case M::I_SCALE: case M::I_SCALE_UP: case M::I_SCALE_DOWN: return MenuIcon::MONITOR;
     case M::I_SCANLINE: return MenuIcon::SCANLINE;
@@ -707,8 +707,9 @@ private:
     void hints(const Menu::View& v, int x, int y, int h, int right) {
         const bool items = v.kind == Menu::View::ITEMS, name = v.kind == Menu::View::NAME;
         // キーの名前は、最後に使った機器に合わせる
-        const char* ok = v.guide == MENU_GUIDE_PAD ? "A" : v.guide == MENU_GUIDE_PAD_SONY ? "\xe2\x97\x8b" : "Enter"; // ○
-        const char* back = v.guide == MENU_GUIDE_PAD ? "B" : v.guide == MENU_GUIDE_PAD_SONY ? "\xc3\x97" : "Esc";     // ×
+        const bool cross = v.guide == MENU_GUIDE_PAD_SONY_CROSS;
+        const char* ok = v.guide == MENU_GUIDE_PAD ? "A" : v.guide == MENU_GUIDE_PAD_SONY ? "\xe2\x97\x8b" : cross ? "\xc3\x97" : "Enter"; // ○、×
+        const char* back = v.guide == MENU_GUIDE_PAD ? "B" : v.guide == MENU_GUIDE_PAD_SONY ? "\xc3\x97" : cross ? "\xe2\x97\x8b" : "Esc";  // ×、○
         const char* esc = items && v.page == Menu::MAIN ? "Close" : "Back";
         const bool letters = v.kind == Menu::View::FILES && v.guide == MENU_GUIDE_KEYBOARD;
         // 幅が足りなければ、「Select」から省く

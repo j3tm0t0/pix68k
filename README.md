@@ -164,6 +164,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `net_token` | 文字列 | なし | 書き込みとファイルの読み出しに要るトークン | - |
 | `syslog` | `アドレス:ポート` | なし | ログを UDP の syslog で送る先 (ポートを省くと 514) | - |
 | `keyboard` | `auto`、`usb`、`pi400us`、`pi400jp`、`zuiki` | `auto` | キーボードの種類。`auto` は VID:PID から決める。Pi 400 の英語 (US) 版と日本語版は、ファームウェアが渡す配列の番号か、キーボードが返す国のコードで見分ける (ほかの国の配列は US 版として扱う)。`zuiki` は ZUIKI X68000 Z のキーボード (`33dd:0011`。`auto` でも見つける) ([keyboard.md](docs/keyboard.md)) | - |
+| `joy_menu_ok` | `circle`、`cross` | `circle` | ホスト版だけ。ソニーのゲームパッド (DualSense など) の、設定メニューの決定のボタン。`cross` なら × が決定、○ が戻る。ゲームのトリガは変わらない | ○ |
 | `cursor_numpad` | `on`、`off` | `off` | カーソルキーをテンキーの 8 / 2 / 4 / 6 として X68000 に送る。テンキーのないキーボード用 ([keyboard.md](docs/keyboard.md)) | ○ |
 | `hat` | `auto`、`0`、`1` | `auto` | ゲームパッドのハットの値の範囲を 0-7 / 1-8 に固定する | - |
 | `pad_log` | `on`、`off` | `off` | ゲームパッドのボタンとハットの生の値が変わるたびにログに出す (配置の分からないゲームパッドの並びを調べるため。調べ終えたら `off` に戻す) | - |
@@ -276,7 +277,7 @@ autotype_wait = 15
   何か押すと待つのをやめる (Shift などの修飾キーだけと、ゲームパッドの左右では止まらない。起動したときから押したままのゲームパッドのボタンも数えない)。組み合わせが 1 つもなければメニューは出さず、今までどおり `pix68k.cfg` で起動する。
   メニューを出すときは、その分 (`profile_wait=` 秒ほど) 起動が遅くなる。キーボードとゲームパッドのために USB の装置を X68000 を動かす前に探し、探し終えてから少なくとも 2 秒は待つ
 - **pix68k.cfg との重ね方**: 組み合わせを選んだときは、`pix68k.cfg` からは共通の項目 (`net`、`net_*`、`mdns`、`vnc`、`wifi`、`syslog`、`keyboard`、`cursor_numpad`、`hat`、`pad_log`、
-  `video_filter`、`video_scale`、`scale_up`、`scale_down`、`osd`、`osd_bars`、`usb_audio`、`vsync_lock`、`hdmi_rate`、`hdmi_mode`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`midi_usb_device`、`midi_usb_cable`、`midi_sync`、`midi_delay`、`write_back`、`boot_warn`、`experimental_usb_fdd_write`、`sram`、`sram_dir`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
+  `video_filter`、`video_scale`、`scale_up`、`scale_down`、`osd`、`osd_bars`、`usb_audio`、`vsync_lock`、`hdmi_rate`、`hdmi_mode`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`midi_usb_device`、`midi_usb_cable`、`midi_sync`、`midi_delay`、`write_back`、`boot_warn`、`experimental_usb_fdd_write`、`sram`、`sram_dir`、`joy_menu_ok`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
   X68000 の構成 (CPU、メモリ、ディスク、拡張ボード、MIDI、`autotype`) は組み合わせのファイルだけから読む。書いていない項目は既定の値になる。
   `pix68k.cfg` の `fd0=` などが組み合わせに混ざらないようにするためで、`pix68k.cfg` に写して使っていた控えのファイルは、そのまま置けば写したときと同じ構成になる。
   組み合わせのファイルに共通の項目を書けば、そちらを使う。`hdmi_mode` だけは逆で、`pix68k.cfg` に書いてあれば (`off` でも) そちらを使う
@@ -317,6 +318,7 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
 | `--max-speed` | 最高速モード |
 | `--no-audio`、`--wav FILE` | 音を出さない / WAV に書く |
 | `--joy-keys` | カーソルキーと Z / X をジョイスティック 1 にする |
+| `--joy-menu-ok circle\|cross` | ソニーのゲームパッドの、設定メニューの決定のボタン |
 | `--time N` | RTC の時刻を決める (前の版と画面や音を比べるとき) |
 
 全部の一覧は `host/main.cpp` の先頭の注釈にある。

@@ -143,6 +143,8 @@
 //                    2hd0-2hd3、rom$XXXXXX、ram$XXXXXX。既定 keep は変えない)。SRAM のファイルにも保存される
 //                    (設定ファイルの sram_boot=)
 //   --joy-keys       カーソルキーと Z / X をジョイスティック 1 (上下左右とトリガ A / B) にする。
+//   --joy-menu-ok circle|cross  ソニーのゲームパッドの、設定メニューの決定のボタン (設定ファイルの joy_menu_ok=。
+//                    既定は circle (○)。ゲームのトリガは変わらない)
 //                    これらのキーは X68000 のキーボードには送らない (既定では送る)
 //   --config FILE    設定ファイル (ベアメタル版の pix68k.cfg と同じ形式と項目。platform/settings.h)。
 //                    コマンドラインのほうが優先する。ファイル名の値は、/ で始まらなければ設定ファイルのディレクトリから。
@@ -1165,7 +1167,10 @@ public:
     }
 
     // 最後にメニューを操作した機器 (操作の案内に使う)
-    platform::MenuGuide guide() const { return guide_; }
+    platform::MenuGuide guide() const {
+        if (guide_ == platform::MENU_GUIDE_PAD_SONY && joyMenuOk_ && *joyMenuOk_) return platform::MENU_GUIDE_PAD_SONY_CROSS;
+        return guide_;
+    }
     // メニューかミキサーを閉じたあとに呼ぶ (ゲームコントローラの今の状態を X68000 に送り直す)
     void refresh() { updateJoysticks(); }
     // サイバースティックにしたポート (joy1= / joy2= が cyber)
@@ -1209,6 +1214,9 @@ public:
     void setCyberFlags(unsigned flags) { cyberFlags_ = flags; } // platform::CyberFlag (cyber_swap= / cyber_invert_y=)
     // cursor_numpad= の値。設定メニューが書き換えたら次のキーから反映するよう、キーを送るたびに読む
     void setCursorNumpad(const bool* on) { cursorNumpadOn_ = on; }
+    // joy_menu_ok=cross: ソニーのゲームパッドのメニューで、× を決定、○ を戻るにする
+    // 設定メニューが書き換えたら、次の操作から反映するよう、使うたびに読む
+    void setJoyMenuOk(const int* cross) { joyMenuOk_ = cross; }
     void setCyberUsbDeadzone(int percent) { cyberUsbDeadzone_ = percent; } // cyber_usb_deadzone=
     // ゲームコントローラの Start + Select (Back) を押したときに呼ぶもの (X68000 のリセット)
     void setPadReset(std::function<void()> onReset) { onPadReset_ = onReset; }
@@ -1618,8 +1626,14 @@ private:
         }
         // 1 台目でメニューを閉じたら、2 台目のキーは渡さない
         for (int e = 0; e < r.nEvents && inputToMenu(); e++) {
-            menuKey(r.events[e]);
-            padLastKey_ = r.events[e];
+            uint8_t key = r.events[e];
+            if (guide() == platform::MENU_GUIDE_PAD_SONY_CROSS && pads_[r.from]) {
+                // SDL の B は右のボタン (○)、A は下のボタン (×)
+                key = platform::padMenuKeyCrossOk(key, padPressed(pads_[r.from], padTap_[r.from], SDL_CONTROLLER_BUTTON_B),
+                                                  padPressed(pads_[r.from], padTap_[r.from], SDL_CONTROLLER_BUTTON_A));
+            }
+            menuKey(key);
+            padLastKey_ = key;
         }
         for (int i = 0; i < 2; i++) {
             uint8_t v = r.joy[i];
@@ -1793,6 +1807,7 @@ private:
     platform::MenuGuide guide_ = platform::MENU_GUIDE_KEYBOARD; // 最後にメニューを操作した機器
     platform::MenuKeyRepeat padRepeat_;
     uint8_t padLastKey_ = 0; // メニューに最後に渡した、ゲームコントローラのキー
+    const int* joyMenuOk_ = nullptr; // joy_menu_ok= (0 circle、1 cross)
     bool canCapture_ = true;
     bool captured_ = false;
     uint8_t buttons_ = 0;
@@ -2126,6 +2141,7 @@ struct Options {
     long holdAfter = 0;
     bool cyberDebug = false; // --cyber-debug
     bool cursorNumpad = false; // --cursor-numpad (設定ファイルの cursor_numpad=)
+    int joyMenuOk = 0;         // --joy-menu-ok (設定ファイルの joy_menu_ok=。0 circle、1 cross)
     bool cyberSwap = false;    // --cyber-swap (設定ファイルの cyber_swap=)
     bool cyberInvertY = false; // --cyber-invert-y (設定ファイルの cyber_invert_y=)
     int cyberUsbDeadzone = 12; // 設定ファイルの cyber_usb_deadzone= (USB の CYBER STICK のスティックの遊び、%)
@@ -2468,6 +2484,7 @@ void applySettings(const platform::Settings& s, Options& opt) {
     for (int i = 0; i < 2; i++) opt.joyCyber[i] = s.joy[i] != 0;
     opt.cyberSwap = s.cyberSwap != 0;
     opt.cursorNumpad = s.cursorNumpad != 0;
+    opt.joyMenuOk = s.joyMenuOk;
     opt.cyberInvertY = s.cyberInvertY != 0;
     opt.cyberUsbDeadzone = s.cyberUsbDeadzone;
     platform::copyString(opt.neptuneMac, sizeof opt.neptuneMac, s.neptuneMac);
@@ -2669,6 +2686,7 @@ platform::Settings runningSettings(const Options& opt) {
     for (int i = 0; i < 2; i++) s.joy[i] = opt.joyCyber[i];
     s.cyberSwap = opt.cyberSwap;
     s.cursorNumpad = opt.cursorNumpad;
+    s.joyMenuOk = opt.joyMenuOk;
     s.cyberInvertY = opt.cyberInvertY;
     s.cyberUsbDeadzone = opt.cyberUsbDeadzone;
     platform::copyString(s.neptuneMac, sizeof s.neptuneMac, opt.neptuneMac);
@@ -2702,7 +2720,7 @@ platform::Settings runningSettings(const Options& opt) {
 bool isLiveSettingKey(const char* key) {
     static const char* const kLive[] = {"fd0",       "fd1",        "osd",      "osd_bars",   "usb_audio",  "video_scale",
                                         "video_filter", "arcade_crt_glow", "scale_up", "scale_down", "cyber_swap", "cyber_invert_y",
-                                        "cursor_numpad"};
+                                        "cursor_numpad", "joy_menu_ok"};
     for (const char* k : kLive)
         if (strcmp(k, key) == 0) return true;
     return strncmp(key, "vol_", 4) == 0;
@@ -3521,6 +3539,8 @@ public:
     }
     void osdChanged(int osd) override { opt_.osd = osd; }
     void cursorNumpadChanged(int on) override { opt_.cursorNumpad = on != 0; } // HostInput がキーを送るたびに読む
+    bool hasJoyMenuOk() const override { return true; }
+    void joyMenuOkChanged(int cross) override { opt_.joyMenuOk = cross != 0; } // HostInput が使うたびに読む
     void cyberOptionsChanged(int swap, int invertY) override { // 主ループが HostInput に渡す
         opt_.cyberSwap = swap != 0;
         opt_.cyberInvertY = invertY != 0;
@@ -4337,6 +4357,7 @@ int runMachine(Options& opt) {
     input.setCyberFlags(cyberFlagsOf(opt));
     input.setCyberUsbDeadzone(opt.cyberUsbDeadzone);
     input.setCursorNumpad(&opt.cursorNumpad);
+    input.setJoyMenuOk(&opt.joyMenuOk);
     input.setCyberDebug(opt.cyberDebug || getenv("PIX68K_CYBER_DEBUG") != nullptr);
     input.openConnectedPads();
     input.setMousePackets([&]() { return m->mouse().packets(); });
@@ -4774,7 +4795,7 @@ void usage(const char* argv0) {
     fprintf(stderr,
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
             "          [--sram file | --sram-dir dir | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
-            "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|25..196]\n"
+            "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--joy-menu-ok circle|cross] [--clock 10|16|24|25..196]\n"
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut] [--internal-scsi auto|on|off] [--ts6bga 0|1|2] [--ts6bga-screenshot out.ppm]\n"
@@ -4830,7 +4851,7 @@ static int runWithArgs(int argc, char** argv, const char* profile, char* nextPro
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--pad-press", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
         "--max-speed-limit", "--scale-up", "--scale-down", "--video-filter", "--video-scale", "--arcade-crt-glow", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram", "--ts6bga",
-        "--ts6bga-screenshot", "--internal-scsi", "--cpu32-core", "--cpu060-wait"};
+        "--ts6bga-screenshot", "--internal-scsi", "--cpu32-core", "--cpu060-wait", "--joy-menu-ok"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
             i += 2;
@@ -5194,6 +5215,13 @@ static int runWithArgs(int argc, char** argv, const char* profile, char* nextPro
             opt.testPattern = true;
         } else if (!strcmp(a, "--joy-keys")) {
             opt.joyKeys = true;
+        } else if (!strcmp(a, "--joy-menu-ok") && hasArg) { // 設定ファイルの joy_menu_ok= と同じ値
+            platform::Settings tmp;
+            if (platform::applySetting(tmp, "joy_menu_ok", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "--joy-menu-ok: circle or cross\n");
+                return 2;
+            }
+            opt.joyMenuOk = tmp.joyMenuOk;
         } else if (!strcmp(a, "--sram-boot") && hasArg) { // 設定ファイルの sram_boot= と同じ値
             platform::Settings tmp;
             if (platform::applySetting(tmp, "sram_boot", argv[++i]) != platform::SettingResult::OK) {

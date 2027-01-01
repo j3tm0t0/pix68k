@@ -791,6 +791,15 @@ inline bool takePadReset(bool& requested, bool saving, bool blocked) {
     return !blocked;
 }
 
+// joy_menu_ok=cross: ソニーのゲームパッドのメニューで、× を決定、○ を戻るにする (PS5 の本体と同じ)。key はパッドから作った
+// メニューのキー、circle と cross はそのとき ○ と × を押しているか。ジョイスティックのビットは変えないので、ゲームのトリガは
+// そのまま。△ (決定) と □ (戻る) で出たキーは、○ と × を押していないので変わらない
+inline uint8_t padMenuKeyCrossOk(uint8_t key, bool circle, bool cross) {
+    if (key == menu_key::ENTER && circle) return menu_key::ESC;
+    if (key == menu_key::ESC && cross) return menu_key::ENTER;
+    return key;
+}
+
 // ゲームパッドで設定メニューを開き、操作する。ゲームパッドごとに 1 つ持つ。
 // 開く / 閉じる: Home (TGamePadButton の Home、bit0。PS ボタン、Xbox のガイドボタン、Switch Pro の Home) を押すか、
 // Select (bit11 か Minus の bit20。Circle は Switch Pro の Capture も bit11 で返す) を押しながら上を押す (Home のないパッド向け)。

@@ -761,6 +761,13 @@ void testSettings() {
         CHECK_EQ((int)applySetting(sp, "cursor_numpad", "numpad"), (int)SettingResult::BAD_VALUE);
         CHECK_EQ((int)applySetting(sp, "cursor_numpad", "off"), (int)SettingResult::OK);
         CHECK_EQ(sp.cursorNumpad, 0);
+        // joy_menu_ok=: ソニーのゲームパッドの、設定メニューの決定のボタン (circle / cross、既定 circle)
+        CHECK_EQ(sp.joyMenuOk, 0);
+        CHECK_EQ((int)applySetting(sp, "joy_menu_ok", "cross"), (int)SettingResult::OK);
+        CHECK_EQ(sp.joyMenuOk, 1);
+        CHECK_EQ((int)applySetting(sp, "joy_menu_ok", "triangle"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ((int)applySetting(sp, "joy_menu_ok", "circle"), (int)SettingResult::OK);
+        CHECK_EQ(sp.joyMenuOk, 0);
         // cyber_usb_deadzone=: USB の CYBER STICK のスティックの遊び (0〜50 %、既定 12)
         CHECK_EQ(sp.cyberUsbDeadzone, 12);
         CHECK_EQ((int)applySetting(sp, "cyber_usb_deadzone", "20"), (int)SettingResult::OK);

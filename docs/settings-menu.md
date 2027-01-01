@@ -38,7 +38,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   出さずにドットの字 (英数字は Spleen 8x16) だけで描き、ブラウン管で端が切れないよう上下と左右を空ける。メモリが足りないときもドットの字になる
 - ゲームパッド: Home (PS ボタン、Xbox のガイドボタン、Switch Pro の Home) か、Select を押しながら上で開く / 閉じる (Home のないゲームパッド向け。
   Switch Pro は - か Capture を押しながら上。Start と Select はリセットとステートの保存なので使わない)。開けるのは、ベアメタル版では Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S、PCEngine PAD、USB の DualSense。[baremetal.md](baremetal.md)) か、`pads.txt` に Home、または Select を割り当てたゲームパッド ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。
-  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc、L1 / R1 が PageUp / PageDown になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock、DualSense など) では、○ が Enter、× が Esc になる。
+  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc、L1 / R1 が PageUp / PageDown になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock、DualSense など) では、○ が Enter、× が Esc になる (ホスト版は `joy_menu_ok=cross` か `--joy-menu-ok cross` で逆にできる)。
   上下左右は押し続けると繰り返す。Select + 上は Select を先に押す (上を先に押すと、開くまでの間だけ上が X68000 に届く)。配置の分からないゲームパッドでも、キーボードで開いたメニューの中ではハット、軸、ボタン 1 / 2 で操作できる。
   ホスト版は SDL のゲームコントローラの Guide と Back で同じように動く
 - 項目:
@@ -73,6 +73,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     - Cyber Stick: swap sticks: サイバースティックにしたポートで、左スティックをスティック、右スティックの上下をスロットルにする (`cyber_swap`。off なら右スティックがスティック)。すぐに反映する
     - Cyber Stick: invert Y: サイバースティックにしたポートで、スティックの上下を反転する (`cyber_invert_y`)。すぐに反映する
     - Cursor keys as numpad: キーボードのカーソルキーを、テンキーの 8 / 2 / 4 / 6 (上 / 下 / 左 / 右) として X68000 に送る (`cursor_numpad`)。すぐに反映する。メニューの中ではカーソルキーのまま動く ([keyboard.md](keyboard.md))
+    - Menu OK button: ソニーのゲームパッドの、このメニューの決定のボタン (`joy_menu_ok`。`circle` は ○、`cross` は ×)。すぐに反映する。ホスト版だけ
     - Gamepad setup: ゲームパッドのボタンの並びを決める画面を開く (ベアメタル版だけ。下の「ゲームパッドのボタンの並びを決める」)
   - Boards (System のページ): Enter で拡張ボードのページに入る (Esc か Back で戻る)。System のページには、つなぐボードの名前を出す
     - FPU board、Mercury Unit、Neptune-X (と、Sound のページの MIDI board): 拡張ボード (`fpu_board`、`mercury`、`neptune`、`midi`) の on / off (FPU board は off、on、2)。次の起動から。どの CPU でも出す

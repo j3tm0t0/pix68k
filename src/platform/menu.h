@@ -440,8 +440,9 @@ inline void menuCdEmptyText(MenuText& msg, const char* name) { msg.add("drive is
 
 // ページの分け方 (#651)。CLASSIC は 1 ページに並べる今までの形、PAGES はよく使う項目だけを主のページに残す形
 enum MenuLayout { MENU_LAYOUT_CLASSIC, MENU_LAYOUT_PAGES };
-// 操作の案内に出すキーの名前 (最後に使った機器に合わせる)。PAD_SONY は、○ が決定で × が戻る
-enum MenuGuide { MENU_GUIDE_KEYBOARD, MENU_GUIDE_PAD, MENU_GUIDE_PAD_SONY };
+// 操作の案内に出すキーの名前 (最後に使った機器に合わせる)。PAD_SONY は、○ が決定で × が戻る。PAD_SONY_CROSS はその逆
+// (joy_menu_ok=cross)
+enum MenuGuide { MENU_GUIDE_KEYBOARD, MENU_GUIDE_PAD, MENU_GUIDE_PAD_SONY, MENU_GUIDE_PAD_SONY_CROSS };
 
 struct MenuTime {
     int year, month, day, hour, minute;
@@ -641,6 +642,10 @@ public:
     }
     // メニューで cursor_numpad= (カーソルキーをテンキーの 8 / 2 / 4 / 6 として送る) を変えた (すぐに反映する)
     virtual void cursorNumpadChanged(int on) { (void)on; }
+    // ソニーのゲームパッドのメニューの決定のボタン (joy_menu_ok=) の項目を出すか (ホスト版だけ)
+    virtual bool hasJoyMenuOk() const { return false; }
+    // メニューで joy_menu_ok= を変えた (すぐに反映する。0 circle、1 cross)
+    virtual void joyMenuOkChanged(int cross) { (void)cross; }
     // ゲームパッドのボタンの並びを決める画面 (platform/pad_setup.h) をメニューに出すか (ベアメタル版だけ)
     virtual bool hasPadSetup() const { return false; }
     // メニューで選んだ。メニューは閉じるので、閉じたあとに画面を開く
@@ -770,6 +775,7 @@ public:
         pending_.cyberSwap = running.cyberSwap;
         pending_.cyberInvertY = running.cyberInvertY;
         pending_.cursorNumpad = running.cursorNumpad;
+        pending_.joyMenuOk = running.joyMenuOk;
         // 音量もすぐに反映する (保存しないで閉じたあとに開き直したら、いま鳴っている音量を出す)
         for (int i = 0; i < Settings::VOLUMES; i++) pending_.volume[i] = running.volume[i];
         copyString(midiDeviceOpened_, sizeof midiDeviceOpened_, saved.midiUsbDevice);
@@ -1299,7 +1305,7 @@ public:
         // ここから拡張ボードのページの項目
         I_FPU_BOARD, I_MERCURY, I_NEPTUNE, I_MIDI, I_MIDI_OUT, I_MIDI_DEVICE, I_SPRITE_RAM, I_BACK,
         // ここから入力のページ (Input) の項目
-        I_JOY1, I_JOY2, I_CYBER_SWAP, I_CYBER_INVERT_Y, I_CURSOR_NUMPAD, I_PAD_SETUP, I_JOY_BACK,
+        I_JOY1, I_JOY2, I_CYBER_SWAP, I_CYBER_INVERT_Y, I_CURSOR_NUMPAD, I_JOY_MENU_OK, I_PAD_SETUP, I_JOY_BACK,
         // ここから画面の出し方のページの項目
         I_SCALE, I_SCALE_UP, I_SCALE_DOWN, I_SCANLINE, I_CURVE, I_MASK, I_ARCADE_CRT, I_ARCADE_GLOW, I_BEZEL, I_DISPLAY_BACK,
         // ここから音のミキサーのページの項目 (I_VOL_OPM からの並びは Settings::volume と同じ)
@@ -1361,6 +1367,7 @@ private:
         case I_UPDATE_CHECK: return host_.hasUpdateCheck();
         case I_UPDATE_APPLY: return host_.hasUpdateCheck() && host_.updateVersion() != nullptr;
         case I_PAD_SETUP: return host_.hasPadSetup();
+        case I_JOY_MENU_OK: return host_.hasJoyMenuOk();
         case I_WIFI: return host_.wifiHost() != nullptr;
         case I_BLUETOOTH: return host_.btMenuHost() != nullptr;
         case I_DISKS:
@@ -1442,7 +1449,7 @@ private:
             "Wi-Fi", "Bluetooth", "State slot", "Save state", "Load state", "Undo last save", "Undo last load", "Reset", "Save settings", "Check for update", "Update", "Roll back", "Boot profile", "Restart", "Close",
             "Disks / SCSI", "State", "Sound", "System", "Back",
             "FPU board", "Mercury Unit", "Neptune-X", "MIDI board", "MIDI out", "MIDI device", "Sprite RAM", "Back",
-            "Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Cursor keys as numpad", "Gamepad setup", "Back",
+            "Joystick 1", "Joystick 2", "Cyber Stick: swap sticks", "Cyber Stick: invert Y", "Cursor keys as numpad", "Menu OK button", "Gamepad setup", "Back",
             "Scale", "Scale up", "Scale down", "Scanlines", "Curve", "Mask", PIX68K_ARCADE_CRT_LABEL, "CRT glow", "Bezel", "Back",
             "OPM", "ADPCM", "Mercury PCM", "YMF288", "MIDI", "CD", "Master", "Back",
             "No", "Yes, roll back and restart",
@@ -1492,6 +1499,7 @@ private:
         case I_CYBER_SWAP: return "cyber_swap";
         case I_CYBER_INVERT_Y: return "cyber_invert_y";
         case I_CURSOR_NUMPAD: return "cursor_numpad";
+        case I_JOY_MENU_OK: return "joy_menu_ok";
         case I_SCALE: return "video_scale";
         case I_ARCADE_GLOW: return "arcade_crt_glow";
         case I_SCALE_UP: return "scale_up";
@@ -1657,6 +1665,9 @@ private:
             break;
         case I_CURSOR_NUMPAD: // on ならカーソルキーをテンキーの 8 / 2 / 4 / 6 として送る。すぐに反映する
             t.add(pending_.cursorNumpad ? "on" : "off");
+            break;
+        case I_JOY_MENU_OK: // ソニーのパッドのメニューの決定のボタン。すぐに反映する
+            t.add(pending_.joyMenuOk ? "cross" : "circle");
             break;
         case I_MIDI_OUT:
             t.add(midiOutName(pending_.midiOut));
@@ -2049,6 +2060,10 @@ private:
             pending_.cursorNumpad = !pending_.cursorNumpad;
             host_.cursorNumpadChanged(pending_.cursorNumpad);
             break;
+        case I_JOY_MENU_OK:
+            pending_.joyMenuOk = !pending_.joyMenuOk;
+            host_.joyMenuOkChanged(pending_.joyMenuOk);
+            break;
         case I_MIDI:
             pending_.midi = !pending_.midi;
             midiHint();
@@ -2413,6 +2428,7 @@ private:
         case I_CYBER_SWAP: return "Swap the left and right sticks";
         case I_CYBER_INVERT_Y: return "Swap up and down of the stick";
         case I_CURSOR_NUMPAD: return "Arrow keys send numpad 8/2/4/6";
+        case I_JOY_MENU_OK: return "Confirm button of a PS pad";
         case I_PAD_SETUP: return "Choose the gamepad buttons";
         case I_SCALE: return "How the picture fills the screen";
         case I_SCALE_UP: case I_SCALE_DOWN: return "Smoothing of the picture";
@@ -2734,7 +2750,7 @@ private:
         if (host_.saveUncertain()) return true;
         static const char* const kLive[] = {"osd", "osd_bars", "usb_audio", "video_scale", "scale_up", "scale_down", "video_filter", "arcade_crt_glow", "vol_opm", "vol_adpcm",
                                             "vol_mercury", "vol_ymf288", "vol_midi", "vol_cd", "vol_master",
-                                            "cyber_swap", "cyber_invert_y", "cursor_numpad"};
+                                            "cyber_swap", "cyber_invert_y", "cursor_numpad", "joy_menu_ok"};
         for (int i = 0; i < kSettingKeyCount; i++) {
             const SettingKey& sk = kSettingKeys[i];
             const uint64_t h = keyHash(pending_, sk);

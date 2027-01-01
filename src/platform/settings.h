@@ -180,6 +180,7 @@ struct Settings {
     int cyberUsbDeadzone = 12;  // cyber_usb_deadzone= (USB の CYBER STICK のスティックの遊び。中央から振れ幅の何 % か。platform::cyberUsbAnalog())
     int padLog = 0;             // pad_log= (ベアメタル版だけ。ゲームパッドのボタンとハットの生の値が変わったらログに出す)
     int cursorNumpad = 0;       // cursor_numpad= (on なら、カーソルキーをテンキーの 8 / 2 / 4 / 6 として X68000 に送る。platform/key_remap.h)
+    int joyMenuOk = 0;          // joy_menu_ok= (ホスト版だけ。ソニーのゲームパッドで、設定メニューの決定のボタン。0 circle (○)、1 cross (×))
     int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp、4 zuiki)
     int fixSramMemsize = 1;     // sram_memsize= (1 fix、0 keep)
     char sramBoot[PATH_SIZE] = {}; // sram_boot= (SRAM の起動装置の上書き。空か keep なら変えない。parseSramBoot())
@@ -367,6 +368,8 @@ static const char* const kHatChoices[] = {"auto", "0", "1", nullptr};
 static const int kHatValues[] = {-1, 0, 1};
 static const char* const kJoyChoices[] = {"digital", "cyber", nullptr};
 static const int kJoyValues[] = {0, 1};
+static const char* const kJoyMenuOkChoices[] = {"circle", "cross", nullptr};
+static const int kJoyMenuOkValues[] = {0, 1};
 static const char* const kKeyboardChoices[] = {"auto", "usb", "pi400us", "pi400jp", "pi400", "zuiki", nullptr};
 static const int kKeyboardValues[] = {0, 1, 2, 3, 2, 4};
 static const char* const kInternalScsiChoices[] = {"auto", "on", "off", nullptr};
@@ -431,6 +434,7 @@ static const SettingKey kSettingKeys[] = {
     {"hat",          SettingKey::CHOICE, PIX68K_OFF(hat),             0, 0,   nullptr, settings_detail::kHatChoices, settings_detail::kHatValues,                 true,  false},
     {"joy1",         SettingKey::CHOICE, PIX68K_OFF(joy[0]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
     {"joy2",         SettingKey::CHOICE, PIX68K_OFF(joy[1]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
+    {"joy_menu_ok",  SettingKey::CHOICE, PIX68K_OFF(joyMenuOk),       0, 0,   nullptr, settings_detail::kJoyMenuOkChoices, settings_detail::kJoyMenuOkValues,   false, true},
     {"cyber_swap",   SettingKey::ONOFF,  PIX68K_OFF(cyberSwap),       0, 1,   nullptr, nullptr, nullptr,                                                          false, true},
     {"cyber_invert_y", SettingKey::ONOFF, PIX68K_OFF(cyberInvertY),   0, 1,   nullptr, nullptr, nullptr,                                                          false, true},
     {"cyber_usb_deadzone", SettingKey::INT, PIX68K_OFF(cyberUsbDeadzone), 0, 50, nullptr, nullptr, nullptr,                                                       true,  true},

@@ -152,6 +152,7 @@ SRAM を保存しない場合 (どれも警告を出す):
 | オプション | 設定ファイルのキー | 内容 |
 |---|---|---|
 | `--joy-keys` | - | カーソルキーと Z / X をジョイスティック 1 (上下左右とトリガ A / B) にする。これらのキーは X68000 のキーボードには送らない |
+| `--joy-menu-ok circle\|cross` | `joy_menu_ok` | ソニーのゲームパッド (DualShock、DualSense) の、設定メニューの決定のボタン。`circle` (既定) は ○ が決定で × が戻る、`cross` はその逆。△ と □、ゲームのトリガは変わらない |
 | `--joy1 D`、`--joy2 D` | `joy1`、`joy2` | ジョイスティックのポート 1 / 2 につなぐもの。`digital` (既定) か `cyber` (サイバースティックのアナログモード。[cyberstick.md](cyberstick.md)) |
 | `--cyber-swap` | `cyber_swap` | サイバースティックのポートで、左スティックをスティック、右スティックの上下をスロットルにする |
 | `--cyber-invert-y` | `cyber_invert_y` | サイバースティックのポートで、スティックの上下を反転する |
@@ -206,7 +207,7 @@ SRAM を保存しない場合 (どれも警告を出す):
 
 | ページ | 項目 |
 |---|---|
-| Input | Joystick 1、Joystick 2 (`joy1`、`joy2`。`digital` か Cyber Stick)、Cyber Stick: swap sticks (`cyber_swap`)、Cyber Stick: invert Y (`cyber_invert_y`)、Cursor keys as numpad (`cursor_numpad`) |
+| Input | Joystick 1、Joystick 2 (`joy1`、`joy2`。`digital` か Cyber Stick)、Cyber Stick: swap sticks (`cyber_swap`)、Cyber Stick: invert Y (`cyber_invert_y`)、Cursor keys as numpad (`cursor_numpad`)、Menu OK button (`joy_menu_ok`) |
 | Boards | FPU board (`fpu_board`)、Mercury Unit (`mercury`)、Neptune-X (`neptune`)、MIDI board (`midi`)、MIDI out (`midi_out`。MIDI board をつなぐときだけ)、MIDI device (`midi_usb_device`。MIDI out が USB MIDI のときだけ)、Sprite RAM (`sprite_ram`) |
 | Display | Scale (`video_scale`。off、integer、aspect、full)、Scale up (`scale_up`。nearest、linear、sharp)、Scale down (`scale_down`。nearest、linear、area)、Scanlines、Curve、Mask、Arcade CRT (`video_filter`。それぞれ on / off。Arcade CRT は選べる環境だけ) |
 | Sound mixer | OPM、ADPCM、Mercury PCM、YMF288、MIDI、CD、Master (`vol_*`。-40〜12dB、または off) |

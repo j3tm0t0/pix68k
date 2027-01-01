@@ -3842,6 +3842,36 @@ void testCursorNumpadItem() {
     CHECK_EQ(host.saved.cursorNumpad, 1);
 }
 
+// Menu OK button (joy_menu_ok=): ホスト版だけ出す。変えるとすぐ知らせ、Save settings で保存する
+void testJoyMenuOkItem() {
+    printf("joy_menu_ok item\n");
+    class Host : public FakeHost {
+    public:
+        int cross = -1;
+        bool hasJoyMenuOk() const override { return true; }
+        void joyMenuOkChanged(int v) override { cross = v; }
+    } host;
+    Menu m(host);
+    Settings running, saved;
+    m.open(running, saved);
+    if (!moveTo(m, "Input")) return;
+    m.key(mk::ENTER);
+    if (!moveTo(m, "Menu OK button")) return;
+    char value[Menu::LINE_BYTES];
+    CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "circle"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(host.cross, 1);
+    CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "cross"), 0);
+    m.key(mk::ESC);
+    m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    running.joyMenuOk = 1;
+    m.open(running, saved);
+    if (!moveTo(m, "Save settings")) return;
+    m.key(mk::ENTER);
+    CHECK_EQ(host.saved.joyMenuOk, 1);
+}
+
 // 入力のページ (#526、#676): 主のページの「Input」から入る。Joystick 1 / 2、Cyber Stick: swap sticks、
 // Cyber Stick: invert Y、(ベアメタル版だけ Gamepad setup)、Back
 void testJoystickPage() {
@@ -3912,7 +3942,7 @@ void testJoystickPage() {
     }
     CHECK_EQ(m.isOpen(), 1);
     // cyber_swap / cyber_invert_y はすぐに反映する項目 (Restart は要らない) で、ホスト版でも使う
-    static const char* const kLive[] = {"cyber_swap", "cyber_invert_y", "cursor_numpad"};
+    static const char* const kLive[] = {"cyber_swap", "cyber_invert_y", "cursor_numpad", "joy_menu_ok"};
     for (const char* key : kLive) {
         const SettingKey* k = findSettingKey(key);
         CHECK_EQ(k != nullptr && !k->restart && k->host, 1);
@@ -5632,6 +5662,7 @@ int main() {
     testJoystickPage();
     testJoystickPageLeavePrompt();
     testCursorNumpadItem();
+    testJoyMenuOkItem();
     testBoards();
     testBoardsMainRow();
     testFit480();
