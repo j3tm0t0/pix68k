@@ -4,6 +4,7 @@
 //
 // 行の先頭は VID:PID (16 進 4 桁ずつ)。そのあとは空白で区切った「項目=入力」(順番は自由)。# から行末までは注釈。
 //   項目: up down left right a (この 5 つは必須)、b start select home (なくてよい)
+//         turbo_a turbo_b (トリガ A / B の連射)、l r (設定メニューの中で PageUp / PageDown。X68000 には何も送らない) (#820。なくてよい)
 //   入力: b<番号>        ボタン (レポートの順。0-31。pad_log=on の buttons= のビット)
 //         h<番号>.<向き> ハット (向きは 0 上、2 右、4 下、6 左。斜めは両隣の向きを押したことになる)
 //         x<番号>+ / x<番号>- 軸 (真ん中から振れ幅の 40% を超えて、大きいほう / 小さいほうに倒したとき)
@@ -44,7 +45,8 @@ struct PadSource {
 };
 
 struct PadMap {
-    enum Item { UP, DOWN, LEFT, RIGHT, A, B, START, SELECT, HOME, ITEMS };
+    // Gamepad setup で聞く順 (pad_setup.h) と、pads.txt に書き出す順でもある
+    enum Item { UP, DOWN, LEFT, RIGHT, A, B, START, SELECT, TURBO_A, TURBO_B, L, R, HOME, ITEMS };
     static constexpr int REQUIRED = B; // UP から A までは必須
     uint16_t vid = 0, pid = 0;
     int iface = -1;  // -1 ならどのインタフェースでもよい
@@ -64,7 +66,8 @@ inline const char* findChar(const char* p, const char* end, char c) {
 }
 
 inline const char* itemName(int i) {
-    static const char* const kNames[PadMap::ITEMS] = {"up", "down", "left", "right", "a", "b", "start", "select", "home"};
+    static const char* const kNames[PadMap::ITEMS] = {"up",     "down",    "left",    "right", "a", "b",   "start",
+                                                        "select", "turbo_a", "turbo_b", "l",     "r", "home"};
     return kNames[i];
 }
 
@@ -367,11 +370,13 @@ inline bool padSourceActive(const PadSource& s, int hatMin, const PadRaw& raw, i
 // 生の値を、配置の分かるゲームパッドと同じ形 (known、TGamePadButton のビット) にする。方向も十字キーのビットにするので、
 // ハットと軸は見ない
 inline GamePadInput applyPadMap(const PadMap& m, const PadRaw& raw, int hat0) {
-    // UP、DOWN、LEFT、RIGHT、A、B、START、SELECT、HOME の順
-    static const uint32_t kBits[PadMap::ITEMS] = {1u << 15, 1u << 17, 1u << 18, 1u << 16, pad_bit::A,
-                                                  pad_bit::B, 1u << 14, pad_bit::SELECT, pad_bit::HOME};
+    // PadMap::Item の順。連射は位置のビット (padButtonsByPosition() のあとの、上のボタンと左のボタン)
+    static const uint32_t kBits[PadMap::ITEMS] = {
+        pad_bit::UP,     pad_bit::DOWN,      pad_bit::LEFT,      pad_bit::RIGHT, pad_bit::A,  pad_bit::B,   pad_bit::START,
+        pad_bit::SELECT, JOY_TURBO_A_BUTTON, JOY_TURBO_B_BUTTON, pad_bit::LB,    pad_bit::RB, pad_bit::HOME};
     GamePadInput in;
     in.known = true;
+    in.eastA = true; // a が A、b が B (sixButtonBits())
     for (int i = 0; i < PadMap::ITEMS; i++)
         if (padSourceActive(m.src[i], m.hatMin, raw, hat0)) in.buttons |= kBits[i];
     return in;

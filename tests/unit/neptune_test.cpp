@@ -915,7 +915,7 @@ void testMachine() {
         // 版 14 で SCC の並びが変わった: チャネルごとの 16 バイト x 2 が、40 バイト x 2 + ポインタ 4 + 時刻 8 になった
         // 今の版は、さらに版 20 の音のフィルタの履歴 (256 バイト)、版 25 の FDC のディスクの入れ替えの状態、版 26 の 8255、
         // 版 27 の SASI、版 28 の空の SRAM で起動したときに使う状態、版 35 の高速クリアの分が増えている
-        CHECK_EQ(sizes[4], sizes[3] + 2 * (40 - 16) + 4 + 8 + 2 * 4 * x68k::Sound::RESAMPLE_TAPS + x68k::STATE_DISK_SWAP_BYTES + x68k::STATE_CYBER_STICK_BYTES + x68k::STATE_SASI_SCSI_BYTES + x68k::STATE_SRAM_BOOT_BYTES + x68k::STATE_GRAPHIC_CLEAR_BYTES);
+        CHECK_EQ(sizes[4], sizes[3] + 2 * (40 - 16) + 4 + 8 + 2 * 4 * x68k::Sound::RESAMPLE_TAPS + x68k::STATE_DISK_SWAP_BYTES + x68k::STATE_CYBER_STICK_BYTES + x68k::STATE_SASI_SCSI_BYTES + x68k::STATE_SRAM_BOOT_BYTES + x68k::STATE_GRAPHIC_CLEAR_BYTES + x68k::STATE_SOFT_EJECT_BYTES + x68k::STATE_SIX_BUTTON_BYTES);
     }
     // 前の実装が書いた固定データ (tests/data/gen_neptune_state.cpp で作った。同じ実装で書いて読むだけだと、書く側と
     // 読む側が同時にずれても分からないため): 版 10 と版 13 を今の実装で読む

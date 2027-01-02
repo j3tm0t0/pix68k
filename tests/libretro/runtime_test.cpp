@@ -20,6 +20,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
+std::string saveDirectory; // 空なら、書き込みの保存なし (pix68k_disk_write=read-only)
 std::string systemDirectory, memory = "2MB", clockOption = "16MHz", diskDrive = "FD0";
 std::string padInputs = "enabled";
 std::string frameskip = "0";
@@ -57,6 +58,10 @@ bool RETRO_CALLCONV environment(unsigned cmd, void* data) {
         *static_cast<const char**>(data) = systemDirectory.c_str();
         return true;
     }
+    if (cmd == RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY && !saveDirectory.empty()) {
+        *static_cast<const char**>(data) = saveDirectory.c_str();
+        return true;
+    }
     if (cmd == RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION) { *static_cast<unsigned*>(data) = 1; return true; }
     if (cmd == RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE) { diskControl = *static_cast<retro_disk_control_ext_callback*>(data); return true; }
     if (cmd == RETRO_ENVIRONMENT_GET_VARIABLE) {
@@ -70,6 +75,7 @@ bool RETRO_CALLCONV environment(unsigned cmd, void* data) {
         else if (!std::strcmp(v.key, "pix68k_render_thread")) v.value = renderThread.c_str();
         else if (!std::strcmp(v.key, "pix68k_audio_thread")) v.value = audioThread.c_str();
         else if (!std::strcmp(v.key, "pix68k_performance_log")) v.value = performanceLog ? "enabled" : "disabled";
+        else if (!std::strcmp(v.key, "pix68k_disk_write")) v.value = saveDirectory.empty() ? "read-only" : "save-copy";
         else if (!std::strcmp(v.key, "pix68k_vol_opm")) v.value = volOpm.c_str();
         else if (!std::strcmp(v.key, "pix68k_vol_adpcm")) v.value = volAdpcm.c_str();
         else if (!std::strcmp(v.key, "pix68k_vol_master")) v.value = volMaster.c_str();
@@ -557,6 +563,62 @@ int main(int argc, char** argv) {
         diskDrive = "FD1";
         CHECK_EQ(diskControl.get_eject_state(), false);
         diskDrive = "FD0";
+    }
+    if (!real) {
+        // ソフトウェアが排出したディスクを書き戻せない間 (#818): X68000 からは空のまま。ステートを読んでも変わらず、
+        // 割り込みは 1 回だけ。リセットすると、フロントエンドの見え方 (入っている) と同じく、入った状態に戻る
+        const fs::path saves = fs::path(dir) / "saves";
+        fs::create_directory(saves);
+        saveDirectory = saves.string();
+        const int errorsBefore = errors;
+        CHECK_EQ(api.retro_load_game(&game), true);
+        auto* guest = static_cast<uint8_t*>(api.retro_get_memory_data(RETRO_MEMORY_SYSTEM_RAM));
+        std::vector<uint8_t> code, watch;
+        auto words = [](std::vector<uint8_t>& out, std::initializer_list<unsigned> list) {
+            for (unsigned w : list) { out.push_back((uint8_t)(w >> 8)); out.push_back((uint8_t)w); }
+        };
+        // $1010 に出し入れの割り込みを見た回数、$1012 にドライブ 0 の状態を書き続ける
+        words(watch, {0x0839, 0x0006, 0x00e9, 0xc001, 0x6706, 0x5279, 0x0000, 0x1010,    // BTST / BEQ / ADDQ.W
+                      0x13fc, 0x0001, 0x00e9, 0x4005, 0x13f9, 0x00e9, 0x4005, 0x0000, 0x1012,
+                      0x13fc, 0x0000, 0x00e9, 0x4005, 0x60d4});
+        // DMA を使わずに 1 セクタ書いてから、ドライブ 0 を排出する
+        for (unsigned v : {0x03, 0x00, 0x01, 0x45, 0x00, 0x00, 0x00, 0x01, 0x03, 0x01, 0x74, 0xff})
+            words(code, {0x13fc, v, 0x00e9, 0x4003});
+        words(code, {0x303c, 1023, 0x13fc, 0x005a, 0x00e9, 0x4003, 0x51c8, 0xfff6}); // MOVE.W #1023,D0 / 書く / DBRA
+        words(code, {0x13fc, 0x0021, 0x00e9, 0x4005, 0x13fc, 0x0000, 0x00e9, 0x4005});
+        code.insert(code.end(), watch.begin(), watch.end());
+        std::memcpy(guest + 0x2000, code.data(), code.size());
+        std::memset(guest + 0x1010, 0xff, 3);
+        guest[0x1010] = guest[0x1011] = 0;
+        fs::remove_all(saves); // 書き戻せなくする
+        for (int i = 0; i < 3; i++) run(api);
+        CHECK_EQ(errors, errorsBefore + 1); // 書き戻せなかった知らせ
+        CHECK_EQ(diskControl.get_eject_state(), false); // まだ外していない
+        CHECK_EQ(guest[0x1012] & 0x80, 0);
+        CHECK_EQ(guest[0x1011], 1);
+        std::vector<uint8_t> failed(api.retro_serialize_size());
+        CHECK_EQ(api.retro_serialize(failed.data(), failed.size()), true);
+        std::memcpy(guest + 0x2000, watch.data(), watch.size());
+        guest[0x1011] = 0;
+        api.retro_reset();
+        run(api);
+        CHECK_EQ(diskControl.get_eject_state(), false);
+        CHECK_EQ(guest[0x1012] & 0x80, 0x80);
+        CHECK_EQ(guest[0x1011], 0);
+        CHECK_EQ(api.retro_unserialize(failed.data(), failed.size()), true);
+        run(api);
+        CHECK_EQ(diskControl.get_eject_state(), false);
+        CHECK_EQ(guest[0x1012] & 0x80, 0);
+        CHECK_EQ(guest[0x1011], 1);
+        fs::create_directories(saves / "pix68k-media"); // 書き戻せるようになったら外す
+        for (int i = 0; i < 250 && !diskControl.get_eject_state(); i++) run(api);
+        CHECK_EQ(diskControl.get_eject_state(), true);
+        run(api);
+        CHECK_EQ(guest[0x1012] & 0x80, 0);
+        CHECK_EQ(guest[0x1011], 1);
+        api.retro_unload_game();
+        saveDirectory.clear();
+        errors = errorsBefore;
     }
     fs::path hardDisk = fs::path(dir) / "blank.hdf";
     write(hardDisk, std::vector<uint8_t>(256 * 64));

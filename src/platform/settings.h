@@ -16,6 +16,7 @@
 
 #include "platform/usb_device_select.h"
 #include "platform/crt_preset.h"
+#include "platform/six_map.h"
 #include "x68k/machine.h"
 
 namespace platform {
@@ -153,6 +154,21 @@ inline void sramBootToConfig(const char* s, bool scsiEx, x68k::Config& c) {
     }
 }
 
+// joy1= / joy2= の値 (値は x68k::Ppi::Device と同じ)
+enum JoyDevice {
+    JOY_DIGITAL = 0,   // ふつうのジョイスティック (2 ボタン)
+    JOY_CYBER = 1,     // サイバースティックのアナログモード
+    JOY_CAPCOM = 2,    // カプコンの 6 ボタンのコントローラー + アダプター
+    JOY_MEGADRIVE = 3, // メガドライブの 6 ボタンのパッド + 通称チェルノブアダプタ
+    JOY_DEVICES = 4,
+};
+// ゲームパッドのボタンを、位置のとおりに 6 つのボタンとして送るポートか (docs/six-button-pad.md)
+constexpr bool joySixButton(int device) { return device == JOY_CAPCOM || device == JOY_MEGADRIVE; }
+// 設定メニューと起動のログに出す名前
+inline const char* joyDeviceName(int device) {
+    return device == JOY_CYBER ? "Cyber Stick" : device == JOY_CAPCOM ? "Capcom 6B" : device == JOY_MEGADRIVE ? "Mega Drive" : "digital";
+}
+
 struct Settings {
     static constexpr size_t PATH_SIZE = 128;
     char fd[2][PATH_SIZE] = {}; // fd0= / fd1= (空なら、ベアメタル版は /pix68k/fd<N>.{xdf,dim,d88} を探す)
@@ -174,12 +190,14 @@ struct Settings {
     int renderCore = 1;         // render_core= (ベアメタル版だけ)
     int soundCore = 1;          // sound_core= (ベアメタル版だけ)
     int hat = -1;               // hat= (ベアメタル版だけ。-1 auto、0、1)
-    int joy[2] = {0, 0};        // joy1= / joy2= (ジョイスティックのポートにつなぐもの。digital なら 0、cyber なら 1 (サイバースティックのアナログモード))
+    int joy[2] = {0, 0};        // joy1= / joy2= (ジョイスティックのポートにつなぐもの。JoyDevice)
+    char joyMap[2][PATH_SIZE] = {}; // joy1_map= / joy2_map= (6 ボタンのポートで、ゲームパッドの位置ごとに送るボタン。SixMap)
     int cyberSwap = 0;          // cyber_swap= (サイバースティックにしたポート: on なら左スティックがスティック、右スティックの上下がスロットル。platform::CYBER_SWAP)
     int cyberInvertY = 0;       // cyber_invert_y= (サイバースティックにしたポート: on ならスティックの上下を反転する。platform::CYBER_INVERT_Y)
     int cyberUsbDeadzone = 12;  // cyber_usb_deadzone= (USB の CYBER STICK のスティックの遊び。中央から振れ幅の何 % か。platform::cyberUsbAnalog())
     int padLog = 0;             // pad_log= (ベアメタル版だけ。ゲームパッドのボタンとハットの生の値が変わったらログに出す)
     int cursorNumpad = 0;       // cursor_numpad= (on なら、カーソルキーをテンキーの 8 / 2 / 4 / 6 として X68000 に送る。platform/key_remap.h)
+    int joyMenuOk = 0;          // joy_menu_ok= (ホスト版だけ。ソニーのゲームパッドで、設定メニューの決定のボタン。0 circle (○)、1 cross (×))
     int keyboard = 0;           // keyboard= (ベアメタル版だけ。0 auto、1 usb、2 pi400us、3 pi400jp、4 zuiki)
     int fixSramMemsize = 1;     // sram_memsize= (1 fix、0 keep)
     char sramBoot[PATH_SIZE] = {}; // sram_boot= (SRAM の起動装置の上書き。空か keep なら変えない。parseSramBoot())
@@ -365,8 +383,10 @@ static const int kClockValues[] = {10, 16, 24, -2, x68k::Config::CLOCK060_MIN, x
 static const int kCpuValues[] = {68000, 68030, 68060, -1};
 static const char* const kHatChoices[] = {"auto", "0", "1", nullptr};
 static const int kHatValues[] = {-1, 0, 1};
-static const char* const kJoyChoices[] = {"digital", "cyber", nullptr};
-static const int kJoyValues[] = {0, 1};
+static const char* const kJoyChoices[] = {"digital", "cyber", "capcom", "megadrive", nullptr};
+static const int kJoyValues[] = {JOY_DIGITAL, JOY_CYBER, JOY_CAPCOM, JOY_MEGADRIVE};
+static const char* const kJoyMenuOkChoices[] = {"circle", "cross", nullptr};
+static const int kJoyMenuOkValues[] = {0, 1};
 static const char* const kKeyboardChoices[] = {"auto", "usb", "pi400us", "pi400jp", "pi400", "zuiki", nullptr};
 static const int kKeyboardValues[] = {0, 1, 2, 3, 2, 4};
 static const char* const kInternalScsiChoices[] = {"auto", "on", "off", nullptr};
@@ -379,8 +399,8 @@ static const char* const kOsdChoices[] = {"off", "on", "fps", nullptr};
 static const int kOsdValues[] = {0, 2, 1};
 static const char* const kHdmiRateChoices[] = {"off", "auto", nullptr};
 static const int kHdmiRateValues[] = {0, 1};
-static const char* const kHdmiModeChoices[] = {"off", "2560x1080", "2880x1200", "3840x1600", "3840x2160", nullptr};
-static const int kHdmiModeValues[] = {0, 1, 2, 3, 4};
+static const char* const kHdmiModeChoices[] = {"off", "2560x1080", "2880x1200", "3840x1600", "3840x2160", "native", "native-55", nullptr};
+static const int kHdmiModeValues[] = {0, 1, 2, 3, 4, 5, 6};
 // fpu_board= は on / off のほか、2 で 2 枚目のボード ($E9E080) もつなぐ。1 と 0 も受け付ける (書くときは on / off)
 static const char* const kFpuBoardChoices[] = {"off", "on", "2", "0", "1", nullptr};
 static const int kFpuBoardValues[] = {0, 1, 2, 0, 1};
@@ -431,6 +451,9 @@ static const SettingKey kSettingKeys[] = {
     {"hat",          SettingKey::CHOICE, PIX68K_OFF(hat),             0, 0,   nullptr, settings_detail::kHatChoices, settings_detail::kHatValues,                 true,  false},
     {"joy1",         SettingKey::CHOICE, PIX68K_OFF(joy[0]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
     {"joy2",         SettingKey::CHOICE, PIX68K_OFF(joy[1]),          0, 0,   nullptr, settings_detail::kJoyChoices, settings_detail::kJoyValues,                 true,  true},
+    {"joy1_map",     SettingKey::PATH,   PIX68K_OFF(joyMap[0]),       0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"joy2_map",     SettingKey::PATH,   PIX68K_OFF(joyMap[1]),       0, 0,   nullptr, nullptr, nullptr,                                                          true,  true},
+    {"joy_menu_ok",  SettingKey::CHOICE, PIX68K_OFF(joyMenuOk),       0, 0,   nullptr, settings_detail::kJoyMenuOkChoices, settings_detail::kJoyMenuOkValues,   false, true},
     {"cyber_swap",   SettingKey::ONOFF,  PIX68K_OFF(cyberSwap),       0, 1,   nullptr, nullptr, nullptr,                                                          false, true},
     {"cyber_invert_y", SettingKey::ONOFF, PIX68K_OFF(cyberInvertY),   0, 1,   nullptr, nullptr, nullptr,                                                          false, true},
     {"cyber_usb_deadzone", SettingKey::INT, PIX68K_OFF(cyberUsbDeadzone), 0, 50, nullptr, nullptr, nullptr,                                                       true,  true},
@@ -750,6 +773,7 @@ inline SettingResult applyKnownSetting(Settings& s, const char* key, const char*
         if (strcmp(key, "sram_boot") == 0 && !parseSramBoot(value, false, device, address)) return SettingResult::BAD_VALUE;
         x68k::Config::Wait060 wait;
         if (strcmp(key, "cpu060_wait") == 0 && !parseCpu060Wait(value, wait)) return SettingResult::BAD_VALUE;
+        if ((strcmp(key, "joy1_map") == 0 || strcmp(key, "joy2_map") == 0) && !SixMap::valid(value)) return SettingResult::BAD_VALUE;
         UsbDeviceSelect usb;
         if (strcmp(key, "midi_usb_device") == 0 && !parseUsbDeviceSelect(value, usb)) return SettingResult::BAD_VALUE;
         memcpy(p, value, n + 1);

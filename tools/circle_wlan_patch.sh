@@ -176,6 +176,66 @@ awk '
       print ""
       w++
     }
+    if ($0 == "txstart(Ether *edev)") {	# pix68k (#796)
+      print "/* pix68k (#796): count what waits to be sent, for the log (src/platform/wifi_wpa.h) */"
+      print "#include \"hostap/wpa_supplicant/pix68k_wifi_wpa.h\""
+      print "static Ether *txedev;"
+      print "static struct pix68k_wlan_tx txno;"
+      print "static int txstopped;"
+      print "static uint txsince;"
+      print ""
+      print "static void"
+      print "txqueued(Ether *edev)"
+      print "{"
+      print "\tuint n = qlen(edev->oq);"
+      print "\tif(n > txno.max_queued)"
+      print "\t\ttxno.max_queued = n;"
+      print "}"
+      print ""
+      print "static uint"
+      print "txstallms(void)"
+      print "{"
+      print "\treturn (m->ticks - txsince) * (1000/HZ);"
+      print "}"
+      print ""
+      print "static void"
+      print "txstalled(Ether *edev, unsigned *count)"
+      print "{"
+      print "\tif(qlen(edev->oq) == 0)"
+      print "\t\treturn;"
+      print "\t(*count)++;"
+      print "\tif(!txstopped){"
+      print "\t\ttxstopped = 1;"
+      print "\t\ttxsince = m->ticks;"
+      print "\t}"
+      print "}"
+      print ""
+      print "static void"
+      print "txpassed(void)"
+      print "{"
+      print "\ttxno.sent++;"
+      print "\tif(txstopped && txstallms() > txno.max_stall)"
+      print "\t\ttxno.max_stall = txstallms();"
+      print "\ttxstopped = 0;"
+      print "}"
+      print ""
+      print "void"
+      print "pix68k_wlan_tx_take(struct pix68k_wlan_tx *t)"
+      print "{"
+      print "\tCtlr *ctl = txedev != nil ? txedev->ctlr : nil;"
+      print "\t*t = txno;"
+      print "\tmemset(&txno, 0, sizeof txno);"
+      print "\tif(ctl == nil || txedev->oq == nil)"
+      print "\t\treturn;"
+      print "\tif(txstopped && txstallms() > t->max_stall)"
+      print "\t\tt->max_stall = txstallms();"
+      print "\tt->queued = qlen(txedev->oq);"
+      print "\tt->credit = (uchar)(ctl->txwindow - ctl->txseq);"
+      print "\tt->stopped = (ctl->fcmask & 1<<2) != 0;"
+      print "}"
+      print ""
+      t1++
+    }
     print held; held = ""
   }
   wait != "" {
@@ -236,9 +296,15 @@ awk '
     print "\t}"
     k++; next
   }
+  fn == "txstart" && $0 == "\tctl = edev->ctlr;" { print; print "\ttxqueued(edev);\t/* pix68k (#796) */"; t1++; next }
+  fn == "txstart" && /^\t\t\t\/\/print\("[fx]"\);$/ {
+    print "\t\t\ttxstalled(edev, " (index($0, "\"f\"") ? "&txno.no_credit" : "&txno.flow_off") ");\t/* pix68k (#796) */"; t1++; next
+  }
+  fn == "txstart" && $0 == "\t\tctl->txseq++;" { print; print "\t\ttxpassed();\t/* pix68k (#796) */"; t1++; next }
+  fn == "etherbcmpnp" && $0 == "\tedev->arg = edev;" { print; print "\ttxedev = edev;\t/* pix68k (#796) */"; t1++; next }
   fn == "wlreadpkt" && $0 == "\tqunlock(&ctl->pktlock);" { print "\tpoperror();"; print "\tfails = 0;"; l++ }
   { print }
-  END { if (a != 1 || b != 1 || c != 2 || d != 1 || e != 1 || g != 1 || h != 1 || i != 1 || j != 1 || k != 1 || l != 1 || m != 1 || w != 1 || x != 8 || y != 2 || z != 4 || q != 4 || p5 != 3 || bad) exit 1 }' "$1/$F" > "$2/$F.tmp" || die "$F"
+  END { if (a != 1 || b != 1 || c != 2 || d != 1 || e != 1 || g != 1 || h != 1 || i != 1 || j != 1 || k != 1 || l != 1 || m != 1 || w != 1 || x != 8 || y != 2 || z != 4 || q != 4 || p5 != 3 || t1 != 6 || bad) exit 1 }' "$1/$F" > "$2/$F.tmp" || die "$F"
 mv "$2/$F.tmp" "$2/$F"
 F=addon/wlan/emmc.c
 awk '

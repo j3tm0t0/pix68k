@@ -104,7 +104,7 @@ Choice readChoice(const std::string& s) {
 // 種の設定。知らないキーと、= のない行のほかは、kSettingKeys にあるキーか前の書き方 (scale= など) で、値の読み方ごとに 1 つは入れる
 const char* const kConfig = "# comment\r\nfd0=HUMAN302.XDF\r\ncpu=68030\r\nram=12\r\n\r\nclock=25 # MHz\nsc0=a.hds\n"
                             "video_filter=scanline, curve\nvideo_scale=integer\nmax_speed=on\nkeyboard=usb\n"
-                            "sram_boot=2hd0\ncpu060_wait=80,80,40,20,20,20,200\nmidi_usb_device=1234:5678\n"
+                            "sram_boot=2hd0\ncpu060_wait=80,80,40,20,20,20,200\nmidi_usb_device=1234:5678\njoy1_map=right:b down:c left:a up:b* # MD\n"
                             "net_token=abc\nscale=auto\nscanline=on\ncrt=on\njunk line\nunknown=1\nstereo_swap=on\n";
 
 // 種がそのまま読めて、知らせるのが決まった行だけであること
@@ -120,6 +120,7 @@ void testSeed(const std::string& cfg) {
     CHECK_EQ(strcmp(s->sramBoot, "2hd0"), 0);
     CHECK_EQ(strcmp(s->cpu060Wait, "80,80,40,20,20,20,200"), 0);
     CHECK_EQ(strcmp(s->midiUsbDevice, "1234:5678"), 0);
+    CHECK_EQ(strcmp(s->joyMap[0], "right:b down:c left:a up:b*"), 0);
     CHECK_EQ(strcmp(s->netToken, "abc"), 0);
     CHECK_EQ(s->stereoSwap, 1);
     // 知らせるのは、scale= と scanline=、crt=、unknown=、= のない行だけ (ほかは、知っているキーの正しい値)

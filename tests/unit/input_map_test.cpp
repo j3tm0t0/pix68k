@@ -702,6 +702,12 @@ void testPadResetCombo() {
 void testPadMenuInput() {
     printf("gamepad settings menu\n");
     namespace mk = platform::menu_key;
+    // joy_menu_ok=cross: ○ の決定は戻るに、× の戻るは決定になる。△ と □ の分 (○ と × を押していない) は変わらない
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::ENTER, true, false), mk::ESC);
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::ESC, false, true), mk::ENTER);
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::ENTER, false, false), mk::ENTER);
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::ESC, false, false), mk::ESC);
+    CHECK_EQ(platform::padMenuKeyCrossOk(mk::UP, true, true), mk::UP);
     typedef platform::PadMenuInput P;
     const unsigned HOME = 1u << 0, SELECT = 1u << 11, MINUS = 1u << 20;
     const uint8_t U = InputSink::JOY_UP, D = InputSink::JOY_DOWN, R = InputSink::JOY_RIGHT, A = InputSink::JOY_A,
@@ -823,6 +829,398 @@ void testPadMenuStart() {
     CHECK_EQ(p.update(true, START | SELECT, U, true, out, ev, n), P::MENU);
     CHECK_EQ(n, 1);
     CHECK_EQ(ev[0], platform::menu_key::UP);
+}
+
+// joy_menu_ok=cross (Pad::crossOk): 入れ替えるのはメニューのキーだけで、そのパッドの分だけ
+void testPadPairCrossOk() {
+    printf("joy_menu_ok=cross\n");
+    namespace mk = platform::menu_key;
+    typedef platform::PadPairInput PP;
+    const uint8_t A = InputSink::JOY_A, B = InputSink::JOY_B; // ソニーのパッドは ○ が A、× が B
+    for (int sony = 0; sony < 2; sony++) { // ソニーのパッドが 1 台目でも 2 台目でも
+        const int other = 1 - sony;
+        Pair pp;
+        PP::Pad in[2];
+        in[0].present = in[1].present = true;
+        in[sony].crossOk = true;
+        PP::Result r = pp.update(in, true);
+        // × で決定
+        in[sony].bits = B, in[sony].cross = true;
+        r = pp.update(in, true);
+        CHECK_EQ(r.nEvents, 1);
+        CHECK_EQ(r.events[0], mk::ENTER);
+        in[sony].bits = 0, in[sony].cross = false;
+        r = pp.update(in, true);
+        // △ は決定、□ は戻るのまま
+        in[sony].bits = A;
+        r = pp.update(in, true);
+        CHECK_EQ(r.nEvents, 1);
+        CHECK_EQ(r.events[0], mk::ENTER);
+        in[sony].bits = B;
+        r = pp.update(in, true);
+        CHECK_EQ(r.nEvents, 1);
+        CHECK_EQ(r.events[0], mk::ESC);
+        in[sony].bits = 0;
+        r = pp.update(in, true);
+        // 2 台が同じ更新で操作: もう 1 台の決定と戻るは入れ替えない
+        for (const uint8_t b : {A, B}) {
+            in[sony].bits = A, in[sony].circle = true;
+            in[other].bits = b, in[other].circle = b == A, in[other].cross = b == B;
+            r = pp.update(in, true);
+            CHECK_EQ(r.nEvents, 2);
+            CHECK_EQ(r.events[sony], mk::ESC);
+            CHECK_EQ(r.events[other], b == A ? mk::ENTER : mk::ESC);
+            in[0].bits = in[1].bits = 0;
+            in[0].circle = in[1].circle = in[0].cross = in[1].cross = false;
+            r = pp.update(in, true);
+        }
+        // ○ (戻る) でメニューを閉じて押し続けても、離すまで X68000 に届かない。× (決定) で閉じたときも同じ
+        for (const uint8_t b : {A, B}) {
+            in[sony].bits = b, in[sony].circle = b == A, in[sony].cross = b == B;
+            r = pp.update(in, true);
+            CHECK_EQ(r.nEvents, 1);
+            CHECK_EQ(r.events[0], b == A ? mk::ESC : mk::ENTER);
+            CHECK_EQ(r.joy[sony], 0);
+            for (int i = 0; i < 3; i++) {
+                r = pp.update(in, false);
+                CHECK_EQ(r.joy[0] | r.joy[1], 0);
+            }
+            in[sony].bits = 0, in[sony].circle = in[sony].cross = false;
+            r = pp.update(in, false);
+            CHECK_EQ(r.joy[sony], 0);
+            // 押し直せば届く。ゲームのトリガは入れ替えない
+            in[sony].bits = b, in[sony].circle = b == A, in[sony].cross = b == B;
+            r = pp.update(in, false);
+            CHECK_EQ(r.joy[sony], b);
+            in[sony].bits = 0, in[sony].circle = in[sony].cross = false;
+            r = pp.update(in, false);
+            r = pp.update(in, true);
+        }
+    }
+}
+
+// 6 ボタンのコントローラーにしたポート (#822): ボタンは位置で決め、メニューを閉じたときに押していたものは離すまで送らない
+void testSixButton() {
+    printf("six button pad\n");
+    namespace pb = platform::pad_bit;
+    typedef InputSink S;
+    auto six = [](unsigned buttons, bool eastA, bool sony = false) {
+        platform::GamePadInput in;
+        in.known = true;
+        in.eastA = eastA;
+        in.sony = sony;
+        in.buttons = buttons;
+        return platform::sixButtonBits(in);
+    };
+    // Xbox とソニーの並び: 下が A (×)、右が B (○)、左が X (□)、上が Y (△)
+    for (bool sony : {false, true}) {
+        CHECK_EQ(six(pb::B, false, sony), S::JOY_A);
+        CHECK_EQ(six(pb::A, false, sony), S::JOY_B);
+        CHECK_EQ(six(pb::Y, false, sony), S::JOY_X);
+        CHECK_EQ(six(pb::X, false, sony), S::JOY_Y);
+    }
+    // 任天堂の並び (刻印のとおりになる)。X と Y は padButtonsByPosition() が位置に直したあと
+    const unsigned raw[] = {pb::A, pb::B, pb::X, pb::Y, pb::LB, pb::RB, pb::PLUS, pb::MINUS};
+    const uint16_t want[] = {S::JOY_A, S::JOY_B, S::JOY_X, S::JOY_Y, S::JOY_L, S::JOY_R, S::JOY_START, S::JOY_SELECT};
+    for (int i = 0; i < 8; i++) CHECK_EQ(six(platform::padButtonsByPosition(raw[i], true), true), want[i]);
+    CHECK_EQ(six(pb::START | pb::SELECT | pb::UP | pb::LEFT, false), S::JOY_START | S::JOY_SELECT | S::JOY_UP | S::JOY_LEFT);
+    CHECK_EQ(six(pb::LT | pb::RT | pb::L3 | pb::R3, false), 0);
+    // iBuffalo の表の並び
+    const platform::PadLayout* l = platform::findPadLayout(0x0583, 0x2060);
+    const uint16_t ib[] = {S::JOY_A, S::JOY_B, S::JOY_X, S::JOY_Y, S::JOY_L, S::JOY_R, S::JOY_SELECT, S::JOY_START};
+    for (int i = 0; i < 8; i++)
+        CHECK_EQ(six(platform::padButtonsByPosition(platform::standardPadButtons(l, 1u << i, 8), true), true), ib[i]);
+    // 配置の分からないゲームパッドは、今までの 2 ボタン
+    platform::GamePadInput un;
+    un.buttons = 0xff;
+    CHECK_EQ(platform::sixButtonBits(un), platform::joystickBits(un));
+
+    typedef platform::PadMenuInput P;
+    uint8_t out = 0, ev[P::MAX_EVENTS];
+    int n = 0;
+    uint16_t sixOut = 0;
+    auto send = [&](P& p, unsigned buttons, uint8_t bits, uint16_t v, bool open) {
+        return (int)p.update(true, buttons, bits, open, out, ev, n, &v, &sixOut);
+    };
+    P p;
+    p.reset();
+    CHECK_EQ(send(p, 0, 0, S::JOY_X | S::JOY_R, false), P::PASS);
+    CHECK_EQ(sixOut, S::JOY_X | S::JOY_R);
+    // Select を先に押して上: 開く。開いたレポートは送らない
+    CHECK_EQ(send(p, pb::SELECT, 0, S::JOY_SELECT, false), P::PASS);
+    CHECK_EQ(sixOut, S::JOY_SELECT);
+    CHECK_EQ(send(p, pb::SELECT, S::JOY_UP, S::JOY_SELECT | S::JOY_UP, false), P::OPEN);
+    CHECK_EQ(sixOut, 0);
+    // 閉じたときに押していたものは、離すまで送らない
+    CHECK_EQ(send(p, pb::SELECT, 0, S::JOY_SELECT | S::JOY_L, true), P::MENU);
+    CHECK_EQ(sixOut, 0);
+    p.closed();
+    CHECK_EQ(send(p, pb::SELECT, 0, S::JOY_SELECT | S::JOY_L | S::JOY_Y, false), P::PASS);
+    CHECK_EQ(sixOut, S::JOY_Y);
+    send(p, 0, 0, 0, false);
+    send(p, pb::SELECT, 0, S::JOY_SELECT | S::JOY_L, false);
+    CHECK_EQ(sixOut, S::JOY_SELECT | S::JOY_L);
+    // 上を押したまま (ジャンプの途中) Select を押しても開かない。ふつうのポートでは開く
+    send(p, 0, S::JOY_UP, S::JOY_UP, false);
+    CHECK_EQ(send(p, pb::SELECT, S::JOY_UP, S::JOY_UP | S::JOY_SELECT, false), P::PASS);
+    CHECK_EQ(sixOut, S::JOY_UP | S::JOY_SELECT);
+    // 同じレポートで Select と上を押しても開かない。押し続けても開かず、Select を押したまま上を押し直せば開く。ふつうのポートでは開く
+    for (bool sixPort : {true, false}) {
+        P q;
+        q.reset();
+        const uint16_t both = S::JOY_UP | S::JOY_SELECT;
+        auto step = [&](unsigned b, uint8_t bits, uint16_t v) {
+            return (int)q.update(true, b, bits, false, out, ev, n, sixPort ? &v : nullptr, &sixOut);
+        };
+        step(0, 0, 0);
+        CHECK_EQ(step(pb::SELECT, S::JOY_UP, both), sixPort ? P::PASS : P::OPEN);
+        if (!sixPort) continue;
+        CHECK_EQ(sixOut, both);
+        CHECK_EQ(step(pb::SELECT, S::JOY_UP, both), P::PASS);
+        CHECK_EQ(step(pb::SELECT, 0, S::JOY_SELECT), P::PASS);
+        CHECK_EQ(step(pb::SELECT, S::JOY_UP, both), P::OPEN);
+    }
+    P d;
+    d.reset();
+    d.update(true, 0, S::JOY_UP, false, out, ev, n);
+    CHECK_EQ((int)d.update(true, pb::SELECT, S::JOY_UP, false, out, ev, n), P::OPEN);
+
+    // 2 台を 1 回の更新で (ホスト版): 6 ボタンのポートだけ six を送る
+    Pair pp;
+    platform::PadPairInput::Pad in[2];
+    in[0].present = in[1].present = true;
+    pp.reset(0);
+    pp.reset(1);
+    for (auto& i : in) {
+        i.bits = S::JOY_A;
+        i.six = S::JOY_B | S::JOY_START;
+    }
+    in[0].sixPort = true;
+    const platform::PadPairInput::Result r = pp.update(in, false);
+    CHECK_EQ(r.joy[0], S::JOY_B | S::JOY_START);
+    CHECK_EQ(r.joy[1], S::JOY_A);
+
+    // Start と Select を両方押したら (リセット、保存、順番がはっきりしないとき)、それぞれ離すまで送らない。ほかのボタンは送る
+    const uint16_t ST = S::JOY_START, SE = S::JOY_SELECT;
+    const struct {
+        unsigned first;
+        uint16_t firstSix;
+        int wait; // 200 ms ずつ
+    } kCases[] = {{pb::START, ST, 1}, {pb::SELECT, SE, 1}, {0, 0, 0}};
+    for (const auto& c : kCases) {
+        Pair q;
+        platform::PadPairInput::Pad pad[2];
+        pad[0].present = pad[0].sixPort = true;
+        auto go = [&](unsigned b, uint16_t v) {
+            pad[0].buttons = b;
+            pad[0].six = v;
+            return q.update(pad, false).joy[0];
+        };
+        CHECK_EQ(go(0, 0), 0);
+        if (c.wait) CHECK_EQ(go(c.first, c.firstSix), c.firstSix);
+        CHECK_EQ(go(pb::START | pb::SELECT, ST | SE | S::JOY_X), S::JOY_X);
+        CHECK_EQ(go(pb::START | pb::SELECT, ST | SE), 0);
+        CHECK_EQ(go(pb::START, ST), 0);
+        CHECK_EQ(go(0, 0), 0);
+        CHECK_EQ(go(pb::START, ST), ST);
+    }
+
+    // 片方を押したまま、もう片方だけを離して押し直す: 押し直したほうは届き、押したままのほうは隠れたまま。2 回目のリセットや保存はない
+    const struct {
+        unsigned held, again;
+        uint16_t heldSix, againSix;
+    } kAgain[] = {{pb::START, pb::SELECT, ST, SE}, {pb::SELECT, pb::START, SE, ST}};
+    for (const auto& c : kAgain) {
+        Pair q;
+        platform::PadPairInput::Pad pad[2];
+        pad[0].present = pad[0].sixPort = true;
+        auto go = [&](unsigned b, uint16_t v) {
+            pad[0].buttons = b;
+            pad[0].six = v;
+            return q.update(pad, false);
+        };
+        go(0, 0);
+        go(c.held, c.heldSix);
+        platform::PadPairInput::Result x = go(c.held | c.again, ST | SE);
+        CHECK_EQ(x.reset, c.held == pb::START);
+        CHECK_EQ(x.save, c.held == pb::SELECT);
+        CHECK_EQ(x.joy[0], 0);
+        CHECK_EQ(go(c.held, c.heldSix).joy[0], 0);
+        x = go(c.held | c.again, ST | SE);
+        CHECK_EQ(x.reset || x.save || x.unclear, 0);
+        CHECK_EQ(x.joy[0], c.againSix);
+        go(0, 0);
+        CHECK_EQ(go(c.held, c.heldSix).joy[0], c.heldSix);
+    }
+
+    // 短い押下 (buttons にはなく、six にだけある) が残っていても、判定にない Start + Select の同時押しは届かない。1 つだけなら届く
+    const struct {
+        unsigned buttons;
+        uint16_t six, want;
+    } kTaps[] = {{0, ST, ST}, {0, SE, SE}, {0, ST | SE, 0}, {pb::START, ST | SE, ST}, {pb::SELECT, ST | SE | S::JOY_X, SE | S::JOY_X}};
+    for (const auto& c : kTaps) {
+        Pair q;
+        platform::PadPairInput::Pad pad[2];
+        pad[0].present = pad[0].sixPort = true;
+        q.update(pad, false);
+        pad[0].buttons = c.buttons;
+        pad[0].six = c.six;
+        const platform::PadPairInput::Result x = q.update(pad, false);
+        CHECK_EQ(x.combo[0], platform::PadResetCombo::NONE);
+        CHECK_EQ(x.joy[0], c.want);
+    }
+}
+
+// 6 ボタンのポートで、位置ごとに送るボタンを変える (joy1_map= / joy2_map=。#828)
+void testSixMap() {
+    printf("six button map\n");
+    typedef InputSink S;
+    platform::SixMap m;
+    uint16_t turbo = 1;
+    // 既定: 全部のビットがそのまま
+    for (int v = 0; v < 0x1000; v++) {
+        CHECK_EQ(m.apply((uint16_t)v, turbo), v);
+        CHECK_EQ(turbo, 0);
+    }
+    // メガドライブ: 位置 (右 A、下 B、左 Y、上 X) → ポートのビット (MD の A は JOY_B、B は JOY_A、C は JOY_R、X は JOY_Y、Y は JOY_X、Z は JOY_L)
+    CHECK_EQ(m.set(" right:b\tdown:c left:a  up:b* l:a r:c ", true), true);
+    const uint16_t pos[] = {S::JOY_A, S::JOY_B, S::JOY_Y, S::JOY_X, S::JOY_L, S::JOY_R};
+    const uint16_t want[] = {S::JOY_A, S::JOY_R, S::JOY_B, S::JOY_A, S::JOY_B, S::JOY_R};
+    for (int i = 0; i < 6; i++) {
+        CHECK_EQ(m.apply(pos[i], turbo), want[i]);
+        CHECK_EQ(turbo, i == 3 ? S::JOY_A : 0);
+    }
+    // 方向と Start / Select はそのまま。同じボタンの 2 つの位置は OR で、ふつうの位置も押していれば連射にしない
+    const uint16_t rest = S::JOY_UP | S::JOY_LEFT | S::JOY_START | S::JOY_SELECT;
+    CHECK_EQ(m.apply(rest | S::JOY_X | S::JOY_B | S::JOY_R, turbo), rest | S::JOY_A | S::JOY_R);
+    CHECK_EQ(turbo, S::JOY_A);
+    CHECK_EQ(m.apply(S::JOY_X | S::JOY_A, turbo), S::JOY_A);
+    CHECK_EQ(turbo, 0);
+    // 書かない位置は元の並び。元の並びを書いても同じ
+    CHECK_EQ(m.set("down:c", true), true);
+    CHECK_EQ(m.apply(S::JOY_A | S::JOY_Y, turbo), S::JOY_A | S::JOY_Y);
+    CHECK_EQ(m.apply(S::JOY_B, turbo), S::JOY_R);
+    CHECK_EQ(m.set("right:b down:a left:x up:y l:z r:c", true), true);
+    for (const uint16_t b : pos) CHECK_EQ(m.apply(b, turbo), b);
+    CHECK_EQ(m.set("right:a down:b left:y up:x l:l r:r", false), true);
+    for (const uint16_t b : pos) CHECK_EQ(m.apply(b, turbo), b);
+    CHECK_EQ(m.set("l:r* r:l", false), true);
+    CHECK_EQ(m.apply(S::JOY_L | S::JOY_R, turbo), S::JOY_R | S::JOY_L);
+    CHECK_EQ(turbo, S::JOY_R);
+    // コントローラーにないボタン、書き間違い: 行の全部を使わない
+    CHECK_EQ(platform::SixMap::valid("right:a down:c"), true);
+    CHECK_EQ(m.set("right:x down:c", false), false);
+    for (const uint16_t b : pos) CHECK_EQ(m.apply(b, turbo), b);
+    CHECK_EQ(m.set("right:a down:l", true), false);
+    CHECK_EQ(m.set("right:a down", true), false);
+    for (const uint16_t b : pos) CHECK_EQ(m.apply(b, turbo), b);
+    CHECK_EQ(m.set("", true), true);
+}
+
+// 連射のボタンを、1 回の poll() の中で離して押し直した (ホスト版。いまの状態では、ずっと押していたように見える)
+void testSixMapAgain() {
+    printf("six button map: pressed again\n");
+    typedef InputSink S;
+    platform::SixMap m;
+    CHECK_EQ(m.set("up:b* l:b* left:b r:c* down:a", true), true);
+    const uint16_t up = S::JOY_X, l = S::JOY_L, left = S::JOY_Y, r = S::JOY_R, down = S::JOY_B;
+    CHECK_EQ(m.again(up, 0), S::JOY_A);
+    CHECK_EQ(m.again(0, up), 0);
+    CHECK_EQ(m.again(r, up | S::JOY_UP), S::JOY_R); // 押し直したボタンだけ
+    CHECK_EQ(m.again(l, up), 0);                    // 同じ B を、上で押している
+    CHECK_EQ(m.again(up, left), 0);                 // ふつうの位置で押している
+    CHECK_EQ(m.again(down, 0), 0);                  // ふつうのボタン
+
+    // イベントの並びを与え、ホスト版の updateJoysticks() と同じ順で、イベントごとに TurboPhase まで通す。
+    // 並びは 1 文字ずつ: 大文字が押した、小文字が離した (U 上、L、P 左、R)。フレーム 0 の前に first、フレーム 3 (「離す」の側)
+    // の前に second が、それぞれ 1 回の poll() で届く。SDL の状態は、その poll() の最初のイベントからもう最後の状態
+    const auto run = [&](const char* first, const char* second, uint16_t bit, const char* want) {
+        platform::PadPressOrder order;
+        platform::TurboPhase ph;
+        uint16_t state = 0;
+        const auto position = [&](char c) { return (uint16_t)(c == 'U' ? up : c == 'L' ? l : c == 'P' ? left : r); };
+        const auto update = [&](unsigned long frame) {
+            uint32_t pressed = 0, before = 0;
+            order.take(pressed, before);
+            uint16_t turbo = 0;
+            const uint16_t v = m.apply(state, turbo);
+            const uint16_t on = ph.on(turbo, frame, m.again((uint16_t)pressed, (uint16_t)before));
+            return (uint16_t)((v & ~turbo) | on);
+        };
+        char got[9] = "";
+        for (unsigned long f = 0; f < 8; f++) {
+            const char* const events = f == 0 ? first : f == 3 ? second : "";
+            for (const char* e = events; *e; e++) {
+                if (*e >= 'a') state &= (uint16_t)~position((char)(*e - 'a' + 'A'));
+                else state |= position(*e);
+            }
+            for (const char* e = events; *e; e++) {
+                if (*e >= 'a') order.up(position((char)(*e - 'a' + 'A')));
+                else order.down(position(*e));
+                update(f);
+            }
+            got[f] = update(f) & bit ? '1' : '0';
+        }
+        if (strcmp(got, want) != 0) printf("  %s / %s: %s, want %s\n", first, second, got, want);
+        CHECK_EQ(strcmp(got, want), 0);
+    };
+    const char* const kHeld = "11001100"; // 押し直していない
+    const char* const kAgain = "11011001"; // フレーム 3 から始め直し、そのあとの poll() には残らない
+    run("U", "", S::JOY_A, kHeld);
+    run("U", "uU", S::JOY_A, kAgain);
+    run("U", "uUL", S::JOY_A, kAgain); // 上を離して、上と L を押す (どちらが先でも)
+    run("U", "uLU", S::JOY_A, kAgain);
+    run("UL", "ulUL", S::JOY_A, kAgain);
+    run("UL", "ulLU", S::JOY_A, kAgain);
+    run("U", "uLlU", S::JOY_A, kAgain);
+    run("UL", "uU", S::JOY_A, kHeld); // L をずっと押している
+    run("U", "L", S::JOY_A, kHeld);
+    run("U", "LuUl", S::JOY_A, kHeld); // 上か L のどちらかを、いつも押している
+    run("UR", "rR", S::JOY_A, kHeld);  // ほかのボタンの押し直し
+    run("UR", "rR", S::JOY_R, kAgain);
+    run("UP", "uU", S::JOY_A, "11111111"); // ふつうの位置も押している
+
+    // つないだときに押していたボタンは、押し始めにしない。離して押せば押し始め
+    platform::PadPressOrder order;
+    uint32_t pressed = 1, before = 1;
+    order.reset(up);
+    CHECK_EQ(order.take(pressed, before), false);
+    order.down(l);
+    CHECK_EQ(order.take(pressed, before), true);
+    CHECK_EQ(pressed, l);
+    CHECK_EQ(before, up);
+    CHECK_EQ(order.take(pressed, before), false); // 1 回だけ
+    CHECK_EQ(pressed | before, 0);
+}
+
+// ベアメタル版で、連射のボタンも含めてコア 1 に渡す 1 語
+void testJoyWord() {
+    printf("joystick word\n");
+    typedef InputSink S;
+    typedef platform::JoyWord W;
+    const uint16_t buttons[] = {S::JOY_A, S::JOY_B, S::JOY_X, S::JOY_Y, S::JOY_L, S::JOY_R};
+    const uint16_t rest = S::JOY_UP | S::JOY_RIGHT | S::JOY_START | S::JOY_SELECT;
+    for (int port = 0; port < 2; port++)
+        for (int set = 0; set < 64; set++) {
+            uint16_t turbo = 0;
+            for (int i = 0; i < 6; i++)
+                if (set >> i & 1) turbo |= buttons[i];
+            const uint32_t v = W::pack(port, (uint16_t)(rest | turbo), turbo);
+            CHECK_EQ(v >> 28, 0); // イベントの種類と重ならない
+            CHECK_EQ(W::port(v), port);
+            CHECK_EQ(W::bits(v), rest | turbo);
+            CHECK_EQ(W::turbo(v), turbo);
+        }
+    // 押していないボタンは連射にしない
+    CHECK_EQ(W::turbo(W::pack(1, S::JOY_L, S::JOY_L | S::JOY_R)), S::JOY_L);
+    // L / R を連射にした割り当てを通す
+    platform::SixMap m;
+    CHECK_EQ(m.set("l:l* r:r*", false), true);
+    uint16_t turbo = 0;
+    const uint16_t bits = m.apply(S::JOY_L | S::JOY_R | S::JOY_A, turbo);
+    const uint32_t v = W::pack(0, bits, turbo);
+    CHECK_EQ(W::bits(v), S::JOY_L | S::JOY_R | S::JOY_A);
+    CHECK_EQ(W::turbo(v), S::JOY_L | S::JOY_R);
 }
 
 void testPadPairInput() {
@@ -1171,6 +1569,13 @@ void testMouseButtonMask() {
     CHECK_EQ((int)m.report(2, false), 0);
     m.reset();
     CHECK_EQ((int)m.report(2, false), 2);
+    // 2 台で押したまま閉じ、右を押していたほうを外す: 残った左は離すまで送らない。右は次に押せば送る
+    m.report(3, true);
+    m.closed();
+    CHECK_EQ((int)m.report(1, false), 0);
+    CHECK_EQ((int)m.report(3, false), 2);
+    CHECK_EQ((int)m.report(0, false), 0);
+    CHECK_EQ((int)m.report(1, false), 1);
 }
 
 // ゲームパッドの方向とボタンを押したまま、キーボードで開いて閉じる (ミキサーはゲームパッドからは開かない)
@@ -1666,6 +2071,11 @@ int main() {
     testPadMenuInput();
     testPadMenuStart();
     testPadPairInput();
+    testSixButton();
+    testSixMap();
+    testSixMapAgain();
+    testJoyWord();
+    testPadPairCrossOk();
     testPadMenuHold();
     testPadLayout();
     return finish();

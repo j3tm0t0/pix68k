@@ -735,7 +735,7 @@ void testSettings() {
         CHECK_EQ(strcmp(sv, "64k"), 0);
         CHECK_EQ((int)applySetting(sp, "sprite_ram", "32k"), (int)SettingResult::OK);
         CHECK_EQ(sp.spriteRam, 0);
-        // joy1= / joy2=: ジョイスティックのポートにつなぐもの (#526)。digital (既定) か cyber
+        // joy1= / joy2=: ジョイスティックのポートにつなぐもの (#526、#822)。digital (既定)、cyber、capcom、megadrive
         CHECK_EQ(sp.joy[0], 0);
         CHECK_EQ(sp.joy[1], 0);
         CHECK_EQ((int)applySetting(sp, "joy2", "cyber"), (int)SettingResult::OK);
@@ -744,7 +744,38 @@ void testSettings() {
         CHECK_EQ((int)applySetting(sp, "joy1", "cyber"), (int)SettingResult::OK);
         CHECK_EQ((int)applySetting(sp, "joy1", "analog"), (int)SettingResult::BAD_VALUE);
         CHECK_EQ(sp.joy[0], 1);
+        CHECK_EQ((int)applySetting(sp, "joy1", "capcom"), (int)SettingResult::OK);
+        CHECK_EQ(sp.joy[0], platform::JOY_CAPCOM);
+        CHECK_EQ((int)applySetting(sp, "joy1", "megadrive"), (int)SettingResult::OK);
+        CHECK_EQ(sp.joy[0], platform::JOY_MEGADRIVE);
+        CHECK_EQ(sp.joy[1], platform::JOY_CYBER);
+        {
+            // 書き出した値を読むと元に戻る
+            const platform::SettingKey* jk = platform::findSettingKey("joy1");
+            for (int v = 0; v < platform::JOY_DEVICES; v++) {
+                char text[16];
+                platform::Settings a, b;
+                a.joy[0] = v;
+                CHECK_EQ(formatSetting(a, *jk, text, sizeof text), 1);
+                CHECK_EQ((int)applySetting(b, "joy1", text), (int)SettingResult::OK);
+                CHECK_EQ(b.joy[0], v);
+            }
+        }
         CHECK_EQ((int)applySetting(sp, "joy1", "digital"), (int)SettingResult::OK);
+        // joy1_map= / joy2_map= (#828): 書き方が違えば、前の値のまま
+        CHECK_EQ((int)applySetting(sp, "joy1_map", "right:b down:c left:a up:b*"), (int)SettingResult::OK);
+        CHECK_EQ((int)applySetting(sp, "joy2_map", "l:x  r:y*"), (int)SettingResult::OK);
+        for (const char* bad : {"right", "right:", "right:d", "right:bb", "right:b,down:a", "start:a", "right:b right:a", "right:b**", "Right:b"})
+            CHECK_EQ((int)applySetting(sp, "joy1_map", bad), (int)SettingResult::BAD_VALUE);
+        {
+            const platform::SettingKey* mk = platform::findSettingKey("joy1_map");
+            char text[platform::Settings::PATH_SIZE];
+            CHECK_EQ(formatSetting(sp, *mk, text, sizeof text), 1);
+            CHECK_EQ(strcmp(text, "right:b down:c left:a up:b*"), 0);
+            CHECK_EQ(strcmp(sp.joyMap[1], "l:x  r:y*"), 0);
+        }
+        CHECK_EQ((int)applySetting(sp, "joy1_map", ""), (int)SettingResult::OK);
+        CHECK_EQ((int)applySetting(sp, "joy2_map", ""), (int)SettingResult::OK);
         CHECK_EQ(sp.joy[0], 0);
         // cyber_swap= / cyber_invert_y=: サイバースティックにしたポートの、スティックの入れ替えと上下の反転 (on / off)
         CHECK_EQ(sp.cyberSwap, 0);
@@ -761,6 +792,13 @@ void testSettings() {
         CHECK_EQ((int)applySetting(sp, "cursor_numpad", "numpad"), (int)SettingResult::BAD_VALUE);
         CHECK_EQ((int)applySetting(sp, "cursor_numpad", "off"), (int)SettingResult::OK);
         CHECK_EQ(sp.cursorNumpad, 0);
+        // joy_menu_ok=: ソニーのゲームパッドの、設定メニューの決定のボタン (circle / cross、既定 circle)
+        CHECK_EQ(sp.joyMenuOk, 0);
+        CHECK_EQ((int)applySetting(sp, "joy_menu_ok", "cross"), (int)SettingResult::OK);
+        CHECK_EQ(sp.joyMenuOk, 1);
+        CHECK_EQ((int)applySetting(sp, "joy_menu_ok", "triangle"), (int)SettingResult::BAD_VALUE);
+        CHECK_EQ((int)applySetting(sp, "joy_menu_ok", "circle"), (int)SettingResult::OK);
+        CHECK_EQ(sp.joyMenuOk, 0);
         // cyber_usb_deadzone=: USB の CYBER STICK のスティックの遊び (0〜50 %、既定 12)
         CHECK_EQ(sp.cyberUsbDeadzone, 12);
         CHECK_EQ((int)applySetting(sp, "cyber_usb_deadzone", "20"), (int)SettingResult::OK);

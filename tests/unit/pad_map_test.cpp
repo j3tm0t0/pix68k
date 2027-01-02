@@ -83,7 +83,8 @@ static void testParse() {
 
 static void testFormat() {
     const char* lines[] = {
-        kPce, "abcd:00ff hatmin=1 up=h5.0 down=x15- left=x0- right=x0+ a=b31 b=h1.6 start=b0 select=b10 home=b12 if=255"};
+        kPce, "abcd:00ff hatmin=1 up=h5.0 down=x15- left=x0- right=x0+ a=b31 b=h1.6 start=b0 select=b10 home=b12 if=255",
+        "0583:2060 if=0 up=x1- down=x1+ left=x0- right=x0+ a=b0 b=b1 start=b7 select=b6 turbo_a=b2 turbo_b=b3 l=b4 r=b5"};
     for (const char* l : lines) {
         PadMap a, b;
         CHECK(parse(l, a) == PadLineResult::OK);
@@ -169,6 +170,25 @@ static void testMenu() {
     CHECK(send(0, 0) == PadMenuInput::PASS);
     CHECK(send(1u << 12, 0) == PadMenuInput::OPEN);
     CHECK(send(0, -2147483647 - 1) == PadMenuInput::PASS);
+}
+
+// 6 ボタンのコントローラーにしたポート: a、b、turbo_a、turbo_b、l、r が A、B、X、Y、L、R になり、連射にしない
+static void testSixButton() {
+    typedef platform::InputSink S;
+    PadMap m;
+    CHECK(parse("0583:2060 if=0 up=x1- down=x1+ left=x0- right=x0+ a=b0 b=b1 start=b7 select=b6 turbo_a=b2 turbo_b=b3 l=b4 r=b5",
+                m) == PadLineResult::OK);
+    PadRaw raw;
+    raw.naxes = 2;
+    raw.axes[0] = raw.axes[1] = {127, 0, 255};
+    const uint16_t want[8] = {S::JOY_A, S::JOY_B, S::JOY_X, S::JOY_Y, S::JOY_L, S::JOY_R, S::JOY_SELECT, S::JOY_START};
+    for (int i = 0; i < 8; i++) {
+        raw.buttons = 1u << i;
+        CHECK(sixButtonBits(applyPadMap(m, raw, 8)) == want[i]);
+    }
+    raw.buttons = 0xff;
+    raw.axes[0].value = 0;
+    CHECK(sixButtonBits(applyPadMap(m, raw, 8)) == (0xfff & ~(S::JOY_UP | S::JOY_DOWN | S::JOY_RIGHT)));
 }
 
 static void testPriority() {
@@ -276,13 +296,87 @@ static void testApply() {
     CHECK(bits(m, a, 8) == 0);
 }
 
+// iBuffalo のスーパーファミコン型 (0583:2060。#820): pix68k の表と、連射と L / R を書いた pads.txt の行が同じ動きになる
+static void testSfcPad() {
+    typedef InputSink S;
+    PadMap m, old;
+    // いままでの行はそのまま読め、足した項目は割り当てなしになる
+    CHECK(parse("0583:2060 if=0 up=x1- down=x1+ left=x0- right=x0+ a=b0 b=b1 start=b7 select=b6 home=b2", old) == PadLineResult::OK);
+    CHECK(old.src[PadMap::HOME].index == 2);
+    for (int i : {PadMap::TURBO_A, PadMap::TURBO_B, PadMap::L, PadMap::R}) CHECK(old.src[i].kind == PadSource::NONE);
+    CHECK(parse("0583:2060 up=x1- down=x1+ left=x0- right=x0+ a=b0 home=b2 turbo_a=b2", m) == PadLineResult::SHARED);
+    CHECK(parse("0583:2060 if=0 up=x1- down=x1+ left=x0- right=x0+ a=b0 b=b1 start=b7 select=b6 turbo_a=b2 turbo_b=b3 l=b4 r=b5",
+                m) == PadLineResult::OK);
+    const PadLayout* l = findPadLayout(0x0583, 0x2060);
+    CHECK(l != nullptr);
+    if (l == nullptr) return;
+    const PadTraits traits = padTraits(0x0583, false, l);
+    CHECK(traits.nintendo && !traits.sony && !traits.sticks);
+    PadRaw raw;
+    raw.naxes = 2;
+    for (unsigned b = 0; b < 256; b++)
+        for (int x : {0, 75, 76, 77, 127, 128, 178, 179, 255})
+            for (int y : {0, 75, 76, 77, 127, 128, 178, 179, 255}) {
+                raw.buttons = b;
+                raw.axes[0] = {x, 0, 255};
+                raw.axes[1] = {y, 0, 255};
+                GamePadInput want; // CKernel::HandlePadState() と同じ組み立て
+                want.known = true;
+                want.buttons = padButtonsByPosition(standardPadButtons(l, b, 8), traits.nintendo);
+                want.naxes = 2;
+                want.value[0] = x;
+                want.value[1] = y;
+                const GamePadInput in = applyPadMap(m, raw, 8);
+                const uint8_t v = joystickBits(want);
+                CHECK(joystickBits(in) == v && joystickTurboBits(in) == joystickTurboBits(want));
+                CHECK(((v & S::JOY_LEFT) != 0) == (x < 76) && ((v & S::JOY_RIGHT) != 0) == (x > 178));
+                CHECK(((v & S::JOY_UP) != 0) == (y < 76) && ((v & S::JOY_DOWN) != 0) == (y > 178));
+                CHECK(((v & S::JOY_A) != 0) == ((b & 5) != 0) && ((v & S::JOY_B) != 0) == ((b & 10) != 0));
+                // X だけなら A の連射、Y だけなら B の連射。ふつうのボタンも押していれば押したまま
+                CHECK(joystickTurboBits(want) == (((b & 5) == 4 ? S::JOY_A : 0) | ((b & 10) == 8 ? S::JOY_B : 0)));
+            }
+    // L / R は、ゲーム中は何も送らず、設定メニューの中では PageUp / PageDown。メニューは Select + 上で開く
+    raw.axes[0] = raw.axes[1] = {128, 0, 255};
+    PadMenuInput menu;
+    uint8_t out, ev[PadMenuInput::MAX_EVENTS];
+    int n;
+    auto send = [&](unsigned b, bool open) {
+        raw.buttons = b;
+        const GamePadInput in = applyPadMap(m, raw, 8);
+        return menu.update(in.known, in.buttons, joystickBits(in), open, out, ev, n);
+    };
+    CHECK(send(0x30, false) == PadMenuInput::PASS && out == 0 && n == 0);
+    send(0, false);
+    CHECK(send(0x10, true) == PadMenuInput::MENU && n == 1 && ev[0] == menu_key::PAGE_UP);
+    // 連射のボタンを押したままメニューを閉じたら、離すまで押しも連射も送らない。押し直せば連射になる
+    {
+        auto turbo = [&] { return (uint8_t)(joystickTurboBits(applyPadMap(m, raw, 8)) & out); }; // CKernel::SendGamePad() と同じ
+        for (unsigned b : {4u, 8u}) {
+            const uint8_t bit = b == 4 ? S::JOY_A : S::JOY_B;
+            send(0, true);
+            send(b, true);
+            menu.closed();
+            for (int i = 0; i < 3; i++) CHECK(send(b, false) == PadMenuInput::PASS && out == 0 && turbo() == 0);
+            CHECK(send(0, false) == PadMenuInput::PASS && out == 0);
+            CHECK(send(b, false) == PadMenuInput::PASS && out == bit && turbo() == bit);
+        }
+        send(0, false);
+    }
+    CHECK(send(0x20, true) == PadMenuInput::MENU && n == 1 && ev[0] == menu_key::PAGE_DOWN);
+    send(0, false);
+    raw.axes[1].value = 0;
+    CHECK(send(0x40, false) == PadMenuInput::OPEN);
+}
+
 int main() {
     testParse();
     testFormat();
     testTable();
     testMenu();
+    testSixButton();
     testPriority();
     testApply();
+    testSfcPad();
     printf(g_fail ? "pad_map_test: FAILED\n" : "pad_map_test: ok\n");
     return g_fail ? 1 : 0;
 }

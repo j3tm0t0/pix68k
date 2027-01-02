@@ -40,8 +40,14 @@ public:
     unsigned writer() const { return writer_; }
     // 描き終えたバッファ (writer()) を渡し、次に描くバッファの番号を返す。写す役を任されていれば、present(番号) を
     // 呼んで自分で写す。どちらの場合も shared_ と交換するので、いま渡したバッファとは違う番号を返す
+    // before() は、写す役を任されているときだけ、BUSY にする前に呼ぶ。画面に書かずに済む待ち (前の絵が出るまでなど) をここですると、
+    // その間もコア 0 は end() ですぐに役を取り戻せる。取り戻されていたら、写さずに shared_ でコア 0 に渡す
     template <class Present> unsigned publish(Present&& present) {
+        return publish(present, [] {});
+    }
+    template <class Present, class Before> unsigned publish(Present&& present, Before&& before) {
         unsigned mode = SELF;
+        if (__atomic_load_n(&mode_, __ATOMIC_ACQUIRE) == SELF) before(); // コア 0 が写したあとに始める
         if (__atomic_load_n(&mode_, __ATOMIC_RELAXED) == SELF &&
             __atomic_compare_exchange_n(&mode_, &mode, (unsigned)BUSY, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             count(presentSeq_); // 奇数: 写している (presentSeq())

@@ -28,6 +28,7 @@ struct HdmiFlip {
     // ログ用 (写す役のコアが書き、コア 0 が読む): 見せた数、前の切り替えを待った数、待った時間の合計と最大 (us)、切り替わる前に
     // 次の絵で置き換えた数 (HDMI の周期のほうが長いとき)、待っても切り替わらなかった数、同じ絵を 2 回以上出した回数
     uint32_t shown = 0, waited = 0, waitTotalUs = 0, waitMaxUs = 0, replaced = 0, timeouts = 0, repeats = 0;
+    uint32_t waitedBefore = 0;   // waited のうち、写し始める前 (waitSwitch()) に待った数
     uint32_t blockedUs = 0;      // 今のフレームで、前の切り替えを待った時間
     uint64_t lastVblank = 0;     // 最後に見せた絵が出る時刻 (見積もり。us)
 
@@ -50,6 +51,21 @@ struct HdmiFlip {
         DRAW_SAME,  // 前の頼みを取り消した。前のフレームと同じ 1 枚に描く
         DRAW_ONE,   // 2 枚をやめた。front の 1 枚に、これからずっと直接描く
     };
+    // 前の切り替えが終わるのを待つ。写す役を取る前に呼ぶので、画面に書かず、何も頼まない。待った時間は、同じ切り替えを次の begin() が
+    // 受け取って数え、kTimeoutUs から引く (合わせて kTimeoutUs まで)。待っている間にほかのコアが写したら (front か shown が変わる)
+    // やめて、待った時間も残さない。呼んだ結果に頼らないこと: 終わらない理由は begin() が調べる
+    template <class Hw> void waitSwitch(Hw& hw) {
+        if (!__atomic_load_n(&on, __ATOMIC_ACQUIRE)) return;
+        const unsigned f = __atomic_load_n(&front, __ATOMIC_RELAXED);
+        const uint32_t n = __atomic_load_n(&shown, __ATOMIC_RELAXED);
+        const auto advanced = [&] { return __atomic_load_n(&front, __ATOMIC_RELAXED) != f || __atomic_load_n(&shown, __ATOMIC_RELAXED) != n; };
+        if (hw.shown() == (int)f || !hw.stillOurs()) return;
+        const uint32_t before = waitedFor(__atomic_load_n(&waitedBefore_, __ATOMIC_RELAXED), n); // 同じ切り替えを、前にも待っていた
+        const uint64_t t0 = hw.nowUs();
+        uint32_t us = before;
+        while (hw.shown() != (int)f && !advanced() && us < kTimeoutUs) us = before + (uint32_t)(hw.nowUs() - t0);
+        if (!advanced()) __atomic_store_n(&waitedBefore_, n << kWaitBits | (us < kWaitMask ? us : kWaitMask), __ATOMIC_RELAXED);
+    }
     // 描く前に、写す役のコアが呼ぶ (on のときだけ)。描くのは buffer[front]。
     // 前の切り替えがまだ終わっていなければ、描く予定のほうがまだ画面に出ているので、
     //   wait (vsync_lock で周期が合っている) なら終わるのを待つ (長くて 1 周期。どの絵も出す)
@@ -58,7 +74,9 @@ struct HdmiFlip {
     //   kMaxReplaced 回続いたら 1 回待つ
     // 待っても終わらないか、表示を変えられていたら、そのフレームから 2 枚をやめる
     template <class Hw> Draw begin(Hw& hw, bool wait) {
-        blockedUs = 0;
+        blockedUs = waitedFor(__atomic_exchange_n(&waitedBefore_, 0u, __ATOMIC_RELAXED), shown); // 別の切り替えを待った時間なら 0
+        const uint32_t beforeUs = blockedUs;
+        if (beforeUs != 0) countWait(beforeUs, true), add(waitedBefore, 1);
         if (!hw.stillOurs()) return leave(hw);
         const unsigned back = 1 - front;
         const int now = hw.shown();
@@ -77,11 +95,10 @@ struct HdmiFlip {
                 const uint64_t t0 = hw.nowUs();
                 uint32_t us = 0;
                 bool done;
-                while (!(done = hw.shown() == (int)front) && (us = (uint32_t)(hw.nowUs() - t0)) < kTimeoutUs) {}
-                blockedUs = us;
-                add(waited, 1);
-                add(waitTotalUs, us);
-                if (us > waitMaxUs) __atomic_store_n(&waitMaxUs, us, __ATOMIC_RELAXED);
+                const uint32_t limit = beforeUs < kTimeoutUs ? kTimeoutUs - beforeUs : 0; // waitSwitch() と合わせて kTimeoutUs
+                while (!(done = hw.shown() == (int)front) && us < limit) us = (uint32_t)(hw.nowUs() - t0);
+                blockedUs = beforeUs + us;
+                countWait(us, beforeUs == 0); // 同じ切り替えなので、waitSwitch() で待った分があれば、合わせて 1 回と数える
                 if (!done) {
                     add(timeouts, 1);
                     return leave(hw);
@@ -89,7 +106,7 @@ struct HdmiFlip {
             }
         }
         replacedRun_ = 0;
-        front = back;
+        __atomic_store_n(&front, back, __ATOMIC_RELAXED); // waitSwitch() がほかのコアから読む
         return DRAW_OTHER;
     }
 
@@ -106,15 +123,26 @@ private:
     template <class Hw> Draw leave(Hw& hw) {
         if (hw.stillOurs()) { // 変えられていたら、何も頼まない
             const int n = hw.stop();
-            front = n == 1 ? 1 : 0;
+            __atomic_store_n(&front, n == 1 ? 1u : 0u, __ATOMIC_RELAXED);
             // 待っている間に変えられたのなら立てない (ほかのときに変えられたのと同じ。再起動しない)
             if (n < 0 && hw.stillOurs()) __atomic_store_n(&stuck, true, __ATOMIC_RELEASE);
         }
         __atomic_store_n(&on, false, __ATOMIC_RELEASE);
         return DRAW_ONE;
     }
+    void countWait(uint32_t us, bool first) { // us だけ待った。blockedUs は、この切り替えを待った合計。first は、この切り替えで初めて
+        if (first) add(waited, 1);
+        add(waitTotalUs, us);
+        if (blockedUs > waitMaxUs) __atomic_store_n(&waitMaxUs, blockedUs, __ATOMIC_RELAXED);
+    }
     static void add(uint32_t& v, uint32_t n) { __atomic_store_n(&v, v + n, __ATOMIC_RELAXED); }
 
+    // waitSwitch() で待った時間 (下の 18 ビット。us) と、どの切り替えか (上の 14 ビット。shown の下の桁)。2 つがずれないよう 1 語にする
+    static constexpr unsigned kWaitBits = 18;
+    static constexpr uint32_t kWaitMask = (1u << kWaitBits) - 1;
+    static_assert(kTimeoutUs < kWaitMask, "the wait must fit");
+    static uint32_t waitedFor(uint32_t v, uint32_t n) { return ((v ^ n << kWaitBits) & ~kWaitMask) == 0 ? v & kWaitMask : 0; }
+    uint32_t waitedBefore_ = 0;
     bool told_ = false;         // watch() が WATCH_LOST を返した
     unsigned replacedRun_ = 0;  // 続けて置き換えた数
 };

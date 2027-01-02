@@ -20,6 +20,7 @@
 #include "platform/menu_restart.h"
 #include "platform/menu_fat_list.h"
 #include "platform/net_files.h"
+#include "platform/osd_volume.h"
 #include "usb_midi_out.h"
 #include "x68k/state.h"
 
@@ -352,6 +353,7 @@ void CKernel::DrawMenu() {
     m_OsdState.invalidate(); // 画面の隅の数字も消えた (閉じたあとに描き直す)
     m_BarsState.invalidate(); // 右下の使用率のバーも同じ
     m_MsgState.invalidate(); // 左上のメッセージも同じ
+    m_VolState.invalidate(); // 左下の音量も同じ
     m_MixerState.invalidate(); // 左下のミキサーも同じ (メニューを開いている間は出さない)
     // stereo=sbs で左右に並べた絵を表示の幅いっぱいに写しているときは、メニューを左右の目の両方に描く
     // (表示の左半分と右半分を 1 つずつの表示とみなす。platform::osdStereoHalf())
@@ -501,8 +503,19 @@ bool CKernel::netMixerJson(char* out, unsigned size) {
     TakeSoundLevels(); // 読み始めるときは、ここまでの分を出さない
     m_WebLevels.touch(ms);
     platform::formatMixerJson(out, size, *this, m_WebLevels.recent(),
-                              memcmp(m_Settings.volume, m_FileSettings.volume, sizeof m_Settings.volume) != 0 || m_FileUncertain.volumes().any());
+                              memcmp(m_Settings.volume, m_FileSettings.volume, sizeof m_Settings.volume) != 0 || m_FileUncertain.volumes().any(),
+                              m_OutputVolume);
     return true;
+}
+
+const char* CKernel::netOutputSet(const platform::MixerWebRequest& r) {
+    if (m_pEmulator == nullptr) return "the X68000 is not running\n";
+    SelectOutputVolume();
+    if (!m_OutputVolume.selected()) return "no sound output\n";
+    using R = platform::MixerWebRequest;
+    m_OutputVolume.set(r.output == R::LEVEL ? r.dB : m_OutputVolume.level(), r.output == R::MUTE,
+                       (uint32_t)(CTimer::GetClockTicks64() / (CLOCKHZ / 1000)));
+    return nullptr;
 }
 
 bool CKernel::netMixerSet(int group, int dB) {
@@ -510,6 +523,116 @@ bool CKernel::netMixerSet(int group, int dB) {
     setMixerVolume(group, dB);
     m_Mixer.changedElsewhere();
     return true;
+}
+
+// ---------------------------------------------------------------- 出力先の音量 (platform/output_volume.h。#805)
+
+static constexpr u64 OUTPUT_NOTE_TICKS = (u64)platform::OSD_VOLUME_SEC * CLOCKHZ;
+
+// 音を出し始める前に呼ぶ。ファイルがあるのに読めなければ false。そのときは読めるまでファイルを書き換えない
+bool CKernel::LoadOutputVolume() {
+    if (m_BootDrive == nullptr) return true;
+    CString path, tmp;
+    path.Format("%s/pix68k/volume.txt", m_BootDrive);
+    tmp.Format("%s/pix68k/volume.new", m_BootDrive);
+    u8* data = nullptr;
+    unsigned size = 0;
+    const FRESULT r = ReadWithFallback(path, tmp, data, size).result;
+    const bool ok = r == FR_OK, none = r == FR_NO_FILE || r == FR_NO_PATH;
+    const uint32_t now = (uint32_t)(CTimer::GetClockTicks64() / (CLOCKHZ / 1000));
+    if (ok) m_OutputVolume.load((const char*)data, size, now);
+    else if (none) m_OutputVolume.noFile(now);
+    else if (m_OutputVolume.loaded()) // はじめの 1 回だけログに出す
+        m_Logger.Write(FromMenu, LogWarning, "%s: cannot read (FRESULT %d); using the default volumes, and not writing it until it can be read",
+                       (const char*)path, (int)r);
+    delete[] data;
+    if (ok || none) return true;
+    m_OutputVolume.loadFailed();
+    m_OutputVolumeRetryTicks = CTimer::GetClockTicks64() + 10 * CLOCKHZ;
+    return false;
+}
+
+// SD カードに書くので、主ループからは WhileComposerPresents() の中で呼ぶ
+void CKernel::SaveOutputVolume() {
+    char text[platform::OutputVolumeTable::TEXT_MAX];
+    unsigned n = (unsigned)m_OutputVolume.takeSave(text);
+    if (n == 0) return;
+    if (!m_OutputVolume.loaded()) {
+        // いまの表だけを書くと、ほかの出力先の音量が消える。読めたら、変えた分を合わせて書く
+        if (!LoadOutputVolume()) return;
+        n = (unsigned)m_OutputVolume.takeSave(text);
+        if (n == 0) return;
+    }
+    FRESULT r = FR_NOT_READY;
+    if (m_BootDrive != nullptr) {
+        CString path, tmp;
+        path.Format("%s/pix68k/volume.txt", m_BootDrive);
+        tmp.Format("%s/pix68k/volume.new", m_BootDrive);
+        r = WriteFileReplacing(path, tmp, text, n);
+    }
+    if (r == FR_OK) {
+        m_OutputVolume.saved();
+        m_OutputVolumeReported = false;
+        return;
+    }
+    m_OutputVolume.saveFailed();
+    if (m_OutputVolumeReported) return;
+    m_OutputVolumeReported = true;
+    m_Logger.Write(FromMenu, LogWarning, "volume.txt: cannot save the output volume (FRESULT %d)", (int)r);
+}
+
+// いま音を出している出力先を選ぶ。音量を変える前にも呼ぶ (抜き差しした直後に、前の出力先の音量を変えないように)
+void CKernel::SelectOutputVolume() {
+    const char* key = m_BaseVolumeKey;
+    bool quiet = false;
+#if RASPPI >= 4
+    if (m_UsbAudio.Playing()) {
+        key = m_UsbAudio.VolumeKey();
+        quiet = m_UsbAudio.QuietDefault();
+    }
+#endif
+    m_OutputVolume.select(key, quiet);
+}
+
+// 主ループから毎回呼ぶ。USB の機器の音量は ServiceUsbAudio() が反映する
+void CKernel::ServiceOutputVolume() {
+    SelectOutputVolume();
+    m_BaseVolume.setGain(m_OutputVolume.muted() ? 0 : platform::volumeGain16(m_OutputVolume.levelOf(m_BaseVolumeKey, false) * 256));
+    // メニューを開いている間と、再起動を待っている間は書かない (閉じたあとか、再起動の前の CloseDiskFiles() で書く)
+    if (m_pEmulator == nullptr || m_MenuActive || m_DeployHeld || netBusy()) return;
+    // 起動のときに読めなかったら、10 秒ごとに 3 回まで読み直す (そのあとは、音量を変えて書く前だけ)
+    if (!m_OutputVolume.loaded() && m_OutputVolumeRetries < 3 && CTimer::GetClockTicks64() >= m_OutputVolumeRetryTicks) {
+        m_OutputVolumeRetries++;
+        WhileComposerPresents([this] { LoadOutputVolume(); });
+    }
+    if (m_OutputVolume.saveDue((uint32_t)(CTimer::GetClockTicks64() / (CLOCKHZ / 1000)))) WhileComposerPresents([this] { SaveOutputVolume(); });
+}
+
+const char* CKernel::mixerOutputNote(int& dB) const {
+    if (!m_OutputVolume.selected() || CTimer::GetClockTicks64() >= m_MixerNoteTicks) return nullptr;
+    dB = m_OutputVolume.shown();
+    const char* const key = m_OutputVolume.key();
+    return strncmp(key, "usb", 3) == 0 ? "USB" : strcmp(key, "hdmi") == 0 ? "HDMI" : strcmp(key, "pwm") == 0 ? "PWM" : strcmp(key, "i2s") == 0 ? "I2S" : "null";
+}
+
+// キーボードの音量のホットキー (platform/volume_keys.h)。主ループから毎回呼ぶ。出力先の音量を変え、左下に短く出す。
+// ミキサーの Master は変えない。設定メニューを開いている間と、X68000 を止めている間は受け付けない
+void CKernel::ServiceVolumeKeys() {
+    EnterCritical();
+    const platform::VolumeKeyState::Input in = m_VolumeKeys.take(); // 受け付けない間に押した分は捨てる
+    LeaveCritical();
+    if (m_pEmulator == nullptr || netBusy() || m_DeployHeld || m_pEmulator->paused()) {
+        m_VolumeRepeat.stop();
+        return;
+    }
+    const uint32_t now = (uint32_t)(CTimer::GetClockTicks64() / (CLOCKHZ / 1000));
+    const platform::VolumeKeyRepeat::Action a = m_VolumeRepeat.update(in, now);
+    if (!a.any()) return;
+    SelectOutputVolume();
+    if (!m_OutputVolume.selected()) return; // 音を出していない
+    m_OutputVolume.apply(a, now);
+    if (m_Mixer.isOpen()) m_MixerNoteTicks = CTimer::GetClockTicks64() + OUTPUT_NOTE_TICKS; // 棒と同じ場所なので、見出しの行に出す
+    else ShowVolume(m_OutputVolume.shown());
 }
 
 // ミキサーを閉じた (割り込みを止めて呼ぶ)。押したままのキー、ボタンと方向は、一度離すまで X68000 に送らない
@@ -654,7 +777,7 @@ const char* CKernel::SavePadMap(const platform::PadMap& map, int slot) {
         // pads.txt の割り当てがあるゲームパッドは、サイバースティックに使わない。次のレポートで決め直すまで、
         // 前の判定でアナログの値を渡さないようにする (メニューを閉じたときの ResumeCyberStick())。
         // USB の CYBER STICK (#591) は、割り当てがあってもサイバースティックに使う
-        m_CyberEligible[s] = m_Settings.joy[s] && m_PadCyberUsb[s];
+        m_CyberEligible[s] = m_Settings.joy[s] == platform::JOY_CYBER && m_PadCyberUsb[s];
         m_CyberLive[s] = false;
         ReleaseAnalogStick(s);
         m_PadReset[s].reset();
@@ -717,6 +840,10 @@ bool CKernel::insertDisk(int drive, const char* name, platform::MenuText& msg) {
     }
     platform::copyString(m_Settings.fd[drive], sizeof m_Settings.fd[drive], name);
     return true;
+}
+
+bool CKernel::diskEjected(int drive) {
+    return m_pEmulator->machine().fdc().softEjected(drive);
 }
 
 void CKernel::resetMachine() {

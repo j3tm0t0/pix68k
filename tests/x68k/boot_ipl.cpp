@@ -15,6 +15,10 @@
 //   --scsi-trace: SCSI のコマンドが終わるたびに (内蔵と外付けの両方)、PC、ID、コマンド、ステータスを表示する
 //   --stream: -s のイメージを、ベアメタル版の大きなイメージと同じくチャンクのキャッシュ (x68k/disk_cache.h) を通して
 //             読み書きする。頼まれたチャンクはフレームの終わりにまとめて読む (コントローラは最大 1 フレーム待つ)
+//   --stream-us N: --stream と同じで、1 チャンクを読むのに N us かかる遅い媒体のように読む。イメージ全体の枠を用意し、
+//             終わったときに、読んだチャンクの数と、頼みが次のフレームに残ったフレームの数を表示する。手で走らせて測るための
+//             もので、ctest では使わない。ベアメタル版の読み方 (platform/disk_sync.h の 4 ms の区切りとディスクの順番) は通らない
+//             (そちらは disk_sync_test が確かめる)
 //   --scsi-ex-rom: 外付け SCSI ボード (CZ-6BS1 相当) の ROM ($EA0000 / $EA0020 から)。渡すとボードがつながる
 //   --se: SCSI のハードディスクのイメージ (HDS) を外付け SCSI の ID 0 につなぐ。書き込みはファイルに戻さない
 //   --cd: CD-ROM のイメージ (ISO、2048 バイト / セクタ) を SCSI の CD-ROM 装置としてつなぐ。
@@ -101,9 +105,8 @@
 #include "platform/time_arg.h"
 #include "platform/wav_file.h"
 
-// --stream: フレームの終わりに、書いたチャンクを data に戻し、頼まれたチャンクを data から読む
-// (ベアメタル版のコア 0 の書き戻しと読み込みの代わり)
-static void serviceStream(x68k::HardDiskImage& img, x68k::DiskCache& cache, uint8_t* data) {
+// --stream: 書いたチャンクを data に戻す (ベアメタル版のコア 0 の書き戻しの代わり)
+static void writeBackStream(x68k::HardDiskImage& img, uint8_t* data) {
     x68k::DirtyMap& map = img.dirtyMap();
     for (int64_t c; (c = map.next(0)) >= 0;) {
         uint32_t len;
@@ -112,13 +115,26 @@ static void serviceStream(x68k::HardDiskImage& img, x68k::DiskCache& cache, uint
         memcpy(data + ((size_t)c << x68k::DirtyMap::CHUNK_SHIFT), p, len);
         map.clear((uint32_t)c);
     }
+}
+
+// --stream: フレームの終わりに、書いたチャンクを data に戻し、頼まれたチャンクを data から読む (コア 0 の読み込みの代わり)
+// readUs (--stream-us) が 0 でなければ、1 チャンクを読むのに readUs かかる媒体として、1 フレーム (18ms) に読める分だけ読む
+static unsigned streamReads = 0, streamWaitFrames = 0;
+static void serviceStream(x68k::HardDiskImage& img, x68k::DiskCache& cache, uint8_t* data, unsigned readUs) {
+    writeBackStream(img, data);
     unsigned slot;
     uint32_t c, len;
     uint8_t* buf;
-    while (cache.nextLoad(slot, c, buf, len)) {
+    static unsigned budget = 0;
+    budget += 18000;
+    while ((!readUs || budget >= readUs) && cache.nextLoad(slot, c, buf, len)) {
+        budget -= readUs;
+        streamReads++;
         memcpy(buf, data + ((size_t)c << x68k::DirtyMap::CHUNK_SHIFT), len);
         cache.loaded(slot, true);
     }
+    if (cache.loadQueued()) streamWaitFrames++;
+    else budget = 0; // 頼みがない間の時間はためない
 }
 
 // イメージや ROM が読めなかったことを知らせて、main() の終了コード (1) を返す。what は "SCSI ROM" など
@@ -350,6 +366,7 @@ int main(int argc, char** argv) {
     std::vector<FakeFuk::Realtime> fukRealtime;
     bool neptune = false;
     bool stream = false;
+    unsigned streamUs = 0;
     static x68k::DiskCache streamCache;
     uint8_t* hdsData = nullptr;
     size_t hdsSize = 0;
@@ -441,6 +458,15 @@ int main(int argc, char** argv) {
         }
         else if (!strcmp(argv[i], "--neptune")) neptune = true;
         else if (!strcmp(argv[i], "--stream")) stream = true;
+        else if (!strcmp(argv[i], "--stream-us") && i + 1 < argc) {
+            const int us = atoi(argv[++i]);
+            if (us < 1 || us > 1000000) {
+                fprintf(stderr, "%s: --stream-us: must be 1..1000000\n", argv[0]);
+                return 2;
+            }
+            stream = true;
+            streamUs = (unsigned)us;
+        }
         else if (!strcmp(argv[i], "--scsi-ex-rom") && i + 1 < argc) scsiExRom = argv[++i];
         else if (!strcmp(argv[i], "--se") && i + 1 < argc) seHds = argv[++i];
         else if (!strcmp(argv[i], "--cd") && i + 1 < argc) cdIso = argv[++i];
@@ -715,7 +741,9 @@ int main(int argc, char** argv) {
     if (hdsPath != nullptr) { // 内蔵 SCSI の ID 0。ファイルがないときも 1 で終わる (--expect でも飛ばしにしない)
         size_t bytes = 0;
         uint8_t* data = loadWhole(hdsPath, bytes);
-        const bool ok = data && (stream ? streamCache.init(bytes, 64) && sd.loadCached(&streamCache, bytes, 512, false)
+        const size_t chunks = (bytes + x68k::DiskCache::CHUNK - 1) / x68k::DiskCache::CHUNK;
+        const unsigned slots = !streamUs ? 64 : chunks < 4 ? 4 : (unsigned)chunks; // --stream-us はイメージ全体の枠 (少なくとも 4)
+        const bool ok = data && (stream ? streamCache.init(bytes, slots) && sd.loadCached(&streamCache, bytes, 512, false)
                                         : sd.load(data, bytes, 512, false));
         if (!ok) {
             return cannotLoad("SCSI image", hdsPath);
@@ -831,7 +859,7 @@ int main(int argc, char** argv) {
             const auto target = wallStart + std::chrono::microseconds(us);
             while (std::chrono::steady_clock::now() < target) std::this_thread::yield();
         }
-        if (stream && hdsData) serviceStream(sd, streamCache, hdsData);
+        if (stream && hdsData) serviceStream(sd, streamCache, hdsData, streamUs);
         if (!sound) return;
         int n;
         while ((n = m.sound().ring().drain(audio, 4096)) > 0) {
@@ -1063,7 +1091,8 @@ int main(int argc, char** argv) {
         printf("no-disk message: %s\n", ok ? "found" : "NOT found");
         return ok && !saveFailed ? 0 : 1;
     }
-    if (stream && hdsData) serviceStream(sd, streamCache, hdsData);
+    if (stream && hdsData) writeBackStream(sd, hdsData);
+    if (streamUs) printf("stream: %u chunk reads (%u us each), requests left over in %u frames\n", streamReads, streamUs, streamWaitFrames);
     if (saveHdf && hdfData) {
         FILE* f = fopen(saveHdf, "wb");
         if (!f || fwrite(hdfData, 1, hdfSize, f) != hdfSize) fprintf(stderr, "cannot write %s\n", saveHdf);

@@ -77,8 +77,8 @@ rm -f "$OUT"/app/kernel*.img
 # ビルドの生成物は除外するので消えない。external/circle の中で直接ビルドしたときの生成物も写さない
 rsync -a --delete --exclude .git \
   --exclude '*.o' --exclude '*.a' --exclude '*.d' --exclude '*.elf' --exclude '*.img' --exclude '*.map' \
-  --exclude '*.lst' --exclude Config.mk --exclude .pix68k-config --exclude /addon/fatfs/ffconf.h \
-  --exclude /include/circle/timer.h --exclude /lib/usb/dwhcidevice.cpp --exclude /lib/net/udpconnection.cpp \
+  --exclude '*.lst' --exclude Config.mk --exclude .pix68k-config --exclude /addon/fatfs/ffconf.h --exclude /addon/fatfs/ff.c \
+  --exclude /include/circle/timer.h --exclude /lib/usb/dwhcidevice.cpp --exclude /lib/usb/dwhciframeschedper.cpp --exclude /lib/net/udpconnection.cpp \
   --exclude /lib/usb/usbfloppydevice.cpp --exclude /include/circle/usb/usbfloppydevice.h --exclude /lib/usb/xhciendpoint.cpp \
   --exclude /lib/usb/usbdevicefactory.cpp --exclude /include/circle/usb/usbrequest.h --exclude /lib/usb/xhcieventmanager.cpp \
   --exclude /include/circle/usb/xhciendpoint.h \
@@ -86,10 +86,11 @@ rsync -a --delete --exclude .git \
   --exclude /lib/dmachannel.cpp --exclude /lib/dma4channel.cpp --exclude /lib/sound/dmasoundbuffers.cpp \
   --exclude /lib/usb/xhcirootport.cpp --exclude /lib/usb/usbstandardhub.cpp --exclude /lib/usb/xhcicommandmanager.cpp \
   --exclude /include/circle/usb/xhcicommandmanager.h --exclude /lib/usb/xhciusbdevice.cpp --exclude /lib/usb/usbdevice.cpp \
-  --exclude /lib/bcm54213.cpp --exclude /lib/usb/usbkeyboard.cpp --exclude /lib/bcmframebuffer.cpp --exclude /include/circle/usb/pix68k_ufi_gate.h \
+  --exclude /lib/bcm54213.cpp --exclude /lib/usb/usbkeyboard.cpp --exclude /lib/bcmframebuffer.cpp --exclude /include/circle/usb/pix68k_ufi_gate.h --exclude /include/circle/usb/pix68k_ptp.h --exclude /include/circle/usb/pix68k_usb_load.h \
   --exclude /lib/timer.cpp --exclude /include/circle/pix68k_counter_ticks.h \
   --exclude /lib/usb/usbmidihost.cpp --exclude /include/circle/usb/usbmidihost.h --exclude /include/circle/usb/usbdevice.h \
   --exclude /lib/usb/usbgamepad.cpp --exclude /include/circle/usb/usbgamepad.h --exclude /lib/usb/usbgamepadps4.cpp \
+  --exclude /lib/usb/usbhiddevice.cpp --exclude /include/circle/usb/usbhiddevice.h \
   "$ROOT/external/circle/" "$OUT/circle/"
 cd "$OUT/circle"
 if [ -n "$WIFI" ]; then sh "$ROOT/tools/circle_wlan_patch.sh" "$ROOT/external/circle" .; fi
@@ -98,6 +99,10 @@ if [ -n "$WIFI" ]; then sh "$ROOT/tools/circle_wlan_patch.sh" "$ROOT/external/ci
 FFCONF=addon/fatfs/ffconf.h
 sh "$ROOT/tools/ffconf_patch.sh" "$ROOT/external/circle/$FFCONF" "$FFCONF.tmp"
 if cmp -s "$FFCONF.tmp" "$FFCONF"; then rm "$FFCONF.tmp"; else mv "$FFCONF.tmp" "$FFCONF"; fi
+# FatFs の読み込み: ディスクの上で続いているクラスタを 1 回で読む (#801。理由は tools/fatfs_run_patch.sh に書いた)
+FFC=addon/fatfs/ff.c
+sh "$ROOT/tools/fatfs_run_patch.sh" "$ROOT/external/circle/$FFC" "$FFC.tmp"
+if cmp -s "$FFC.tmp" "$FFC"; then rm "$FFC.tmp"; else mv "$FFC.tmp" "$FFC"; fi
 # CTimer::MsDelay(): pix68k_msdelay_hook (baremetal/kernel.cpp) が nullptr でなければ、それを呼ぶ (ほかのコアが読む間に
 # コア 0 が nullptr に戻すことがあるので、1 回だけ読む)。
 # USB の装置を探している間 (ハブの電源を入れて待つなど、待ち時間のほとんどは MsDelay()) に、コア 0 が画面を写し、
@@ -128,12 +133,11 @@ if [ -n "$QEMU" ]; then
       -v new='pStageData->TransactionComplete ((ChanInterrupt.Read () & DWHCI_HOST_CHAN_INT_XFER_COMPLETE) ? (ChanInterrupt.Get () & ~(DWHCI_HOST_CHAN_INT_NAK | DWHCI_HOST_CHAN_INT_NYET)) : ChanInterrupt.Get (),' '
     (i = index($0, old)) { $0 = substr($0, 1, i - 1) new substr($0, i + length(old)); m++ }
     { print }
-    END { if (m != 1) exit 1 }' "$ROOT/external/circle/$DWHCI" > "$DWHCI.tmp" ||
+    END { if (m != 1) exit 1 }' "$ROOT/external/circle/$DWHCI" > "$DWHCI.qemu" ||
     { echo "TransactionComplete (ChanInterrupt.Read (), ... not found once in $DWHCI" >&2; exit 1; }
 else
-  cp "$ROOT/external/circle/$DWHCI" "$DWHCI.tmp"
+  cp "$ROOT/external/circle/$DWHCI" "$DWHCI.qemu"
 fi
-if cmp -s "$DWHCI.tmp" "$DWHCI"; then rm "$DWHCI.tmp"; else mv "$DWHCI.tmp" "$DWHCI"; fi
 # QEMU 用のビルドだけ、閉じた UDP の接続 (CUDPConnection) は、届いたパケットを受け取らない (PacketReceived() の頭で
 # 0 を返し、一覧の次の接続に回す)。Circle の DHCP (lib/net/dhcpclient.cpp) は Bind(68) で作った接続を Connect() の中で
 # 閉じて作り直すが、閉じた接続が一覧から消えるのは次の CTransportLayer::Process() のとき。それより先に OFFER が届くと、
@@ -204,11 +208,11 @@ USBFAC=lib/usb/usbdevicefactory.cpp
 USBREQ=include/circle/usb/usbrequest.h
 XHCIEV=lib/usb/xhcieventmanager.cpp
 XHCIEPH=include/circle/usb/xhciendpoint.h
-sh "$ROOT/tools/circle_iso_patch.sh" "$ROOT/external/circle/$USBFAC" "$USBFAC.tmp" "$ROOT/external/circle/$USBREQ" "$USBREQ.tmp" \
+sh "$ROOT/tools/circle_iso_patch.sh" "$ROOT/external/circle/$USBFAC" "$USBFAC.650" "$ROOT/external/circle/$USBREQ" "$USBREQ.tmp" \
   "$ROOT/external/circle/$XHCIEV" "$XHCIEV.tmp" "$ROOT/external/circle/$XHCIEPH" "$XHCIEPH.tmp" "$XHCIEP.286" "$XHCIEP.tmp" \
   "$XHCICMDH.308" "$XHCICMDH.tmp" "$XHCICMD.308" "$XHCICMD.tmp"
 rm "$XHCIEP.286" "$XHCICMD.308" "$XHCICMDH.308"
-for f in "$USBFAC" "$USBREQ" "$XHCIEV" "$XHCIEPH" "$XHCIEP" "$XHCICMD" "$XHCICMDH"; do
+for f in "$USBREQ" "$XHCIEV" "$XHCIEPH" "$XHCIEP" "$XHCICMD" "$XHCICMDH"; do
   if cmp -s "$f.tmp" "$f"; then rm "$f.tmp"; else mv "$f.tmp" "$f"; fi
 done
 # USB シリアルのドライバ (CUSBSerialHostDevice。CDC もこれを継ぐ) に、待たずに送る関数と、受信の転送を出したままにする
@@ -259,6 +263,16 @@ done
 FBCPP=lib/bcmframebuffer.cpp
 sh "$ROOT/tools/circle_fb_patch.sh" "$ROOT/external/circle/$FBCPP" "$FBCPP.tmp"
 if cmp -s "$FBCPP.tmp" "$FBCPP"; then rm "$FBCPP.tmp"; else mv "$FBCPP.tmp" "$FBCPP"; fi
+# USB HID: キーボードの音量のキーのレポートを受け取る呼び出し口 (#805。理由は tools/circle_hid_patch.sh に書いた)。
+# usbdevicefactory.cpp は、上の circle_iso_patch.sh の結果 ($USBFAC.650) に重ねる
+HIDH=include/circle/usb/usbhiddevice.h
+HIDCPP=lib/usb/usbhiddevice.cpp
+sh "$ROOT/tools/circle_hid_patch.sh" "$ROOT/external/circle/$HIDH" "$HIDH.tmp" "$ROOT/external/circle/$HIDCPP" "$HIDCPP.tmp" \
+  "$USBFAC.650" "$USBFAC.tmp"
+rm "$USBFAC.650"
+for f in "$HIDH" "$HIDCPP" "$USBFAC"; do
+  if cmp -s "$f.tmp" "$f"; then rm "$f.tmp"; else mv "$f.tmp" "$f"; fi
+done
 # タイマ: AArch64 の CTimer::GetClockTicks() / GetClockTicks64() の us への換算が、Pi 4 / Pi 400 / Pi 5 では起動から約 95 時間で
 # あふれる (#571。理由は tools/circle_timer_patch.sh に書いた)。換算の関数 (src/platform/counter_ticks.h) を写し、それを使うように書き換える
 TICKH=include/circle/pix68k_counter_ticks.h
@@ -266,6 +280,27 @@ cmp -s "$ROOT/src/platform/counter_ticks.h" "$TICKH" || cp "$ROOT/src/platform/c
 TIMERCPP=lib/timer.cpp
 sh "$ROOT/tools/circle_timer_patch.sh" "$ROOT/external/circle/$TIMERCPP" "$TIMERCPP.tmp" ${TICK_WRAP:+"$TICK_WRAP"}
 if cmp -s "$TIMERCPP.tmp" "$TIMERCPP"; then rm "$TIMERCPP.tmp"; else mv "$TIMERCPP.tmp" "$TIMERCPP"; fi
+# Pi 3 まで: USB のキーボードやゲームパッドのレポートが抜けないようにする (#830。理由は tools/circle_dwhci_patch.sh に書いた)。
+# dwhcidevice.cpp は、上の QEMU 用の書き換えの結果 ($DWHCI.qemu) に重ねる。ほかの機種では、元のまま写す (Pi 5 版は下で書き換える)
+DWHCIPER=lib/usb/dwhciframeschedper.cpp
+if [ "$N" -le 3 ]; then
+  sh "$ROOT/tools/circle_dwhci_patch.sh" "$ROOT/external/circle/$DWHCIPER" "$DWHCIPER.tmp" "$DWHCI.qemu" "$DWHCI.tmp"
+else
+  cp "$ROOT/external/circle/$DWHCIPER" "$DWHCIPER.tmp"
+  cp "$DWHCI.qemu" "$DWHCI.tmp"
+fi
+rm "$DWHCI.qemu"
+for f in "$DWHCIPER" "$DWHCI"; do
+  if cmp -s "$f.tmp" "$f"; then rm "$f.tmp"; else mv "$f.tmp" "$f"; fi
+done
+# Pi 5 版だけ: CM5 の USB 2.0 の口 (#797。理由は tools/circle_dwc2_patch.sh に書いた)。上の書き換えの結果に重ねるので、最後に行う
+if [ "$N" = 5 ]; then sh "$ROOT/tools/circle_dwc2_patch.sh" . "$OUT/dwc2"; fi
+# USB のタッチパッドのレポートの並びを読む所 (#797。Pi 5 版の usbmouse.cpp だけが使う)
+PTPH=include/circle/usb/pix68k_ptp.h
+cmp -s "$ROOT/src/platform/ptp.h" "$PTPH" || cp "$ROOT/src/platform/ptp.h" "$PTPH"
+# CM5 の USB 2.0 の口の、割り込みの重さの見張り (#797。Pi 5 版の dwhcidevice.cpp だけが使う)
+LOADH=include/circle/usb/pix68k_usb_load.h
+cmp -s "$ROOT/src/platform/usb_load.h" "$LOADH" || cp "$ROOT/src/platform/usb_load.h" "$LOADH"
 
 # カーネルの大きさの上限 (Circle の KERNEL_MAX_SIZE。MB の単位。既定は 2MB)。.bss を含めた終わり (_end) が
 # 読み込む番地 (64 ビットは 0x80000、32 ビットの Pi 2 は 0x8000) + この値を超えると、Circle の sysinit() が何も表示せずに止まる。Pi 3 / Pi 4 / Pi 5 は 68030 / 68060 の命令表
@@ -307,7 +342,8 @@ fi
 # 自動で有効にする (include/circle/sysconfig.h)。GCC は整数の 64 ビットの読み書きにも VFP のレジスタを使うことがあり、
 # 退避しないと、割り込みの処理が X68000 の計算の途中の値を壊す
 if [ "$N" = 1 ]; then SAVE_VFP=1; else SAVE_VFP=; fi
-CONFIG="$OPTS shim=$SHIM depth=32 fastseek=1 nocalibrate=1 stack=$KERNEL_STACK_KB msdelayhook=1 qemudwc2nak=1 qemuudpclosed=1 ufd1024=1 dmaresync=3 hotplug308=2 fuk295=1 iso650=4 umidi649=2${UFD_WRITE:+ ufdwrite=1}${WIFI:+ wifi=1}${SAVE_VFP:+ savevfp=1}${LINUX_GCC:+ nooutlineatomics=1 nounwind=1 nopie=1}"
+if [ "$N" = 5 ]; then DWC2=1; else DWC2=; fi
+CONFIG="$OPTS shim=$SHIM depth=32 fastseek=1 nocalibrate=1 stack=$KERNEL_STACK_KB msdelayhook=1 qemudwc2nak=1 qemuudpclosed=1 ufd1024=1 dmaresync=3 hotplug308=2 fuk295=1 iso650=4 hid805=1 umidi649=2${DWC2:+ dwc2=1}${UFD_WRITE:+ ufdwrite=1}${WIFI:+ wifi=1}${SAVE_VFP:+ savevfp=1}${LINUX_GCC:+ nooutlineatomics=1 nounwind=1 nopie=1}"
 if [ ! -f .pix68k-config ] || [ "$(cat .pix68k-config)" != "$CONFIG" ]; then
   # 設定をやり直している間は .pix68k-config を置かない。途中で失敗したとき、次のビルドが前の設定のまま
   # configure を飛ばさないようにする (書くのは、この if の最後まで成功したとき)

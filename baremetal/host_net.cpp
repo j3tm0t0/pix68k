@@ -35,6 +35,7 @@
 #include "platform/wifi_psk.h"
 #include "platform/wifi_config.h"
 #ifdef PIX68K_WIFI
+#include "platform/wifi_channel.h"
 #include "platform/wifi_wpa.h"
 #endif
 #include "platform/key_type.h"
@@ -1149,6 +1150,7 @@ void CHttpTask::Handle(CSocket* c, const u8 ip[4]) {
                       "GET  /mixer.html      change the volumes while the sound plays\n"
                       "GET  /mixer           volumes and levels (JSON)\n"
                       "POST /mixer?ch=NAME&db=N   set a volume (-40 to 12, or off; net_token= is required)\n"
+                      "POST /mixer?ch=output&db=N   set the output volume (-50 to 0; or mute=on / mute=off; saved automatically)\n"
                       "POST /mixer/save      write the volumes (vol_*) to pix68k.cfg (net_token= is required)\n"
                       "With net_token=, /files and /sha256 (even GET), /reboot, /type, /key, /message and POST /mixer need X-Pix68k-Token.\n";
         if (m_pSysLog != nullptr) {
@@ -2082,6 +2084,10 @@ void CHttpTask::MixerSet() {
         SendText(400, req.error);
     } else if (m_Env.netBusy()) {
         SendText(409, "the settings menu is open\n"); // メニューは自分の値の写しを持つ
+    } else if (req.group == platform::MIXER_OUTPUT) {
+        const char* error = m_Env.netOutputSet(req);
+        if (error == nullptr) SendText(200, "ok\n");
+        else SendText(503, error);
     } else if (!m_Env.netMixerSet(req.group, req.dB)) {
         SendText(503, "the X68000 is not running\n");
     } else {
@@ -2127,6 +2133,8 @@ bool CHostNet::Configure(const platform::Settings& s, CKernelOptions& options) {
     const char* wifi = get("pix68k_wifi", s.wifi ? "on" : "off");
     m_bWifi = strcmp(wifi, "on") == 0;
     if (!m_bWifi && strcmp(wifi, "off") != 0) m_Logger.Write(FromNet, LogWarning, "pix68k_wifi=%s: use on or off", wifi);
+    m_WifiDiag = options.GetAppOptionDecimal("pix68k_wifi_diag", 0);
+    if (m_WifiDiag > 86400) m_WifiDiag = 0; // 読めなければ (unsigned)-1
     // 設定メニューに出す理由 (cmdline.txt の pix68k_wifi= が pix68k.cfg の wifi= に勝つ)
     m_WifiWhy = !m_bWifi && s.wifi ? WifiWhy::CMDLINE_OFF : WifiWhy::OFF;
     const char* ip = get("pix68k_net_ip", s.netIp);
@@ -2409,6 +2417,7 @@ void CHostNet::Service(unsigned waitUs) {
         CheckRunning();
 #ifdef PIX68K_WIFI
         ServiceWifiReconnect();
+        ServiceWifiDiag();
 #endif
         const u64 now = CTimer::GetClockTicks64();
         if (now >= end) break;
@@ -2545,5 +2554,63 @@ void CHostNet::ServiceWifiReconnect() {
     pix68k_arp_flush = 1;
     if (m_bDhcp) pix68k_dhcp_restart = 1;
     if (m_pMdns != nullptr) m_pMdns->RequestRejoin();
+#endif
+}
+
+// ---- Wi-Fi の電波と送信の待ち行列をログに出す (#796 の調査用)。SSID、BSSID、MAC は出さない ----
+
+void CHostNet::LogWifiRadio() {
+#ifdef PIX68K_WIFI
+    const pix68k_wpa_snapshot* w = pix68k_wpa_get();
+    const platform::WifiChannel c = platform::wifiChannel(w->ht, w->has_vht ? w->vht : nullptr);
+    m_Logger.Write(FromNet, LogNotice, "Wi-Fi radio: channel %d (%d MHz), AP width %d MHz (%d-%d), scan says %d MHz, signal %d dBm, %d s old",
+                   c.channel, c.freq, c.width, c.low, c.high, w->freq, w->level, w->age);
+    CString line;
+    for (int i = 0; i < w->radio_count && i < PIX68K_WPA_MAX_RADIO; i++) {
+        const pix68k_wpa_radio& r = w->radio[i];
+        CString one;
+        one.Format(" %d:%dx%d", r.freq, (int)r.count, (int)r.level);
+        line.Append(one);
+        if (i % 8 != 7 && i + 1 != w->radio_count) continue;
+        m_Logger.Write(FromNet, LogNotice, "Wi-Fi air (MHz:networks x best dBm):%s", (const char*)line);
+        line = "";
+    }
+#endif
+}
+
+void CHostNet::ServiceWifiDiag() {
+#ifdef PIX68K_WIFI
+    if (!m_bWifiActive) return;
+    const pix68k_wpa_snapshot* w = pix68k_wpa_get();
+    if (!w->running) return;
+    // つながるたびに 1 回。つなぐときの走査の結果なので、走査は増やさない
+    if (w->state == PIX68K_WPA_COMPLETED && w->freq != 0 && w->connected_seq != m_WifiRadioSeq) {
+        m_WifiRadioSeq = w->connected_seq;
+        LogWifiRadio();
+    }
+    if (m_WifiDiag == 0) return;
+    const u64 now = CTimer::GetClockTicks64();
+    if (m_bWifiMeasuring && w->scan_seq != m_WifiMeasureSeq && !w->scanning) {
+        m_bWifiMeasuring = false;
+        m_Logger.Write(FromNet, LogNotice, "Wi-Fi scan for the log: done");
+        LogWifiRadio();
+    }
+    if (now >= m_NextWifiTx) {
+        pix68k_wlan_tx t;
+        pix68k_wlan_tx_take(&t);
+        if (m_NextWifiTx != 0)
+            m_Logger.Write(FromNet, LogNotice, "Wi-Fi tx (10 s): sent %u, queue %u (max %u), credit %u%s, waited for credit %u, flow off %u, longest stop %u ms",
+                           t.sent, t.queued, t.max_queued, t.credit, t.stopped ? " (stopped by the chip)" : "", t.no_credit, t.flow_off, t.max_stall);
+        m_NextWifiTx = now + 10 * (u64)CLOCKHZ;
+    }
+    if (m_WifiDiag < 60) return;
+    if (m_NextWifiScan == 0) m_NextWifiScan = now + m_WifiDiag * (u64)CLOCKHZ;
+    if (now < m_NextWifiScan) return;
+    m_NextWifiScan = now + m_WifiDiag * (u64)CLOCKHZ;
+    if (w->state != PIX68K_WPA_COMPLETED || w->scanning) return;
+    m_WifiMeasureSeq = w->scan_seq;
+    m_bWifiMeasuring = true;
+    pix68k_wpa_request_measure();
+    m_Logger.Write(FromNet, LogNotice, "Wi-Fi scan for the log: started (the network is slower until it is done)");
 #endif
 }

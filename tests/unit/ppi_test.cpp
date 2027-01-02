@@ -4,6 +4,8 @@
 
 #include <vector>
 
+#include "platform/input_map.h"
+#include "platform/settings.h"
 #include "test_check.h"
 #include "x68k/machine.h"
 #include "x68k/ppi.h"
@@ -85,6 +87,11 @@ void testMachineInput() {
     // 定数が platform と x68k で同じ
     CHECK_EQ(platform::InputSink::JOY_A, Ppi::JOY_A);
     CHECK_EQ(platform::InputSink::JOY_RIGHT, Ppi::JOY_RIGHT);
+    CHECK_EQ(platform::InputSink::JOY_X, Ppi::JOY_X);
+    CHECK_EQ(platform::InputSink::JOY_L, Ppi::JOY_L);
+    CHECK_EQ(platform::InputSink::JOY_SELECT, Ppi::JOY_SELECT);
+    CHECK_EQ(platform::JOY_CAPCOM, Ppi::CAPCOM);
+    CHECK_EQ(platform::JOY_MEGADRIVE, Ppi::MEGADRIVE);
     CHECK_EQ(platform::InputSink::MOUSE_RIGHT, x68k::Mouse::BTN_RIGHT);
 }
 
@@ -559,6 +566,196 @@ void testCyberState() {
     delete b;
 }
 
+// ---- 6 ボタンのコントローラー (#822。docs/six-button-pad.md) ----
+
+Ppi sixPpi(Ppi::Device d, int port = 0) {
+    Ppi p;
+    p.setClock(NS_HZ);
+    p.setDevice(port, d);
+    p.reset();
+    p.write(7, 0x92, 0); // ポート C は出力で 0 (8 番ピン = 0)
+    return p;
+}
+void pin8(Ppi& p, int port, bool on, uint64_t now) { p.write(7, (uint8_t)((4 + port) << 1 | (on ? 1 : 0)), now); }
+
+void testCapcom() {
+    printf("capcom pad: pin 8 selects the group\n");
+    const struct {
+        uint16_t bit;
+        uint8_t low, high; // 8 番ピンが 0 と 1 のときに 0 になる線
+    } kMap[] = {{Ppi::JOY_UP, 0x01, 0}, {Ppi::JOY_DOWN, 0x02, 0}, {Ppi::JOY_LEFT, 0x04, 0}, {Ppi::JOY_RIGHT, 0x08, 0},
+                {Ppi::JOY_A, 0x20, 0}, {Ppi::JOY_B, 0x40, 0}, {Ppi::JOY_R, 0, 0x01}, {Ppi::JOY_Y, 0, 0x02},
+                {Ppi::JOY_X, 0, 0x04}, {Ppi::JOY_SELECT, 0, 0x08}, {Ppi::JOY_L, 0, 0x20}, {Ppi::JOY_START, 0, 0x40}};
+    for (int port = 0; port < 2; port++) {
+        Ppi p = sixPpi(Ppi::CAPCOM, port);
+        const uint32_t reg = port ? 3 : 1;
+        uint64_t now = 1000;
+        for (const auto& m : kMap) {
+            p.setJoystick(port, m.bit);
+            // 何回切り替えても同じ
+            for (int i = 0; i < 5; i++) {
+                pin8(p, port, false, now += 2000);
+                CHECK_EQ(p.read(reg, now), (uint8_t)~m.low);
+                pin8(p, port, true, now += 2000);
+                CHECK_EQ(p.read(reg, now), (uint8_t)~m.high);
+            }
+        }
+        CHECK_EQ(p.read(port ? 1 : 3, now), 0xff); // 反対のポートには出ない
+    }
+    // ポート C のビット 6 / 7 でトリガの線を 0 にする (ポート 1 だけ)
+    Ppi p = sixPpi(Ppi::CAPCOM);
+    p.write(7, 0x0d, 0);
+    CHECK_EQ(p.read(1, 0), 0xdf);
+}
+
+// 1 フレーム分を読む: 0、1、0、1、0、1、0、1、0、1 (8 番ピン)。gap は 1 回ごとの間隔 (ns)
+void readMd(Ppi& p, uint64_t& now, uint64_t gap, uint8_t v[10], int port = 0) {
+    for (int i = 0; i < 10; i++) {
+        pin8(p, port, (i & 1) != 0, now += gap);
+        v[i] = p.read(port ? 3 : 1, now);
+    }
+}
+
+void testMegaDrive() {
+    printf("mega drive pad: TH counter and timeout\n");
+    for (int port = 0; port < 2; port++) {
+        Ppi p = sixPpi(Ppi::MEGADRIVE, port);
+        uint64_t now = 1000000;
+        uint8_t v[10];
+        // 何も押していない: TH = 0 は bit2-3 が 0。2 回上がったあとは bit0-3 が 0、3 回上がったあとは 1
+        for (int frame = 0; frame < 3; frame++) {
+            readMd(p, now, 20000, v, port);
+            const uint8_t idle[10] = {0xf3, 0xff, 0xf3, 0xff, 0xf0, 0xff, 0xff, 0xff, 0xf3, 0xff};
+            for (int i = 0; i < 10; i++) CHECK_EQ(v[i], idle[i]);
+            now += 16000000;
+        }
+        const struct {
+            uint16_t bit;
+            uint8_t high, low, ext; // ふつうの TH = 1 と 0、3 回目の TH = 1 で 0 になる線
+        } kMap[] = {{Ppi::JOY_UP, 0x01, 0x01, 0}, {Ppi::JOY_DOWN, 0x02, 0x02, 0}, {Ppi::JOY_LEFT, 0x04, 0, 0},
+                    {Ppi::JOY_RIGHT, 0x08, 0, 0}, {Ppi::JOY_A, 0x20, 0, 0x20}, {Ppi::JOY_R, 0x40, 0, 0x40},
+                    {Ppi::JOY_B, 0, 0x20, 0}, {Ppi::JOY_START, 0, 0x40, 0}, {Ppi::JOY_Y, 0, 0, 0x04},
+                    {Ppi::JOY_X, 0, 0, 0x02}, {Ppi::JOY_L, 0, 0, 0x01}, {Ppi::JOY_SELECT, 0, 0, 0x08}};
+        for (const auto& m : kMap) {
+            p.setJoystick(port, m.bit);
+            readMd(p, now, 20000, v, port);
+            CHECK_EQ(v[0], (uint8_t)(0xf3 & ~m.low));
+            CHECK_EQ(v[1], (uint8_t)~m.high);
+            CHECK_EQ(v[3], (uint8_t)~m.high);
+            CHECK_EQ(v[4], (uint8_t)(0xf0 & ~m.low));
+            CHECK_EQ(v[5], (uint8_t)~m.ext);
+            CHECK_EQ(v[6], (uint8_t)(0xff & ~(m.low & 0x60)));
+            CHECK_EQ(v[7], (uint8_t)~m.high);
+            CHECK_EQ(v[9], (uint8_t)~m.high);
+            now += 16000000;
+        }
+    }
+    // 最初に上がってからの時間で戻る。間隔を空けずに切り替え続けても延びない
+    for (uint64_t ns : {(uint64_t)1600000, (uint64_t)Ppi::MD_WINDOW_NS - 1, (uint64_t)Ppi::MD_WINDOW_NS, (uint64_t)1800000}) {
+        Ppi p = sixPpi(Ppi::MEGADRIVE);
+        p.setJoystick(0, Ppi::JOY_X);
+        const uint64_t t0 = 5000000;
+        pin8(p, 0, true, t0);
+        pin8(p, 0, false, t0 + 10000);
+        pin8(p, 0, true, t0 + 20000);
+        pin8(p, 0, false, t0 + 30000);
+        CHECK_EQ(p.read(1, t0 + 30000), 0xf0);
+        const bool live = ns < Ppi::MD_WINDOW_NS;
+        CHECK_EQ(p.read(1, t0 + ns), live ? 0xf0 : 0xf3);
+        pin8(p, 0, true, t0 + ns);
+        CHECK_EQ(p.read(1, t0 + ns), live ? 0xfd : 0xff);
+    }
+    // 数え始めより前の時刻になったら (古い回数が残っていたら)、数え始めに戻す
+    {
+        Ppi q = sixPpi(Ppi::MEGADRIVE);
+        for (int i = 0; i < 2; i++) {
+            pin8(q, 0, true, 5000000);
+            pin8(q, 0, false, 5000000);
+        }
+        CHECK_EQ(q.read(1, 5000000), 0xf0);
+        CHECK_EQ(q.read(1, 1000), 0xf3);
+    }
+    // 1 フレームに 1 回だけ切り替えるソフト: いつも 3 ボタンのパッド
+    Ppi p = sixPpi(Ppi::MEGADRIVE);
+    p.setJoystick(0, Ppi::JOY_X | Ppi::JOY_A);
+    uint64_t now = 0;
+    for (int i = 0; i < 20; i++) {
+        pin8(p, 0, false, now += 16000000);
+        CHECK_EQ(p.read(1, now), 0xf3);
+        pin8(p, 0, true, now += 20000);
+        CHECK_EQ(p.read(1, now), 0xdf);
+    }
+}
+
+// Machine の時刻で測ること、途中のステートの続きと、古い版のステート
+void testMegaDriveState() {
+    printf("mega drive pad: save and restore in the middle, and an old state\n");
+    const int fc = m68k::FC_SUPER_DATA;
+    x68k::Config cfg;
+    cfg.joyDevice[0] = Ppi::MEGADRIVE;
+    x68k::Machine* a = new x68k::Machine(cfg);
+    x68k::Machine* b = new x68k::Machine(cfg);
+    a->powerOn();
+    b->powerOn();
+    for (x68k::Machine* m : {a, b}) m->input().onJoystick(0, platform::InputSink::JOY_Y | platform::InputSink::JOY_SELECT);
+    a->write8(0xe9a007, 0x92, fc);
+    for (int i = 0; i < 2; i++) {
+        a->write8(0xe9a007, 0x09, fc);
+        a->write8(0xe9a007, 0x08, fc);
+    }
+    CHECK_EQ(a->read8(0xe9a001, fc), 0xf0);
+    std::vector<uint8_t> buf(x68k::stateSize(*a) + 4096);
+    size_t n = 0, old = 0;
+    const char* err = nullptr;
+    CHECK_EQ(x68k::saveState(*a, buf.data(), buf.size(), n), true);
+    CHECK_EQ(x68k::loadState(*b, buf.data(), n, err), true);
+    CHECK_EQ(b->read8(0xe9a001, fc), 0xf0);
+    b->write8(0xe9a007, 0x09, fc);
+    CHECK_EQ(b->read8(0xe9a001, fc), 0xf3); // X と MODE
+    // 前の版 (37) と、サイバースティックの状態もない版 (25) を、回数が進んでいる Machine に読む: 数え始めの状態になる
+    for (uint32_t version : {x68k::STATE_SIX_BUTTON - 1, x68k::STATE_CYBER_STICK - 1}) {
+        CHECK_EQ(x68k::loadState(*b, buf.data(), n, err), true);
+        CHECK_EQ(b->read8(0xe9a001, fc), 0xf0); // 2 回上がっている
+        std::vector<uint8_t> prev(buf.size());
+        CHECK_EQ(x68k::saveState(*a, prev.data(), prev.size(), old, version), true);
+        if (version == x68k::STATE_SIX_BUTTON - 1) CHECK_EQ(old + x68k::STATE_SIX_BUTTON_BYTES, n);
+        CHECK_EQ(x68k::loadState(*b, prev.data(), old, err), true);
+        CHECK_EQ(b->read8(0xe9a001, fc), 0xf3);
+        b->write8(0xe9a007, 0x09, fc);
+        CHECK_EQ(b->read8(0xe9a001, fc), 0xff); // 1 回目の TH = 1 には X と MODE は出ない
+    }
+    delete a;
+    delete b;
+}
+
+// ボタンを押したまま保存したステートを読んだあと、最後に送ったものを入れ直す (#822。platform::resendJoysticks())
+void testResendJoysticks() {
+    printf("joystick after loading a state\n");
+    typedef platform::InputSink S;
+    const int fc = m68k::FC_SUPER_DATA;
+    for (int device : {(int)Ppi::DIGITAL, (int)Ppi::CAPCOM}) {
+        x68k::Config cfg;
+        cfg.joyDevice[0] = cfg.joyDevice[1] = device;
+        x68k::Machine* a = new x68k::Machine(cfg);
+        x68k::Machine* b = new x68k::Machine(cfg);
+        for (x68k::Machine* m : {a, b}) m->powerOn();
+        a->write8(0xe9a007, 0x92, fc); // 8 番ピンは 0
+        for (int port = 0; port < 2; port++) a->input().onJoystick(port, S::JOY_A | S::JOY_B);
+        std::vector<uint8_t> buf(x68k::stateSize(*a) + 4096);
+        size_t n = 0;
+        const char* err = nullptr;
+        CHECK_EQ(x68k::saveState(*a, buf.data(), buf.size(), n), true);
+        CHECK_EQ(x68k::loadState(*b, buf.data(), n, err), true);
+        for (uint32_t reg : {0xe9a001u, 0xe9a003u}) CHECK_EQ(b->read8(reg, fc), 0x9f); // 保存したときの A と B
+        const uint16_t sent[2] = {0, S::JOY_A};
+        platform::resendJoysticks(b->input(), sent);
+        CHECK_EQ(b->read8(0xe9a001, fc), 0xff);
+        CHECK_EQ(b->read8(0xe9a003, fc), Ppi::portValue(Ppi::JOY_A));
+        delete a;
+        delete b;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -574,5 +771,9 @@ int main() {
     testCyberPort2();
     testCyberMachine();
     testCyberState();
+    testCapcom();
+    testMegaDrive();
+    testMegaDriveState();
+    testResendJoysticks();
     return finish();
 }

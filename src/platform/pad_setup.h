@@ -1,8 +1,9 @@
 // ゲームパッドのボタンの並びを、画面を見ながら順に押して決める (#379)。X68000 は止めない (ミキサーと同じ)。
 //
-// 流れ: 設定するパッドのボタンを 1 秒長押し → 全部離して落ち着くのを待つ → 上、下、左、右、A、B、Start、Select、Home を
-// 順に押す → 確認 (割り当てたとおりに動くかを見る) → 保存。
+// 流れ: 設定するパッドのボタンを 1 秒長押し → 全部離して落ち着くのを待つ → 上、下、左、右、A、B、Start、Select、A の連射、
+// B の連射、L、R、Home を順に押す → 確認 (割り当てたとおりに動くかを見る) → 保存。
 //   - 短く押して離すと割り当てる。2 秒以上押して離すと、その項目を飛ばす (上下左右と A は飛ばせない)
+//   - 連射の項目からは、4 秒以上押して離すか End で、残りを全部飛ばして確認に進む (#820)
 //   - キーボード: Enter は飛ばす / 確認の画面で保存、Esc は 1 つ戻る (最初の項目では終わる)、メニューのキーで終わる
 //   - 確認の画面では、A の 1 秒長押しで保存、B の 1 秒長押しで最初から
 //   - 10 秒なにも変わらなければ終わる (並びは変えない)。壊れたボタンなどで入力がばたついても、同じ段階に 30 秒 (確認の画面は 60 秒)
@@ -24,7 +25,7 @@ namespace platform {
 class PadSetup {
 public:
     static constexpr int PADS = 2, ROWS = 9, COLS = 28;
-    static constexpr uint32_t HOLD_MS = 1000, SKIP_MS = 2000, SETTLE_MS = 300, IDLE_MS = 10000, DONE_MS = 1500, STEP_MS = 30000, CONFIRM_MS = 60000;
+    static constexpr uint32_t HOLD_MS = 1000, SKIP_MS = 2000, SKIP_REST_MS = 4000, SETTLE_MS = 300, IDLE_MS = 10000, DONE_MS = 1500, STEP_MS = 30000, CONFIRM_MS = 60000;
     enum State { CLOSED, WAIT, SETTLE, ITEM, CONFIRM, SAVING, DONE };
 
     // ゲームパッド 1 台。id はつないだ回ごとに変わる値 (0 ならつないでいない)
@@ -85,6 +86,8 @@ public:
             }
         } else if (enter && state_ == ITEM) {
             skip();
+        } else if (u == END && state_ == ITEM && canSkipRest()) {
+            skipRest();
         } else if (enter && state_ == CONFIRM) {
             requestSave();
         }
@@ -150,8 +153,13 @@ public:
             char num[16];
             MenuText n(num, sizeof num);
             n.add("(").add((long)item_ + 1).add("/").add((long)PadMap::ITEMS).add(")");
-            put(out[1], 22, n.str());
+            put(out[1], COLS - (int)strlen(n.str()), n.str());
             put(out[2], 0, item_ < PadMap::REQUIRED ? "required" : "hold 2 s or Enter: skip");
+            const bool more = canSkipRest() && item_ < PadMap::ITEMS - 1; // 最後の項目では、1 つ飛ばすのと同じなので出さない
+            if (more) put(out[3], 0, "hold 4 s or End: skip rest");
+            // 押している間は、いま離すとどうなるかを出す
+            if (pressing_ && item_ >= PadMap::REQUIRED && now_ - since_ >= SKIP_MS)
+                put(out[4], 0, more && now_ - since_ >= SKIP_REST_MS ? "release: skip the rest" : "release: skip this one");
             break;
         }
         case CONFIRM:
@@ -160,7 +168,8 @@ public:
             int c = 5;
             if (slot_ >= 0) {
                 const PadRaw& raw = pads[slot_].raw;
-                static const char* const kShort[PadMap::ITEMS] = {"Up", "Dn", "Lt", "Rt", "A", "B", "St", "Se", "Ho"};
+                static const char* const kShort[PadMap::ITEMS] = {"Up", "Dn", "Lt", "Rt", "A", "B", "St",
+                                                                  "Se", "tA", "tB", "L",  "R", "Ho"};
                 for (int i = 0; i < PadMap::ITEMS; i++)
                     if (active(i, raw)) c = put(out[1], c, kShort[i]) + 1;
             }
@@ -217,8 +226,8 @@ public:
     }
 
     static const char* itemLabel(int i) {
-        static const char* const kLabels[PadMap::ITEMS] = {"Up", "Down", "Left", "Right", "A",
-                                                           "B", "Start", "Select", "Home"};
+        static const char* const kLabels[PadMap::ITEMS] = {"Up",     "Down",    "Left",    "Right", "A", "B",   "Start",
+                                                           "Select", "Turbo A", "Turbo B", "L",     "R", "Home"};
         return kLabels[i];
     }
 
@@ -337,6 +346,12 @@ private:
         map_.src[item_] = PadSource();
         nextItem();
     }
+    // 連射より前の項目 (Select など) は、まとめて飛ばさない
+    bool canSkipRest() const { return item_ >= PadMap::TURBO_A; }
+    void skipRest() {
+        beginItem(item_); // ここから後ろの割り当てを消す
+        enterConfirm(idle_);
+    }
 
     // 離しているときと違う入力を集める。ボタン、ハット、軸の順 (アナログのトリガは、ボタンと軸の両方に出る機種がある)
     int activeSources(const PadRaw& raw, PadSource out[MAX_ACTIVE]) const {
@@ -398,6 +413,10 @@ private:
         if (any) return;
         pressing_ = false;
         idle_ = now;
+        if (canSkipRest() && now - since_ >= SKIP_REST_MS) {
+            skipRest();
+            return;
+        }
         if (now - since_ >= SKIP_MS) {
             skip();
             return;

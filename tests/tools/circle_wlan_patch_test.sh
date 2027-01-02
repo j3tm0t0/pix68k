@@ -224,6 +224,11 @@ grep -q 'nTry-1\] && !pix68k_dhcp_restart' "$D" && ! grep -q 'Sleep (RESTART_DEL
 A=$T/out/lib/net/arphandler.cpp
 grep -q 'volatile int pix68k_arp_flush' "$A" && grep -q 'if (pix68k_arp_flush)' "$A" &&
   ok '#449: ARP の表を捨てられる' || ng '#449: arphandler.cpp'
+# #796: 送信の待ち行列を数える
+E=$T/out/addon/wlan/ether4330.c
+[ "$(grep -c 'txstalled(edev, &txno\.' "$E")" = 2 ] && grep -A1 'ctl->txseq == ctl->txwindow){' "$E" | grep -q 'txno.no_credit' &&
+  grep -A1 'if(ctl->fcmask & 1<<2){' "$E" | grep -q 'txno.flow_off' && grep -A1 '^		ctl->txseq++;' "$E" | grep -q txpassed &&
+  ok '#796: 送信の待ち行列を数える' || ng '#796: ether4330.c'
 for pat in 'main_circle.o' 'exitcode = wpa_supplicant_run' 'Sleep (10);' 'Sleep (nSleepTime);' 'Sleep (RESTART_DELAY);' 'No response from server' 'ARP_LIFETIME_HZ' 'm_nTicksLastCleanup >= 60'; do
   copy "$T/b449"; copy "$T/o449"
   for f in $FILES449; do grep -vF "$pat" "$SRC/$f" > "$T/b449/$f"; done

@@ -48,6 +48,7 @@
 #include "platform/hdmi_rate.h"
 #include "platform/vsync_lock.h"
 #include "platform/snapshot_wait.h"
+#include "platform/ptp_mouse.h"
 #include "platform/sony_pad.h"
 #include "platform/cyber_usb.h"
 #include "platform/input_map.h"
@@ -55,15 +56,19 @@
 #include "platform/pad_map.h"
 #include "platform/pad_ports.h"
 #include "platform/pad_setup.h"
+#include "platform/input_log.h"
 #include "platform/key_log.h"
 #include "platform/key_merge.h"
 #include "platform/key_remap.h"
+#include "platform/key_reread.h"
 #include "platform/key_tracker.h"
 #include "platform/key_type.h"
 #include "platform/menu.h"
 #include "platform/menu_glyphs.h"
 #include "platform/menu_paint.h"
 #include "platform/mixer.h"
+#include "platform/output_volume.h"
+#include "platform/volume_keys.h"
 #include "platform/osd.h"
 #include "platform/osd_bars.h"
 #include "usb_audio.h"
@@ -113,6 +118,13 @@ public:
         const char* p = static_cast<const char*>(buffer);
         for (size_t done = 0; done < count;) {
             const size_t n = count - done < SERIAL_PIECE ? count - done : SERIAL_PIECE;
+            // Pi 3 までの USB (#830) と CM5 の USB 2.0 の口 (#797) は、割り込みが 0.1ms 遅れても困る (装置のレポートが抜ける。
+            // tools/circle_dwhci_patch.sh)。前の分を送り終えるのを、割り込みを止めずに待ってから渡せば、ふつうは FIFO (16 バイト
+            // 以上) に入りきり、Write() は待たない。待つ (割り込みが止まる) のは、上に書いた割り込みの処理の中からのログのほか、
+            // 空いたと見たあとに、ほかのコアか割り込みの処理が先に書いたとき (長くて 1.4ms) と、\n に \r が足されて 16 バイトを
+            // 超えたとき (1 バイトに約 87us)
+            if (m_pSerial != nullptr)
+                while (m_pSerial->IsTransmitting()) {}
             if (m_a->Write(p + done, n) < 0) return -1;
             done += n;
         }
@@ -120,6 +132,8 @@ public:
     }
     static constexpr size_t SERIAL_PIECE = 16;
     void EnableSecond(bool on) { __atomic_store_n(&m_bEnabled, on, __ATOMIC_RELAXED); }
+    // UART を待つ間、ふつうは割り込みを止めない (Pi 3 までと CM5。例外は Write() に書いた)
+    void WaitWithInterrupts(const CSerialDevice* serial) { m_pSerial = serial; }
     // 1 番目 (UART) に出すのをやめる (UART を MIDI の出力に使うとき)
     void DisableFirst() { __atomic_store_n(&m_bFirst, false, __ATOMIC_RELEASE); }
 
@@ -127,6 +141,7 @@ private:
     CDevice* m_a;
     CDevice* m_b;
     CDevice* m_ring;
+    const CSerialDevice* m_pSerial = nullptr;
     bool m_bEnabled = true;
     bool m_bFirst = true;
 };
@@ -242,6 +257,10 @@ private:
     void FinishBootDrive();
     bool MountUsbDrive(int k, unsigned ms);
     void MakeBootDir();
+#if RASPPI == 5
+    void RereadKeyboards(); // レポートが抜けた USB キーボードの状態を読み直す (#797)
+    void SaveDwc2Report(); // CM5 の USB 2.0 の口の様子を /pix68k/dwc2.txt に書く (#797、試験用)
+#endif
     bool UsbFreeBytes(unsigned long long& freeBytes);
     bool UsbPathWritable(const char* path);
     platform::UsbWriteCheck CheckUsbWrite(const char* pathInDrive, platform::UsbWriteKind kind, unsigned long long bytes);
@@ -319,6 +338,8 @@ private:
     void MeasureVsync(unsigned frames, bool verbose);
     void MeasureVsync(); // hdmi_mode= のとき: hdmi_signal から受け取る (hdmi_mode.cpp)
     // Pi 5: pix68k.cfg の hdmi_mode= か cmdline.txt の pix68k_hdmi_mode= (試験用) のモードで HDMI を出し直す (hdmi_mode.cpp)
+    void ReadHdmiTestTotals();
+    void SetupHdmiTest(bool driveReady);
     void SetupHdmiMode(const char* text, bool fromConfig);
     void ConfirmHdmiMode();
     platform::HdmiRecord ReadHdmiRecord(char (&text)[64]);
@@ -331,11 +352,12 @@ private:
     void HangForHdmiTest(unsigned at);
     void PauseHdmiGuard();
     void ResumeHdmiGuard();
-    bool WriteHdmiTrial(const char* word, const char* name);
+    bool WriteHdmiTrial(const char* word); // 「word m_HdmiKey」と書く
     bool RemoveHdmiTrial();
     struct HdmiRecordEnv;
     void RestartFromHdmiMode(const char* why, bool marked) __attribute__((noreturn));
     bool m_HdmiStarted = false;         // hdmi_signal::Start() を呼んだ
+    char m_HdmiKey[platform::kHdmiKeySize] = {}; // hdmi_mode.txt の「名前 モニター」 (platform::hdmiRecordKey())
     const char* m_HdmiName = nullptr;   // pix68k.cfg か組み合わせのファイルの hdmi_mode= で出している名前
     platform::HdmiNote m_HdmiNote;      // 起動したら画面に出す知らせ (PollHdmiMode())
     platform::HdmiBootGuard m_HdmiGuard; // 起動が終わるまで、ウォッチドッグで守る
@@ -349,6 +371,8 @@ private:
     unsigned m_HdmiRevertSec = 0;
     bool m_HdmiUnconfirmed = false; // 新しいモードにして、まだ確かめていない
     unsigned m_HdmiOutW = 0, m_HdmiOutH = 0; // 出し直した大きさ (0 ならファームウェアのまま)
+    unsigned m_HdmiTestLines = 0, m_HdmiTestPixels = 0; // 試験用の pix68k_hdmi_vtotal= と pix68k_hdmi_htotal= (0 はなし)
+    bool m_HdmiTestWaits = false;            // pix68k_hdmi_mode= が USB メモリを待っている
     unsigned m_HdmiLines = 0;                // そのモードの 1 フレームの行の数 (帰線を含む)
     // hdmi_mode= のときは、フレームバッファを 2 枚持つ。裏に書き終えてから、次に見せるほうを替える (hdmi_signal::Show()) ので、書くのが
     // 遅れても、書いている途中の絵は出ない。使えなければ m_Flip.on が false で、前と同じく 1 枚に直接書く
@@ -378,6 +402,7 @@ private:
     boolean InitScreen();
     void LogGpuScale();
     static void PresentFromComposer(void* ctx, const Emulator::Frame& frame);
+    static void WaitFlipFromComposer(void* ctx); // hdmi_mode.cpp
     static void WaitComposerPresent(void* ctx);
     // f() (USB の転送) を呼ぶ間、画面を写す役を合成するコアに任せる。コア 0 は、その前に取れるフレームを写してから
     // 任せ、f() から戻ったら役を戻す (platform/frame_handoff.h を参照)。f() の中の CTimer::MsDelay() の待ちでは、
@@ -574,6 +599,12 @@ private:
     void ClosedMixer();
     void ServicePadSetup();  // ゲームパッドのボタンの並びを決める画面 (#379。machine_menu.cpp)
     void ClosedPadSetup();
+    void ShowVolume(int v);   // 画面の左下に音量を出す (machine_run.cpp)
+    bool LoadOutputVolume();    // /pix68k/volume.txt (machine_menu.cpp)
+    void SelectOutputVolume();
+    void SaveOutputVolume();    // 変えた分があれば書く
+    void ServiceOutputVolume(); // 出力先の音量を音に反映し、変えてから 3 秒たったら保存する
+    void ServiceVolumeKeys(); // キーボードの音量のホットキー (machine_menu.cpp。#805)
     void ServicePadOffer(); // 並びの分からないゲームパッドの長押しだけで設定を始める
     void CollectPads(platform::PadSetup::Pad pads[platform::PadSetup::PADS]);
     void ReleaseInput();
@@ -593,6 +624,7 @@ private:
     void fromListPath(const char* path, char* out, size_t size) override { platform::MenuDriveRoot::fromList(path, out, size); }
     bool insertDisk(int drive, const char* name, platform::MenuText& msg) override;
     const char* diskName(int drive) override { return m_Settings.fd[drive]; }
+    bool diskEjected(int drive) override;
     int changeCd(const char* name, platform::MenuText& msg) override;
     void resetMachine() override;
     bool hasRealFloppy(int drive) const override { return m_RealFloppy[drive]; }
@@ -770,11 +802,14 @@ private:
     x68k::Sound::Levels takeMixerLevels() override; // machine_run.cpp
     platform::SoundSources mixerSources() const override { return platform::soundSources(m_Settings, m_MidiFault); }
     bool saveMixerVolumes() override;
+    const char* mixerOutputNote(int& dB) const override;
     bool netMixerJson(char* out, unsigned size) override; // machine_menu.cpp
     bool netMixerSet(int group, int dB) override;
+    const char* netOutputSet(const platform::MixerWebRequest& r) override;
     platform::WebSave* netMixerSave() override { return m_pEmulator != nullptr ? &m_WebSave : nullptr; }
     void ServiceWebMixer();
     bool hasOsdBars() const override { return true; }
+    bool hasHdmiMode() const override { return RASPPI >= 5; }
     bool hasPadSetup() const override { return true; }
     platform::MenuLayout menuLayout() const override { return platform::MENU_LAYOUT_PAGES; }
     platform::MenuGuide menuGuide() const override { return (platform::MenuGuide)m_MenuGuide; }
@@ -802,6 +837,7 @@ private:
     void WarnSramBoot(bool shown); // 起動装置が SRAM か、SCSI の起動の設定がおかしければ知らせる (boot_warn=。platform/boot_warn.h)
     void WarnBootSector(int drive); // FD のブートセクタが書き換えられていれば知らせる
     void SendGamePad(int slot);
+    int PadWanted(int slot) const;
     void ResumeCyberStick(int slot); // メニューや FUK の読み出しのあと、最後に受け取った値から見直す (割り込みを止めて呼ぶ)
     void ReleaseAnalogStick(int slot);
     void UpdateCyberStick(int slot, bool learn);
@@ -819,7 +855,10 @@ private:
     void ReportCoreWork();
     static void KeyStatusHandlerRaw(unsigned char modifiers, const unsigned char rawKeys[6], void* arg);
     static void KeyboardRemovedHandler(CDevice* device, void* context);
-    static void MouseStatusHandler(unsigned buttons, int dx, int dy, int wheel);
+    static void MouseStatusHandler(unsigned buttons, int dx, int dy, int wheel, void* arg);
+#if RASPPI == 5
+    static void PtpReportHandler(CMouseDevice* device, const platform::PtpLayout& layout, const u8* report, unsigned size);
+#endif
     static void MouseRemovedHandler(CDevice* device, void* context);
     static void GamePadStatusHandler(unsigned index, const TGamePadState* state);
     static void GamePadRemovedHandler(CDevice* device, void* context);
@@ -968,7 +1007,9 @@ private:
     // キーボードは 4 台まで (ukbd1 から ukbd8 のうち、つないだ順に空いている枠に入れる)。すべての入力を合わせて X68000 に送る
     static constexpr int MaxKeyboards = 4;
     CUSBKeyboardDevice* volatile m_pKeyboard[MaxKeyboards] = {};
-    CMouseDevice* volatile m_pMouse = nullptr;
+    static constexpr int MaxMice = 4;
+    CMouseDevice* volatile m_pMouse[MaxMice] = {};
+    u8 m_MouseHeld[MaxMice] = {}; // それぞれのマウスで押しているボタン
     // ゲームパッドは 2 台まで (つないだ順にジョイスティック 1、2)
     CUSBGamePadDevice* volatile m_pGamePad[2] = {nullptr, nullptr};
     CBtPads m_Bt{&m_Interrupt, &m_Logger}; // 内蔵の Bluetooth のゲームパッド (#525。bluetooth=on のとき)
@@ -1017,11 +1058,14 @@ private:
     platform::CyberTouchThrottle m_CyberTouch[2]; // タッチパッドのスロットル (DualShock 4 と DualSense)
     platform::BtPadKind m_UsbSony[2] = {platform::BT_PAD_UNKNOWN, platform::BT_PAD_UNKNOWN}; // USB のパッドの種類 (platform::sonyUsbKind())
     platform::Ds4State m_UsbSonyState[2]; // USB のソニーのパッドの、最後のレポート (タッチパッドの前の位置を残すため)
-    u8 m_PadTurbo[2] = {0, 0};           // そのうち連射にするトリガ (platform::joystickTurboBits())
-    u8 m_PadWant[2] = {0, 0};            // ゲームパッドのジョイスティックのビット
+    u16 m_PadTurbo[2] = {0, 0};          // そのうち連射にするもの (platform::joystickTurboBits()、SixMap)
+    platform::SixMap m_SixMap[2];        // 6 ボタンのポートで、位置ごとに送るボタン (joy1_map= / joy2_map=)
+    u16 m_PadWant[2] = {0, 0};           // ゲームパッドのジョイスティックのビット
     int m_PadSent[2] = {0, 0};           // コア 1 に送ったビット (-1 はまだ送っていない)
     platform::HatDecoder m_PadHat[2];    // ハットの値の直し方 (論理範囲が 0-7 か 1-8 か)
     platform::PadResetCombo m_PadReset[2]; // Start と Select (リセットか、ステートの保存) を見つける
+    // そのログの行。割り込みの中で作り、主ループ (WriteInputLog()) が書く。書く前に次が来たら、次の分は出さない
+    struct { char text[96]; bool refused, pending; } m_PadComboLog[2] = {};
     platform::PadMenuInput m_PadMenu[2]; // Home か Select + 上で設定メニューを開き、メニューのキーに置き換える
     bool m_PadResetRequested = false;    // Start → Select を押した (USB の割り込みが立て、コア 0 の主ループが受け取る)
     // Select → Start を押した (#788)。USB の割り込みが立て、主ループ (ServicePadSave()) が保存し終えてから下ろす。
@@ -1207,6 +1251,18 @@ private:
     platform::PadSetup m_PadSetup;
     platform::PadSetupOffer m_PadOffer;
     int m_PadSetupSlot = -1;              // 長押しで始めた枠 (-1 なら、設定メニューから)
+    // キーボードの音量のホットキー (platform/volume_keys.h。#805)。m_VolumeKeys は USB の割り込みか、割り込みを止めて触る。
+    // 元の番号は、0 から MaxKeyboards - 1 がキーボードの枠、そのあとが usb_hid のインタフェース
+    platform::VolumeKeyState m_VolumeKeys;
+    platform::VolumeKeyRepeat m_VolumeRepeat;
+    // 出力先の音量 (platform/output_volume.h)。m_BaseVolume は USB のほかの出力 (m_BaseVolumeKey。なければ空) に掛ける
+    platform::OutputVolume m_OutputVolume;
+    platform::VolumeSource m_BaseVolume;
+    const char* m_BaseVolumeKey = "";
+    u64 m_MixerNoteTicks = 0;             // ミキサーの見出しに出力先の音量を出すのをやめる時刻
+    u64 m_OutputVolumeRetryTicks = 0;     // volume.txt を読めなかったとき、次に読み直す時刻
+    int m_OutputVolumeRetries = 0;
+    bool m_OutputVolumeReported = false;  // 保存できないことをログに出した
     bool m_PadOfferMsg = false;           // いま左上に出しているのが、長押しの案内
     platform::PadRaw m_PadRaw[2];         // 最後のレポートの生の値 (USB の割り込みが書き、主ループが割り込みを止めて読む)
     bool m_PadRawValid[2] = {false, false};
@@ -1285,6 +1341,7 @@ private:
     // 画面の左上のメッセージ (POST /message。platform/osd_message.h)。字形はコア 0 が作って s_MsgBox (machine_run.cpp)
     // に置き、写す役のコアが ShowFrame() で s_MsgShown に写す。ここの 3 つは写す役のコアだけが触る
     platform::MessageState m_MsgState;      // いま出ているもの
+    platform::OsdState m_VolState;          // 画面の左下の音量の棒 (platform/osd_volume.h) の、いま出ているもの
     platform::MixerState m_MixerState;      // 画面の左下のミキサー (platform/mixer.h) の、いま出ているもの
     unsigned m_MixerSeqLoaded = 0;          // 写した MixerBox の版の番号
     unsigned m_MsgSeqLoaded = 0;            // s_MsgShown に写した版の番号
@@ -1292,6 +1349,7 @@ private:
     // コア 0 だけが触る: 消す時刻 (X68000 が止まっている間に、時刻が来たら最後の画面を写し直すため。0 ならない) と、
     // 新しいメッセージを置いたので止まっている間でも写し直す
     u64 m_MsgExpireTicks = 0;
+    u64 m_VolExpireTicks = 0; // 左下の音量の分
     bool m_MsgRedraw = false;
     u64 m_MsgUntil = 0; // 最後のメッセージを消す時刻 (0 なら消すまで出す)
     static constexpr int ScaleLinePixels = 4096;
@@ -1304,7 +1362,7 @@ private:
         int width = -1, height = -1, stereoHalf = 0, crtLast = 0, bezel = 0;
         uint32_t crtSerial = 0;
         platform::FrameScale scale;
-        platform::OsdState osd, bars;
+        platform::OsdState osd, bars, vol;
         platform::MessageState msg;
         platform::MixerState mixer;
         platform::FrameRowCache rows;
@@ -1376,6 +1434,7 @@ private:
     // 画面の右下の使用率のバー (platform::packOsdBars() の値。64 ビット 1 つなので版の番号なしで受け渡す)。
     // コア 0 が UpdateOsd() で書き、写す役のコアが ShowFrame() で読む。右上の数字を出すときだけ出す
     uint64_t m_OsdBars = 0;
+    uint64_t m_OsdVolume = 0; // 画面の左下の音量の棒 (platform::packOsdVolume() の値)。コア 0 が書き (ShowVolume())、写す役のコアが読む
     uint64_t m_OsdBusyUs[platform::OSD_BAR_CORES] = {}; // 前に数えたときの、コア 1 から 3 が仕事をした時間の合計 (0 番目はコア 0 が待った時間の合計。us)
     int m_OsdBarShown[platform::OSD_BAR_ROWS] = {-1, -1, -1, -1, -1}; // 出している使用率 (platform::osdBarShown())
     int m_OsdRpmShown = -1;            // OSD に出しているファンの回転数 (platform::osdRpmShown())
@@ -1387,6 +1446,10 @@ private:
     uint64_t m_OsdEmuFrames = 0;           // 前に数えたときの X68000 のフレームの数 (Emulator::stats()。fps を出す)
     uint32_t m_OsdPublished = 0;       // ExpireOsd() が前に見た、合成したフレームの数
     u64 m_OsdPublishedTicks = 0;       // その数が変わった時刻
+    void WriteInputLog();
+    platform::InputLog m_InputLog; // 割り込みの中で覚えて、主ループで書く (#797)
+    platform::MouseLog m_MouseLog;
+    unsigned m_InputLogDropped = 0;
     platform::KeyLogFilter m_KeyLog[MaxKeyboards]; // キーボードごとの、ログに出した最後のキーの状態 (#360)
     platform::KeyRemap m_KeyRemap[MaxKeyboards]; // キーボードごとの、種類に合わせたレポートの書き換え (Pi 400 の切り替えのキーなど)
     // キーボードごとの押しているキー (書き換えたあと) を合わせる。最後の 2 つの枠はネットワークからのキー入力
@@ -1405,6 +1468,16 @@ private:
     platform::TouchMouse m_TouchMouse[2];  // サイバースティックでないポートの、ソニーのパッドのタッチパッド (#757)
     platform::TouchMousePacer m_TouchPacer; // その動きを、1 パケットに入る分ずつ m_Mouse に渡す
     platform::TouchMouseLink m_TouchLink;
+#if RASPPI == 5
+    platform::PtpMouse m_PtpMouse; // USB のタッチパッド (#797)
+    CMouseDevice* m_PtpDevice = nullptr; // 最後にレポートを送ってきたタッチパッド
+    // レポートが抜けたキーボードを読み直す (#797。CM5 の USB 2.0 の口の先だけ)
+    platform::KeyReread m_KeyReread[MaxKeyboards];
+    bool m_KeyRereadLogged[MaxKeyboards] = {};
+    platform::KeyReread::Trust m_KeyTrustLogged[MaxKeyboards] = {};
+    u8 m_KeyLast[MaxKeyboards][8] = {}; // 最後に届いたか、読み直した状態 (ブートプロトコルの並び)
+    volatile u32 m_KeyReports[MaxKeyboards] = {}; // 届いたレポートの数
+#endif
     struct TouchPort;                      // m_TouchLink から見た m_Mouse と Emulator (kernel.cpp)
     bool m_MouseClosing = false;       // 入力を捨て始める前に、マウスを離しているところ (PauseForFukRead())。新しい入力は受けない
     void ReleaseMouse();

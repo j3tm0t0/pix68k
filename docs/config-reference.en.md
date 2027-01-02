@@ -70,6 +70,14 @@ Pi 2 supports only the 68000 and cannot use the optional FPU board.
 | `osd = off` | Hide the frame rate, speed, temperature and network address overlay. Default: `on`. |
 | `usb_audio = on` | Use a connected USB DAC on Pi 4, 400 or 5. Default: `off`. |
 
+The volume keys on a keyboard change the volume of the sound output (0 to
+-50 dB, then mute), not the Master volume in the mixer. For a USB audio
+device, pix68k moves the volume of the device itself. The volume of each
+output is kept in `/pix68k/volume.txt`, separate from `pix68k.cfg` and the
+boot profiles. Delete that file to go back to the default (0 dB). If pix68k
+cannot read the file at startup, it uses the default volumes and does not
+write the file until it can read it again.
+
 ## Expansion boards and MIDI
 
 - `fpu030 = off` removes the X68030's built-in 68882. The separate
@@ -125,7 +133,7 @@ follow these steps before booting.
    | Pi | Firmware files |
    | --- | --- |
    | 3B | `brcmfmac43430-sdio.*` |
-   | 3B+, 4, 5 | `brcmfmac43455-sdio.*` |
+   | 3B+, 4, 5, CM5 | `brcmfmac43455-sdio.*` |
    | 400 | `brcmfmac43456-sdio.*` |
 
 2. Add the following to `pix68k.cfg`. Replace the token and address

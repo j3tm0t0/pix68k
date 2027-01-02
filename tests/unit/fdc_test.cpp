@@ -3013,6 +3013,196 @@ void testUserDiskSwap() {
     CHECK_EQ(diskIn(), 1);
 }
 
+// ソフトウェアが $E94005 で排出したディスクは、環境が何もしなくても、入っていないように見える (#818。排出したあと、
+// ドライブの状態を見続けて、出るのを待つソフトがある)
+void testSoftwareEject() {
+    printf("software eject\n");
+    static uint8_t ipl[x68k::Machine::IPL_SIZE];
+    for (size_t i = 0; i < sizeof ipl; i += 2) { // すべて BRA.S *
+        ipl[i] = 0x60;
+        ipl[i + 1] = 0xfe;
+    }
+    const uint8_t vec[] = {0x00, 0x00, 0x20, 0x00, 0x00, 0xff, 0x00, 0x10}; // SSP と PC
+    memcpy(ipl + 0x10000, vec, sizeof vec);
+    static x68k::Machine m, m2;
+    CHECK_EQ(m.setIplRom(ipl, sizeof ipl), true);
+    CHECK_EQ(m2.setIplRom(ipl, sizeof ipl), true);
+    static x68k::FloppyImage a, b;
+    CHECK_EQ(a.load(g_xdf, sizeof g_xdf, false, "a.xdf"), true);
+    CHECK_EQ(b.load(g_xdf, sizeof g_xdf, false, "b.xdf"), true);
+    m.insertDisk(0, &a);
+    m.insertDisk(1, &b);
+    m.powerOn();
+    const int fc = m68k::FC_SUPER_DATA;
+    auto diskIn = [&](x68k::Machine& x, int d) { // 選んで状態を読む (出し入れの割り込みは消える)
+        x.write8(0xe94005, (uint8_t)(1 << d), fc);
+        const int in = (x.read8(0xe94005, fc) >> 7) & 1;
+        x.write8(0xe94005, 0x00, fc);
+        return in;
+    };
+    auto fddIrq = [&]() { return (m.read8(0xe9c001, fc) >> 6) & 1; };
+    auto readId = [&](x68k::Machine& x) { // ドライブ 0 の READ ID の ST0
+        x.write8(0xe94003, 0x4a, fc);
+        x.write8(0xe94003, 0x00, fc);
+        const uint8_t st0 = x.read8(0xe94003, fc);
+        for (int i = 0; i < 6; i++) x.read8(0xe94003, fc);
+        return st0;
+    };
+    CHECK_EQ(diskIn(m, 0), 1);
+    CHECK_EQ(readId(m) & 0xc0, 0x00);
+
+    // 選んで排出を書いただけでは出ない。選択を外すと出て、割り込みが立つ。排出禁止 (bit6。ボタンだけ) でも出る
+    m.write8(0xe94005, 0x61, fc);
+    CHECK_EQ(m.read8(0xe94005, fc) >> 7, 1);
+    CHECK_EQ(fddIrq(), 0);
+    m.write8(0xe94005, 0x00, fc);
+    CHECK_EQ(fddIrq(), 1);
+    CHECK_EQ(diskIn(m, 0), 0);
+    CHECK_EQ(fddIrq(), 0);
+    CHECK_EQ(diskIn(m, 1), 1); // もう 1 台はそのまま
+    CHECK_EQ(m.fdc().image(0) == &a, true); // イメージは環境が外すまで残る (書き戻せる)
+    CHECK_EQ(readId(m) & 0xc8, 0x48); // ノットレディ
+    m.fdc().setForceReady(true); // 強制レディでも読めない
+    CHECK_EQ(readId(m) & 0xc0, 0x40);
+    m.fdc().setForceReady(false);
+
+    // ステートを読んでも、出たまま
+    static uint8_t buf[16 << 20];
+    size_t written = 0;
+    CHECK_EQ(x68k::saveState(m, buf, sizeof buf, written), true);
+    m2.insertDisk(0, &a);
+    m2.insertDisk(1, &b);
+    m2.powerOn();
+    const char* why = nullptr;
+    CHECK_EQ(x68k::loadState(m2, buf, written, why), true);
+    CHECK_EQ(diskIn(m2, 0), 0);
+    CHECK_EQ(diskIn(m2, 1), 1);
+
+    // 同じイメージを入れ直すと入る
+    m2.insertDisk(0, &a, true);
+    for (uint32_t i = 0; i < x68k::Fdc::SWAP_LINES; i++) m2.fdc().swapLine();
+    CHECK_EQ(diskIn(m2, 0), 1);
+    CHECK_EQ(readId(m2) & 0xc0, 0x00);
+
+    // 電源を入れ直すと、入れ直したことになる
+    m.powerOn();
+    CHECK_EQ(diskIn(m, 0), 1);
+    CHECK_EQ(fddIrq(), 0);
+
+    // 環境が依頼を受け取ったあと、外すのが遅れても、見え方は変わらない (libretro 版で書き戻せない間)。
+    // その間のリセットでは入れ直したことになり、ステートは出たままで戻る
+    auto eject = [&](uint8_t select, uint8_t rest) {
+        m.write8(0xe94005, (uint8_t)(0x20 | select), fc);
+        m.write8(0xe94005, rest, fc);
+    };
+    eject(0x01, 0x00);
+    {
+        // 依頼が残ったステートを、ドライブが空の Machine に読む: 排出済みも依頼も残さない
+        static x68k::Machine empty;
+        CHECK_EQ(empty.setIplRom(ipl, sizeof ipl), true);
+        CHECK_EQ(x68k::saveState(m, buf, sizeof buf, written), true);
+        CHECK_EQ(x68k::loadState(empty, buf, written, why), true);
+        CHECK_EQ(empty.fdc().softEjected(0), false);
+        CHECK_EQ(empty.fdc().takeEjectRequest(0), false);
+    }
+    CHECK_EQ(m.fdc().takeEjectRequest(0), true);
+    CHECK_EQ(diskIn(m, 0), 0);
+    CHECK_EQ(m.fdc().softEjected(0), true);
+    CHECK_EQ(x68k::saveState(m, buf, sizeof buf, written), true);
+    m.powerOn();
+    CHECK_EQ(diskIn(m, 0), 1);
+    CHECK_EQ(m.fdc().softEjected(0), false);
+    CHECK_EQ(x68k::loadState(m, buf, written, why), true);
+    CHECK_EQ(diskIn(m, 0), 0);
+    CHECK_EQ(fddIrq(), 0);
+    CHECK_EQ(m.fdc().takeEjectRequest(0), false);
+    m.ejectDisk(0, true); // あとで外しても、2 回目の割り込みは立たない
+    CHECK_EQ(fddIrq(), 0);
+    m.insertDisk(0, &a);
+
+    // 版 36 までのステート: 排出の依頼が残っていても、ディスクは入ったまま
+    eject(0x01, 0x00);
+    CHECK_EQ(diskIn(m, 0), 0); // 割り込みを下ろす
+    size_t old = 0;
+    CHECK_EQ(x68k::saveState(m, buf, sizeof buf, written), true);
+    CHECK_EQ(x68k::saveState(m, buf, sizeof buf, old, x68k::STATE_SOFT_EJECT - 1), true);
+    CHECK_EQ(buf[8], x68k::STATE_SOFT_EJECT - 1);
+    CHECK_EQ(old + x68k::STATE_SOFT_EJECT_BYTES + x68k::STATE_SIX_BUTTON_BYTES, written);
+    CHECK_EQ(x68k::loadState(m2, buf, old, why), true);
+    CHECK_EQ(diskIn(m2, 0), 1);
+    CHECK_EQ(readId(m2) & 0xc0, 0x00);
+    CHECK_EQ(m2.fdc().takeEjectRequest(0), false);
+    CHECK_EQ(x68k::loadState(m, buf, old, why), true); // 出たあとの Machine に読んでも戻る
+    CHECK_EQ(diskIn(m, 0), 1);
+
+    // 2 台を同時に選んで排出する
+    eject(0x03, 0x20);
+    CHECK_EQ(fddIrq(), 1);
+    CHECK_EQ(diskIn(m, 0), 0);
+    CHECK_EQ(diskIn(m, 1), 0);
+    // 空のドライブへの指示では、割り込みは立たず、依頼にもならない
+    m.fdc().takeEjectRequest(0);
+    m.fdc().takeEjectRequest(1);
+    eject(0x03, 0x00);
+    CHECK_EQ(fddIrq(), 0);
+    CHECK_EQ(m.fdc().takeEjectRequest(0) || m.fdc().takeEjectRequest(1), false);
+    m.powerOn();
+    // 片方の選択だけを外すと、そのドライブだけ
+    eject(0x03, 0x22);
+    CHECK_EQ(fddIrq(), 1);
+    CHECK_EQ(m.read8(0xe94005, fc) >> 7, 1); // 選んだままのドライブ 1 には入っている
+    m.write8(0xe94005, 0x02, fc);            // 排出のビットを先に消す
+    m.write8(0xe94005, 0x00, fc);
+    CHECK_EQ(diskIn(m, 0), 0);
+    // (0x22 のあとに 0x02 を書いたので、ドライブ 1 には効かない)
+    CHECK_EQ(diskIn(m, 1), 1);
+    m.powerOn();
+
+    // 入れ替えの待ちの間の指示は無視し、新しいディスクはそのまま入る
+    m.insertDisk(1, &b, true);
+    CHECK_EQ(diskIn(m, 1), 0);
+    eject(0x02, 0x00);
+    CHECK_EQ(fddIrq(), 0);
+    CHECK_EQ(m.fdc().softEjected(1), false);
+    for (uint32_t i = 0; i < x68k::Fdc::SWAP_LINES; i++) m.fdc().swapLine();
+    CHECK_EQ(diskIn(m, 1), 1);
+
+    // 転送の途中で排出すると、ノットレディで打ち切る。もう 1 台の排出では打ち切らない
+    for (uint8_t v : {0x03, 0x00, 0x01}) m.write8(0xe94003, v, fc); // SPECIFY: DMA を使わない
+    auto startRead = [&]() {
+        for (uint8_t v : {0x46, 0x00, 0x00, 0x00, 0x01, 0x03, 0x08, 0x74, 0xff}) m.write8(0xe94003, v, fc);
+        for (int i = 0; i < 10; i++) m.read8(0xe94003, fc);
+    };
+    startRead();
+    eject(0x02, 0x00);
+    CHECK_EQ(m.read8(0xe94001, fc) & 0x20, 0x20); // 実行中のまま
+    eject(0x01, 0x00);
+    CHECK_EQ(m.read8(0xe94001, fc), 0xd0); // 結果を読む番
+    CHECK_EQ(m.read8(0xe94003, fc) & 0xc8, 0x48);
+    for (int i = 0; i < 6; i++) m.read8(0xe94003, fc);
+    CHECK_EQ(a.dirty() || b.dirty(), false);
+
+    // 排出したあとにメニューで取り出したら、電源を入れ直しても戻らない
+    m.ejectDisk(0, true);
+    CHECK_EQ(m.fdc().softEjected(0), false);
+    CHECK_EQ(m.fdc().takeEjectRequest(0), false);
+    m.powerOn();
+    CHECK_EQ(diskIn(m, 0), 0);
+    CHECK_EQ(diskIn(m, 1), 1);
+    m.insertDisk(0, &a);
+
+    // 環境がイメージを外すとき (libretro 版)、割り込みは 2 回立たない
+    m.write8(0xe94005, 0x21, fc);
+    m.write8(0xe94005, 0x00, fc);
+    CHECK_EQ(fddIrq(), 1);
+    CHECK_EQ(diskIn(m, 0), 0);
+    CHECK_EQ(m.fdc().takeEjectRequest(0), true);
+    m.ejectDisk(0, true);
+    CHECK_EQ(fddIrq(), 0);
+    m.powerOn(); // 外したディスクは、電源を入れ直しても戻らない
+    CHECK_EQ(diskIn(m, 0), 0);
+}
+
 // WRITE ID の途中でディスクを入れ替えたら、転送を打ち切る (残りの ID を新しいディスクに書かない)
 void testSwapAbortsWriteId() {
     printf("disk swap aborts a write id in progress\n");
@@ -3096,6 +3286,7 @@ int main() {
     testBlockRead();
     testUserDiskSwap();
     testSwapAbortsWriteId();
+    testSoftwareEject();
     if (failures) {
         printf("%d failure(s)\n", failures);
         return 1;

@@ -31,6 +31,14 @@ struct pix68k_wpa_bss {
     int freq;               // MHz
 };
 
+// 走査で見えた電波の様子 (#796 の調査用)。周波数ごとにまとめる。SSID と BSSID は持たない
+#define PIX68K_WPA_MAX_RADIO 24
+struct pix68k_wpa_radio {
+    int freq;    // MHz。走査の結果のチャネルの番号から。幅の広い網では中心のことがある
+    short count; // 網の数
+    short level; // 一番強いもの (dBm)
+};
+
 // wpa_supplicant の様子の写し
 struct pix68k_wpa_snapshot {
     unsigned seq;           // 写しを作るたびに増える
@@ -46,6 +54,14 @@ struct pix68k_wpa_snapshot {
     int reload_failed;      // 最後の読み直しで設定を読めなかった (前の設定のまま)
     int bss_count;          // 見つけた網 (SSID ごとに 1 つ、強いもの。SSID を出さない AP は除く)
     struct pix68k_wpa_bss bss[PIX68K_WPA_MAX_BSS];
+    // つながっている網の電波 (最後の走査の結果から。つながっていなければ freq が 0)
+    int freq;               // pix68k_wpa_radio::freq と同じ
+    int age;                // その結果が何秒前のものか
+    unsigned char ht[2];    // HT Operation の初めの 2 バイト (主チャネル、幅の向き)。なければ 0
+    unsigned char vht[3];   // VHT Operation の初めの 3 バイト (幅、中心 0、中心 1)
+    unsigned char has_vht;
+    int radio_count;
+    struct pix68k_wpa_radio radio[PIX68K_WPA_MAX_RADIO];
 };
 
 #define PIX68K_WPA_COMPLETED 9
@@ -54,8 +70,23 @@ struct pix68k_wpa_snapshot {
 const struct pix68k_wpa_snapshot* pix68k_wpa_get(void);
 // 走査を頼む (つながっているときか、つなぐ相手を探しているときに行う)
 void pix68k_wpa_request_scan(void);
+// 測るだけの走査を頼む (つながっているときだけ。結果で網を選び直さない)
+void pix68k_wpa_request_measure(void);
 // 設定のファイルを読み直して、つなぎ直すよう頼む
 void pix68k_wpa_request_reload(void);
+
+// Wi-Fi の送信の待ち行列 (addon/wlan/ether4330.c。tools/circle_wlan_patch.sh が足す)。数えるのは前に読んでから
+struct pix68k_wlan_tx {
+    unsigned queued;     // 今、待っているフレーム
+    unsigned max_queued; // 待っていた数の最大
+    unsigned credit;     // 今、送ってよい残りの数 (チップが知らせる枠)
+    unsigned stopped;    // 今、チップが送信を止めている (fcmask)
+    unsigned sent;       // 送ったフレーム
+    unsigned no_credit;  // 待っているフレームがあるのに枠がなくて止まった回数
+    unsigned flow_off;   // 待っているフレームがあるのにチップに止められた回数
+    unsigned max_stall;  // 止まってから次に送れるまでの最長 (ミリ秒、10 刻み。続いているものも含む)
+};
+void pix68k_wlan_tx_take(struct pix68k_wlan_tx* t);
 
 // 以下は wpa_supplicant の側 (main_circle.cpp) が呼ぶ。global は struct wpa_global* (止まるときは 0)
 void pix68k_wpa_attach(void* global);

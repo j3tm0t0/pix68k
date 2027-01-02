@@ -2,7 +2,7 @@
 //
 // ここには、それぞれの関数の役目と、守ることを書く。レジスタの番地と値、書く順番と、その根拠は hdmi_signal.cpp にある。
 // ファームウェアの 1080p の信号を控えてから、ピクセルクロック、タイミング、AVI InfoFrame、絵を読む側の設定を書き替える。書いて試したのは
-// チップの版が C1 と D0 の Pi 5 の HDMI0 と、2560x1080、2880x1200、3840x1600 (50Hz と 55.46Hz) と、C1 での
+// チップの版が C1 と D0 の Pi 5 の HDMI0 と D0 の HDMI1 と、2560x1080、2880x1200、3840x1600 (50Hz と 55.46Hz) と、C1 での
 // 3840x2160 (55.46Hz) だけ。ほかの版では CheckMode() が断る。
 // 使う側は hdmi_mode.cpp。設定、確かめと自動の戻し、フレームバッファの用意、2 枚の使い分けはそちらで済ませてあるので、ハードウェアに
 // 触るのはこのファイルの関数だけにする。
@@ -16,11 +16,26 @@
 
 namespace hdmi_signal {
 
+// モニターが EDID で推奨しているタイミング (初めの詳細タイミング) を読む。
+//   入力: port は口 (0 が HDMI0、1 が HDMI1)
+//   出力: 読めたら nullptr。range はモニターが受けられる範囲。読めないなら、ログに出す短い英語の理由
+//   守ること: 画面と信号を変えない。CheckMode() と同じ所で、その前に呼ばれる
+const char* NativeMode(unsigned port, platform::HdmiMode& mode, platform::HdmiRange& range);
+
+// ファームウェアが、もう mode のとおりに出しているか (platform::hdmiSameTiming())。
+//   守ること: レジスタを読むだけ。NativeMode() が nullptr を返したあと、Start() の前に呼ばれる
+platform::HdmiSame FirmwareShows(const platform::HdmiMode& mode);
+
+// この口とチップの版を使えるか。
+//   守ること: レジスタに触らず、画面と信号を変えない
+bool PortSupported(unsigned port);
+
 // このモードを出せるか。
-//   入力: fwWidth x fwHeight はファームウェアが出している画面の大きさ、mode は出したいモード
+//   入力: port は口 (0 が HDMI0、1 が HDMI1)、fwWidth x fwHeight はファームウェアが出している画面の大きさ、kind は hdmi_mode= の種類、
+//         mode は出したいモード
 //   出力: 出せるなら nullptr。出せないなら、ログに出す短い英語の理由
 //   守ること: 何も変えない。Start() が断ることになる理由は、できるだけここで見つける
-const char* CheckMode(unsigned fwWidth, unsigned fwHeight, const platform::HdmiMode& mode);
+const char* CheckMode(unsigned port, unsigned fwWidth, unsigned fwHeight, platform::HdmiNative kind, const platform::HdmiMode& mode);
 
 // モニターの種類を見分ける値。
 //   出力: EDID の番地 8〜11 (製造元 2 バイト、型番 2 バイト) を、番地 8 を上にして並べた値。分からなければ 0
@@ -36,6 +51,17 @@ u32 MonitorId();
 //         途中で止まっても、使う側のウォッチドッグ (約 15 秒) で再起動するので、それより長くかけない
 enum StartResult { START_OK = 0, START_KEPT, START_RESTORED, START_BROKEN };
 StartResult Start(const platform::HdmiMode& mode, u32 frameBuffer);
+// 最後の Start() が、どこまで進んだか (ログに出す短い英語。失敗したところが分かる)
+const char* LastStep();
+// 出している信号の様子 (ログに出す)。レジスタを読むだけ。Start() が START_OK を返したあとに呼ぶ
+struct Status {
+    unsigned port = 0;                // 0 が HDMI0、1 が HDMI1
+    bool packets = false, scdc = false; // InfoFrame を送っている (false なら DVI)、モニターの SCDC を使っている
+    u32 pixels = 0, periodNs = 0;     // ハードウェアが数えた 1 フレームの画素の数と時間
+    u32 unknown = 0;                  // 役目の分からない、映り方に関わるレジスタ (hdmi_signal.cpp の kUnknown)
+    int shown = -1;                   // Shown()
+};
+Status GetStatus();
 
 // HDMI の音の再生が始まったあとに 1 回だけ呼ばれる (Start() が START_OK を返していて、音が HDMI のとき)。
 //   入力: sampleRate は音の周波数 (Hz)
@@ -44,7 +70,7 @@ StartResult Start(const platform::HdmiMode& mode, u32 frameBuffer);
 void SoundStarted(unsigned sampleRate);
 
 // 再起動の直前に呼ばれる (Start() が START_OK か START_BROKEN を返したあと。START_KEPT か START_RESTORED のあとに呼ばれたら何もしない)。
-//   守ること: 再起動したあと、ファームウェアの 1920x1080 がモニターに映る。2 回呼ばれてもよい
+//   守ること: 再起動したあと、ファームウェアの画面がモニターに映る。2 回呼ばれてもよい
 void PrepareRestart();
 
 // Start() で出した信号と画面が、まだそのままか。

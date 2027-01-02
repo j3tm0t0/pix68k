@@ -33,6 +33,12 @@ struct MixerControl {
     virtual SoundSources mixerSources() const = 0;
     // 音量だけを保存する (ほかの設定の、まだ保存していない変更は書かない)
     virtual bool saveMixerVolumes() = 0;
+    // ミキサーを開いている間に音量のホットキーを押したら、見出しの行に短い間、出力先の音量 (platform/output_volume.h) を出す。
+    // ミキサーの Master とは別のもの。出さないときは nullptr、出すときは出力先の名前 (4 文字まで)
+    virtual const char* mixerOutputNote(int& dB) const {
+        (void)dB;
+        return nullptr;
+    }
 };
 
 static constexpr int MIXER_STEPS = 20; // レベルの棒の段数 (1 段 2dB)
@@ -77,7 +83,7 @@ inline bool mixerPresent(const SoundSources& src, int i) {
     return i != S::VOL_CD || src.cd;
 }
 
-// 画面に出す中身。コアの間を 8 バイトずつ写すので、詰め物のない 304 バイト。
+// 画面に出す中身。コアの間を 8 バイトずつ写すので、詰め物のない 312 バイト。
 // open が PANEL_TEXT なら、ミキサーの代わりに text の文字をそのまま出す (platform/pad_setup.h。場所と大きさはミキサーと同じ)
 struct MixerView {
     enum Flags : uint8_t { PRESENT = 1, CLIPPED = 2 };
@@ -94,15 +100,17 @@ struct MixerView {
     uint8_t midiFault = 0;  // MIDI の音源を用意できなければ midiOut << 4 | OsdMidiFault (#362)。用意できていれば 0
     char status[24] = {};
     char text[MIXER_ROWS][MIXER_COLS] = {};
-    uint8_t reserved[4] = {};
+    char output[4] = {};    // 見出しに出す出力先の名前 (4 文字なら終わりの 0 はない)。空なら操作の案内
+    int8_t outputDb = 0;
+    uint8_t reserved[7] = {};
 };
-static_assert(sizeof(MixerView) == 304, "MixerView");
+static_assert(sizeof(MixerView) == 312, "MixerView");
 
 // row 行目 (0 は見出し) の見た目が違うか
 inline bool mixerRowDiffers(const MixerView& a, const MixerView& b, int row) {
     if (a.open != b.open) return true;
     if (a.open == MixerView::PANEL_TEXT) return memcmp(a.text[row], b.text[row], MIXER_COLS) != 0;
-    if (row == 0) return false;
+    if (row == 0) return memcmp(a.output, b.output, sizeof a.output) != 0 || a.outputDb != b.outputDb;
     const int i = row - 1;
     if ((a.cursor == i) != (b.cursor == i)) return true;
     if (i == x68k::Sound::VOL_MIDI && a.midiFault != b.midiFault) return true;
@@ -178,6 +186,11 @@ public:
 
 private:
     void refresh() {
+        int dB = 0;
+        const char* const name = c_.mixerOutputNote(dB);
+        memset(view_.output, 0, sizeof view_.output);
+        for (unsigned n = 0; name != nullptr && name[n] != 0 && n < sizeof view_.output; n++) view_.output[n] = name[n];
+        view_.outputDb = (int8_t)(name != nullptr ? dB : 0);
         const SoundSources src = c_.mixerSources();
         const bool fault = src.midi && osdMidiFaultText(src.midiOut, src.midiFault) != nullptr;
         view_.midiFault = fault ? (uint8_t)(src.midiOut << 4 | src.midiFault) : 0;
@@ -269,6 +282,18 @@ inline void mixerRowText(char out[MIXER_COLS + 1], const MixerView& v, int row) 
     const auto put = [out](int col, const char* s) {
         for (; *s && col < MIXER_COLS; s++) out[col++] = *s;
     };
+    if (row == 0 && v.output[0] != 0) {
+        char name[sizeof v.output + 1] = {}, num[8];
+        memcpy(name, v.output, sizeof v.output);
+        put(0, name);
+        put((int)strlen(name) + 1, "output volume");
+        MenuText n(num, sizeof num);
+        if (v.outputDb == Settings::VOLUME_OFF) n.add("mute");
+        else n.add((long)v.outputDb);
+        put((int)strlen(name) + 15, num);
+        if (v.outputDb != Settings::VOLUME_OFF) put((int)(strlen(name) + 15 + strlen(num)), "dB");
+        return;
+    }
     if (row == 0) {
         put(0, "Mixer    Up/Dn Lt/Rt Esc");
         return;

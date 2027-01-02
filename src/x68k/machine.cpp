@@ -13,7 +13,7 @@ Machine::Machine(const Config& config)
     : config_(config), cpu_(this), keyboard_(config.cpuHz), scc_(config.cpuHz), mouse_(config.cpuHz) {
     scc_.setListener(&mouse_);
     ppi_.setClock(config_.cpuHz);
-    for (int port = 0; port < 2; port++) ppi_.setDevice(port, config_.joyDevice[port] == 1 ? Ppi::CYBER : Ppi::DIGITAL);
+    for (int port = 0; port < 2; port++) ppi_.setDevice(port, config_.joyDevice[port] < Ppi::DEVICES ? (Ppi::Device)config_.joyDevice[port] : Ppi::DIGITAL);
     if (config_.ramSize > 0xc00000) config_.ramSize = 0xc00000;
     if (config_.ramSize < 0x100000) config_.ramSize = 0x100000;
     config_.ramSize &= ~0xfffffu;
@@ -930,6 +930,7 @@ void Machine::powerOn() {
     mouse_.reset();
     sysPort_.powerOn();
     video_->setContrast(sysPort_.contrast());
+    fdc_.reinsertEjected(); // ソフトウェアが排出したディスクは、入れ直したことにする
     ppi_.powerOn(); // サイバースティックは、電源を入れた直後の速さ (最も遅い) に戻る
     resetDevices();
     // GPIP の固定の入力: アラームなし (1)、EXPWON (1)、電源スイッチ (0)、OPM の割り込みなし (1)、

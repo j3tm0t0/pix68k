@@ -146,21 +146,65 @@ void CKernel::HangForHdmiTest(unsigned at) {
     for (;;) CTimer::SimpleMsDelay(1000);
 }
 
+// cmdline.txt の試験用の pix68k_hdmi_vtotal= と pix68k_hdmi_htotal= (どちらか 1 つ)。native-55 の形を変える。pix68k.cfg の native-55 にも効く
+void CKernel::ReadHdmiTestTotals() {
+    const char* const v = m_Options.GetAppOptionString("pix68k_hdmi_vtotal", nullptr);
+    const char* const h = m_Options.GetAppOptionString("pix68k_hdmi_htotal", nullptr);
+    if (v == nullptr && h == nullptr) return;
+    const unsigned lines = v != nullptr ? m_Options.GetAppOptionDecimal("pix68k_hdmi_vtotal", 0) : 0;
+    const unsigned pixels = h != nullptr ? m_Options.GetAppOptionDecimal("pix68k_hdmi_htotal", 0) : 0;
+    if ((v != nullptr && h != nullptr) || (v != nullptr && !platform::hdmiTestLines(lines)) || (h != nullptr && !platform::hdmiTestPixels(pixels))) {
+        m_Logger.Write(FromHdmiMode, LogWarning, "use one of pix68k_hdmi_vtotal=1250, 1280, 1337 or pix68k_hdmi_htotal=2250, 2272; not used");
+        return;
+    }
+    m_HdmiTestLines = lines;
+    m_HdmiTestPixels = pixels;
+}
+
+// cmdline.txt の試験用の pix68k_hdmi_mode=。目印を boot ドライブに書くので、USB メモリから起動するとき (まだ見つけていない) は、
+// FinishBootDrive() のあとにもう一度呼ばれるまで待つ。ほかの OS の SD カードには書かない
+void CKernel::SetupHdmiTest(bool driveReady) {
+    if (!driveReady) ReadHdmiTestTotals();
+    const char* const text = m_Options.GetAppOptionString("pix68k_hdmi_mode", nullptr);
+    if (text == nullptr) return;
+    const bool wait = platform::needUsbDrive(m_Drives, m_WantId, m_DriveOption);
+    if (!driveReady && wait) {
+        m_HdmiTestWaits = true;
+        m_Logger.Write(FromHdmiMode, LogNotice, "pix68k_hdmi_mode=%s: waiting for the USB drive", text);
+        return;
+    }
+    if (driveReady && !m_HdmiTestWaits) return;
+    m_HdmiTestWaits = false;
+    SetupHdmiMode(text, false);
+}
+
 // text のモードに切り替える (nullptr なら何もしない)。fromConfig は pix68k.cfg の hdmi_mode= のとき (名前だけ)
 void CKernel::SetupHdmiMode(const char* text, bool fromConfig) {
     if (text == nullptr || m_HdmiOutW != 0 || m_HdmiStarted) return; // hdmi_signal::Start() を呼ぶのは 1 回だけ
     platform::HdmiMode mode;
-    if (!platform::hdmiParseMode(text, mode)) {
+    const platform::HdmiNative kind = platform::hdmiNativeKind(text);
+    const bool native = kind != platform::HDMI_NATIVE_NO;
+    m_HdmiNote.native = kind == platform::HDMI_NATIVE_55 ? "native-55" : "native";
+    if (m_HdmiTestLines != 0 || m_HdmiTestPixels != 0) {
+        if (kind != platform::HDMI_NATIVE_55)
+            m_Logger.Write(FromHdmiMode, LogWarning, "pix68k_hdmi_vtotal= and pix68k_hdmi_htotal= are only for native-55; not used with %s", text);
+    }
+    if (!native && !platform::hdmiParseMode(text, mode)) {
         m_Logger.Write(FromHdmiMode, LogWarning, "hdmi_mode: %s is not supported", text);
         m_HdmiNote.badValue(); // 名前は読めない (試験用の cmdline.txt の書き間違いだけ)
         return;
     }
     const unsigned w = m_Screen.GetWidth(), h = m_Screen.GetHeight();
     const char *why = nullptr, *shortWhy = nullptr;
-    if (CBcmFrameBuffer::GetNumDisplays() != 1 || !s_Display.info[0].idKnown || s_Display.info[0].id != 2)
-        why = "only a single display on HDMI0 is supported", shortWhy = CBcmFrameBuffer::GetNumDisplays() > 1 ? "2 displays" : "Not HDMI0";
-    else if (mode.width < w || mode.height < h)
+    if (CBcmFrameBuffer::GetNumDisplays() != 1 || !s_Display.info[0].idKnown || (s_Display.info[0].id != 2 && s_Display.info[0].id != 7))
+        why = "only a single HDMI display is supported", shortWhy = CBcmFrameBuffer::GetNumDisplays() > 1 ? "2 displays" : "Not HDMI";
+    else if (!native && (mode.width < w || mode.height < h))
         why = "the mode is smaller than the framebuffer", shortWhy = "Too small";
+    const unsigned port = s_Display.info[0].id == 7 ? 1 : 0;
+    if (why == nullptr && !hdmi_signal::PortSupported(port)) { // 記録を書き換える前に断る
+        why = "this HDMI port or this revision of the BCM2712 is not supported";
+        shortWhy = platform::hdmiShortReason(why);
+    }
     HdmiGuardEnv guard{*this};
     platform::HdmiBegin begun = platform::HDMI_BEGIN_UNGUARDED; // cmdline.txt の指定では、記録を使わない
     if (why == nullptr) {
@@ -209,7 +253,28 @@ void CKernel::SetupHdmiMode(const char* text, bool fromConfig) {
             return;
         }
         HangForHdmiTest(1);
-        why = hdmi_signal::CheckMode(w, h, mode);
+        platform::HdmiRange range;
+        if (native) why = hdmi_signal::NativeMode(port, mode, range);
+        if (why == nullptr && native) {
+            m_Logger.Write(FromHdmiMode, LogNotice, "hdmi_mode: the monitor asks for %ux%u, %u kHz (%u/%u/%u, %u/%u/%u, sync %c%c)", mode.width, mode.height,
+                           mode.clockKHz, mode.hFront, mode.hSync, mode.hBack, mode.vFront, mode.vSync, mode.vBack,
+                           mode.hSyncPositive ? '+' : '-', mode.vSyncPositive ? '+' : '-');
+            // ファームウェアが、もうそのタイミングで出していれば、切り替えない。大きさは同じだが、タイミングを比べられないときも、
+            // 映っている画面を残す
+            const bool sameSize = kind == platform::HDMI_NATIVE_EXACT && mode.width == w && mode.height == h;
+            const platform::HdmiSame same = sameSize ? hdmi_signal::FirmwareShows(mode) : platform::HDMI_DIFFERENT;
+            if (same != platform::HDMI_DIFFERENT) {
+                if (same == platform::HDMI_SAME) m_Logger.Write(FromHdmiMode, LogNotice, "hdmi_mode: the display already uses this timing (%ux%u)", w, h);
+                else m_Logger.Write(FromHdmiMode, LogWarning, "hdmi_mode: the display is already %ux%u, but its timing cannot be read; keeping it", w, h);
+                if (!m_HdmiGuard.refuse(guard))
+                    m_Logger.Write(FromHdmiMode, LogWarning, "hdmi_mode: hdmi_mode.txt could not be put back; hdmi_mode= will not be used until it is deleted");
+                ClearHdmiTestMark();
+                return;
+            }
+            if (mode.width < w || mode.height < h) why = "the mode is smaller than the framebuffer";
+            else if (kind == platform::HDMI_NATIVE_55 && !platform::hdmiNative55(mode, range, m_HdmiTestLines, m_HdmiTestPixels)) why = "the preferred timing is not faster than 55.46 Hz";
+        }
+        if (why == nullptr) why = hdmi_signal::CheckMode(port, w, h, kind, mode);
         if (why != nullptr) shortWhy = platform::hdmiShortReason(why);
     }
     // 切り替えずに進む
@@ -223,8 +288,8 @@ void CKernel::SetupHdmiMode(const char* text, bool fromConfig) {
         putBack(m_HdmiGuard.refuse(guard));
         return;
     }
-    CString key;
-    key.Format("%s %08x", text, hdmi_signal::MonitorId());
+    char (&key)[platform::kHdmiKeySize] = m_HdmiKey;
+    platform::hdmiRecordKey(key, text, hdmi_signal::MonitorId(), port, native ? &mode : nullptr);
     const platform::HdmiTrial trial = fromConfig ? m_HdmiGuard.trial(key) : platform::HDMI_TRIAL_NEW;
     if (trial == platform::HDMI_TRIAL_FAILED) {
         m_Logger.Write(FromHdmiMode, LogWarning, "hdmi_mode: %s was not confirmed or failed last time; keeping %ux%u (delete hdmi_mode.txt to try it again)", text, w, h);
@@ -246,10 +311,9 @@ void CKernel::SetupHdmiMode(const char* text, bool fromConfig) {
     struct Env {
         CKernel& k;
         const platform::HdmiMode& mode;
-        const char* text;
         u32 frameBuffer;
         bool confirmed;
-        bool record(const char* word) { return k.WriteHdmiTrial(word, text); }
+        bool record(const char* word) { return k.WriteHdmiTrial(word); }
         bool forget() { return k.RemoveHdmiTrial(); }
         platform::HdmiStart start() {
             k.m_HdmiStarted = true;
@@ -272,7 +336,7 @@ void CKernel::SetupHdmiMode(const char* text, bool fromConfig) {
             k.m_Logger.SetNewTarget(&k.m_Tee);
             return true;
         }
-    } env{*this, mode, text, frameBuffer, confirmed};
+    } env{*this, mode, frameBuffer, confirmed};
     const platform::HdmiSwitch result = platform::hdmiSwitch(env, fromConfig, trial);
     if (result == platform::HDMI_KEPT || result == platform::HDMI_RESTORED) m_HdmiUnconfirmed = false;
     const bool restored = m_HdmiGuard.switched(guard, result, fromConfig, confirmed, key);
@@ -284,11 +348,11 @@ void CKernel::SetupHdmiMode(const char* text, bool fromConfig) {
     case platform::HDMI_KEPT:
     case platform::HDMI_RESTORED:
         if (result == platform::HDMI_KEPT) {
-            m_Logger.Write(FromHdmiMode, LogWarning, "hdmi_mode: cannot start %s; keeping %ux%u", text, w, h);
+            m_Logger.Write(FromHdmiMode, LogWarning, "hdmi_mode: cannot start %s (%s); keeping %ux%u", text, hdmi_signal::LastStep(), w, h);
             m_HdmiNote.notUsed(mode.width, mode.height, "Not ready");
             return;
         }
-        m_Logger.Write(FromHdmiMode, LogWarning, "hdmi_mode: %s failed; back to %ux%u%s", text, w, h,
+        m_Logger.Write(FromHdmiMode, LogWarning, "hdmi_mode: %s failed (%s); back to %ux%u%s", text, hdmi_signal::LastStep(), w, h,
                        fromConfig && !confirmed ? " (delete hdmi_mode.txt to try it again)" : "");
         m_HdmiNote.notUsed(mode.width, mode.height, "Failed");
         return;
@@ -307,8 +371,11 @@ void CKernel::SetupHdmiMode(const char* text, bool fromConfig) {
     if (m_HdmiRevert.waiting()) m_HdmiNote.askMenu(m_HdmiRevertSec); // 秒は、出すときに書き直す (PollHdmiMode())
     else if (fromConfig && confirmed && begun == platform::HDMI_BEGIN_UNGUARDED) m_HdmiNote.noGuard();
     DropMenuCanvas();
-    m_Logger.Write(FromHdmiMode, LogNotice, "hdmi_mode: %ux%u, pixel clock %u kHz, period %u ns; framebuffer at %08X", m_HdmiOutW, m_HdmiOutH,
-                   mode.clockKHz, mode.periodNs(), frameBuffer);
+    m_Logger.Write(FromHdmiMode, LogNotice, "hdmi_mode: %ux%u, total %ux%u, pixel clock %u kHz, period %u ns; framebuffer at %08X", m_HdmiOutW, m_HdmiOutH,
+                   mode.hTotal(), mode.vTotal(), mode.clockKHz, mode.periodNs(), frameBuffer);
+    const hdmi_signal::Status st = hdmi_signal::GetStatus();
+    m_Logger.Write(FromHdmiMode, LogNotice, "hdmi_mode: HDMI%u, %s, SCDC %s; counted %u pixels and %u ns per frame; list %d, setting %08x", st.port,
+                   st.packets ? "HDMI" : "DVI (no InfoFrame)", st.scdc ? "used" : "not used", st.pixels, st.periodNs, st.shown, st.unknown);
     HangForHdmiTest(2);
 }
 
@@ -357,9 +424,9 @@ platform::HdmiRecord CKernel::ReadHdmiRecord(char (&text)[64]) {
            : r == FR_NO_FILE || r == FR_NO_PATH ? platform::HDMI_RECORD_NONE
                                                 : platform::HDMI_RECORD_ERROR;
 }
-bool CKernel::WriteHdmiTrial(const char* word, const char* name) {
+bool CKernel::WriteHdmiTrial(const char* word) {
     CString line;
-    line.Format("%s %s %08x", word, name, hdmi_signal::MonitorId());
+    line.Format("%s %s", word, m_HdmiKey);
     return WriteHdmiRecord(line);
 }
 bool CKernel::WriteHdmiRecord(const char* line) {
@@ -389,7 +456,7 @@ bool CKernel::RemoveHdmiTrial() {
 // 出しているモードの記録を書き換える (platform::hdmiMarkFailed() と hdmiRestartRunning() に渡す)
 struct CKernel::HdmiRecordEnv {
     CKernel& k;
-    bool record(const char* word) { return k.WriteHdmiTrial(word, k.m_HdmiName); }
+    bool record(const char* word) { return k.WriteHdmiTrial(word); }
     bool forget() { return k.RemoveHdmiTrial(); }
 };
 
@@ -401,7 +468,7 @@ void CKernel::ConfirmHdmiMode() {
     m_HdmiRevert.cancel();
     m_HdmiWatchdog = false;
     if (!WatchdogOn()) m_Watchdog.Stop(); // deploy か更新の試しが使っていれば、止めない
-    if (m_HdmiName != nullptr) WriteHdmiTrial("ok", m_HdmiName);
+    if (m_HdmiName != nullptr) WriteHdmiTrial("ok");
     ClearHdmiTestMark();
     m_Logger.Write(FromHdmiMode, LogNotice, "hdmi_mode: confirmed; keeping %ux%u", m_HdmiOutW, m_HdmiOutH);
 }
@@ -480,6 +547,13 @@ u8* CKernel::BeginFlip() {
     return FrontBuffer();
 }
 
+// コア 2 が、自分で写すフレームごとに、写し始める前に呼ぶ (Emulator::setPresenter()): vsync_lock で合っているなら、前の切り替えが効くのを、ここで待っておく。
+// 写し始めてから BeginFlip() で待つと (長くて 1 周期)、役を戻してもらうコア 0 も同じだけ止まり、ネットワークが遅くなる
+void CKernel::WaitFlipFromComposer(void* ctx) {
+    CKernel* const k = (CKernel*)ctx;
+    if (k->m_pEmulator->vsyncLocked() && !k->m_pEmulator->paused()) k->m_Flip.waitSwitch(s_FlipHw);
+}
+
 bool CKernel::WritingShown() const { return hdmi_signal::Shown() == (int)m_Flip.front; }
 
 // 書き終えたら呼ぶ: 次のフレームから見せる。vsync_lock なら、待ち時間をコア 1 に返す (vsyncFlipWaitNs())
@@ -527,12 +601,15 @@ void CKernel::PollHdmiMode(u64 now) {
     static u64 next = 0; // 10 秒ごとのログ
     if (now >= next) {
         if (next != 0) WhileComposerPresents([this] { // UART に書く間 (1 行で 26ms) は、写す役を任せる
+            const Emulator::HandBack back = m_pEmulator->handBack();
             if (m_Flip.on)
                 m_Logger.Write(FromHdmiMode, LogNotice,
-                               "hdmi_mode: %u pictures shown; waited for the switch %u times (%u us on average, %u us at most), %u replaced, "
+                               "hdmi_mode: %u pictures shown; waited for the switch %u times (%u us on average, %u us at most; %u before taking the screen), "
+                               "core 0 waited %u times to get the screen back (%u us on average, %u us at most), %u replaced, "
                                "%u timeouts, %u times a picture stayed for more than one refresh; %u writes, %u started while the picture was being scanned out, "
                                "%u into the framebuffer on the screen (in total); last write from line %u to %u",
                                m_Flip.shown, m_Flip.waited, m_Flip.waited != 0 ? m_Flip.waitTotalUs / m_Flip.waited : 0, m_Flip.waitMaxUs,
+                               m_Flip.waitedBefore, back.count, back.count != 0 ? (unsigned)(back.totalUs / back.count) : 0, back.maxUs,
                                m_Flip.replaced, m_Flip.timeouts, m_Flip.repeats, m_FlipWrites, m_FlipMidScan, m_FlipTorn, m_FlipLines >> 16,
                                m_FlipLines & 0xffff);
             else
@@ -591,6 +668,7 @@ void CKernel::ConfirmHdmiMode() {}
 void CKernel::StartHdmiRevert() {}
 u8* CKernel::BeginFlip() { return nullptr; } // m_Flip.on は false のままなので、呼ばれない
 void CKernel::EndFlip(bool) {}
+void CKernel::WaitFlipFromComposer(void*) {}
 bool CKernel::WritingShown() const { return false; }
 void CKernel::MeasureVsync() {}
 u32 CKernel::VsyncLine() const { return 0; }

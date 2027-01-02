@@ -11,7 +11,6 @@ trap 'rm -rf "$T"' EXIT
 # QEMU 用のビルドだけが書き換えるもの (配布するビルドでは、元のまま写す)
 cat > "$T/except" <<'EOF'
 lib/net/udpconnection.cpp
-lib/usb/dwhcidevice.cpp
 EOF
 check() { # <build_baremetal.sh> <make_release.sh>: 食い違いを $T/diff に書く
   awk '/^[A-Z0-9_]+=(lib|include|addon)\/[^ ]*$/ { sub(/^[^=]*=/, ""); print }' "$1" | sort -u > "$T/vars"

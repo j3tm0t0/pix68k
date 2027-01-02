@@ -280,7 +280,7 @@ target_include_directories(usb_midi_test PRIVATE src)
 target_link_libraries(usb_midi_test Threads::Threads)
 target_compile_options(usb_midi_test PRIVATE -Wall -Wextra)
 add_test(NAME usb_midi_test COMMAND usb_midi_test)
-set_tests_properties(usb_midi_test PROPERTIES TIMEOUT 300) # 同じ
+set_tests_properties(usb_midi_test PROPERTIES TIMEOUT 600) # 同じ。混んだ機械では、正しく動いていても 2 分ほどかかる (#746)
 # 外の音源に送る MIDI が、音のバッファの増減と音切れに付いていくか (platform/playout_clock.h、#649)。音は本物の Sound で作る
 add_executable(midi_follow_test tests/unit/midi_follow_test.cpp)
 target_link_libraries(midi_follow_test x68k)
@@ -447,6 +447,7 @@ if(WIN32)
 endif()
 target_compile_options(host_serial_test PRIVATE -Wall -Wextra)
 add_test(NAME host_serial_test COMMAND host_serial_test)
+set_tests_properties(host_serial_test PROPERTIES TIMEOUT 300) # 失敗したときの待ちが積み重なっても、止まらない
 # ホスト版の MIDI の行き先 midi_out=host (host/host_midi.cpp) が使う OS の MIDI の API: Windows は WinMM (midiOut*、
 # timeBeginPeriod)、macOS は CoreMIDI、Linux は ALSA のシーケンサ (libasound がなければ、使えないと知らせるだけになる)
 if(NOT WIN32 AND NOT APPLE)
@@ -470,6 +471,11 @@ target_link_libraries(host_midi_test Threads::Threads)
 pix68k_host_midi(host_midi_test)
 target_compile_options(host_midi_test PRIVATE -Wall -Wextra)
 add_test(NAME host_midi_test COMMAND host_midi_test)
+# ホスト版のファイルの道具 (あれば失敗する名前の変更。「Save as new」で使う)
+add_executable(host_file_test tests/unit/host_file_test.cpp host/host_file.cpp)
+target_include_directories(host_file_test PRIVATE host tests/unit)
+target_compile_options(host_file_test PRIVATE -Wall -Wextra)
+add_test(NAME host_file_test COMMAND host_file_test)
 # ホスト版の FUK のシリアルポートの口 (pty、Windows では名前付きパイプの先に偽物の装置を置く) と、ベアメタル版のリング
 add_executable(host_fuk_test tests/unit/host_fuk_test.cpp host/host_fuk.cpp)
 target_include_directories(host_fuk_test PRIVATE host src tests/unit)
@@ -597,21 +603,50 @@ target_compile_definitions(crt_effect_scalar_test PRIVATE PIX68K_CRT_NO_NEON)
 target_compile_options(crt_effect_scalar_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
 add_test(NAME crt_effect_scalar_test COMMAND crt_effect_scalar_test)
 
-# video_filter=arcade_crt (platform/crt_arcade.h)。aarch64 では FP16 の命令があればそれを使う版、scalar は固定小数の版
+# video_filter=arcade_crt (platform/crt_arcade.h)。aarch64 では FP16 の命令があればそれを使う版、x86_64 では CPU が対応して
+# いれば AVX2 の版、scalar は固定小数の版
+# Windows の GCC は、AVX の値をスタックに退避するときの揃え (32 バイト) を守らないことがあるので、揃えを要らない命令にする。
+# 使えないアセンブラ (binutils 2.38 より前など) では、AVX2 の版を入れない (arcade_crt は選べないまま)
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag(-Wa,-muse-unaligned-vector-move PIX68K_HAS_UNALIGNED_VECTOR_MOVE)
+  if(PIX68K_HAS_UNALIGNED_VECTOR_MOVE)
+    set(PIX68K_AVX_OPTIONS -Wa,-muse-unaligned-vector-move)
+  else()
+    set(PIX68K_AVX_OPTIONS -DPIX68K_ARCADE_CRT_NO_AVX2)
+  endif()
+endif()
 add_executable(crt_arcade_test tests/unit/crt_arcade_test.cpp)
 target_include_directories(crt_arcade_test PRIVATE src)
-target_compile_options(crt_arcade_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
+target_compile_options(crt_arcade_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti ${PIX68K_AVX_OPTIONS})
 target_link_libraries(crt_arcade_test Threads::Threads)
 add_test(NAME crt_arcade_test COMMAND crt_arcade_test)
+# AVX2、FMA、F16C のどれかがない CPU と、OS が AVX に対応していない (OSXSAVE が 0 の) ときは固定小数の版になり、AVX の命令を
+# 1 つも使わない。QEMU は、持たない命令を実行すると止まる。QEMU のユーザーモードがあるときだけ試す
+# (QEMU が AVX2 を実行できるのは 7.2 から。クロスビルドでは、動かすのに要るライブラリがないことがあるので試さない)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND NOT CMAKE_CROSSCOMPILING)
+  find_program(PIX68K_QEMU_X86_64 qemu-x86_64)
+  set(qemu_version 0)
+  if(PIX68K_QEMU_X86_64)
+    execute_process(COMMAND ${PIX68K_QEMU_X86_64} --version OUTPUT_VARIABLE qemu_out ERROR_QUIET)
+    if(qemu_out MATCHES "version ([0-9]+\\.[0-9]+)")
+      set(qemu_version ${CMAKE_MATCH_1})
+    endif()
+  endif()
+  if(qemu_version VERSION_GREATER_EQUAL 7.2)
+    add_test(NAME crt_arcade_cpu_test COMMAND sh -c "set -e; t='$<TARGET_FILE:crt_arcade_test>'; '${PIX68K_QEMU_X86_64}' -cpu Haswell \"$t\" floating; for c in Nehalem Haswell,-avx2 Haswell,-fma Haswell,-f16c Haswell,-xsave; do echo \"== $c\"; '${PIX68K_QEMU_X86_64}' -cpu $c \"$t\" fixed; done")
+  endif()
+endif()
 # 1 枚の絵に掛けて PPM に出す道具 (見た目と時間を見る。試験では動かさない)
 add_executable(crt_arcade_ppm tools/crt_arcade_ppm.cpp)
 target_include_directories(crt_arcade_ppm PRIVATE src)
+target_compile_options(crt_arcade_ppm PRIVATE ${PIX68K_AVX_OPTIONS})
 target_link_libraries(crt_arcade_ppm Threads::Threads)
-# x86 では crt_arcade_test が同じ固定小数の版になるので、作らない
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+# ほかの CPU では crt_arcade_test が同じ固定小数の版になるので、作らない
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|x86_64|AMD64")
   add_executable(crt_arcade_scalar_test tests/unit/crt_arcade_test.cpp)
   target_include_directories(crt_arcade_scalar_test PRIVATE src)
-  target_compile_definitions(crt_arcade_scalar_test PRIVATE PIX68K_CRT_NO_NEON)
+  target_compile_definitions(crt_arcade_scalar_test PRIVATE PIX68K_CRT_NO_NEON PIX68K_ARCADE_CRT_NO_AVX2)
   target_compile_options(crt_arcade_scalar_test PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
   target_link_libraries(crt_arcade_scalar_test Threads::Threads)
   add_test(NAME crt_arcade_scalar_test COMMAND crt_arcade_scalar_test)
@@ -757,11 +792,24 @@ set_tests_properties(circle_dma_patch_test PROPERTIES SKIP_RETURN_CODE 77)
 # xHCI のアイソクロナス転送の書き換え (tools/circle_iso_patch.sh、#650)。足した関数を、偽物の Circle と合わせて動かす
 add_test(NAME circle_iso_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_iso_patch_test.sh ${CMAKE_SOURCE_DIR} ${CMAKE_CXX_COMPILER})
 set_tests_properties(circle_iso_patch_test PROPERTIES SKIP_RETURN_CODE 77)
+# 失敗する USB の装置 (#797): Argon ONE UP の USB 2.0 の口の書き換え (tools/circle_dwc2.patch) が、断られた要求で止まらないこと
+add_test(NAME circle_dwc2_control_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_dwc2_control_test.sh ${CMAKE_SOURCE_DIR} ${CMAKE_CXX_COMPILER})
+set_tests_properties(circle_dwc2_control_test PROPERTIES SKIP_RETURN_CODE 77)
+# 同じ書き換えの、DMA のバッファと、USB マウスのレポートの範囲
+add_test(NAME circle_dwc2_transfer_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_dwc2_transfer_test.sh ${CMAKE_SOURCE_DIR} ${CMAKE_CXX_COMPILER})
+set_tests_properties(circle_dwc2_transfer_test PROPERTIES SKIP_RETURN_CODE 77)
+# Pi 3 までの USB (#830): キーボードやゲームパッドの答えを、ハブが捨てる前に取りに行くこと (tools/circle_dwhci_patch.sh)
+add_test(NAME circle_dwhci_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_dwhci_patch_test.sh ${CMAKE_SOURCE_DIR} ${CMAKE_CXX_COMPILER})
+set_tests_properties(circle_dwhci_patch_test PROPERTIES SKIP_RETURN_CODE 77)
 # あとからつないだ USB の装置 (#308): Circle の書き換え (tools/circle_hotplug_patch.sh) が、つないでから待って探し直すこと
 add_test(NAME circle_hotplug_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_hotplug_patch_test.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME circle_genet_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_genet_patch_test.sh ${CMAKE_SOURCE_DIR})
 # ZUIKI X68000 Z のキーボード (#565): Circle の書き換え (tools/circle_kbd_patch.sh) が、つないだときの SetLEDs() を Z にだけ送らないこと
+# FatFs の f_read() の書き換え (tools/fatfs_run_patch.sh、#801) が、f_read() だけに当たり、行が変わったら失敗すること
+add_test(NAME fatfs_run_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/fatfs_run_patch_test.sh ${CMAKE_SOURCE_DIR})
 add_test(NAME circle_kbd_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_kbd_patch_test.sh ${CMAKE_SOURCE_DIR})
+# キーボードの音量のホットキー (#805): Circle の書き換え (tools/circle_hid_patch.sh) が当たること
+add_test(NAME circle_hid_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_hid_patch_test.sh ${CMAKE_SOURCE_DIR})
 # DualSense と DualShock 4 のタッチパッド (#736): Circle の書き換え (tools/circle_gamepad_patch.sh) で、レポートをそのまま読めること
 add_test(NAME circle_gamepad_patch_test COMMAND sh ${CMAKE_SOURCE_DIR}/tests/tools/circle_gamepad_patch_test.sh ${CMAKE_SOURCE_DIR})
 # hdmi_mode=: Circle の書き換え (tools/circle_fb_patch.sh) が、pix68k の用意したフレームバッファを使うこと
@@ -790,7 +838,7 @@ add_test(NAME host_real_floppy_test COMMAND host_real_floppy_test)
 # 起動の組み合わせ (platform/boot_profile.h)、実物のフロッピーディスクドライブからの読み出し (platform/real_floppy.h)、
 # Bluetooth の HID ホスト (platform/bt_host.h、bt_h4.h、bt_ds4.h、bt_dualsense.h。#525、#548)、内蔵のチップにファームウェアを読ませる手順 (platform/bt_bcm.h)
 foreach(t config_test menu_test file_replace_test state_files_test net_test boot_drive_test boot_profile_test real_floppy_test display_select_test ts6bga_output_test sha256_test ufi_disk_test ufd_driver_test floppy_restore_test floppy_write_text_test wifi_config_test wifi_menu_test
-          config_kernel_test update_rollback_test floppy_image_save_test mixer_test zip_entry_test ota_release_test ota_apply_test vnc_test bt_host_test bt_bcm_test bt_menu_test bt_keys_test sony_pad_test pad_ports_test touch_mouse_test)
+          config_kernel_test update_rollback_test floppy_image_save_test mixer_test zip_entry_test ota_release_test ota_apply_test vnc_test bt_host_test bt_bcm_test bt_menu_test bt_keys_test sony_pad_test pad_ports_test touch_mouse_test ptp_mouse_test usb_load_test key_reread_test input_log_test volume_keys_test osd_volume_test output_volume_test)
   add_executable(${t} tests/unit/${t}.cpp)
   target_link_libraries(${t} x68k)
   target_compile_options(${t} PRIVATE -Wall -Wextra -fno-exceptions -fno-rtti)
@@ -837,9 +885,10 @@ if(EXISTS ${FATFS_DIR}/ff.c)
   # ff.h と ff.c は同じディレクトリの ffconf.h を先に読むので、写してから使う (ffconf.h は tests/unit/fatfs_names の
   # もの。ベアメタル版と同じ設定の ffconf_base.h を読み、ホストで要る所だけ変える)
   set(FATFS_COPY ${CMAKE_BINARY_DIR}/fatfs_names)
-  set(FATFS_FILES ff.c ff.h ffunicode.c diskio.h)
-  set(FATFS_OUTPUTS ${FATFS_COPY}/ffconf_base.h ${FATFS_COPY}/ffconf.h)
-  set(FATFS_SOURCES)
+  # ff.c は tools/fatfs_run_patch.sh で書き換える (これもベアメタル版と同じ)
+  set(FATFS_FILES ff.h ffunicode.c diskio.h)
+  set(FATFS_OUTPUTS ${FATFS_COPY}/ffconf_base.h ${FATFS_COPY}/ffconf.h ${FATFS_COPY}/ff.c)
+  set(FATFS_SOURCES ${FATFS_DIR}/ff.c)
   foreach(f ${FATFS_FILES})
     list(APPEND FATFS_OUTPUTS ${FATFS_COPY}/${f})
     list(APPEND FATFS_SOURCES ${FATFS_DIR}/${f})
@@ -847,9 +896,10 @@ if(EXISTS ${FATFS_DIR}/ff.c)
   add_custom_command(OUTPUT ${FATFS_OUTPUTS}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${FATFS_COPY}
     COMMAND sh ${CMAKE_SOURCE_DIR}/tools/ffconf_patch.sh ${FATFS_DIR}/ffconf.h ${FATFS_COPY}/ffconf_base.h
+    COMMAND sh ${CMAKE_SOURCE_DIR}/tools/fatfs_run_patch.sh ${FATFS_DIR}/ff.c ${FATFS_COPY}/ff.c
     COMMAND ${CMAKE_COMMAND} -E copy ${CMAKE_SOURCE_DIR}/tests/unit/fatfs_names/ffconf.h ${FATFS_COPY}/ffconf.h
     COMMAND ${CMAKE_COMMAND} -E chdir ${FATFS_DIR} ${CMAKE_COMMAND} -E copy ${FATFS_FILES} ${FATFS_COPY}
-    DEPENDS ${FATFS_DIR}/ffconf.h ${CMAKE_SOURCE_DIR}/tools/ffconf_patch.sh
+    DEPENDS ${FATFS_DIR}/ffconf.h ${CMAKE_SOURCE_DIR}/tools/ffconf_patch.sh ${CMAKE_SOURCE_DIR}/tools/fatfs_run_patch.sh
       ${CMAKE_SOURCE_DIR}/tests/unit/fatfs_names/ffconf.h ${FATFS_SOURCES})
   add_executable(fatfs_names_test tests/unit/fatfs_names_test.cpp ${FATFS_COPY}/ff.c ${FATFS_COPY}/ffunicode.c
     ${FATFS_COPY}/ffconf.h ${FATFS_COPY}/ffconf_base.h)
@@ -871,6 +921,13 @@ if(EXISTS ${FATFS_DIR}/ff.c)
   target_link_libraries(ota_apply_cut_test x68k)
   add_test(NAME ota_apply_cut_test COMMAND ota_apply_cut_test)
   add_dependencies(ota_apply_cut_test fatfs_names_test)
+  # 続いているクラスタを 1 回で読む書き換え (tools/fatfs_run_patch.sh、#801) で、中身が変わらず、読み込みの回数が減ること
+  add_executable(fatfs_run_test tests/unit/fatfs_run_test.cpp ${FATFS_COPY}/ff.c ${FATFS_COPY}/ffunicode.c
+    ${FATFS_COPY}/ffconf.h ${FATFS_COPY}/ffconf_base.h)
+  target_include_directories(fatfs_run_test PRIVATE ${FATFS_COPY} ${CMAKE_SOURCE_DIR}/tests/unit)
+  target_link_libraries(fatfs_run_test x68k)
+  add_test(NAME fatfs_run_test COMMAND fatfs_run_test)
+  add_dependencies(fatfs_run_test fatfs_names_test)
 else()
   message(WARNING "external/circle がないので fatfs_names_test を作らない (git submodule update --init で取る)")
 endif()
@@ -1281,7 +1338,7 @@ if(PIX68K_LIBRETRO)
   add_test(NAME libretro_human68k COMMAND libretro_runtime_test $<TARGET_FILE:pix68k_libretro>
     $ENV{HOME}/.cache/pix68k/rom ${HUMAN68K_DISK})
   set_tests_properties(libretro_api PROPERTIES TIMEOUT 15)
-  set_tests_properties(libretro_runtime PROPERTIES TIMEOUT 90)
+  set_tests_properties(libretro_runtime PROPERTIES TIMEOUT 240)
   set_tests_properties(libretro_human68k PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
@@ -1297,7 +1354,7 @@ if(PIX68K_HOST)
   if(SDL2_FOUND)
     add_executable(pix68k host/main.cpp host/host_ether.cpp host/host_nat.cpp host/host_file.cpp host/host_serial.cpp host/host_fuk.cpp host/host_midi.cpp host/alsa_midi.cpp host/fuk_read.cpp host/real_floppy_dev.cpp)
     target_include_directories(pix68k PRIVATE src)
-    target_compile_options(pix68k PRIVATE -Wall -Wextra)
+    target_compile_options(pix68k PRIVATE -Wall -Wextra ${PIX68K_AVX_OPTIONS})
     if(WIN32 AND TARGET SDL2::SDL2main)
       # SDL2main の WinMain から main() を呼ぶ。-mconsole で、コマンドプロンプトに出力が出るようにする
       target_link_libraries(pix68k SDL2::SDL2main)

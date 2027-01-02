@@ -13,7 +13,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   PageUp / PageDown は、項目のページでは先頭 / 最後に、ファイルの一覧では 10 行ずつ動く
   英数字のキーは、その字で始まる次の項目かファイルに動く (System なら S を 3 回)。State のページでは数字のキーでスロットを選ぶ
 - 前に選んだ行は、ページごとに電源を切るまで覚えている。同じ操作を繰り返すときは、開いて Enter を続けて押せばよい。
-  Reset、Restart、Save settings、Close、Back などは覚えない。State のページは、いつも Load state (スロットが空なら Save state) から始まる (前に選んだのが State なら、開いて Enter 2 回で読み込み)
+  Reset、Restart、Quit、Save settings、Close、Back などは覚えない。State のページは、いつも Load state (スロットが空なら Save state) から始まる (前に選んだのが State なら、開いて Enter 2 回で読み込み)
 - State のページに入った直後の 0.3 秒は、Load state の Enter を受けない (続けて押した Enter やボタンの連打で読み込まないように。その間に押すたびに数え直すので、連打が止まるまで受けない)。
   それでも、うっかり読み込んだら、Undo last load で読み込む前に戻せる ([うっかり読み込んだとき](#うっかり読み込んだとき))
 - 見出しの右に「* restart to apply」と出ていれば、再起動しないと反映されない変更がある (その項目の左に「*」が付く)。下には、選んでいる項目の短い説明と、使えるキーが出る。
@@ -22,11 +22,11 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
 
   | ページ | 項目 |
   |---|---|
-  | 最初のページ | FD0、FD1、State、Disks / SCSI、Input、Display、Sound、System、Save settings、Reset、Restart、Close |
+  | 最初のページ | FD0、FD1、State、Disks / SCSI、Input、Display、Sound、System、Save settings、Reset、Restart、Quit (ホスト版だけ)、Close |
   | State | Load state、Save state、State slot、Undo last load、Undo last save |
   | Disks / SCSI | HD0、CD-ROM、SCSI board、SC0〜SC6、Save FD0 image / Save FD1 image、Write XDF |
   | Input | Joystick 1 / 2、Cyber Stick の設定、Cursor keys as numpad、Gamepad setup |
-  | Display | Scale、Scale up / down、Scanlines、Curve、Mask、Arcade CRT、CRT glow、Bezel、OSD、OSD bars |
+  | Display | Scale、Scale up / down、Scanlines、Curve、Mask、Arcade CRT、CRT glow、Bezel、OSD、OSD bars、HDMI mode |
   | Sound | Sound mixer、USB audio、MIDI board、MIDI out、MIDI device |
   | System | Boot profile、CPU、Clock、RAM、High memory、Local memory、Max speed、Boards (FPU board、Mercury Unit、Neptune-X、Sprite RAM)、Wi-Fi、Bluetooth、Check for update、Update、Roll back、Restart |
 
@@ -37,9 +37,9 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
 - 字: 英数字は M PLUS 1p、日本語のファイル名は CGROM の字を大きさに合わせて伸ばしたもの。縦が 400 本より少ない出力 (15kHz の 240 本など) では、にじまないように、アイコンを
   出さずにドットの字 (英数字は Spleen 8x16) だけで描き、ブラウン管で端が切れないよう上下と左右を空ける。メモリが足りないときもドットの字になる
 - ゲームパッド: Home (PS ボタン、Xbox のガイドボタン、Switch Pro の Home) か、Select を押しながら上で開く / 閉じる (Home のないゲームパッド向け。
-  Switch Pro は - か Capture を押しながら上。Start と Select はリセットとステートの保存なので使わない)。開けるのは、ベアメタル版では Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S、PCEngine PAD、USB の DualSense。[baremetal.md](baremetal.md)) か、`pads.txt` に Home、または Select を割り当てたゲームパッド ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。
-  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc、L1 / R1 が PageUp / PageDown になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock、DualSense など) では、○ が Enter、× が Esc になる。
-  上下左右は押し続けると繰り返す。Select + 上は Select を先に押す (上を先に押すと、開くまでの間だけ上が X68000 に届く)。配置の分からないゲームパッドでも、キーボードで開いたメニューの中ではハット、軸、ボタン 1 / 2 で操作できる。
+  Switch Pro は - か Capture を押しながら上。Start と Select はリセットとステートの保存なので使わない)。開けるのは、ベアメタル版では Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S、PCEngine PAD、iBuffalo の 2 軸 8 ボタンのゲームパッド、USB の DualSense。[baremetal.md](baremetal.md)) か、`pads.txt` に Home、または Select を割り当てたゲームパッド ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。
+  メニューの中では、十字キー (ハット、アナログスティックも) が ↑↓←→、A と上のボタン (Y、△) が Enter、B と左のボタン (X、□) が Esc、L1 / R1 が PageUp / PageDown になる (キーボードのメニューのキーに置き換えて渡す)。ソニーのゲームパッド (DualShock、DualSense など) では、○ が Enter、× が Esc になる (ホスト版は `joy_menu_ok=cross` か `--joy-menu-ok cross` で逆にできる)。
+  上下左右は押し続けると繰り返す。Select + 上は Select を先に押す (上を先に押すと、開くまでの間だけ上が X68000 に届く。6 ボタンのコントローラーにしたポートでは、上を先に押すと開かない)。配置の分からないゲームパッドでも、キーボードで開いたメニューの中ではハット、軸、ボタン 1 / 2 で操作できる。
   ホスト版は SDL のゲームコントローラの Guide と Back で同じように動く
 - 項目:
   - FD0 / FD1: `/pix68k/` にあるフロッピーディスクのイメージ (`.xdf`、`.dim`、`.d88`、`.hdm`、`.2hd`) の一覧から選ぶと、すぐに入れ替える。一覧の先頭の [Eject] で取り出す。読めないイメージを選んだときは、入っているディスクはそのまま。入れ替えるときは、実機でディスクを抜き差ししたときのように、いったん取り出して少しあと (約 0.1〜0.2 秒) に入れ、そのたびに FDD の割り込みを出す (すぐに入れ替えると、Human68k が替わったことに気づかず、前のディスクの内容を使い続ける。#515)
@@ -69,10 +69,11 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   - SC0〜SC6: SCSI のハードディスクのイメージを `.hds` の一覧から選ぶ。次の起動から。CD-ROM と同じ ID ならそう出す (CD-ROM を使う)
   - CPU、Clock (68000 と 68060 のとき。68000 は 10 / 16 / 24MHz、68060 は 25、33、40、50、60、66、75、80、100、120、150、196MHz を回る。`pix68k.cfg` の `clock=` に一覧にない値を書いたときは、そこから左右の向きの次の値に進む)、RAM、High memory (68030 のとき)、Local memory (68060 のとき)、Max speed: 次の起動から。動いている値と違う項目には「*」を付ける
   - Input: Enter で入力 (ジョイスティックとカーソルキー) のページに入る (Esc か Back で戻る)。最初のページには、ポート 1 / 2 につなぐものを出す
-    - Joystick 1 / Joystick 2: ジョイスティックのポートにつなぐもの (`joy1` / `joy2`)。digital (ふつうのジョイスティック) か Cyber Stick (サイバースティックのアナログモード)。次の起動から ([cyberstick.md](cyberstick.md))
+    - Joystick 1 / Joystick 2: ジョイスティックのポートにつなぐもの (`joy1` / `joy2`)。digital (ふつうのジョイスティック) 、Cyber Stick (サイバースティックのアナログモード。[cyberstick.md](cyberstick.md))、Capcom 6B と Mega Drive (6 ボタンのコントローラー。[six-button-pad.md](six-button-pad.md))。次の起動から
     - Cyber Stick: swap sticks: サイバースティックにしたポートで、左スティックをスティック、右スティックの上下をスロットルにする (`cyber_swap`。off なら右スティックがスティック)。すぐに反映する
     - Cyber Stick: invert Y: サイバースティックにしたポートで、スティックの上下を反転する (`cyber_invert_y`)。すぐに反映する
     - Cursor keys as numpad: キーボードのカーソルキーを、テンキーの 8 / 2 / 4 / 6 (上 / 下 / 左 / 右) として X68000 に送る (`cursor_numpad`)。すぐに反映する。メニューの中ではカーソルキーのまま動く ([keyboard.md](keyboard.md))
+    - Menu OK button: ソニーのゲームパッドの、このメニューの決定のボタン (`joy_menu_ok`。`circle` は ○、`cross` は ×)。すぐに反映する。ホスト版だけ
     - Gamepad setup: ゲームパッドのボタンの並びを決める画面を開く (ベアメタル版だけ。下の「ゲームパッドのボタンの並びを決める」)
   - Boards (System のページ): Enter で拡張ボードのページに入る (Esc か Back で戻る)。System のページには、つなぐボードの名前を出す
     - FPU board、Mercury Unit、Neptune-X (と、Sound のページの MIDI board): 拡張ボード (`fpu_board`、`mercury`、`neptune`、`midi`) の on / off (FPU board は off、on、2)。次の起動から。どの CPU でも出す
@@ -90,7 +91,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
       その機種で選べない組み合わせ (Raspberry Pi 3 の Curve など) は選ばない。Scale はその値を飛ばし、効果は変えずに
       「not available on this machine」と出す (README の「画面の出し方」)
     - Arcade CRT: 光の点と、まわりに広がる光 (`video_filter` の `arcade_crt`)。on にすると Scanlines、Curve、Mask は off になり、そのどれかを on にすると off になる。
-      Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) のホスト版に出す。Raspberry Pi 3 / 4 系は、[GPU 版の試作](gpu-crt.md) (`pix68k_gpu_crt=1`) が使えるときだけ出す
+      Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) か AVX2、FMA、F16C に対応した x86_64 の CPU で動くホスト版に出す。Raspberry Pi 3 / 4 系は、[GPU 版の試作](gpu-crt.md) (`pix68k_gpu_crt=1`) が使えるときだけ出す
     - CRT glow: Arcade CRT の、まわりに広がる光の強さ (`arcade_crt_glow`、normal / strong)。Arcade CRT が on のときだけ出す
     - Bezel: モニタの枠 (`video_filter` の `cz-600de` / `cz-600db`)。off、cz-600de (グレー)、cz-600db (黒) の順に替える。ベアメタル版だけに出す。
       初めて選んだときに起動したドライブの `/pix68k/bezel-cz-600de.bin` などを読み、読めなければ選ばない。枠があるときは、主のページの Display は
@@ -101,12 +102,13 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
     ページの見出しの下に、いまの設定で使える音源を 1 行で出す (「OPM ADPCM MERC(PCM+OPN3) MIDI:MT-32 CD」。#310。MIDI の音源を用意できなければ「MIDI:MT-32 (no ROM)」、「MIDI:SF2 (no SF2)」、「MIDI:MT-32 (failed)」)
     - OPM、ADPCM、Mercury PCM、YMF288、MIDI、CD、Master: 音源ごとの音量と全体の音量 (`vol_opm`、`vol_adpcm`、`vol_mercury`、`vol_ymf288`、
       `vol_midi`、`vol_cd`、`vol_master`)。←→ で 1 dB ずつ、-40 dB から +12 dB まで変え、-40 の下は無音 (off)。変えるとすぐに反映する
-      (保存するには Save settings。再起動は要らない)。
+      (保存するには Save settings。再起動は要らない)。キーボードの音量のホットキーで変わるのは、これとは別の、出力先の音量 ([keyboard.md](keyboard.md))。
       行の値は「[##########...]   0 dB  53%」の形で、棒は音量 (1 文字 4 dB)、最後はメニューを開く前の 10 秒ほど (X68000 が動いていた時間。メニューを開いていた間や、deploy の再起動待ちで止めていた間は数えない) の、その音源の最大
       (その音源の音量を掛けたあと、Master を掛ける前。16 ビットいっぱいを 100%)。16 ビットを超えると「!」を付ける。つないでいない音源 (と、音を作らない MIDI の行き先 UART / none) は「-」。
       Master の行の % は、全部を足して Master を掛けたあと、16 ビットに止める前の最大。ページの下には、同じ期間に足して 16 ビットを超えて止めたフレームの数を出す
       (フェーダーを決める目安。メニューを開いている間は音が止まっているので、変えた結果を見るには、メニューを閉じて 10 秒ほど鳴らしてから開き直す)
   - OSD (Display のページ): 画面の右上の数字 (`osd`、off / on / fps)。ベアメタル版は余白が足りなければ on でも X68000 の画面に重ねる (ホスト版は fps のときだけ重ねる)。メニューを開いている間は出さず、on か fps にしてメニューを閉じると 1〜2 秒で出る (数え直すため)。保存するには Save settings を選ぶ
+  - HDMI mode (Display のページ。Raspberry Pi 5 のベアメタル版だけに出す): モニターに出す解像度 (`hdmi_mode`。off、2560x1080、2880x1200、3840x1600、3840x2160、native、native-55)。保存して再起動すると反映する。再起動のあと 3 分以内に設定メニューを開かなければ、元の解像度に戻る。使える条件と値の意味は [baremetal.md](baremetal.md) の「ウルトラワイドと 4K のモニターに出す」
   - Wi-Fi (Wi-Fi を入れたカーネル (`PIX68K_WIFI=1` でビルドしたもの。配布の Pi 3 / Zero 2 W、Pi 4 / Pi 400、Pi 5 のカーネルは v0.2.6 から全部。#444) だけに出る。#449): Enter で Wi-Fi のページに入る (Esc か Back で戻る)。主のページには、つないでいる SSID か、「not connected」「not running」「off」を出す。
     ページの見出しの下に、接続の状態を 1 行で出す (「connected: SSID -52 dBm 192.168.1.20」、つなぐ途中なら「connecting: SSID」、Wi-Fi を使っていなければ理由)。開いている間は 0.5 秒ごとに描き直す。
     理由は「Wi-Fi is off」(`wifi=off`)、「Wi-Fi is off; needs net_token=」(`wifi=off` で `net_token=` もない。on にして再起動しても Wi-Fi は使わない)、「Wi-Fi needs net=on in pix68k.cfg」、「Wi-Fi needs net_token= in pix68k.cfg」、「pix68k_wifi=off in cmdline.txt」、「Wi-Fi chip did not start (firmware?)」(ファームウェアは `/pix68k/wifi/` か `/pix68k/` の直下に置く。HTTP の PUT で置ける。[config-reference.md](config-reference.md) の `wifi`)、
@@ -144,9 +146,12 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   - Reset: X68000 をリセットする (電源を入れ直したときと同じ)
   - Save settings: pix68k.cfg に書く。変えた項目の行だけを書き換え (なければ最後に足す)、ほかの行、注釈、知らないキー、改行の形 (CRLF) はそのまま残す。
     書いている途中で電源が切れても前の設定が残るよう、`pix68k.new` に書いてから `pix68k.cfg` と置き換える
-    - ベアメタル版では、Enter を押すと保存先を選ぶページが出る (#696)。はじめは「Overwrite」で、続けて Enter を押すと、いま動いている組み合わせ (なければ `pix68k.cfg`) に書く
+    - Enter を押すと保存先を選ぶページが出る (#696。ホスト版は `--config` を付けたときだけ)。はじめは「Overwrite」で、続けて Enter を押すと、いま動いている組み合わせ (なければ `pix68k.cfg`) に書く
     - 「Save as new」は、いまの設定を新しい起動の組み合わせ `/pix68k/pix68k-<名前>.cfg` に保存する。元の組み合わせのファイルは変えない。
       保存したあとは、再起動しなくても新しい組み合わせに切り替わる (次の Save settings はそちらに書き、次の起動でもそれが選ばれる)
+    - ホスト版の「Save as new」は、`--config` のファイルと同じディレクトリに `pix68k-<名前>.cfg` を作る。前回の選択は覚えないので、次に起動するときは `--profile <名前>` を付ける (保存したときに状態の行に出す)。
+      大文字と小文字だけが違う組み合わせがあれば、同じ名前とみなす (「Replace?」を出し、いまある綴りのファイルを置き換える)。`--config` のファイル自身になる名前 (`--config pix68k-game.cfg` の `game`。
+      シンボリックリンクで同じファイルになるときも)、フォルダやリンク先のないシンボリックリンクがある名前は「this name cannot be used」と出して断る
     - 名前の候補は、入っている FD (なければ HD、SCSI) のイメージのファイル名から作る。「(Disk 1)」のような何枚目かを表す部分は取り除く。名前に使える字 (英数字、`-`、`_`) が残らなければ、
       いまの組み合わせの名前に番号を付ける。同じ名前があるときも番号を付ける。組み合わせの一覧で名前の横に出る題には、FD のファイル名を日本語のまま使う (メニューでは変えられない。ファイルの 1 行目を書き換えれば変わる)
     - 名前は変えられる (32 字まで)。キーボードならそのまま打ち、Backspace で消す。ゲームパッドなら、画面の字を方向キーで選んで A で入れる。はじめは「Save」を選んであるので、候補のままでよければ Enter (A) だけで保存できる
@@ -279,6 +284,7 @@ PC につながずに、ディスクの入れ替えや設定の変更ができ�
   0.1 秒ごとの最大を出し、下がるときは 0.1 秒に 1 段ずつ下げる。16 ビットを超えた間は赤くする。つないでいない音源と、音を作らない MIDI の行き先 (UART / none) は「-」。MIDI の音源を用意できなければ、棒の代わりに理由 (no ROM、no SF2、failed。#362) を出す
 - X68000 を止めている間は開けない。開いている間に X68000 が止まれば閉じる。画面が小さくて、右上の数字、右下のバー、左上のメッセージ (`POST /message`) に重なるときは、開いている間それらを出さない
 - 設定メニューの Sound mixer と同じ音量を変える。どちらで変えても、もう一方に反映する
+- キーボードの音量のホットキーは、ミキサーの音量ではなく出力先の音量を変える。ミキサーを開いている間に押すと、見出しの行に「USB output volume -30dB」のように 2 秒出す (ベアメタル版だけ。#805。[keyboard.md](keyboard.md) の「音量のホットキー」)
 - ベアメタル版で `net=on` なら、ブラウザで `http://pix68k/mixer.html` を開いても変えられる (変えるには `net_token=` が要る。[network-api.md](network-api.md))。
   音量は画面と同じ 1 組で、後から変えたほうの値になる。画面のミキサーを開いている間も変えられ、キーの操作は取り合わない。設定メニューを開いている間は変えられない
 - ホスト版で違うところ: マウスを捕まえていれば、開いている間も捕まえたままで、動きとボタンを X68000 に送らない (中ボタンのクリックか、Ctrl と Alt で放せる)。
@@ -373,6 +379,7 @@ MIDI ボード / 外付け SCSI ボードの動作の途中のすべての区切
 
 ホスト版: `--config FILE` で設定ファイルを読むと、メニューの「Save settings」はそのファイルに書く。ディスクのイメージの一覧は `--image-dir` (既定は設定ファイルの
 ディレクトリ、なければ `~/.cache/pix68k/disk`) から作る (一覧の根がドライブの `/` の代わりに `--image-dir` になり、そこから始める。下のフォルダにも入れるが、`--image-dir` より上には出ない。`.` で始まる名前は出さない。フォルダのシンボリックリンクはたどるので、`--image-dir` の外のフォルダをリンクで置いて使える)。「Restart」は設定ファイルに書かずに、選んだ設定で X68000 を作り直す。
+「Quit」は、ウィンドウを閉じたときと同じように pix68k を終わる (確かめは出さない)。変えた設定は保存しない (残すなら、先に Save settings)。SRAM と、`--write-back` を付けたときのディスクは書く。
 メニューを開いている間は画面を 768x512 に引き伸ばしてメニューを重ねる (並びと見た目はベアメタル版と同じ)。`--press menu,down,enter --press-after 600` のように、試験用にキーを押せる。
 
 ## ゲームパッドのボタンの並びを決める (Gamepad setup)
@@ -380,17 +387,18 @@ MIDI ボード / 外付け SCSI ボードの動作の途中のすべての区切
 ベアメタル版の設定メニューの Input のページの「Gamepad setup」で Enter を押すと、メニューが閉じて、画面の左下に設定の画面が出る (#379)。X68000 は動いたままで、キーもマウスもゲームパッドも X68000 には届かない。
 
 1. 設定するゲームパッドのボタンを 1 つ、1 秒押し続けてから離す (メニューを閉じるときに押していたボタンは、一度離してから)
-2. 画面に出る順 (上、下、左、右、A、B、Start、Select、Home) に、使うボタンか方向を押して離す。前の項目と同じ入力は受け付けない
-3. 9 つ終わると確認の画面になる。割り当てたとおりに動くか (`Try:` に名前が出る) を見て、A を 1 秒押し続けるか Enter で保存する。B を 1 秒押し続けると最初からやり直す
+2. 画面に出る順 (上、下、左、右、A、B、Start、Select、A の連射 `Turbo A`、B の連射 `Turbo B`、L、R、Home) に、使うボタンか方向を押して離す。前の項目と同じ入力は受け付けない
+3. 13 個終わるか、残りをまとめて飛ばすと確認の画面になる。割り当てたとおりに動くか (`Try:` に名前が出る) を見て、A を 1 秒押し続けるか Enter で保存する。B を 1 秒押し続けると最初からやり直す
 
 Circle も pix68k も並びを知らず、`pads.txt` にもないゲームパッドは、キーボードがなくても始められる。つないでから (起動のときからつないでいれば、X68000 が動き出してから) 15 秒の間、画面の左上に `GAMEPAD hold any button 3 s to set up` と出る。その間にボタンを 1 つ押し始めて、3 秒押し続けると、1 の手順を飛ばして始まる。押している間に方向を入れるか、ほかのボタンを押すと始まらず、すべて離してから押し直す (方向でない軸やハットが動いたときは、そこから 3 秒を数え直す。数え直すときに 15 秒を過ぎていれば、つなぎ直すまで受けない)。3 秒たつまでは、そのボタンは X68000 にも届く。ゲーム中の押しっぱなしと区別できないので、15 秒を過ぎたら受けない。つなぎ直せば、また 15 秒受ける (1 回つなぐごとに 1 回)。ほかのメッセージ (`POST /message` や起動の警告) を出している間は、案内は出さないが、長押しは受ける (起動の警告は 15 秒出るので、案内は出ないまま終わることがある)。無線のドングルは、パッドの電源を入れたときではなくドングルをつないだときから 15 秒なので、過ぎたら挿し直す。設定メニューやミキサーを開いている間は受けない。最初の 2 本の軸 (`x0`、`x1`) のどちらかが、離しているときも真ん中から大きくずれている機種 (ペダルの軸が端で止まるハンドルなど) は、方向を入れたままと見なすので、案内が出ても長押しでは始められない。キーボードで設定メニューから始める。
 
 | 操作 | 動き |
 |---|---|
-| ゲームパッドの長押し (2 秒以上押して離す)、Enter | その項目を飛ばす (上下左右と A は飛ばせない) |
+| ゲームパッドの長押し (2 秒以上押して離す。`Turbo A` から `R` までは 2 秒以上 4 秒未満)、Enter | その項目を飛ばす (上下左右と A は飛ばせない) |
+| `Turbo A` から `R` までの項目で、ゲームパッドの長押し (4 秒以上押して離す)、End | 残りの項目を全部飛ばして、確認の画面に進む (Home も飛ばす。Select を割り当ててあれば、設定メニューは Select + 上で開ける) (#820) |
 | Esc | 1 つ前の項目に戻る。最初の項目では終わる |
 | 設定メニューのキー | 保存しないで終わる |
 
 10 秒なにも変わらないとき、同じ項目のまま 30 秒 (確認の画面は 60 秒) たったとき (壊れたボタンなどで入力がばたつくとき)、最初のボタンを離さないか落ち着かないまま 10 秒たったとき、ゲームパッドを外したときも、保存しないで終わる。保存しなければ、並びは変わらない。下の 4 行には、ゲームパッドの VID:PID と、ボタン、ハット、軸の生の値を出す (ハットは 2 つまで。軸は `x` のあとに `番号:値` を並べ、2 行に入る分だけ出す。16 ビットの値なら 6 つほど)。
 
-保存した並びは、Circle や pix68k の表の並びより優先する。Home も Select も飛ばして保存すると、そのゲームパッドでは設定メニューを開けなくなる (確認の画面に `No Home/Select: no pad menu` と出る)。直すには、キーボードで設定し直すか、`pads.txt` のその行を消す。押していなくても立ったままのボタンがある機種は、まだ設定できない。保存先は `/pix68k/pads.txt` ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。Pi 5 と HORIPAD S で、開発中の版 (v0.2.4 の前) を使い、9 項目の設定と保存、再起動のあとも並びが残ることを確かめた。長押しで始めること、ほかのゲームパッド、Pi 5 以外では、まだ確かめていない。
+保存した並びは、Circle や pix68k の表の並びより優先する。Home も Select も飛ばして保存すると、そのゲームパッドでは設定メニューを開けなくなる (確認の画面に `No Home/Select: no pad menu` と出る)。直すには、キーボードで設定し直すか、`pads.txt` のその行を消す。押していなくても立ったままのボタンがある機種は、まだ設定できない。保存先は `/pix68k/pads.txt` ([config-reference.md](config-reference.md#padstxt-ゲームパッドのボタンの並び))。Pi 5 と HORIPAD S で、開発中の版 (v0.2.4 の前) を使い、9 項目の設定と保存、再起動のあとも並びが残ることを確かめた (連射、L、R の項目 (#820) を足す前)。長押しで始めること、ほかのゲームパッド、Pi 5 以外では、まだ確かめていない。

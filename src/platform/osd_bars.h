@@ -135,6 +135,15 @@ inline int osdBarFillY(int pct) {
     return OSD_BAR_BOTTOM - ((OSD_BAR_BOTTOM - OSD_BAR_TOP) * pct + 50) / 100;
 }
 
+// 縦の棒を 1 本描く。image は 1 行 w 画素。横は x0 から x1 の手前、縦は top から bottom の手前で、fillY から下を color、
+// 上を track で塗る (左下の音量の棒 platform/osd_volume.h も使う)
+inline void drawOsdBar(uint32_t* image, int w, int x0, int x1, int top, int bottom, int fillY, uint32_t color, uint32_t track) {
+    for (int y = top; y < bottom; y++) {
+        uint32_t* px = image + (size_t)y * w;
+        for (int x = x0; x < x1; x++) px[x] = y >= fillY ? color : track;
+    }
+}
+
 // packed (packOsdBars() の値) を r (placeOsdBars() の場所。OSD_BAR_W x OSD_BAR_H か、狭い並びの OSD_BAR_NARROW_W x
 // OSD_BAR_H) の絵にする。image は OSD_BAR_PIXELS 画素まで (1 行 r.w 画素、ふつうのメモリ)。出さない棒 (pct が負) は、
 // 棒もラベルも描かない
@@ -152,10 +161,7 @@ inline void renderOsdBars(uint32_t* image, const OsdRect& r, uint64_t packed) {
             text[osdBarLabelCol(i, narrow) + k] = narrow ? OSD_BAR_NARROW_LABELS[i] : OSD_BAR_LABELS[i * 3 + k];
         const int fy = osdBarFillY(b.pct[i]);
         const uint32_t color = osdBarColor((unsigned)b.pct[i]);
-        for (int y = OSD_BAR_TOP; y < OSD_BAR_BOTTOM; y++) {
-            uint32_t* px = image + (size_t)y * r.w;
-            for (int x = osdBarX0(i, narrow); x < osdBarX1(i, narrow); x++) px[x] = y >= fy ? color : OSD_BAR_TRACK;
-        }
+        drawOsdBar(image, r.w, osdBarX0(i, narrow), osdBarX1(i, narrow), OSD_BAR_TOP, OSD_BAR_BOTTOM, fy, color, OSD_BAR_TRACK);
     }
     for (int y = 0; y < 16; y++) renderOsdRow(image + (size_t)(OSD_BAR_LABEL_Y + y) * r.w, text, y, 1, cols);
 }

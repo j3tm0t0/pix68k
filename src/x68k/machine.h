@@ -106,7 +106,8 @@ struct Config {
     uint32_t ramSize = 4 * 1024 * 1024; // 1MB 単位、最大 12MB
     uint32_t cpuHz = 16000000;          // XVI: 16MHz
     uint8_t cpuInfo = 0xfe;             // システムポート $E8E00B の値 (XVI)
-    // ジョイスティックのポート 1 / 2 につなぐもの (0 ふつうのジョイスティック、1 サイバースティックのアナログモード。Ppi::Device)
+    // ジョイスティックのポート 1 / 2 につなぐもの (Ppi::Device。0 ふつうのジョイスティック、1 サイバースティックの
+    // アナログモード、2 カプコンの 6 ボタンのコントローラー、3 メガドライブのパッド)
     uint8_t joyDevice[2] = {0, 0};
     // SRAM のメインメモリの容量 ($ED0008) を、ramSize にそろえるかどうか。そろえないと、IPL ROM の初期値 (版で違い、1.0 は 1MB) や
     // SRAM のファイルに残っていた値のままになり、Human68k が使うメモリがつないだ容量と食い違う
@@ -711,8 +712,8 @@ public:
     // RS-232C (SCC のチャネル A) の相手 (x68k/serial_link.h)。nullptr ならつながっていない。消す前に nullptr にすること
     void setSerialLink(SerialLink* link) { scc_.setLink(link); }
     Ppi& ppi() { return ppi_; }
-    // ジョイスティックのポート (0 か 1) につなぐものを選ぶ (cyber なら、サイバースティックのアナログモード)。電源を入れる前に呼ぶ
-    void setJoyDevice(int port, bool cyber) { ppi_.setDevice(port, cyber ? Ppi::CYBER : Ppi::DIGITAL); }
+    // ジョイスティックのポート (0 か 1) につなぐものを選ぶ。電源を入れる前に呼ぶ
+    void setJoyDevice(int port, Ppi::Device d) { ppi_.setDevice(port, d); }
     uint32_t cpuHz() const { return config_.cpuHz; }
     // フロントエンドに通知する CRTC の周期。HRL のドットクロックの切替も反映する。
     double frameRate() const {
@@ -997,7 +998,7 @@ private:
         explicit Input(Machine& m) : m_(m) {}
         void onKey(uint8_t usage, bool down) override { m_.keyboard_.onKey(usage, down); }
         void onMouse(int dx, int dy, uint8_t buttons) override { m_.mouse_.onMouse(dx, dy, buttons); }
-        void onJoystick(int port, uint8_t bits) override { m_.ppi_.setJoystick(port, bits); }
+        void onJoystick(int port, uint16_t bits) override { m_.ppi_.setJoystick(port, bits); }
         void onAnalogStick(int port, const AnalogStick& stick) override {
             Ppi::Analog a; // ボタンのビットは Ppi::Button と同じ並び
             for (int i = 0; i < 4; i++) a.ch[i] = stick.ch[i];

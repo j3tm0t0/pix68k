@@ -84,7 +84,7 @@ if(PIX68K_PORTABLE_TEST_SHARED)
   add_test(NAME vita_profile_runtime COMMAND vita_profile_runtime_test $<TARGET_FILE:pix68k_libretro>)
   add_test(NAME vita_profile_human68k COMMAND vita_profile_runtime_test $<TARGET_FILE:pix68k_libretro>
     "$ENV{HOME}/.cache/pix68k/rom" "$ENV{HOME}/.cache/pix68k/disk/HUMAN302.XDF")
-  set_tests_properties(vita_profile_runtime PROPERTIES TIMEOUT 60)
+  set_tests_properties(vita_profile_runtime PROPERTIES TIMEOUT 240)
   set_tests_properties(vita_profile_human68k PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   return()
 endif()

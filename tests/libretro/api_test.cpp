@@ -96,6 +96,8 @@ int main(int argc, char** argv) {
         CHECK_EQ(api.retro_load_game(nullptr), false);
         CHECK_EQ(api.retro_load_game_special(0, &game, 1), false);
         api.retro_set_controller_port_device(0, RETRO_DEVICE_JOYPAD);
+        // 6 ボタンのコントローラーは、ゲームを読む前に選ばれることがある
+        api.retro_set_controller_port_device(0, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 1));
         api.retro_set_controller_port_device(1, RETRO_DEVICE_NONE);
         api.retro_reset();
         api.retro_run();

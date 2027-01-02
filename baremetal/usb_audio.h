@@ -22,6 +22,7 @@
 #include <circle/usb/usbfunction.h>
 #include <circle/usb/usbrequest.h>
 
+#include "platform/output_volume.h"
 #include "platform/usb_audio.h"
 
 class CUsbAudioDevice : public CUSBFunction {
@@ -38,10 +39,18 @@ public:
 
     // 主ループから呼ぶ。Start() は機器を設定し、はじめの 2 つの転送 (無音) を出す。Stop() は次の転送を出さないようにする
     // (出してある分は最後まで送られる)。Park() は、すべて終わったあとに機器の口を止める
-    bool Start(platform::AudioSource* source, void (*queued)(void*, unsigned), void* context);
+    // volumeDb: 出力先の音量 (platform/output_volume.h)
+    bool Start(platform::AudioSource* source, void (*queued)(void*, unsigned), void* context, int volumeDb);
     void Stop();
     bool OutPending() const { return m_Out[0].urb != nullptr || m_Out[1].urb != nullptr; }
     bool FeedbackPending() const { return m_In.urb != nullptr; }
+    // 出力先の音量を変える。主ループから、音を出している間は毎回呼ぶ。機器に送るのは 1 回に 1 つまでで、機器の答えを待つ
+    // (ふつうは約 1ms)。断られるか答えなければ、次の Start() まで送らず、計算だけで下げる
+    void UpdateVolume(int dB);
+    int SoftVolume(int side) const { return m_Volume.soft(side); } // 左 (0) 右 (1) を計算で下げる分 (1/256 dB)
+    const char* VolumeKey() const { return m_VolumeKey; } // 音量を覚えるときの名前 (usb-VID:PID)
+    // 0 dB で鳴らすと大きすぎる機器 (まだ音量を変えていなければ OUTPUT_QUIET_DB にする)。いまはない
+    bool QuietDefault() const { return false; }
     u32 GoodAtStart() const { return m_GoodAtStart; } // Start() が新しい転送を出す直前の Stats::good
     void Park();
 
@@ -67,12 +76,16 @@ private:
         u8* buffer = nullptr;
         unsigned frames = 0;
     };
-    int Control(u8 type, u8 request, u16 value, u16 index, void* data, u16 length);
+    int Control(u8 type, u8 request, u16 value, u16 index, void* data, u16 length, unsigned maxMs = CONTROL_TIMEOUT_MS);
+    bool RecoverControl();
     bool SetInterface(u8 alternate);
     bool SetUpClock();
     bool ClockHasRate(u8 clock);
     bool SetRate();
-    void SetUpVolume();
+    void SetUpVolume(int dB);
+    void SendVolumes();
+    bool SendVolume(int i);
+    bool SendVolumeValue(u16 value, u16 index, int v);
     bool OpenEndpoints();
     bool CancelPending();
     void ForgetPending();
@@ -83,6 +96,9 @@ private:
     static void OutDone(CUSBRequest* urb, void* param, void* context);
     static void FeedbackDone(CUSBRequest* urb, void* param, void* context);
 
+    // 機器への 1 つの要求を待つ時間。Circle の 3 秒では、答えない機器をつないだときに主ループが長く止まる。
+    // 周波数の切り替えに時間のかかる機器があるので、あまり短くしない
+    static constexpr unsigned CONTROL_TIMEOUT_MS = 500;
     static constexpr int MAX_DEVICES = 4;
     static CUsbAudioDevice* s_Device[MAX_DEVICES];
     static unsigned s_LastSerial;
@@ -91,6 +107,9 @@ private:
     static u8* s_Buffer;
 
     platform::UsbAudioFormat m_Format;
+    platform::DeviceVolume m_Volume;
+    u16 m_VolumeIndex = 0; // m_Volume の制御転送の wIndex
+    CString m_VolumeKey;
     bool m_HighSpeed = false;
     unsigned m_Serial = 0;
     CString m_Description;
@@ -109,6 +128,8 @@ private:
     bool m_Late = false;         // 設定の時間の合計が上限を超えた (Start() で戻す)
     // 転送を取り消せなかった。コントローラがまだ置き場を読み書きするかもしれないので、外すまで、転送も置き場も使わない
     bool m_Stuck = false;
+    // 音を出している間の音量の要求を取り消せなかった。次に止めるか始めるときに、もう一度取り消す。それまで制御転送は出さない
+    bool m_ControlStuck = false;
     bool m_FixedRate = false;    // UAC 2.0: 時計が 48kHz しか出せない
     u8* m_pControlBlock = nullptr; // 制御転送の置き場 (確保した番地)
     u8* m_pControl = nullptr;      // その中の、CONTROL_BYTES にそろえた番地
@@ -136,14 +157,21 @@ public:
     // もとの出力 (HDMI など) が音を取り出すところ。USB に出している間は無音になる
     platform::AudioSource* Base() { return &m_Router.base; }
     // 主ループから毎回呼ぶ。wanted: 設定で USB に出す (usb_audio=on)
-    void Service(CLogger& logger, bool wanted);
+    void Service(CLogger& logger, bool wanted, const platform::OutputVolume& volume);
+    // USB に出しているとき (Playing()) の、音量を覚える名前
+    const char* VolumeKey() const { return m_VolumeKey; }
+    bool QuietDefault() const { return m_QuietDefault; }
     // 音の遅れ (us)。作った音が USB の線に出るまで。USB に出していなければ 0。どのコアから呼んでもよい
     u32 LatencyUs() const { return m_Latency.us(); }
     void Report(CLogger& logger); // 10 秒ごとのログ (USB に出していなければ何も出さない)
     bool Playing() const { return m_Router.toUsb(); }
 
 private:
+    void ApplyVolume(const platform::OutputVolume& volume, bool start);
     platform::AudioRouter m_Router;
+    platform::VolumeSource m_Volume; // m_Router.usb の音量
+    CString m_VolumeKey;
+    bool m_QuietDefault = false;
     platform::UsbAudioRoute m_Route;
     static void Queued(void* context, unsigned frames); // 次の分を転送に入れるたびに (割り込みの中)
     unsigned (*m_pFill)(void*) = nullptr;

@@ -177,7 +177,7 @@ inline bool isCommonSettingKey(const char* key) {
                                           "net_allow", "net_token", "wifi", "syslog",           "keyboard",   "cursor_numpad", "hat",       "pad_log",
                                           "video_filter", "arcade_crt_glow", "video_scale", "scale_up", "scale_down", "osd",       "osd_bars",    "usb_audio",   "vsync_lock",  "hdmi_rate", "hdmi_mode", "render_core", "sound_core",
                                           "midi_uart", "midi_uart_family", "midi_usb_device", "midi_usb_cable", "midi_sync", "midi_delay", "write_back", "boot_warn", "experimental_usb_fdd_write",
-                                          "sram",      "sram_dir",
+                                          "sram",      "sram_dir", "joy_menu_ok",
                                           "profile_wait", "mdns", "bluetooth", "vnc",
                                           // 前の書き方 (v0.1.0 の scale= と scanline= は読み替え、crt= は知らせて無視する)。
                                           // pix68k.cfg に残っていても受け継ぐ
@@ -288,7 +288,7 @@ inline bool makeNewProfile(ConfigText& profile, bool fromBase, const char* title
     return profile.prependComment(title);
 }
 
-// 設定を新しい組み合わせに保存する手順 (ベアメタル版の CKernel::saveSettingsAs())。s のうち saved と違う項目を、
+// 設定を新しい組み合わせに保存する手順 (ベアメタル版の CKernel::saveSettingsAs() と、ホスト版の HostMenu::saveSettingsAs())。s のうち saved と違う項目を、
 // 共通の項目は pix68k.cfg に、そのほかは新しいファイルに書く (writeProfileSettings() と同じ分け方)。元の組み合わせの
 // ファイルには書かない。
 // どこで失敗しても、pix68k.cfg と組み合わせのファイルが「両方とも前のまま」か「両方とも新しい」になるよう、次の順に書く:

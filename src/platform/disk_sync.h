@@ -49,9 +49,6 @@ public:
     static constexpr uint32_t CHUNK = x68k::DirtyMap::CHUNK;
     // 1 回に写すチャンクの数。コア 1 がフレームの切れ目で写す量 (64KB、Pi 3 で 50us ほど)
     static constexpr int STAGE_CHUNKS = 4;
-    // 全体がメモリに入るイメージで、まだ読んでいないチャンクを 1 フレームに頼む数 (DiskCache::fillAhead())。
-    // 128KB。コア 0 が次のフレームまでに読み終えていれば、1 秒に 7MB ほど進む (55 フレーム / 秒)
-    static constexpr unsigned FILL_CHUNKS = 8;
     static constexpr uint8_t NO_DISK = 0xff; // 外したディスクのレコード (書かない)
     struct Record {
         uint8_t disk;
@@ -66,17 +63,9 @@ public:
         scan_[disk] = 0;
     }
     x68k::DirtySource* source(int disk) const { return disk >= 0 && disk < MAX_DISKS ? sources_[disk] : nullptr; }
-    // 読み込みのキャッシュ。全体がメモリに入るものは、コア 1 がフレームの切れ目で残りのチャンクを頼む
-    void setCache(int disk, x68k::DiskCache* cache) {
-        if (disk >= 0 && disk < MAX_DISKS) caches_[disk] = cache;
-    }
 
     // ---- コア 1 (フレームの切れ目) ----
-    void serviceCore1() {
-        service(-1, false);
-        for (x68k::DiskCache* c : caches_)
-            if (c) c->fillAhead(FILL_CHUNKS);
-    }
+    void serviceCore1() { service(-1, false); }
 
     // ---- コア 0 ----
     // 書き戻しを頼む / やめる
@@ -149,7 +138,6 @@ private:
     }
 
     x68k::DirtySource* sources_[MAX_DISKS] = {};
-    x68k::DiskCache* caches_[MAX_DISKS] = {};
     uint32_t scan_[MAX_DISKS] = {}; // 次に探し始めるチャンク (コア 1)
     int next_ = 0;
     uint8_t stage_[STAGE_CHUNKS][CHUNK];
@@ -165,6 +153,7 @@ private:
 //   bool readAt(File*, uint64_t off, void* buf, uint32_t len)  読む (読み込みのキャッシュ)
 //   bool writeAt(File*, uint64_t off, const void* p, uint32_t len)  上書きする
 //   bool sync(File*)
+//   uint64_t nowUs()                                          今の時刻 (us)。読み込みを区切るのに使う
 //   void recover(File*)                                       読み書きに失敗したあとに呼ぶ。開き直す (FatFs は f_read /
 //                                                             f_write / f_lseek のエラーを FIL に残し、以後の読み書きが
 //                                                             すべて失敗するため)
@@ -187,6 +176,9 @@ public:
     static constexpr uint32_t MAX_AGE_MS = 30000; // 書き続けていても、この間隔では書く
     // 書けなかったときに書き直すまでの間 (そのディスクの失敗が続くと 2 倍ずつ、最大 30 秒)
     static constexpr uint32_t RETRY_MS = 1000;
+    // serviceLoads() は、読み始めてからこの時間 (us) がたったら、次のチャンクを読まずに戻る。その間コア 0 は USB の装置や
+    // ネットワークを見られない。SD カード (1 チャンク 1ms ほど) なら 4 つほど、20ms かかる USB メモリなら 1 つになる
+    static constexpr uint64_t LOAD_SLICE_US = 4000;
 
     DiskSync(Fs& fs, DiskChannel& ch) : fs_(fs), ch_(ch) {}
 
@@ -214,49 +206,53 @@ public:
         d.cache = cache;
         if (src) d.lastWrites = src->dirtyMap().writes();
         ch_.setSource(disk, src);
-        ch_.setCache(disk, cache);
     }
     // 外す (flushPaused() で書いてから。書いていない分は捨てる)
     // ディスクを外す (止めている間)。受け渡しのバッファに残っているそのディスクのチャンクは書かない
     void remove(int disk) {
         disks_[disk] = Disk();
         ch_.setSource(disk, nullptr);
-        ch_.setCache(disk, nullptr);
         ch_.dropDisk(disk);
         pendingBytes_[disk] = 0;
         readFailures_[disk] = 0;
         failures_[disk] = 0;
         retryAt_[disk] = 0;
     }
-    // つないである読み込みのキャッシュ (なければ nullptr)
-    const x68k::DiskCache* cache(int disk) const { return disks_[disk].cache; }
     // 書き戻すディスクか
     bool attached(int disk) const { return disks_[disk].kind == FLOPPY || disks_[disk].kind == HARD; }
 
     // ---- コア 0 の主ループ ----
-    // 読み込みのキャッシュに頼まれたチャンクを、全部のディスクで合わせて maxLoads 個まで読む。読んだ数を返す
+    // 読み込みのキャッシュに頼まれたチャンクを、全部のディスクで合わせて maxLoads 個まで読む。読んだ数を返す。
+    // 1 つ読むごとに次のディスクに移り (1 台を続けて読む間も、CD のオーディオなどを待たせない)、LOAD_SLICE_US で区切る
     unsigned serviceLoads(unsigned maxLoads) {
         unsigned n = 0;
-        for (int i = 0; i < DiskChannel::MAX_DISKS && n < maxLoads; i++) {
+        uint64_t start = 0;
+        for (int idle = 0; n < maxLoads && idle < DiskChannel::MAX_DISKS;) {
+            const int i = nextLoad_;
+            nextLoad_ = (nextLoad_ + 1) % DiskChannel::MAX_DISKS;
             Disk& d = disks_[i];
-            if (!d.cache) continue;
             unsigned slot;
             uint32_t c, len;
             uint8_t* buf;
-            while (n < maxLoads && d.cache->nextLoad(slot, c, buf, len)) {
-                const bool ok = fs_.readAt(d.file, (uint64_t)c * DiskChannel::CHUNK, buf, len);
-                if (!ok) {
-                    if (readFailures_[i] % READ_REPORT_EVERY == 0) fs_.report(i, DiskEvent::READ_FAILED, c);
-                    readFailures_[i]++;
-                    fs_.recover(d.file); // 次の読み込みのために開き直す (FatFs はエラーを FIL に残す)
-                } else if (readFailures_[i]) {
-                    fs_.report(i, DiskEvent::READ_RECOVERED, readFailures_[i]);
-                    readFailures_[i] = 0;
-                }
-                d.cache->loaded(slot, ok);
-                loads_++;
-                n++;
+            if (!d.cache || !d.cache->nextLoad(slot, c, buf, len)) {
+                idle++;
+                continue;
             }
+            idle = 0;
+            if (n == 0) start = fs_.nowUs();
+            const bool ok = fs_.readAt(d.file, (uint64_t)c * DiskChannel::CHUNK, buf, len);
+            if (!ok) {
+                if (readFailures_[i] % READ_REPORT_EVERY == 0) fs_.report(i, DiskEvent::READ_FAILED, c);
+                readFailures_[i]++;
+                fs_.recover(d.file); // 次の読み込みのために開き直す (FatFs はエラーを FIL に残す)
+            } else if (readFailures_[i]) {
+                fs_.report(i, DiskEvent::READ_RECOVERED, readFailures_[i]);
+                readFailures_[i] = 0;
+            }
+            d.cache->loaded(slot, ok);
+            loads_++;
+            n++;
+            if (fs_.nowUs() - start >= LOAD_SLICE_US) break;
         }
         return n;
     }
@@ -501,6 +497,7 @@ private:
     unsigned failures_[DiskChannel::MAX_DISKS] = {}; // ディスクごとの、続けて書けなかった回数
     bool done_[DiskChannel::STAGE_CHUNKS] = {};      // 受け渡しのバッファのレコードのうち、書き終えたもの
     uint64_t bytesWritten_ = 0, loads_ = 0;
+    int nextLoad_ = 0; // 次に読み込みの頼みを見るディスク (serviceLoads())
     static constexpr uint32_t READ_REPORT_EVERY = 16;
     uint32_t readFailures_[DiskChannel::MAX_DISKS] = {}; // ディスクごとの、続けて読めなかった回数
     uint32_t pendingBytes_[DiskChannel::MAX_DISKS] = {}; // 書き戻しの一区切りまでに書いたバイト数

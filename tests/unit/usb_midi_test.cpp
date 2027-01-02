@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -695,6 +696,27 @@ void testDeadline() {
     CHECK_EQ(d.got.size() > tail.size() && Bytes(d.got.end() - (long)tail.size(), d.got.end()) == tail, true);
 }
 
+// スレッドが進まなくなったかを見る。全体の時間では見ない: 混んだ機械では、正しく動いていても何分もかかる (#746)
+class Stall {
+public:
+    // 初めて呼んでから、progress が 60 秒のあいだ変わらなければ true。一度 true になったら、変わらない
+    bool stalled(uint64_t progress) {
+        const auto now = std::chrono::steady_clock::now();
+        if (stalled_) return true;
+        if (!started_ || progress != last_) {
+            started_ = true;
+            last_ = progress;
+            since_ = now;
+        }
+        return stalled_ = now - since_ > std::chrono::seconds(60);
+    }
+
+private:
+    uint64_t last_ = 0;
+    std::chrono::steady_clock::time_point since_;
+    bool started_ = false, stalled_ = false;
+};
+
 // 書き手、パケットを作る側、転送の側が別のスレッド。順番どおりに、1 つも落とさずに届く
 struct ThreadDev : UsbMidi {
     ThreadDev() : UsbMidi(GENERAL) {}
@@ -703,9 +725,11 @@ struct ThreadDev : UsbMidi {
     bool submit(const uint8_t* d, unsigned n) override {
         got.insert(got.end(), d, d + n);
         pending = true;
+        submits++;
         return true;
     }
     void kick() override { kicks++; }
+    std::atomic<unsigned> submits{0};
     std::atomic<unsigned> kicks{0};
     std::atomic<uint64_t> clock{1000000};
     uint64_t nowUs() override { return clock; }
@@ -726,20 +750,20 @@ void testThreads() {
         }
     });
     d.midiRestore(request);
-    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60); // 転送が進まなければ、失敗にする
+    Stall stall; // 転送が進まなければ、失敗にする
     const int N = 20000;
     for (int i = 0; i < N; i++) {
         d.midiByte(0x90);
         d.midiByte((uint8_t)(i & 0x7f));
         d.midiByte((uint8_t)(i >> 7 & 0x7f));
         d.clock += 960;
-        while (d.backlog() > 8000 && std::chrono::steady_clock::now() < limit) { // 本物の時間では、転送のスレッドが追いつくまで待つ
+        while (d.backlog() > 8000 && !stall.stalled(d.submits)) { // 本物の時間では、転送のスレッドが追いつくまで待つ
             d.clock += 1000;
             d.idleWork();
             std::this_thread::yield();
         }
     }
-    while (!(d.idle() && d.txIdle()) && std::chrono::steady_clock::now() < limit) {
+    while (!(d.idle() && d.txIdle()) && !stall.stalled(d.submits)) {
         d.clock += 1000;
         d.idleWork();
         std::this_thread::yield();
@@ -810,12 +834,14 @@ void testReplugThreads() {
         }
     });
     unsigned restores = 0;
-    // 機械が混んでいて転送のスレッドがなかなか動かなくても、抜き差しと転送が十分に起きるまで続ける (長くて 60 秒)
-    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    // 機械が混んでいて転送のスレッドがなかなか動かなくても、抜き差しと転送が十分に起きるまで続ける
+    Stall stall;
     auto enough = [&] { return links > 20 && restores > 10 && d.transfers > 1000; };
+    // まだ足りないものだけを進みとして数える (足りたものが増え続けても、残りが止まっていれば失敗にする)
+    auto progress = [&] { return std::min(links.load(), 21u) + std::min(restores, 11u) + std::min(d.transfers.load(), 1001u); };
     for (int i = 0; i < 300000 || !enough(); i++) {
         if (i >= 300000) {
-            if (std::chrono::steady_clock::now() > limit) break;
+            if (stall.stalled(progress())) break;
             std::this_thread::yield();
         }
         if (const uint32_t request = d.takeRestoreRequest()) {

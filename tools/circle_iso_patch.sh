@@ -28,7 +28,8 @@
 #   - Pix68kCancel(): 出したままの転送を取り消す (Stop Endpoint と Set TR Dequeue Pointer)。終わりの関数は呼ばない。
 #     主ループから呼ぶ (コマンドが終わるのを待つ)。Set TR Dequeue Pointer は、エンドポイントが止まっているときだけ成功する
 #     (xHCI の仕様 4.6.10) ので、成功すれば、コントローラは前の転送の置き場をもう使わない。止まったと確かめられなければ
-#     FALSE を返し、転送を忘れず、そのエンドポイントには新しい転送を出させない (呼ぶ側は置き場を使い回さないこと)
+#     FALSE を返し、転送を忘れず、そのエンドポイントには新しい転送を出させない (呼ぶ側は置き場を使い回さないこと)。
+#     もう一度呼んで成功すれば、また使える
 #   - Transfer(): 転送を出せなかったとき、待っている状態を元に戻す (元は、次の Transfer() が assert で止まる)
 # 元のファイルの版は、ほかの書き換えを受けないものは SHA-256 で、受けるもの (xhciendpoint.cpp) は、書き換える行がどの関数に
 # あるかで確かめる。Circle を上げて失敗したら、上の理由と書き換える行がまだ合っているかを見直してから、値を替える
@@ -332,6 +333,7 @@ awk '
     print ""
     print "\tm_SpinLock.Acquire ();"
     print "\tm_pURB[0] = m_pURB[1] = 0;"
+    print "\tm_bPix68kStuck = FALSE;\t\t// an earlier call may have failed"
     print "\tm_SpinLock.Release ();"
     print ""
     print "\treturn TRUE;"

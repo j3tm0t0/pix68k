@@ -95,9 +95,10 @@ TS-6BGA 互換の仮想フレームバッファを Raspberry Pi 4 / 5 の第2 HD
 |---|---|
 | Raspberry Pi 5 (ベアメタル版) | 使える。既定は CPU 版 |
 | Mac (Apple シリコン) のホスト版 | 使える |
+| x86_64 の Windows、Linux、Intel の Mac のホスト版で、CPU が AVX2、FMA、F16C に対応 (Intel は第 4 世代の Core から。一部の Pentium、Celeron を除く) | 使える |
 | Raspberry Pi 3、4、400、Zero 2 W | 既定では使えない。Pi 3 / 4 系のカーネルには [GPU 版の試作](gpu-crt.md) がある |
 | Raspberry Pi 1、2 | 使えない |
-| Intel の Mac、Windows、Linux のホスト版 (Raspberry Pi 5 の Linux も) | 使えない |
+| AVX2、FMA、F16C のどれかに対応していない x86_64 の CPU、aarch64 の Linux (Raspberry Pi 5 の Linux も)、そのほかのホスト版 | 使えない |
 
 - Scanlines、Curve、Mask (`scanline`、`curve`、`mask`) とは一緒に使えない。メニューで片方を on にすると、もう片方は off になる
 - モニタの枠 (`cz-600de`、`cz-600db`) とは一緒に使える
@@ -181,7 +182,7 @@ Side by Side 表示で HDMI に出す (横を半分に縮める Half Side by Sid
   4:3 より縦に長い表示では、左右の代わりに上下に余白を付ける (ホスト版は、ウィンドウの中で絵の上下を空ける)
 - Side by Side の絵は、`video_scale=` に関係なく HDMI の幅いっぱいに写す。`video_filter=` の `curve`、`arcade_crt`、モニタの枠
   (`cz-600de`、`cz-600db`) は、Side by Side 表示の間は掛けない。Raspberry Pi 3 までは `mask` も掛けない
-- Side by Side 表示の間は、右上の数字 (`osd=`)、右下の負荷のバー、左上のメッセージ、左下のミキサー、設定メニューを、左右の
+- Side by Side 表示の間は、右上の数字 (`osd=`)、右下の負荷のバー、左上のメッセージ、左下のミキサーと音量、設定メニューを、左右の
   目の両方に出す。画面の左半分を 1 つの画面とみなして置き、右半分の同じ位置にも描く (左右の目で同じ位置に見えるので、
   画面と同じ奥行きに見える)。表示機が半分を横に 2 倍に伸ばすので、字は横に 2 倍の幅に見える。Side by Side の絵は画面
   いっぱいなので、これらは X68000 の画面に重ねて出す (ホスト版の `osd=on` も重ねる)。1 枚で出すフレームでは今までどおり

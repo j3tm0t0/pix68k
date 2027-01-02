@@ -573,6 +573,8 @@ void Emulator::prepareSave() {
 }
 
 void Emulator::resyncAfterLoad() {
+    // コア 1 は止まっている。メニューを開く前に離したものを送ってあるので、ふつうは 0 を入れ直す
+    platform::resendJoysticks(machine_->input(), joySent_);
     // stereo=sbs: 読む前の目の絵と、読んだあとの目の絵を並べない
     __atomic_store_n(&stereoReset_, 1u, __ATOMIC_RELEASE);
     if (renderCoreActive()) {
@@ -611,15 +613,15 @@ void Emulator::dispatchInput(uint32_t v) {
     }
     case EV_JOY:
     {
-        const int port = (int)((v >> 8) & 1);
-        joyBits_[port] = (uint8_t)(v & 0x3f);
-        joyTurbo_[port] = (uint8_t)((v >> 16) & joyBits_[port]);
+        const int port = platform::JoyWord::port(v);
+        joyBits_[port] = platform::JoyWord::bits(v);
+        joyTurbo_[port] = platform::JoyWord::turbo(v);
         // フレームの間に押して離しても、次の切れ目で 1 フレームは押す (押し始めだけ覚える)
-        joyTurboPressed_[port] |= (uint8_t)(joyTurbo_[port] & ~joyTurboSeen_[port]);
+        joyTurboPressed_[port] |= (uint16_t)(joyTurbo_[port] & ~joyTurboSeen_[port]);
         joyTurboSeen_[port] = joyTurbo_[port];
         // 連射のトリガは、押したフレームから「押す」で始める
         joySent_[port] =
-            (uint8_t)((joyBits_[port] & ~joyTurbo_[port]) | joyPhase_[port].on(joyTurbo_[port], analogFrame_));
+            (uint16_t)((joyBits_[port] & ~joyTurbo_[port]) | joyPhase_[port].on(joyTurbo_[port], analogFrame_));
         in.onJoystick(port, joySent_[port]);
         break;
     }
@@ -634,11 +636,11 @@ void Emulator::dispatchAnalog(bool frame) {
     if (frame) analogFrame_++;
     // ふつうのジョイスティックの連射 (joystickEvent() の turbo): 押す / 離すが切り替わるフレームで渡し直す
     for (int port = 0; port < 2; port++) {
-        const uint8_t again = frame ? joyTurboPressed_[port] : 0; // 前の切れ目のあとに押し始めたトリガ
-        const uint8_t turbo = (uint8_t)(joyTurbo_[port] | again);
+        const uint16_t again = frame ? joyTurboPressed_[port] : 0; // 前の切れ目のあとに押し始めたトリガ
+        const uint16_t turbo = (uint16_t)(joyTurbo_[port] | again);
         if (frame) joyTurboPressed_[port] = 0;
         if (turbo == 0 && joySent_[port] == joyBits_[port]) continue;
-        const uint8_t bits = (uint8_t)((joyBits_[port] & ~turbo) | joyPhase_[port].on(turbo, turboFrame, again));
+        const uint16_t bits = (uint16_t)((joyBits_[port] & ~turbo) | joyPhase_[port].on(turbo, turboFrame, again));
         if (bits == joySent_[port]) continue;
         joySent_[port] = bits;
         machine_->input().onJoystick(port, bits);
@@ -772,7 +774,8 @@ void Emulator::publishFrame() {
         }
     }
     // コア 0 が USB の転送で止まっている間は、自分でフレームバッファに写す (platform/frame_handoff.h)
-    const unsigned next = handoff_.publish([this](unsigned i) { presentFn_(presentCtx_, frames_[i]); });
+    const unsigned next = handoff_.publish([this](unsigned i) { presentFn_(presentCtx_, frames_[i]); },
+                                            [this] { if (beforePresentFn_ != nullptr) beforePresentFn_(presentCtx_); });
     renderer_->setTarget(frames_[next].pixels, framePitch_, PITCH, x68k::Renderer::MAX_HEIGHT);
 }
 

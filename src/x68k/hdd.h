@@ -20,6 +20,8 @@ namespace x68k {
 
 class HardDiskImage final : public DirtySource {
 public:
+    // 続けて読むときに、読んでいるチャンクの先を頼んでおく数 (window())。CD のオーディオなら 4 個で 0.37 秒分
+    static constexpr uint32_t READ_AHEAD = 4;
     // 全体がメモリにあるイメージを預かる。読み直したり外したりしたら、Machine::attachSasi() / attachScsi() でつなぎ直す
     // (コントローラは転送中の位置を持っているので、つないだまま読み直すと古い位置に書く)。
     // data は size バイト。ブロックの大きさで割り切れない端数は使わない。1 ブロックに満たなければ false
@@ -90,8 +92,14 @@ public:
         const uint32_t in = (uint32_t)(off & (DirtyMap::CHUNK - 1));
         const uint32_t left = dirty_.chunkBytes(c) - in;
         got = left < want ? left : want;
-        // 続けて読むときのために、次のチャンクを先に頼む
-        if (got == left && want > left) cache_->prefetch(c + 1);
+        // 続けて読むときのために、want の範囲の先のチャンクを頼んでおく (枠の少ないキャッシュでは、枠の 1/4 まで。
+        // 枠は 4 つ以上なので、1 チャンクは必ず頼む)
+        uint32_t ahead = cache_->slots() / 4;
+        if (ahead > READ_AHEAD) ahead = READ_AHEAD;
+        for (uint32_t k = 1, rest = want > left ? want - left : 0; k <= ahead && rest != 0; k++) {
+            cache_->prefetch(c + k);
+            rest = rest > DirtyMap::CHUNK ? rest - DirtyMap::CHUNK : 0;
+        }
         return p + in;
     }
     // [off, off + len) をこれから読み書きする (先に読み込んでおけるなら読み込む)。

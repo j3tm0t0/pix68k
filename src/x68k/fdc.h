@@ -41,8 +41,15 @@ public:
     bool swapping() const { return swapMask() != 0; } // 入っていないように見せているドライブがある
     void swapLine(); // 1 ラスタ進める (Machine::startLine())
     FloppyImage* image(int drive) const { return (drive >= 0 && drive < DRIVES) ? drive_[drive] : nullptr; }
-    // ソフトウェアが排出を指示したか (環境がイメージを書き戻して外す)。読むと消える
+    // ソフトウェアが排出を指示したか (環境がイメージを書き戻して外す)。読むと消える。
+    // 読んでも、X68000 からの見え方 (softEjected()) は変わらない。書き戻せずに外すのが遅れても、入っていないように見せる
     bool takeEjectRequest(int drive);
+    // ソフトウェアが排出したので、イメージはつないであるが、X68000 からは入っていないように見えるか。
+    // insert()、eject()、reinsertEjected() で消える
+    bool softEjected(int drive) const { return drive >= 0 && drive < DRIVES && ((softEjected_ >> drive) & 1); }
+    // ソフトウェアが排出し、環境が外していないディスクを入れ直す (割り込みは立てない)。電源を入れ直すとき
+    // (メニューの Reset も) に呼ぶ: 使う人がディスクを入れ直してから電源を入れたことにする
+    void reinsertEjected();
     // ソフトウェアが LED の点滅や排出禁止を指示しているか (表示用)
     bool ejectMasked(int drive) const { return (ejectMask_ >> drive) & 1; }
     bool accessLed(int drive) const { return access_ >= 0 && access_ == drive; }
@@ -73,8 +80,9 @@ private:
     void compareScan();      // SCAN 系: 受け取ったセクタをディスクのデータと比べる
     void endRw(bool normal);  // 読み書き系のコマンドの終わり (結果 7 バイト + 割り込み)
     void abortForMediaChange(); // 転送の途中でディスクが替わった: ノットレディで打ち切る
-    // コマンドが読み書きするディスク。入れ替えの途中 (入っていないように見せている間) は、強制レディでも読ませない
-    FloppyImage* media(int u) const { return swapLines_[u] ? nullptr : drive_[u]; }
+    // コマンドが読み書きするディスク。入れ替えの途中 (入っていないように見せている間) と、ソフトウェアが排出したあとは、
+    // 強制レディでも読ませない
+    FloppyImage* media(int u) const { return inserted_[u] ? drive_[u] : nullptr; }
     void setResult(int n, bool interrupt);
     unsigned swapMask() const;
     int us() const { return cmd_[1] & 3; }
@@ -83,7 +91,8 @@ private:
 
     FloppyImage* drive_[DRIVES] = {};
     bool inserted_[DRIVES] = {};
-    uint8_t ejectReq_ = 0, ejectMask_ = 0;
+    uint8_t ejectReq_ = 0, ejectMask_ = 0; // ejectReq_ は環境への排出の依頼 (takeEjectRequest() で消える)
+    uint8_t softEjected_ = 0;              // softEjected()
     int access_ = -1;
 
     Phase phase_ = COMMAND;

@@ -32,7 +32,39 @@ struct FakeControl : MixerControl {
     }
     SoundSources mixerSources() const override { return src; }
     bool saveMixerVolumes() override { return true; }
+    const char* note = nullptr;
+    int noteDb = 0;
+    const char* mixerOutputNote(int& dB) const override {
+        dB = noteDb;
+        return note;
+    }
 };
+
+// 音量のホットキーを押したあと、見出しの行に出力先の音量を出す
+void testOutputNote() {
+    printf("output note\n");
+    FakeControl c;
+    Mixer m(c);
+    m.open();
+    char t[MIXER_COLS + 1];
+    mixerRowText(t, m.view(), 0);
+    CHECK_EQ(strncmp(t, "Mixer ", 6), 0);
+    const MixerView before = m.view();
+    c.note = "HDMI";
+    c.noteDb = -50;
+    m.tick();
+    CHECK_EQ(mixerRowDiffers(before, m.view(), 0), true);
+    mixerRowText(t, m.view(), 0);
+    CHECK_EQ(strcmp(t, "HDMI output volume -50dB    "), 0);
+    c.note = "USB";
+    c.noteDb = Settings::VOLUME_OFF;
+    m.tick();
+    mixerRowText(t, m.view(), 0);
+    CHECK_EQ(strcmp(t, "USB output volume mute      "), 0);
+    c.note = nullptr;
+    m.tick();
+    CHECK_EQ(mixerRowDiffers(before, m.view(), 0), false);
+}
 
 void testStep() {
     printf("stepVolume and mixerStep\n");
@@ -305,6 +337,20 @@ void testWeb() {
     for (const char* bad : {"", "ch=x&db=1", "ch=midi", "ch=midi&db=", "ch=midi&db=-", "ch=midi&db=13", "ch=midi&db=-41",
                             "ch=midi&db=1x", "ch=midi&db=-128", "ch=midi&db=0001", "db=1"})
         CHECK_EQ(parseMixerRequest(bad, r), false);
+    // 出力先の音量
+    CHECK_EQ(parseMixerRequest("ch=output&db=-50", r) && r.group == MIXER_OUTPUT && r.output == MixerWebRequest::LEVEL && r.dB == -50, true);
+    CHECK_EQ(parseMixerRequest("ch=output&db=0", r) && r.dB == 0, true);
+    CHECK_EQ(parseMixerRequest("ch=output&mute=on", r) && r.output == MixerWebRequest::MUTE, true);
+    CHECK_EQ(parseMixerRequest("ch=output&mute=off", r) && r.output == MixerWebRequest::UNMUTE, true);
+    for (const char* bad : {"ch=output", "ch=output&db=-51", "ch=output&db=1", "ch=output&db=off", "ch=output&mute=1", "ch=output&mute=",
+                            "ch=output&mute=on&db=-3",
+                            // 読めない値 (壊れた %xx、長すぎる) も、ないことにはしない
+                            "ch=output%ZZ&db=0", "ch=output%zz&db=-3", "ch=output%00&mute=off", "ch=output%01&db=0", "ch=opm%zz&db=0",
+                            "ch=output&mute=abcdefgh&db=0", "ch=output&mute=%ZZ&db=-3", "ch=output&mute=on&db=1234567890123456",
+                            "ch=output&mute=off&db=%00", "ch=output&mute=%ZZ", "ch=output&mute=on%00", "ch=output&mute=1234567890123456",
+                            "ch=output&db=%ZZ", "ch=output&db=-3%00", "ch=output&db=1234567890123456", "ch=output&mute&db=-3",
+                            "ch=output&mute=on&db"})
+        CHECK_EQ(parseMixerRequest(bad, r), false);
 
     WebLevels w;
     x68k::Sound::Levels lv = {};
@@ -331,11 +377,15 @@ void testWeb() {
     c.vol[0] = Settings::VOLUME_OFF;
     c.vol[4] = -40;
     lv.opm = 32768;
-    formatMixerJson(json, sizeof json, c, lv, true);
-    CHECK_EQ(strstr(json, "{\"unsaved\":true,\"steps\":20,\"ch\":[{\"name\":\"opm\",\"db\":null,\"level\":20,\"clip\":true,"
+    OutputVolume out;
+    formatMixerJson(json, sizeof json, c, lv, true, out);
+    CHECK_EQ(strstr(json, "{\"unsaved\":true,\"steps\":20,\"output\":null,\"ch\":[{\"name\":\"opm\",\"db\":null,\"level\":20,\"clip\":true,"
                           "\"present\":true}") == json, true);
     CHECK_EQ(strstr(json, "\"name\":\"midi\",\"db\":-40,") != nullptr, true);
     CHECK_EQ(strcmp(json + strlen(json) - 4, "}]}\n"), 0); // 切れていない
+    out.select("usb-ffff:ffff", true);
+    formatMixerJson(json, sizeof json, c, lv, true, out);
+    CHECK_EQ(strstr(json, ",\"output\":{\"name\":\"usb-ffff:ffff\",\"db\":-30,\"muted\":false,\"min\":-50,\"max\":0},\"ch\":[") != nullptr, true);
     CHECK_EQ(strlen(json) + 100 < MIXER_JSON_SIZE, true);
 
     WebSave s;
@@ -377,5 +427,6 @@ int main() {
     testBoxAndState();
     testRender();
     testOverlay4();
+    testOutputNote();
     return finish();
 }

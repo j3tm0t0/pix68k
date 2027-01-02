@@ -27,11 +27,14 @@ namespace {
 // 観測 C のファームウェアの 1080p の値は、下で書く番地では観測 B と同じで、違ったのは絵を読む側 (struct Chip) だけ。同じ手順で
 // 4 つのモード (2560x1080、2880x1200、3840x1600 の 50Hz と 55.46Hz) が出て、元にも戻り、ハードウェアの測った周期と画素の数、
 // モニターの SCDC の状態も合った。「観測 B」とだけ書いた細かい動きは、C1 では 1 つずつは試しておらず、
-// この手順が全部通ったことだけを見た ----
+// この手順が全部通ったことだけを見た。
+// 「観測 D」は、D0 の CM5 で HDMI1 だけに画面をつなぎ、ファームウェアの 640x480 の状態を読んだもの (2026-12-31。書かない)。「観測 E」は、同じ機械で
+// 1920x1200 を書いて試したもの (2026-12-31): この手順で 59.99Hz が映り、ハードウェアの測った周期と画素の数も合い、元にも戻った ----
 
 // 絵を読む側の、チップの版で違うところ。書いて試した版だけを並べる。ほかの版は CheckMode() が断る
 struct Chip {
     TSoCStepping stepping;
+    unsigned port; // 0 が HDMI0、1 が HDMI1
     // 大きさ (PICTURE)、次の表の位置 (LIST_NEXT)、いまの表の位置。役目は kReg の並びと kListRam の所
     uintptr picture, next, now;
     u32 format; // ファームウェアの 32 ビットのフレームバッファの表の初めの語
@@ -39,11 +42,21 @@ struct Chip {
 constexpr Chip kChips[] = {
     // C1。番地は観測 A (大きさはモードで変わり、2 枚を切り替えると next に次の位置が入り、絵の終わりで now に移る) と、観測 C
     // (ファームウェアの 1080p でも同じ番地にあり、next に書いた位置が、絵の最後の行を読み終えたところで now に移った)。format は観測 C
-    {SoCSteppingC1, 0x107c580030, 0x107c58003c, 0x107c580048, 0x6000c007},
+    {SoCSteppingC1, 0, 0x107c580030, 0x107c58003c, 0x107c580048, 0x6000c007},
     // D0。観測 B
-    {SoCSteppingD0, 0x107c580100, 0x107c580110, 0x107c58011c, 0x600cc007},
+    {SoCSteppingD0, 0, 0x107c580100, 0x107c580110, 0x107c58011c, 0x600cc007},
+    // D0 の HDMI1。観測 D: HDMI0 と同じ並びが 0x40 先にもあり、now の位置の表に、画面に出ているフレームバッファの番地があった
+    {SoCSteppingD0, 1, 0x107c580140, 0x107c580150, 0x107c58015c, 0x600cc007},
 };
-const Chip* s_Chip = nullptr; // このチップの分。CheckMode() が決める (ほかのコアを動かす前)。知らない版なら nullptr のまま
+const Chip* s_Chip = nullptr; // このチップの、使う口の分。CheckMode() が決める (ほかのコアを動かす前)。知らない版なら nullptr のまま
+
+// HDMI1 の番地は、下の HDMI0 の番地から決まった分だけ先にある。観測 D (D0 だけ): HDMI の側は、制御の値が並びごと同じで、行の番号は別に
+// 進んでいた。タイミングの側も同じ値の並びだった。DDC は、最後に読んだ 4 バイトが、つないだ画面の EDID の終わりと一致した
+unsigned s_Port = 0; // usePort() が決める (ほかのコアを動かす前)
+uintptr reg(uintptr hdmi0) {
+    if (s_Port == 0) return hdmi0;
+    return hdmi0 + (hdmi0 >= 0x107d000000 ? 0x80 : hdmi0 >= 0x107c700000 ? 0x5000 : 0x1000);
+}
 
 // タイミングを動かす桁。観測 B: 0 を書くと、帰線の中で行の数えが止まる。3 を書くと 1 行目から動く
 constexpr uintptr kRun = 0x107c410004;
@@ -77,6 +90,17 @@ constexpr uintptr kAudioCts[2] = {0x107c7014d4, 0x107c7014d8};
 // 観測 B: 送っている間は枠に書いても値が入らない。桁を消し、いまの状態も消えてから書くと入る
 constexpr uintptr kPacketOn = 0x107c7014c4, kPacketNow = 0x107c7014cc;
 constexpr u32 kPacketAvi = 1u << 2;
+// InfoFrame などを送る設定か (桁は Circle の hdmisoundbasedevice.cpp)。観測 D: 640x480 では 0 で、InfoFrame の枠にも書かれていない (DVI)
+constexpr u32 kPacketEnable = 1u << 16;
+// OUT_H1 の同期の向き。0xc000 は縦も横も正。EDID の推奨が負の同期でも、このままにする。
+// 観測 E (2026-12-31、D0 の CM5 の HDMI1、DVI、EDID は横が正で縦が負の 1920x1200): 桁が 0、0x8000、0xc000 のどれでも、正しく映ることがあり、
+// 崩れたかどうかは向きでは決まらなかった。なので、どちらの桁が横かは、この結果からも分からない。0xc000 は、ほかのモードで実績のある値。
+// 斜めに崩れたのは、kUnknown の下の 2 桁に 3 か 1 を書いた 3 通り (どれも 000cb00b と読めた)。0 か 2 を書いた 2 通りと、書かなかった 1 通りは
+// 映った (どれも 000cb008 のまま)。HDMI0 のファームウェアの信号も、640x480 の DVI では 000cb008、1080p の HDMI では 000cb00b だった。役目は
+// 分からないが、ファームウェアの値のまま触らなければよい。HDMI1 の 0x107c7064fc と 0x107c706508 は、書いても書かなくても映ったので、書かない
+constexpr uintptr kUnknown = 0x107c7014e8; // 読むだけ (GetStatus())
+constexpr u32 kSyncBits = platform::kHdmiSyncBits;
+bool s_Packets = true;      // ファームウェアが InfoFrame を送っている。false なら、InfoFrame と SCDC には触らず、DVI のまま出す
 
 // 替えるレジスタ。この順に書く。初めに全部控えておき、元に戻すときも同じ順に書く。
 // 順番は自分で決めた: 時計を先に替え、測ったクロックが合ってから残りを書く (program())。観測 B: この順で 4 つのモードが出た
@@ -84,7 +108,7 @@ enum Reg {
     // 出力段。観測 A: ピクセルクロックの帯で値が変わる (値は Start())
     DRIVE0, DRIVE1, DRIVE2, DRIVE3,
     CLOCK_F,  // 観測 A、B: クロック = F x 13.5MHz / (5 x D)。F は下 29 ビットで、20 ビットが小数。bit 31 はいつも 1
-    CLOCK_D,  // D は下 5 ビット (観測 A: 60.8MHz の 16 まで)
+    CLOCK_D,  // D は下 6 ビット以上 (観測 A: 60.8MHz の 16 まで。観測 D: 25.2MHz で 39)。上に続くかは分からない
     TMDS_DIV, // 観測 A: 340MHz を超えると 3 (TMDS のクロックの線が 1/40 になる。HDMI 2.0)
     SCRAMBLE, // 観測 A: 340MHz を超えると bit 0 が 1
     // タイミング (画素を送り出す側)。ファームウェアの設定では 1 クロックに 2 画素なので、横の数は半分 (観測 B、C)
@@ -104,8 +128,9 @@ constexpr uintptr kReg[PICTURE] = {
     0x107c7014ec, 0x107c7014f0, 0x107c7014f4, 0x107c7014f8, 0x107c701500, 0x107c701504,
     0x107c70384c, 0x107c703850,
 };
-// Reg の番地。CheckMode() が s_Chip を決めたあとに使う
-uintptr regAt(int i) { return i < PICTURE ? kReg[i] : i == PICTURE ? s_Chip->picture : s_Chip->next; }
+// Reg の番地。usePort() が口と s_Chip を決めたあとに使う
+uintptr regAt(int i) { return i < PICTURE ? reg(kReg[i]) : i == PICTURE ? s_Chip->picture : s_Chip->next; }
+bool used(int i) { return s_Packets || (i != AVI0 && i != AVI1); }
 
 constexpr u32 kScrambleKHz = 340000; // HDMI 2.0: これを超えるとスクランブルと 1/40 のクロックが要る
 
@@ -116,6 +141,7 @@ u32 s_MonitorId = 0;        // CheckMode() が読んだ EDID の製造元と型�
 u32 s_SavedPixels = 0, s_SavedTime = 0; // ファームウェアの信号で、ハードウェアが数えた 1 フレームの画素の数と時間
 int s_SavedLink = -1;                   // ファームウェアの信号での、モニターの状態 (SCDC の 0x40 の下 4 ビット)。読めなければ -1
 bool s_Changed = false;     // 信号を書き替え始めて、まだファームウェアの信号に戻していない
+const char* s_Step = "";    // Start() がどこまで進んだか (LastStep())
 bool s_On = false;          // Start() で出した信号のまま
 bool s_FlipStopped = false; // StopFlip() のあと
 platform::LostLatch s_Ours; // StillOurs() が一度 false を返したら、次の Start() まで false
@@ -151,37 +177,37 @@ constexpr u8 kScdcConfig = 0x20;              // bit 0 スクランブル、bit 
 constexpr u8 kScdcStatus = 0x40;              // bit 0 クロック、bit 1〜3 データの 3 本
 
 void ddcBegin(u32 address, u32 count, u32 kind, u32 go) {
-    write32(kDdcAddress, address);
-    write32(kDdcCount, count);
-    write32(kDdcKind, kind);
-    write32(kDdcGo, go);
+    write32(reg(kDdcAddress), address);
+    write32(reg(kDdcCount), count);
+    write32(reg(kDdcKind), kind);
+    write32(reg(kDdcGo), go);
 }
-bool ddcDone() { return (read32(kDdcGo) & 2) != 0; }
+bool ddcDone() { return (read32(reg(kDdcGo)) & 2) != 0; }
 bool ddcRun(u32 address, u32 count, u32 kind, u32 go) {
     ddcBegin(address, count, kind, go);
     return waitFor(10000, ddcDone); // 10ms は自分で決めた (観測 A では番地と 1 バイトで約 0.25ms)
 }
 void ddcStop() {
-    write32(kDdcGo, 0);
-    write32(kDdcKind, 0x90);
+    write32(reg(kDdcGo), 0);
+    write32(reg(kDdcKind), 0x90);
 }
 void ddcRest() {
     ddcStop();
     delayUs(500); // 自分で決めた
 }
 bool scdcWrite(u8 at, u8 value) {
-    write32(kDdcOut, (u32)value << 8 | at);
+    write32(reg(kDdcOut), (u32)value << 8 | at);
     const bool ok = ddcRun(kScdc << 1, 2, 0xd0, 1);
     ddcRest();
     return ok;
 }
 // device の at 番地から count バイト (32 まで)
 bool ddcRead(u8 device, u8 at, u8* out, unsigned count) {
-    write32(kDdcOut, at);
+    write32(reg(kDdcOut), at);
     bool ok = ddcRun(device << 1, 1, 0xd0, 0x51);
-    write32(kDdcGo, 0x50); // 0x51 から開始の桁だけを落とす。観測 A にはなく、自分で決めた (観測 B: これで読めた)
+    write32(reg(kDdcGo), 0x50); // 0x51 から開始の桁だけを落とす。観測 A にはなく、自分で決めた (観測 B: これで読めた)
     ok = ok && ddcRun(device << 1 | 1, count, 0xd1, 1);
-    for (unsigned i = 0; ok && i < count; i++) out[i] = (u8)(read32(kDdcIn + (i & ~3u)) >> (i & 3) * 8);
+    for (unsigned i = 0; ok && i < count; i++) out[i] = (u8)(read32(reg(kDdcIn) + (i & ~3u)) >> (i & 3) * 8);
     ddcRest();
     return ok;
 }
@@ -192,19 +218,19 @@ int scdcRead(u8 at) {
 // 主ループからの見張り (PollLink()) が使う、待たない送り受け。手順は ddcRead()、scdcWrite() と同じ
 struct ScdcBus {
     void sendAddress(u8 at) {
-        write32(kDdcOut, at);
+        write32(reg(kDdcOut), at);
         ddcBegin(kScdc << 1, 1, 0xd0, 0x51);
     }
     void startRead() {
-        write32(kDdcGo, 0x50);
+        write32(reg(kDdcGo), 0x50);
         ddcBegin(kScdc << 1 | 1, 1, 0xd1, 1);
     }
     void startWrite(u8 at, u8 value) {
-        write32(kDdcOut, (u32)value << 8 | at);
+        write32(reg(kDdcOut), (u32)value << 8 | at);
         ddcBegin(kScdc << 1, 2, 0xd0, 1);
     }
     bool done() { return ddcDone(); }
-    u8 value() { return (u8)read32(kDdcIn); }
+    u8 value() { return (u8)read32(reg(kDdcIn)); }
     void rest() { ddcStop(); }
 } s_ScdcBus;
 platform::ScdcWatch<ScdcBus> s_ScdcWatch;
@@ -218,9 +244,10 @@ bool setScrambling(bool on) {
 
 // ---- EDID ----
 struct Sink {
-    unsigned vMin = 0, vMax = 0, hMin = 0, hMax = 0, clockMHz = 0; // EDID 1.4 の Display Range Limits
+    platform::HdmiRange range;
     unsigned tmdsMHz = 0;                                          // HF-VSDB の Max_TMDS_Character_Rate
     bool scdc = false;
+    platform::HdmiMode native; // 初めの詳細タイミング (推奨のタイミング)。読めない形なら width が 0
     u32 id = 0; // 番地 8〜11 (EDID 1.4: 製造元と型番)
 };
 bool readSink(Sink& s) {
@@ -241,12 +268,13 @@ bool readSink(Sink& s) {
             if (b[0] != 0 || b[1] != 0xff || b[7] != 0) return false;
             more = b[126];
             s.id = (u32)b[8] << 24 | (u32)b[9] << 16 | (u32)b[10] << 8 | b[11];
+            platform::hdmiModeFromDetailed(b + 54, s.native);
             for (unsigned at = 54; at < 126; at += 18) {
                 const u8* const d = b + at;
                 if (d[0] != 0 || d[1] != 0 || d[2] != 0 || d[3] != 0xfd) continue;
-                s.vMin = d[5] + (d[4] & 2 && d[4] & 1 ? 255 : 0), s.vMax = d[6] + (d[4] & 2 ? 255 : 0);
-                s.hMin = d[7] + (d[4] & 8 && d[4] & 4 ? 255 : 0), s.hMax = d[8] + (d[4] & 8 ? 255 : 0);
-                s.clockMHz = d[9] * 10;
+                s.range.vMin = d[5] + (d[4] & 2 && d[4] & 1 ? 255 : 0), s.range.vMax = d[6] + (d[4] & 2 ? 255 : 0);
+                s.range.hMin = d[7] + (d[4] & 8 && d[4] & 4 ? 255 : 0), s.range.hMax = d[8] + (d[4] & 8 ? 255 : 0);
+                s.range.clockMHz = d[9] * 10;
             }
         } else if (b[0] == 2 && b[1] >= 3) { // CTA-861 の拡張
             for (unsigned i = 4; i < b[2] && i < 127;) {
@@ -310,22 +338,29 @@ void saveRegs(u32* v) {
 // restore: 元に戻すとき。途中で合わないことがあっても、最後まで書いて動かす (止めたままにしない)。結果で動きが変わらないので、
 // ファームウェアには聞かない (答えが来なくて失敗したときにも、ほかのコアが動いている再起動の前にも使う)
 bool program(const u32* v, u32 clockKHz, bool restore = false) {
-    write32(kPacketOn, read32(kPacketOn) & ~kPacketAvi);
-    if (!waitFor(50000, [] { return (read32(kPacketNow) & kPacketAvi) == 0; }) && !restore) return false;
-    write32(kRun, 0);
+    if (!restore) s_Step = "stopping the output";
+    if (s_Packets) write32(reg(kPacketOn), read32(reg(kPacketOn)) & ~kPacketAvi);
+    if (s_Packets && !waitFor(50000, [] { return (read32(reg(kPacketNow)) & kPacketAvi) == 0; }) && !restore) return false;
+    write32(reg(kRun), 0);
     // 帰線に入るまで動き続ける。48Hz より遅い信号は出さないので、1 フレームは 21ms より短い
     delayUs(25000);
-    if ((read32(kLine) & kLineActive) != 0 && !restore) return false;
+    if ((read32(reg(kLine)) & kLineActive) != 0 && !restore) return false;
+    if (!restore) s_Step = "changing the pixel clock";
     for (int i = 0; i < kFirstTiming; i++) write32(regAt(i), v[i]);
     delayUs(2000); // 時計が落ち着くのを待つ。長さは自分で決めた (合ったかは、次の測ったクロックで見る)
-    if (!restore && !nearly(measuredKHz(), clockKHz)) return false;
+    // ファームウェアの測ったクロックは HDMI1 のものではない (観測 E: 切り替えて 166.8MHz を出しても 25.2MHz のまま) ので、動かしたあとに Start() がハードウェアの数えた値で確かめる
+    if (!restore && s_Port == 0 && !nearly(measuredKHz(), clockKHz)) return false;
     if (s_Scdc && !setScrambling(clockKHz > kScrambleKHz) && !restore) return false;
-    for (int i = kFirstTiming; i < REGS; i++) write32(regAt(i), v[i]);
-    write32(kPacketOn, read32(kPacketOn) | kPacketAvi);
+    if (!restore) s_Step = "starting the output";
+    for (int i = kFirstTiming; i < REGS; i++)
+        if (used(i)) write32(regAt(i), v[i]);
+    if (s_Packets) write32(reg(kPacketOn), read32(reg(kPacketOn)) | kPacketAvi);
     DataSyncBarrier();
-    write32(kRun, kRunOn);
-    return waitFor(50000, [] { return (read32(kLine) & kLineActive) != 0; });
+    write32(reg(kRun), kRunOn);
+    return waitFor(50000, [] { return (read32(reg(kLine)) & kLineActive) != 0; });
 }
+
+bool aviSent() { return !s_Packets || (read32(reg(kPacketNow)) & kPacketAvi) != 0; }
 
 void writeList(u32 at, const u32* list) {
     for (unsigned i = 0; i < kListWords; i++) write32(kListRam + (at + i) * 4, list[i]);
@@ -340,12 +375,12 @@ u32 s_Template[kListWords]; // 0 番を見せる表
 bool restoreFirmware() {
     for (int attempt = 0; attempt < 2; attempt++) {
         bool ok = program(s_Saved, s_SavedClockKHz, true);
-        for (int i = 0; ok && i < REGS; i++) ok = read32(regAt(i)) == s_Saved[i];
+        for (int i = 0; ok && i < REGS; i++) ok = !used(i) || read32(regAt(i)) == s_Saved[i];
         // 数えた値は、止める前のものが残っていることがある。新しい信号で 2 フレーム数え終わるまで待つ (48Hz より遅い信号はない)
         delayUs(50000);
-        ok = ok && read32(kRun) == kRunOn && waitFor(200000, [] {
-                 return read32(kFramePixels) == s_SavedPixels && nearly(read32(kFrameTime), s_SavedTime) &&
-                        read32(s_Chip->now) == s_Saved[LIST_NEXT] && (read32(kPacketNow) & kPacketAvi) != 0;
+        ok = ok && read32(reg(kRun)) == kRunOn && waitFor(200000, [] {
+                 return read32(reg(kFramePixels)) == s_SavedPixels && nearly(read32(reg(kFrameTime)), s_SavedTime) &&
+                        read32(s_Chip->now) == s_Saved[LIST_NEXT] && aviSent();
              });
         if (ok && s_Scdc) ok = waitFor(500000, [] {
                  const int st = scdcRead(kScdcStatus);
@@ -367,27 +402,56 @@ struct FlipHw {
         read32(s_Chip->next); // 書き終わるまで待つ
     }
     int shown() { return Shown(); }
-    bool active() { return (read32(kLine) & kLineActive) != 0; }
+    bool active() { return (read32(reg(kLine)) & kLineActive) != 0; }
     uint64_t nowUs() { return CTimer::GetClockTicks64() / (CLOCKHZ / 1000000); }
     bool ours() { return StillOurs(); }
 };
 
-} // namespace
-
-const char* CheckMode(unsigned fwWidth, unsigned fwHeight, const platform::HdmiMode& m) {
-    if (s_On) return "already started";
-    s_MonitorId = 0;
+// 使う口を決める。知らない口か版なら false (レジスタは読まない)
+bool usePort(unsigned port) {
     const TSoCStepping stepping = CMachineInfo::Get()->GetSoCStepping();
     s_Chip = nullptr;
     for (const Chip& c : kChips)
-        if (c.stepping == stepping) s_Chip = &c;
-    if (s_Chip == nullptr) return "this revision of the BCM2712 is not supported"; // レジスタは 1 つも読まない
+        if (c.stepping == stepping && c.port == port) s_Chip = &c;
+    s_Port = port;
+    return s_Chip != nullptr;
+}
+
+} // namespace
+
+bool PortSupported(unsigned port) { return usePort(port); }
+
+const char* NativeMode(unsigned port, platform::HdmiMode& mode, platform::HdmiRange& range) {
+    mode = platform::HdmiMode();
+    if (s_On) return "already started";
+    if (!usePort(port)) return "this HDMI port or this revision of the BCM2712 is not supported";
+    Sink s;
+    if (!readSink(s)) return "cannot read the EDID";
+    if (s.native.width == 0) return "the EDID has no usable preferred timing";
+    mode = s.native;
+    range = s.range;
+    return nullptr;
+}
+
+platform::HdmiSame FirmwareShows(const platform::HdmiMode& mode) {
+    // 横は、2 で割っていない HDMI の側から読む (GEN_H1、GEN_H2 では 1 画素の違いが分からない)。縦の前の帰線は GEN_V2 だけにある
+    platform::HdmiShown s;
+    s.pixels = read32(reg(kFramePixels));
+    s.periodNs = (u32)((u64)read32(reg(kFrameTime)) * 1000 / kFrameTimeMHz);
+    s.h1 = read32(regAt(OUT_H1)), s.h2 = read32(regAt(OUT_H2));
+    s.v1 = read32(regAt(GEN_V1)), s.v2 = read32(regAt(GEN_V2));
+    return platform::hdmiSameTiming(mode, s);
+}
+
+const char* CheckMode(unsigned port, unsigned fwWidth, unsigned fwHeight, platform::HdmiNative kind, const platform::HdmiMode& m) {
+    if (s_On) return "already started";
+    s_MonitorId = 0;
+    if (!usePort(port)) return "this HDMI port or this revision of the BCM2712 is not supported"; // レジスタは 1 つも読まない
     // ファームウェアの状態が、知っている形か
-    if (read32(kRun) != kRunOn || read32(s_Chip->picture) != (0x80000000u | (fwWidth - 1) << 16 | (fwHeight - 1)) ||
-        (read32(kReg[GEN_H2]) & 0xffff) != fwWidth / 2 || (read32(kReg[GEN_V2]) & 0xffff) != fwHeight ||
+    if (read32(reg(kRun)) != kRunOn || read32(s_Chip->picture) != (0x80000000u | (fwWidth - 1) << 16 | (fwHeight - 1)) ||
+        (read32(regAt(GEN_H2)) & 0xffff) != fwWidth / 2 || (read32(regAt(GEN_V2)) & 0xffff) != fwHeight ||
         read32(s_Chip->next) != read32(s_Chip->now) || read32(s_Chip->now) + kListWords > kOurLists[0])
         return "the firmware set up the display in an unknown way";
-    if (!m.hSyncPositive || !m.vSyncPositive) return "negative sync is not supported";
     if (((m.width | m.hFront | m.hSync | m.hBack) & 1) != 0 || m.width > 4096 || m.height > 2160 || m.vSync > 255 || m.vFront > 255)
         return "the timing is not supported";
     u32 f, d;
@@ -395,25 +459,39 @@ const char* CheckMode(unsigned fwWidth, unsigned fwHeight, const platform::HdmiM
     if (!platform::hdmiClockFor(m.clockKHz, f, d) || (m.clockKHz > 222000 && m.clockKHz < 300000)) return "the pixel clock is not supported";
     Sink s;
     if (!readSink(s)) return "cannot read the EDID";
-    if (s.clockMHz == 0) return "the EDID has no range limits";
-    const u32 hHz = m.clockKHz * 1000 / m.hTotal(), vMilli = (u32)((u64)m.clockKHz * 1000000 / ((u64)m.hTotal() * m.vTotal()));
-    if (vMilli < s.vMin * 1000 || vMilli > s.vMax * 1000 || hHz < s.hMin * 1000 || hHz > s.hMax * 1000 || m.clockKHz > s.clockMHz * 1000)
-        return "the monitor does not support this timing";
-    if (m.clockKHz > kScrambleKHz && (!s.scdc || m.clockKHz > s.tmdsMHz * 1000)) return "the monitor does not support clocks over 340 MHz";
-    s_Scdc = s.scdc;
+    s_Packets = (read32(reg(kPacketOn)) & kPacketEnable) != 0;
+    // 向きの桁は kSyncBits のまま変えない。native と native-55 で、推奨が負の同期でもよい根拠は kSyncBits の所
+    if (const char* const why = platform::hdmiEdidRefusal(kind, m, s.native, s.range)) return why;
+    if (m.clockKHz > kScrambleKHz && (!s_Packets || !s.scdc || m.clockKHz > s.tmdsMHz * 1000)) return "the monitor does not support clocks over 340 MHz";
+    s_Scdc = s.scdc && s_Packets;
     s_MonitorId = s.id;
     return nullptr;
 }
 
 u32 MonitorId() { return s_MonitorId; }
 
+const char* LastStep() { return s_Step; }
+
+Status GetStatus() {
+    Status s;
+    s.port = s_Port;
+    s.packets = s_Packets;
+    s.scdc = s_Scdc;
+    s.pixels = read32(reg(kFramePixels));
+    s.periodNs = (u32)((u64)read32(reg(kFrameTime)) * 1000 / kFrameTimeMHz);
+    s.unknown = read32(reg(kUnknown));
+    s.shown = Shown();
+    return s;
+}
+
 StartResult Start(const platform::HdmiMode& m, u32 frameBuffer) {
     s_Ours.reset();
+    s_Step = "reading the firmware's setting";
     // ここから program() までは、画面に出ているものを何も変えない (書くのは、使っていない所の表だけ)
     saveRegs(s_Saved);
-    s_SavedClockKHz = measuredKHz();
-    s_SavedPixels = read32(kFramePixels);
-    s_SavedTime = read32(kFrameTime);
+    s_SavedPixels = read32(reg(kFramePixels));
+    s_SavedTime = read32(reg(kFrameTime));
+    s_SavedClockKHz = s_Port == 0 ? measuredKHz() : s_SavedTime == 0 ? 0 : (u32)((u64)s_SavedPixels * kFrameTimeMHz * 1000 / s_SavedTime);
     const int link = s_Scdc ? scdcRead(kScdcStatus) : -1;
     s_SavedLink = link < 0 ? -1 : link & 15;
     u32 f, d;
@@ -447,9 +525,9 @@ StartResult Start(const platform::HdmiMode& m, u32 frameBuffer) {
     // C1 で書いて、プロジェクターに映った (2026-12-31)。594MHz はまだ。間の 224〜297MHz は別の値で、試していないので CheckMode() が断る
     v[DRIVE0] = v[DRIVE1] = v[DRIVE2] = fast ? 0x848f8700 : 0x80828700;
     v[DRIVE3] = fast ? 0x849f8f00 : 0x80828700;
-    // 変えない桁は、ファームウェアの値のまま残す (CLOCK_D の下 5 ビットと SCRAMBLE の bit 0 だけを替える)
+    // 変えない桁は、ファームウェアの値のまま残す (CLOCK_D の下 6 ビットと SCRAMBLE の bit 0 だけを替える)
     v[CLOCK_F] = 0x80000000u | f;
-    v[CLOCK_D] = (s_Saved[CLOCK_D] & ~31u) | d;
+    v[CLOCK_D] = (s_Saved[CLOCK_D] & ~63u) | d;
     v[TMDS_DIV] = scramble ? 3 : 0;
     v[SCRAMBLE] = (s_Saved[SCRAMBLE] & ~1u) | (scramble ? 1 : 0);
     v[GEN_H1] = m.hBack / 2 << 16 | m.hSync / 2;
@@ -457,7 +535,7 @@ StartResult Start(const platform::HdmiMode& m, u32 frameBuffer) {
     v[GEN_V1] = m.vBack << 16 | m.vSync;
     v[GEN_V2] = m.vFront << 16 | m.height;
     v[GEN_W] = m.width / 2;
-    v[OUT_H1] = m.hFront << 16 | 0xc000 | m.width; // 0xc000: 縦と横の同期が正
+    v[OUT_H1] = m.hFront << 16 | kSyncBits | m.width;
     v[OUT_H2] = m.hBack << 16 | m.hSync;
     v[OUT_V1] = v[OUT_V3] = m.vSync << 24 | m.height; // 観測 A の 28 モードと観測 B のどれも、bit 16〜23 は 0
     v[OUT_V2] = v[OUT_V4] = m.vBack; // OUT_V4 は、観測 A では上に横の合計の半分も入るが、観測 B では 0 なので、観測 B に合わせた
@@ -474,11 +552,13 @@ StartResult Start(const platform::HdmiMode& m, u32 frameBuffer) {
     const u32 pixels = m.hTotal() * m.vTotal(), time = (u32)((u64)m.periodNs() * kFrameTimeMHz / 1000);
     s_Changed = true;
     bool ok = program(v, m.clockKHz);
-    for (int i = 0; ok && i < REGS; i++) ok = read32(regAt(i)) == v[i]; // 書いても入らないことがある (kPacketOn) ので、読み直す
+    if (ok) s_Step = "reading back the registers";
+    for (int i = 0; ok && i < REGS; i++) ok = !used(i) || read32(regAt(i)) == v[i]; // 書いても入らないことがある (kPacketOn) ので、読み直す
+    if (ok) s_Step = "checking the frame";
     ok = ok && waitFor(200000, [&] {
-             return read32(kFramePixels) == pixels && nearly(read32(kFrameTime), time) && read32(s_Chip->now) == kOurLists[0] &&
-                    (read32(kPacketNow) & kPacketAvi) != 0;
+             return read32(reg(kFramePixels)) == pixels && nearly(read32(reg(kFrameTime)), time) && read32(s_Chip->now) == kOurLists[0] && aviSent();
          });
+    if (ok) s_Step = "asking the monitor";
     if (ok && s_Scdc) ok = waitFor(500000, [] { const int st = scdcRead(kScdcStatus); return st >= 0 && (st & 15) == 15; });
     if (!ok) {
         const bool restored = restoreFirmware();
@@ -493,14 +573,14 @@ StartResult Start(const platform::HdmiMode& m, u32 frameBuffer) {
 }
 
 void SoundStarted(unsigned sampleRate) {
-    if (!s_On || sampleRate == 0) return;
-    const u64 n = read32(kAudioN) & 0xfffff;
+    if (!s_On || sampleRate == 0 || s_Port != 0 || !s_Packets) return; // Circle の音は HDMI0 だけ
+    const u64 n = read32(reg(kAudioN)) & 0xfffff;
     if (n == 0) return;
     const u32 cts = (u32)((s_ClockKHz * 1000ull * n + 64ull * sampleRate) / (128ull * sampleRate)); // 四捨五入
-    for (const uintptr at : kAudioCts) write32(at, cts);
+    for (const uintptr cts0 : kAudioCts) write32(reg(cts0), cts);
 }
 
-// ファームウェアの 1080p の信号に戻しておく。モニターのスクランブルの設定が残ると、再起動したあとの 1080p が映らないおそれがある
+// ファームウェアの信号に戻しておく。モニターのスクランブルの設定が残ると、再起動したあとの 1080p が映らないおそれがある
 void PrepareRestart() {
     if (!s_Changed) return;
     s_Changed = s_On = false;
@@ -514,8 +594,8 @@ bool StillOurs() {
     return s_Ours.ok([] {
         if (!s_On) return true;
         const u32 list = read32(s_Chip->next);
-        return read32(kReg[CLOCK_F]) == s_Set[CLOCK_F] && read32(kReg[GEN_H2]) == s_Set[GEN_H2] && read32(kReg[GEN_V2]) == s_Set[GEN_V2] &&
-               read32(s_Chip->picture) == s_Set[PICTURE] && read32(kRun) == kRunOn && (list == s_List[0] || list == s_List[1]);
+        return read32(regAt(CLOCK_F)) == s_Set[CLOCK_F] && read32(regAt(GEN_H2)) == s_Set[GEN_H2] && read32(regAt(GEN_V2)) == s_Set[GEN_V2] &&
+               read32(s_Chip->picture) == s_Set[PICTURE] && read32(reg(kRun)) == kRunOn && (list == s_List[0] || list == s_List[1]);
     });
 }
 
@@ -587,7 +667,7 @@ int StopFlip() {
 
 int ScanLine() {
     if (s_Height == 0) return -1;
-    const u32 v = read32(kLine), n = v & kLineMask;
+    const u32 v = read32(reg(kLine)), n = v & kLineMask;
     if ((v & kLineActive) == 0) return (int)(n > s_Height ? n - 1 : s_Height);
     return (int)(n == 0 ? 0 : n > s_Height ? s_Height - 1 : n - 1);
 }
@@ -601,7 +681,7 @@ u32 PeriodNs() {
     u32 frames = 0;
     bool active = true; // 途中から始めたフレームは数えない
     for (;;) {
-        const bool a = (read32(kLine) & kLineActive) != 0;
+        const bool a = (read32(reg(kLine)) & kLineActive) != 0;
         const u64 now = CTimer::GetClockTicks64();
         if (a && !active) {
             if (first == 0) first = now;
@@ -615,8 +695,13 @@ u32 PeriodNs() {
 
 #else
 
-const char* CheckMode(unsigned, unsigned, const platform::HdmiMode&) { return "only on Raspberry Pi 5"; }
+bool PortSupported(unsigned) { return true; } // 下の理由で断る
+platform::HdmiSame FirmwareShows(const platform::HdmiMode&) { return platform::HDMI_SAME_UNKNOWN; }
+const char* NativeMode(unsigned, platform::HdmiMode&, platform::HdmiRange&) { return "only on Raspberry Pi 5"; }
+const char* CheckMode(unsigned, unsigned, unsigned, platform::HdmiNative, const platform::HdmiMode&) { return "only on Raspberry Pi 5"; }
 u32 MonitorId() { return 0; }
+const char* LastStep() { return ""; }
+Status GetStatus() { return Status(); }
 StartResult Start(const platform::HdmiMode&, u32) { return START_KEPT; }
 void SoundStarted(unsigned) {}
 void PrepareRestart() {}

@@ -7,6 +7,7 @@
 
 #include <initializer_list>
 #include <stdio.h>
+#include <string>
 #include <string.h>
 
 #define CHECK(x) CHECK_EQ((x) ? 1 : 0, 1)
@@ -437,7 +438,7 @@ static void testNote() {
         CHECK(fits(note.text));
     }
     fclose(f);
-    CHECK_EQ(found, 9);
+    CHECK_EQ(found, 6); // ほかの 3 つは hdmiEdidRefusal() (testNative() で見る)
 
     // ほかのメッセージが出ていれば待つ。設定メニューを開いてもらう知らせだけは 30 秒まで
     constexpr uint64_t kSec = 1000000;
@@ -718,6 +719,351 @@ static void test4K() {
     CHECK(!platform::hdmiClockFor(594001, f, d));
 }
 
+// EDID の詳細タイミング。数は 1920x1200 のノート PC 型の画面 (#796)
+static void testNative() {
+    uint8_t d[18] = {0x2c, 0x41, 0x80, 0x4a, 0x71, 0xb0, 0x24, 0x40, 0x10, 0x10, 0x3e, 0x00, 0x2e, 0xbc, 0x10, 0x00, 0x00, 0x1a};
+    HdmiMode m;
+    CHECK(platform::hdmiModeFromDetailed(d, m));
+    CHECK_EQ(m.width, 1920u);
+    CHECK_EQ(m.hFront, 16u);
+    CHECK_EQ(m.hSync, 16u);
+    CHECK_EQ(m.hBack, 298u);
+    CHECK_EQ(m.height, 1200u);
+    CHECK_EQ(m.vFront, 3u);
+    CHECK_EQ(m.vSync, 14u);
+    CHECK_EQ(m.vBack, 19u);
+    CHECK_EQ(m.clockKHz, 166840u);
+    CHECK_EQ(m.hTotal(), 2250u);
+    CHECK_EQ(m.vTotal(), 1236u);
+    CHECK(m.hSyncPositive && !m.vSyncPositive);
+    CHECK_EQ((unsigned)m.vic, 0u);
+    CHECK_EQ((unsigned)m.aviAspect(), 0x08u);
+    uint32_t f, div;
+    CHECK(platform::hdmiClockFor(m.clockKHz, f, div));
+    CHECK_EQ(div, 5u);
+
+    HdmiMode same;
+    CHECK(platform::hdmiParseMode("1920,16,16,298,1200,3,14,19,166840", same));
+    CHECK(m.sameTiming(same)); // 向きは見ない
+    CHECK(platform::hdmiParseMode("1920,16,16,298,1200,3,14,19,166830", same));
+    CHECK(!m.sameTiming(same));
+    CHECK(!HdmiMode().sameTiming(m));
+
+    // 上の桁が分かれている数: 1080p60 の前の帰線 88 を 344 (0x158)、同期を 300 (0x12c) に、縦の前の帰線を 20、同期を 18 にしたもの
+    const uint8_t wide[18] = {0x02, 0x3a, 0x80, 0x18, 0x73, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x42, 0x55, 0, 0, 0, 0, 0, 0x1e};
+    CHECK(platform::hdmiModeFromDetailed(wide, m));
+    CHECK_EQ(m.hFront, 0x158u);
+    CHECK_EQ(m.hSync, 0x12cu);
+    CHECK_EQ(m.hBack, 0x318u - 0x158u - 0x12cu);
+    CHECK_EQ(m.vFront, 20u);
+    CHECK_EQ(m.vSync, 18u);
+    CHECK_EQ(m.vBack, 7u);
+    CHECK(m.hSyncPositive && m.vSyncPositive);
+
+    // 使えない形
+    const auto bad = [&](unsigned at, uint8_t v) {
+        uint8_t x[18];
+        memcpy(x, d, sizeof x);
+        x[at] = v;
+        HdmiMode r;
+        CHECK(!platform::hdmiModeFromDetailed(x, r));
+        CHECK_EQ(r.width, 0u);
+    };
+    bad(17, 0x9a); // 飛び越し走査
+    bad(17, 0x0a); // アナログの同期
+    bad(17, 0x12); // 複合の同期
+    bad(15, 1);    // 枠
+    bad(16, 1);
+    bad(9, 0);     // 同期の幅がない
+    bad(6, 17);    // 帰線が、前の帰線と同期で埋まっている
+    d[0] = d[1] = 0; // 詳細タイミングでない記述
+    CHECK(!platform::hdmiModeFromDetailed(d, m));
+
+    CHECK_EQ((int)platform::hdmiNativeKind("native"), (int)platform::HDMI_NATIVE_EXACT);
+    CHECK_EQ((int)platform::hdmiNativeKind("native-55"), (int)platform::HDMI_NATIVE_55);
+    for (const char* s : {"nativ", "native1", "native-", "native-5", "native-555", "off", ""}) CHECK_EQ((int)platform::hdmiNativeKind(s), (int)platform::HDMI_NATIVE_NO);
+    // native-55: 形はそのままで、周期だけを X68000 に合わせる
+    HdmiMode slow = same;
+    CHECK(platform::hdmiSlowTo55(slow));
+    CHECK_EQ(slow.clockKHz, 154228u);
+    CHECK_EQ(slow.hTotal(), 2250u);
+    CHECK_EQ(slow.vTotal(), 1236u);
+    CHECK(within(slow.periodNs(), 18031746, 10));
+    CHECK(platform::hdmiClockFor(slow.clockKHz, f, div));
+    CHECK(!platform::hdmiSlowTo55(slow)); // もう遅い
+    CHECK_EQ(slow.clockKHz, 154228u);
+    CHECK(platform::hdmiParseMode("3840x2160-60", slow));
+    CHECK(platform::hdmiSlowTo55(slow));
+    CHECK_EQ(slow.clockKHz, 549032u); // 3840x2160 と同じ
+    CHECK_EQ((unsigned)slow.vic, 0u);
+    // 試験用の縦の合計 (#796): 周期と横はそのままで、後ろの帰線とクロックだけが変わる
+    const struct { uint32_t lines, vBack, kHz; } kLines[] = {{1337, 120, 166831}, {1280, 63, 159718}, {1250, 33, 155975}};
+    HdmiMode asked;
+    CHECK(platform::hdmiParseMode("1920,16,16,298,1200,3,14,19,166840", asked));
+    for (const auto& t : kLines) {
+        HdmiMode x = asked;
+        CHECK(platform::hdmiSlowTo55(x, t.lines));
+        CHECK_EQ(x.vTotal(), t.lines);
+        CHECK_EQ(x.vBack, t.vBack);
+        CHECK_EQ(x.clockKHz, t.kHz);
+        CHECK_EQ(x.hTotal(), 2250u);
+        CHECK_EQ(x.vFront, asked.vFront);
+        CHECK_EQ(x.vSync, asked.vSync);
+        CHECK(x.hSyncPositive == asked.hSyncPositive && x.vSyncPositive == asked.vSyncPositive);
+        CHECK(x.clockKHz < asked.clockKHz); // 推奨のクロックを超えない
+        CHECK(within(x.periodNs(), 18031746, 60));
+        CHECK(platform::hdmiClockFor(x.clockKHz, f, div));
+    }
+    for (uint32_t bad : {1u, 1235u, 1338u, 0xffffffffu}) { // 今より短い、クロックが推奨を超える
+        HdmiMode x = asked;
+        CHECK(!platform::hdmiSlowTo55(x, bad));
+        CHECK(x.sameTiming(asked));
+    }
+    for (uint32_t n : {1236u, 1249u, 1338u, 2250u}) CHECK(!platform::hdmiTestLines(n));
+    for (uint32_t n : {0u, 1280u, 2270u, 2274u}) CHECK(!platform::hdmiTestPixels(n));
+    // native-55 が選ぶ形: この画面では横の合計が 2272
+    const platform::HdmiRange any; // 範囲の記述なし
+    HdmiMode picked = asked;
+    CHECK(platform::hdmiNative55(picked, any));
+    CHECK_EQ(picked.hTotal(), 2272u);
+    CHECK_EQ(picked.vTotal(), 1236u);
+    CHECK_EQ(picked.clockKHz, 155736u);
+    HdmiMode old = asked;
+    CHECK(platform::hdmiNative55(old, any, 0, 2250) && old.clockKHz == 154228 && old.hBack == asked.hBack); // 試験用: 元の形
+    // 倍数が Wi-Fi に入るか
+    for (uint32_t kHz : {154228u, 155599u, 159718u, 166831u, 25175u}) CHECK(platform::hdmiNearWifi(kHz));
+    for (uint32_t kHz : {155736u, 155975u, 0u}) CHECK(!platform::hdmiNearWifi(kHz));
+    // 初めから入らなければ延ばさない。2% までに避けられなければ、そのまま
+    HdmiMode big;
+    CHECK(platform::hdmiParseMode("3840x2160-60", big) && platform::hdmiNative55(big, any));
+    CHECK_EQ(big.clockKHz, 549032u);
+    HdmiMode small;
+    CHECK(platform::hdmiParseMode("1024,24,136,160,768,3,6,29,65000", small));
+    HdmiMode kept = small;
+    CHECK(platform::hdmiNative55(kept, any) && platform::hdmiNearWifi(kept.clockKHz) && kept.hTotal() == small.hTotal());
+    // 標準の 1080p60 でも避けられ、横は偶数のまま
+    CHECK(platform::hdmiParseMode("1920,88,44,148,1080,4,5,36,148500", small));
+    HdmiMode hd = small;
+    CHECK(platform::hdmiNative55(hd, any) && !platform::hdmiNearWifi(hd.clockKHz) && hd.hTotal() % 2 == 0 && hd.hTotal() - small.hTotal() <= small.hTotal() / 50);
+    CHECK(within(hd.periodNs(), 18031746, 80));
+    CHECK_EQ(hd.hTotal(), 2220u);
+    HdmiMode longer = asked;
+    CHECK(platform::hdmiSlowTo55(longer, 0, 2272));
+    CHECK_EQ(longer.hTotal(), 2272u);
+    CHECK_EQ(longer.vTotal(), 1236u);
+    CHECK_EQ(longer.hBack, 320u);
+    CHECK_EQ(longer.clockKHz, 155736u);
+    CHECK(within(longer.periodNs(), 18031746, 60));
+    CHECK(platform::hdmiClockFor(longer.clockKHz, f, div));
+    HdmiMode slow2 = asked;
+    CHECK(platform::hdmiSlowTo55(slow2, longer.vTotal(), longer.hTotal()) && slow2.sameTiming(longer)); // CheckMode() の見方
+    slow2 = asked;
+    CHECK(!platform::hdmiSlowTo55(slow2, 0, 2248) && slow2.sameTiming(asked));
+    // 延ばすとモニターの範囲を外れるなら、延ばさない形に戻る。行の数と周期が同じなので横と縦の周波数は変わらず、
+    // 外れるのはクロックの上限だけ
+    platform::HdmiRange range;
+    range.vMin = 50, range.vMax = 60, range.hMin = 30, range.hMax = 80, range.clockMHz = 170;
+    HdmiMode fits = asked;
+    CHECK(platform::hdmiNative55(fits, range) && fits.hTotal() == 2272 && range.allows(fits));
+    range.clockMHz = 155; // 155.736MHz は外れ、154.228MHz は入る
+    HdmiMode back = asked;
+    CHECK(platform::hdmiNative55(back, range) && back.hTotal() == 2250 && back.clockKHz == 154228 && range.allows(back));
+    CHECK(!range.allows(fits));
+    range.clockMHz = 150; // どちらも外れる: 延ばさない形で、CheckMode() が断る
+    back = asked;
+    CHECK(platform::hdmiNative55(back, range) && back.hTotal() == 2250 && !range.allows(back));
+    range.clockMHz = 170, range.hMin = 69;
+    CHECK(!range.allows(fits));
+    range.hMin = 30, range.vMin = 56;
+    CHECK(!range.allows(fits));
+    range.clockMHz = 0; // クロックだけ書いていない: 縦の下限は守る
+    CHECK(!range.allows(fits));
+    CHECK(platform::HdmiRange().allows(fits)); // どれも書いていない
+
+    // 記録: 口とタイミングが違えば、確かめからやり直す
+    char key0[platform::kHdmiKeySize], key1[platform::kHdmiKeySize], other[platform::kHdmiKeySize];
+    const auto with = [](const char* word, const char* key) {
+        static char text[64];
+        snprintf(text, sizeof text, "%s %s\n", word, key);
+        return (int)platform::hdmiTrialState(platform::HDMI_RECORD_READ, text, key);
+    };
+    const auto read = [](const char* word, const char* saved, const char* now) {
+        char text[64];
+        snprintf(text, sizeof text, "%s %s\n", word, saved);
+        return (int)platform::hdmiTrialState(platform::HDMI_RECORD_READ, text, now);
+    };
+    platform::hdmiRecordKey(key0, "2560x1080", 0x09e58b08, 0, nullptr);
+    CHECK_EQ(strcmp(key0, "2560x1080 09e58b08"), 0); // 前の版の記録と同じ
+    CHECK_EQ(read("ok", "2560x1080 09e58b08", key0), (int)platform::HDMI_TRIAL_OK);
+    platform::hdmiRecordKey(key1, "2560x1080", 0x09e58b08, 1, nullptr);
+    CHECK_EQ(strcmp(key1, "2560x1080 09e58b08-1"), 0);
+    for (const char* word : {"ok", "ok1", "ok2", "trying"}) {
+        CHECK_EQ(read(word, key0, key1), (int)platform::HDMI_TRIAL_NEW);
+        CHECK_EQ(read(word, key1, key0), (int)platform::HDMI_TRIAL_NEW);
+    }
+    CHECK_EQ(with("ok", key1), (int)platform::HDMI_TRIAL_OK);
+    CHECK_EQ(with("trying", key1), (int)platform::HDMI_TRIAL_FAILED);
+    platform::hdmiRecordKey(key0, "native-55", 0x09e58b08, 1, &fits);
+    CHECK_EQ(with("ok", key0), (int)platform::HDMI_TRIAL_OK);
+    CHECK_EQ(with("start2", key0), (int)platform::HDMI_TRIAL_FAILED); // 切れずに 64 文字に入る
+    CHECK_EQ(read("ok", "native-55 09e58b08", key0), (int)platform::HDMI_TRIAL_NEW); // タイミングのない記録
+    platform::hdmiRecordKey(other, "native-55", 0x09e58b08, 0, &fits);
+    CHECK_EQ(read("ok", other, key0), (int)platform::HDMI_TRIAL_NEW);
+    { // 起動の守りは名前だけで見つけ、書き直しても口とタイミングを落とさない
+        const struct { const char *word, *next; platform::HdmiGuard what; } kSteps[] = {
+            {"ok", "start", platform::HDMI_GUARD_ARM}, {"start", "ok1", platform::HDMI_GUARD_STOPPED},
+            {"ok1", "start1", platform::HDMI_GUARD_ARM}, {"start1", "ok2", platform::HDMI_GUARD_STOPPED},
+            {"ok2", "start2", platform::HDMI_GUARD_ARM}, {"start2", "trying", platform::HDMI_GUARD_GIVE_UP}};
+        struct Env {
+            char file[64];
+            platform::HdmiRecord read(char (&text)[64]) { snprintf(text, sizeof text, "%s", file); return platform::HDMI_RECORD_READ; }
+            bool write(const char* line) { snprintf(file, sizeof file, "%s", line); return true; }
+            bool forget() { file[0] = 0; return true; }
+            void watch(bool) {}
+            bool answers() { return true; }
+        };
+        for (const auto& s : kSteps) {
+            Env env;
+            snprintf(env.file, sizeof env.file, "%s %s", s.word, key0);
+            CHECK_EQ((int)platform::hdmiGuardPlan(platform::HDMI_RECORD_READ, env.file, "native-55").what, (int)s.what);
+            CHECK_EQ((int)platform::hdmiGuardPlan(platform::HDMI_RECORD_READ, env.file, "native").what, (int)platform::HDMI_GUARD_NONE);
+            platform::HdmiBootGuard guard;
+            guard.begin(env, "native-55");
+            char want[64];
+            snprintf(want, sizeof want, "%s %s", s.next, key0);
+            CHECK_EQ(strcmp(env.file, want), 0);
+        }
+    }
+    HdmiMode changes[10];
+    for (HdmiMode& c : changes) c = fits;
+    changes[0].hBack += 2, changes[1].vBack++, changes[2].clockKHz += 10, changes[3].hFront += 2, changes[4].hSync += 2;
+    changes[5].vFront++, changes[6].vSync++, changes[7].hSyncPositive = !fits.hSyncPositive, changes[8].vSyncPositive = !fits.vSyncPositive;
+    changes[9].hBack -= 2, changes[9].hFront += 2; // 合計は同じ
+    for (const HdmiMode& c : changes) {
+        platform::hdmiRecordKey(other, "native-55", 0x09e58b08, 1, &c);
+        CHECK_EQ(read("ok", other, key0), (int)platform::HDMI_TRIAL_NEW);
+        CHECK_EQ(read("trying", other, key0), (int)platform::HDMI_TRIAL_NEW);
+    }
+
+    // ファームウェアが、もう推奨のタイミングで出しているか
+    {
+        const auto shows = [](const HdmiMode& m) { // m を出しているときに読める値
+            platform::HdmiShown x;
+            x.pixels = m.hTotal() * m.vTotal(), x.periodNs = m.periodNs();
+            x.h1 = m.hFront << 16 | platform::kHdmiSyncBits | m.width, x.h2 = m.hBack << 16 | m.hSync;
+            x.v1 = m.vBack << 16 | m.vSync, x.v2 = m.vFront << 16 | m.height;
+            return x;
+        };
+        const auto same = [&](const platform::HdmiShown& x) { return (int)platform::hdmiSameTiming(asked, x); };
+        platform::HdmiShown x = shows(asked);
+        CHECK_EQ(same(x), (int)platform::HDMI_SAME);
+        for (uint32_t bits : {0u, 0x4000u, 0x8000u}) { // 同期の向きは比べない
+            x.h1 = (x.h1 & ~platform::kHdmiSyncBits) | bits;
+            CHECK_EQ(same(x), (int)platform::HDMI_SAME);
+        }
+        for (uint32_t ns : {20000000u, 16685333u}) { // 50Hz と、0.1% 遅い 59.94Hz
+            x = shows(asked), x.periodNs = ns;
+            CHECK_EQ(same(x), (int)platform::HDMI_DIFFERENT);
+        }
+        // 合計と周期は同じで、帰線と同期の分け方だけが違う
+        HdmiMode split[6];
+        for (HdmiMode& c : split) c = asked;
+        split[0].hFront += 8, split[0].hBack -= 8;
+        split[1].hSync += 8, split[1].hBack -= 8;
+        split[2].hFront -= 1, split[2].hSync += 1; // 1 画素だけ
+        split[3].vFront += 1, split[3].vBack -= 1;
+        split[4].vSync += 1, split[4].vBack -= 1;
+        split[5].vFront += 1, split[5].vSync -= 1;
+        for (const HdmiMode& c : split) {
+            x = shows(c);
+            CHECK(x.pixels == 2250 * 1236 && x.periodNs == asked.periodNs());
+            CHECK_EQ(same(x), (int)platform::HDMI_DIFFERENT);
+        }
+        // 読めない
+        for (uint32_t bad : {0u, 0xffffffffu}) {
+            for (uint32_t platform::HdmiShown::*field : {&platform::HdmiShown::periodNs, &platform::HdmiShown::h1, &platform::HdmiShown::h2,
+                                                         &platform::HdmiShown::v1, &platform::HdmiShown::v2}) {
+                x = shows(asked), x.*field = bad;
+                CHECK_EQ(same(x), (int)platform::HDMI_SAME_UNKNOWN);
+            }
+        }
+        x = shows(asked), x.pixels = 0;
+        CHECK_EQ(same(x), (int)platform::HDMI_SAME_UNKNOWN);
+    }
+
+    // EDID に範囲がなくてもよいのは native と native-55 だけ。固定のモードは、推奨とまったく同じでも断る
+    {
+        const auto refusal = [](platform::HdmiNative kind, const HdmiMode& m, const HdmiMode& preferred, const platform::HdmiRange& limits) {
+            const char* const why = platform::hdmiEdidRefusal(kind, m, preferred, limits);
+            if (why != nullptr) CHECK(strcmp(platform::hdmiShortReason(why), "not used.") != 0);
+            return std::string(why != nullptr ? why : "");
+        };
+        const std::string noRange = "the EDID has no range limits", notThis = "the monitor does not support this timing",
+                          negative = "negative sync is not supported";
+        HdmiMode wide;
+        CHECK(platform::hdmiParseMode("2560x1080", wide));
+        HdmiMode wide55 = wide;
+        CHECK(platform::hdmiNative55(wide55, any));
+        CHECK(refusal(platform::HDMI_NATIVE_NO, wide, wide, any) == noRange);
+        CHECK(refusal(platform::HDMI_NATIVE_NO, wide55, wide, any) == noRange);
+        CHECK(refusal(platform::HDMI_NATIVE_EXACT, wide, wide, any).empty());
+        CHECK(refusal(platform::HDMI_NATIVE_55, wide55, wide, any).empty());
+        CHECK(refusal(platform::HDMI_NATIVE_EXACT, wide, asked, any) == noRange); // 推奨と違う (読み直したら変わっていた)
+        CHECK(refusal(platform::HDMI_NATIVE_55, wide55, asked, any) == noRange);
+        platform::HdmiRange limits;
+        limits.vMin = 50, limits.vMax = 75, limits.hMin = 30, limits.hMax = 90, limits.clockMHz = 200;
+        CHECK(refusal(platform::HDMI_NATIVE_NO, wide, wide, limits).empty());
+        CHECK(refusal(platform::HDMI_NATIVE_NO, wide, asked, limits).empty());
+        limits.clockMHz = 150; // 範囲があって外れていれば、そのまま使えるのは native だけ
+        CHECK(refusal(platform::HDMI_NATIVE_NO, wide, wide, limits) == notThis);
+        CHECK(refusal(platform::HDMI_NATIVE_55, wide55, wide, limits) == notThis);
+        CHECK(refusal(platform::HDMI_NATIVE_EXACT, wide, wide, limits).empty());
+        limits.clockMHz = 200;
+        wide.vSyncPositive = wide55.vSyncPositive = false;
+        CHECK(refusal(platform::HDMI_NATIVE_NO, wide, wide, limits) == negative);
+        CHECK(refusal(platform::HDMI_NATIVE_EXACT, wide, wide, limits).empty());
+        CHECK(refusal(platform::HDMI_NATIVE_55, wide55, wide, limits).empty());
+        wide.vSyncPositive = wide55.vSyncPositive = true;
+
+        // 範囲の一部だけが書いてある。wide55 は縦 55.46Hz、横 61.0kHz、183MHz。固定のモードは、上限が 1 つでも欠けていれば断る (前の版と同じ)。
+        // native-55 は、書いてある分だけを守る。native はいつも通る
+        const struct { uint32_t vMin, vMax, hMin, hMax, clockMHz; bool fits; } kPartial[] = {
+            {60, 75, 30, 90, 0, false}, {50, 75, 30, 90, 0, true}, {50, 55, 30, 90, 0, false}, // クロックだけがない
+            {50, 75, 62, 90, 0, false}, {50, 75, 30, 60, 0, false},
+            {0, 0, 30, 90, 200, true}, {0, 0, 62, 90, 200, false}, {0, 0, 30, 90, 180, false}, // 縦だけがない
+            {50, 75, 0, 0, 200, true}, {60, 75, 0, 0, 200, false}, {50, 75, 0, 0, 180, false}, // 横だけがない
+            {50, 0, 30, 0, 200, true}, {60, 0, 30, 0, 200, false}, {50, 0, 62, 0, 200, false}, // 下限だけ
+            {0, 0, 0, 0, 200, true}, {0, 0, 0, 0, 180, false},                                 // クロックだけ
+            {75, 50, 30, 90, 0, false}, {75, 50, 30, 90, 200, false}, {50, 75, 90, 30, 200, false}, // 上限と下限が逆
+        };
+        for (const auto& t : kPartial) {
+            platform::HdmiRange part;
+            part.vMin = t.vMin, part.vMax = t.vMax, part.hMin = t.hMin, part.hMax = t.hMax, part.clockMHz = t.clockMHz;
+            CHECK(refusal(platform::HDMI_NATIVE_55, wide55, wide, part) == (t.fits ? "" : notThis));
+            CHECK(refusal(platform::HDMI_NATIVE_NO, wide55, wide, part) == (t.clockMHz == 0 ? noRange : notThis));
+            CHECK(refusal(platform::HDMI_NATIVE_EXACT, wide, wide, part).empty());
+        }
+        platform::HdmiRange top; // 下限がないだけなら、固定のモードも使える (前の版と同じ)
+        top.vMax = 75, top.hMax = 90, top.clockMHz = 200;
+        CHECK(refusal(platform::HDMI_NATIVE_NO, wide, wide, top).empty());
+    }
+
+    HdmiMode plain = asked;
+    CHECK(platform::hdmiSlowTo55(plain, asked.vTotal()) && plain.clockKHz == 154228 && plain.vBack == asked.vBack);
+    // 記録は native と native-55 で別 (片方が映っても、もう片方は確かめからやり直す)
+    CHECK_EQ((int)platform::hdmiTrialState(platform::HDMI_RECORD_READ, "ok native 09e58b08\n", "native-55 09e58b08"), (int)platform::HDMI_TRIAL_NEW);
+    CHECK_EQ((int)platform::hdmiTrialState(platform::HDMI_RECORD_READ, "trying native-55 09e58b08\n", "native 09e58b08"), (int)platform::HDMI_TRIAL_NEW);
+    CHECK_EQ((int)platform::hdmiGuardPlan(platform::HDMI_RECORD_READ, "ok native-55 09e58b08\n", "native").what, (int)platform::HDMI_GUARD_NONE);
+    platform::HdmiNote note;
+    note.notUsed(0, 0, "No EDID"); // 大きさが分かる前
+    CHECK_EQ(strcmp(note.text, "hdmi_mode=\nnative\nNo EDID\nSee log"), 0);
+    note.native = "native-55";
+    note.notUsed(0, 0, "No EDID");
+    CHECK_EQ(strcmp(note.text, "hdmi_mode=\nnative-55\nNo EDID\nSee log"), 0);
+    note.notUsed(1920, 1200, "Failed"); // 大きさが分かれば、名前は書かない
+    CHECK_EQ(strcmp(note.text, "hdmi_mode=\n1920x1200\nFailed\nSee log"), 0);
+}
+
 static platform::HdmiTrial trialOf(const char* text, const char* name) {
     return platform::hdmiTrialState(platform::HDMI_RECORD_READ, text, name);
 }
@@ -751,6 +1097,7 @@ int main() {
     CHECK(within(m.periodNs(), 20000000, 100));
     CHECK(m.clockKHz <= 340000);
     test4K();
+    testNative();
 
     static const char* const kBad[] = {"", "off", "2560x1081", "2560x10801", "2560x108", "1920,88,44,148,1080,4,5,36",
                                        "1920,88,44,148,1080,4,5,36,148500,1", "1920,0,44,148,1080,4,5,36,148500",

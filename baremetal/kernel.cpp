@@ -1,11 +1,15 @@
 #include "kernel.h"
 
 #include "fuk_usb.h"
+#include "usb_hid.h"
 #include "usb_midi_out.h"
 #include "platform/display_select.h"
 #include "platform/dma_refill.h"
 #include "platform/net_files.h"
 
+#if RASPPI == 5
+#include <circle/usb/usbmouse.h> // g_pPix68kPtpHandler (#797)
+#endif
 #include <circle/bcmpropertytags.h>
 #include <circle/devicetreeblob.h>
 #include <circle/machineinfo.h>
@@ -112,6 +116,12 @@ boolean CKernel::Initialize() {
     SetPixelOrderBgr();
     if (!m_Serial.Initialize(115200)) return FALSE;
     // ログは UART に出し、画面にも出す
+#if RASPPI <= 3
+    m_Tee.WaitWithInterrupts(&m_Serial); // USB のキーやゲームパッドのレポートを取りこぼさないように (#830)
+#elif RASPPI == 5
+    const TMachineModel model = CMachineInfo::Get()->GetMachineModel();
+    if (model == MachineModelCM5 || model == MachineModelCM5Lite) m_Tee.WaitWithInterrupts(&m_Serial);
+#endif
     if (!m_Logger.Initialize(&m_Tee)) return FALSE;
     if (!m_Interrupt.Initialize()) return FALSE;
     if (!m_Timer.Initialize()) return FALSE;
@@ -178,6 +188,16 @@ void CKernel::ScanUsb(bool serviceMachine) {
     // DualShock 4 のタッチパッドを、Circle がマウスにしないようにする: DualSense や Bluetooth と同じに、pix68k で扱う
     // (UpdatePadTouch())。mouse1 を取られて、USB マウスが使えなくなることもなくなる
     CUSBGamePadPS4Device::DisableTouchpad();
+#if RASPPI == 5
+    // USB のタッチパッド (#797)。cmdline.txt の pix68k_touchpad=touchpad は、機器にマウスの形へ切り替えるように頼まず、指の位置から
+    // pix68k がマウスの動きを作る。pix68k_touchpad_speed= は、そのときの速さ (%)
+    m_PtpMouse.setSpeed((int)m_Options.GetAppOptionDecimal("pix68k_touchpad_speed", 100));
+    g_nPix68kPtpMode = strcmp(m_Options.GetAppOptionString("pix68k_touchpad", "mouse"), "touchpad") == 0 ? 3 : 0;
+    g_pPix68kPtpHandler = &CKernel::PtpReportHandler;
+#endif
+    // 音量のキー (Consumer Control。#805)。USB の割り込みから呼ばれる
+    static_assert(MaxKeyboards + usb_hid::MAX_INTERFACES <= platform::VolumeKeyState::SOURCES, "VolumeKeyState::SOURCES");
+    usb_hid::Install([](int index, u8 down) { s_pThis->m_VolumeKeys.set(MaxKeyboards + index, down); });
     auto scan = [this] {
         m_UsbOk = m_USBHCI.Initialize();
         if (!m_UsbOk) m_Logger.Write(FromKernel, LogError, "USB: initialize failed");
@@ -1108,6 +1128,69 @@ void CKernel::ListBootDrive() {
     m_Logger.Write(FromKernel, LogNotice, "pix68k/hello.txt: %s", buf);
 }
 
+#if RASPPI == 5
+// CM5 の USB 2.0 の口 (DWC2) を始めてから 5、20、60 秒後に、その様子を /pix68k/dwc2.txt に書き足す (#797、試験用。cmdline.txt で
+// pix68k_dwc2=log か pix68k_dwc2=秒 を指定したときだけ。ふだんは GetPix68kReport() が 0 を返す)。
+// ネットワークからログを取れないときに、次の起動で取り出すため。割り込みの数とかかった時間、マウスのレポート、
+// USB のログの行、ネットワークがつながっているかだけを書き、アドレスや SSID は書かない
+void CKernel::SaveDwc2Report() {
+    static unsigned saved = 0;
+    static u64 pos = 0; // m_LogRing の、書き終えた位置
+    if (m_BootDrive == nullptr || !m_UsbOk || saved >= 3) return;
+    CString report;
+    const unsigned count = m_USBHCI.GetPix68kReport(&report);
+    if (count == saved) return;
+    const bool first = saved == 0;
+    saved = count;
+    MakeBootDir();
+    CString path;
+    path.Format("%s/pix68k/dwc2.txt", m_BootDrive);
+    static const unsigned kMax = 128 * 1024; // これより大きくなっていれば書き直す
+    if (!CanWriteNewFile(path, kMax)) return;
+    FIL f;
+    if (f_open(&f, path, FA_WRITE | FA_OPEN_APPEND) != FR_OK) return;
+    if (f_size(&f) > kMax / 2) {
+        f_lseek(&f, 0);
+        f_truncate(&f);
+    }
+    UINT written;
+    CString text;
+    if (first) text.Append("==== version " PIX68K_VERSION ", commit " PIX68K_COMMIT "\n");
+    CString line;
+    line.Format("---- %u s after the boot, network %s\n", m_Timer.GetUptime(),
+                m_pHostNet == nullptr ? "off" : m_pHostNet->IPv4() != 0 ? "up" : "down");
+    text.Append(line);
+    text.Append(report);
+    f_write(&f, (const char*)text, (UINT)text.GetLength(), &written);
+    // ログのうち、USB の行と、X68000 の速さの行だけ
+    static const char* const kKeep[] = {" dwhci: ", " usbhub: ", " usbdev", " umouse: ", " ukbd: ", " usb: ", " usbhid: ",
+                                        " mouse", " speed: "};
+    static char buf[1024], row[256];
+    static unsigned len = 0; // リングの終わりで切れた行は、次に呼ばれたときに続ける
+    u64 lost = 0;
+    unsigned kept = 0;
+    for (unsigned n; kept < 24 * 1024 && (n = m_LogRing.ReadFrom(pos, buf, sizeof buf, lost)) != 0;) {
+        for (unsigned i = 0; i < n; i++) {
+            if (buf[i] != '\n') {
+                if (len < sizeof row - 2) row[len++] = buf[i];
+                continue;
+            }
+            row[len] = 0;
+            bool keep = false;
+            for (const char* k : kKeep)
+                if (strstr(row, k) != nullptr) keep = true;
+            row[len++] = '\n';
+            if (keep) {
+                f_write(&f, row, len, &written);
+                kept += len;
+            }
+            len = 0;
+        }
+    }
+    f_close(&f);
+}
+#endif
+
 // deploy_pi.sh から起動されたとき: ログを boot パーティションの /pix68k/log.txt に書く (このあと再起動する)。
 // timeUp は決めた秒数がたったとき (false は Ctrl + Alt + Delete のとき)
 void CKernel::FinishDeploy(bool timeUp) {
@@ -1504,7 +1587,7 @@ TShutdownMode CKernel::Run() {
     }
 
 #if RASPPI >= 5
-    SetupHdmiMode(m_Options.GetAppOptionString("pix68k_hdmi_mode", nullptr), false);
+    SetupHdmiTest(false);
 #endif
 
     LogBootTime(BootKernel, "kernel started");
@@ -1512,6 +1595,9 @@ TShutdownMode CKernel::Run() {
     LogBootTime(BootMounted, "boot drive mounted");
     StartEventStream();
     FinishBootDrive();
+#if RASPPI >= 5
+    SetupHdmiTest(true);
+#endif
     ListBootDrive();
     if (StartMachine()) {
         const TShutdownMode mode = RunMachine();
@@ -1590,8 +1676,124 @@ TShutdownMode CKernel::RunM0() {
     return ShutdownHalt;
 }
 
+// USB の割り込みの中で覚えたキー、マウス、ゲームパッドの動きを、ログに書く。割り込みの中で書くと、UART の待ち (1 行 5ms ほど) で
+// ほかの USB の処理が遅れる (#797)。文言は tools/qemu_smoke.sh が読む
+void CKernel::WriteInputLog() {
+    platform::InputLogEntry e;
+    while (m_InputLog.pop(e)) {
+        if (e.kind == platform::InputLogEntry::KEY) {
+            CString msg;
+            msg.Format("key: mod=%02X", (unsigned)e.mods);
+            for (const uint8_t key : e.keys) {
+                if (key == 0) continue;
+                CString k;
+                k.Format(" %02X", (unsigned)key);
+                msg.Append(k);
+            }
+            m_Logger.Write(FromKernel, LogNotice, "%s (keyboard %u)", (const char*)msg, (unsigned)e.slot);
+        } else if (e.kind == platform::InputLogEntry::PAD_DROPPED) {
+            m_Logger.Write(FromKernel, LogNotice, "CYBER STICK %u: report dropped (buttons=%X hat=%d, %u so far)", (unsigned)e.slot,
+                           e.buttons, e.hat, e.count);
+        } else if (e.hat != platform::InputLogEntry::NO_HAT) {
+            m_Logger.Write(FromKernel, LogNotice, "gamepad %u: buttons=%X hat=%d", (unsigned)e.slot, e.buttons, e.hat);
+        } else {
+            m_Logger.Write(FromKernel, LogNotice, "gamepad %u: buttons=%X", (unsigned)e.slot, e.buttons);
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        auto& log = m_PadComboLog[i];
+        if (!__atomic_load_n(&log.pending, __ATOMIC_ACQUIRE)) continue;
+        m_Logger.Write(FromKernel, LogNotice, "gamepad %d: %s%s", i + 1, log.text, log.refused ? " (menu open or saving)" : "");
+        __atomic_store_n(&log.pending, false, __ATOMIC_RELEASE);
+    }
+    const unsigned dropped = m_InputLog.dropped();
+    if (dropped != m_InputLogDropped) {
+        m_Logger.Write(FromKernel, LogNotice, "input log: %u lines dropped", dropped - m_InputLogDropped);
+        m_InputLogDropped = dropped;
+    }
+    if (m_MouseLog.pending()) {
+        platform::MouseLog::Line line;
+        EnterCritical();
+        const bool taken = m_MouseLog.take(line, CTimer::GetClockTicks64(), CLOCKHZ);
+        LeaveCritical();
+        if (taken)
+            m_Logger.Write(FromKernel, LogNotice, "mouse: buttons=%X dx=%d dy=%d wheel=%d", line.buttons, line.dx, line.dy, line.wheel);
+    }
+}
+
+#if RASPPI == 5
+// CM5 の USB 2.0 の口の先のキーボードで、レポートが抜けたか抜けたかもしれないとき (CDWHCIDevice が装置ごとに数える)、いまの状態を
+// GET_REPORT で読む (#797。いつ読むかは platform/key_reread.h)。コア 0 の主ループから呼ぶ。1 回に 1 台まで
+void CKernel::RereadKeyboards() {
+    using platform::KeyReread;
+    for (int s = 0; s < MaxKeyboards; s++) {
+        CUSBKeyboardDevice* kb = m_pKeyboard[s];
+        if (kb == nullptr || !kb->GetHost()->IsDWHCI()) continue;
+        const TPix68kDeviceState& state = kb->GetDevice()->m_Pix68kState;
+        EnterCritical();
+        const unsigned lost = state.nLost, suspect = state.nMaybeLost;
+        const bool held = m_KeyMerge.any(s);
+        const u32 reports = m_KeyReports[s];
+        LeaveCritical();
+        KeyReread& reread = m_KeyReread[s];
+        const KeyReread::Action action = reread.update(lost, suspect, reports, held, CTimer::GetClockTicks64(), CLOCKHZ);
+        KeyReread::Result result = action == KeyReread::RELEASE ? KeyReread::LET_GO : KeyReread::IGNORE;
+        alignas(128) u8 report[128] = {}; // DMA のバッファ
+        bool ok = false, changed = false;
+        if (action == KeyReread::READ) {
+            constexpr u16 INPUT = 1; // HID 1.11 の 7.2.1
+            constexpr int SIZE = 8;  // ブートプロトコルのキーボードのレポート (HID 1.11 の付録 B)
+            // 答えなければ 0.5 秒で取り消しを始める (止まるまで最大 0.1 秒ほど。ふつうは数 ms で終わる)。その間、主ループが止まる
+            u64& deadline = kb->GetDevice()->m_Pix68kState.nControlDeadline;
+            deadline = CTimer::GetClockTicks64() + CLOCKHZ / 2;
+            // レポートプロトコルにしたキーボード (#805) で Report ID があれば、先頭の 1 バイトが ID になる
+            const u8 id = usb_hid::KeyboardReportId(kb);
+            const int size = SIZE + (id != 0);
+            ok = kb->GetHost()->ControlMessage(kb->GetEndpoint0(), REQUEST_IN | REQUEST_CLASS | REQUEST_TO_INTERFACE, GET_REPORT,
+                                               INPUT << 8 | id, kb->GetInterfaceNumber(), report, size) == size &&
+                 (id == 0 || report[0] == id);
+            if (id != 0) memmove(report, report + 1, SIZE);
+            deadline = 0;
+        }
+        if (action != KeyReread::NONE) {
+            EnterCritical();
+            // 読んでいる間にレポートが届いていれば、そちらのほうが新しいかもしれないので使わない
+            const bool unchanged = m_KeyReports[s] == reports;
+            if (action == KeyReread::READ)
+                result = reread.done(ok, held && platform::sameHeldKeys(report, m_KeyLast[s][0], m_KeyLast[s] + 2), unchanged);
+            if (result == KeyReread::LET_GO) memset(report, 0, sizeof report);
+            if (result != KeyReread::IGNORE && unchanged) {
+                changed = held && !(report[0] | report[2] | report[3] | report[4] | report[5] | report[6] | report[7]);
+                memcpy(m_KeyLast[s], report, sizeof m_KeyLast[s]);
+                KeyReport(s, report[0], report + 2);
+            }
+            LeaveCritical();
+        }
+        if (reread.trust() != m_KeyTrustLogged[s]) {
+            m_KeyTrustLogged[s] = reread.trust();
+            m_Logger.Write(FromKernel, LogNotice, "keyboard %d: GET_REPORT %s", s + 1,
+                           reread.trust() == KeyReread::TRUSTED ? "returns the keys held, used if a report may be lost"
+                                                                : "does not return the keys held, not used");
+        }
+        if (action == KeyReread::READ && reread.resting() != 0)
+            m_Logger.Write(FromKernel, LogNotice, "keyboard %d: GET_REPORT fails, tried again after %u s", s + 1, reread.resting());
+        if (action == KeyReread::NONE) continue;
+        // 抜けたか、抜けたかもしれないときに、読み直した結果を使ったか。同じ行を毎秒は書かない
+        if (result == KeyReread::IGNORE || (result == KeyReread::APPLY && !changed && m_KeyRereadLogged[s])) return;
+        m_KeyRereadLogged[s] = true;
+        m_Logger.Write(FromKernel, LogNotice, "keyboard %d: a report may be lost (%u, %u); %s%s", s + 1, lost, suspect,
+                       result == KeyReread::APPLY ? "read again" : "cannot read it", changed ? ", keys released" : "");
+        return;
+    }
+}
+#endif
+
 void CKernel::UpdateUsbDevices() {
+    WriteInputLog();
     if (!m_UsbOk) return;
+#if RASPPI == 5
+    RereadKeyboards();
+#endif
     // FinishBootDrive() が USB メモリを待つ間に処理した分 (m_UsbDevicesPending) も、ここで装置を登録する
     const bool changed = m_USBHCI.UpdatePlugAndPlay();
     if (!changed && !m_UsbDevicesPending) return;
@@ -1628,13 +1830,28 @@ void CKernel::UpdateUsbDevices() {
         kb->RegisterKeyStatusHandlerRaw(KeyStatusHandlerRaw, FALSE, (void*)(uintptr)(slot + 1));
         LeaveCritical();
     }
-    if (m_pMouse == nullptr) {
-        m_pMouse = (CMouseDevice*)m_DeviceNameService.GetDevice("mouse1", FALSE);
-        if (m_pMouse != nullptr) {
-            m_pMouse->RegisterRemovedHandler(MouseRemovedHandler);
-            m_pMouse->RegisterStatusHandler(MouseStatusHandler);
-            m_Logger.Write(FromKernel, LogNotice, "mouse attached");
+    // マウス: mouse1 から mouse8 のうち、まだ使っていないものを空いている枠に入れる (4 台まで)。Argon ONE UP では、内蔵の
+    // キーボードの機器 2 つがどちらもマウスの口を持つので、外付けの USB マウスは mouse3 になる (#797)
+    for (unsigned n = 1; n <= 8; n++) {
+        CString name;
+        name.Format("mouse%u", n);
+        CMouseDevice* mouse = (CMouseDevice*)m_DeviceNameService.GetDevice(name, FALSE);
+        if (mouse == nullptr) continue;
+        int slot = -1;
+        bool used = false;
+        for (int s = 0; s < MaxMice; s++) {
+            if (m_pMouse[s] == mouse) used = true;
+            if (slot < 0 && m_pMouse[s] == nullptr) slot = s;
         }
+        if (used) continue;
+        if (slot < 0) break;
+        m_pMouse[slot] = mouse;
+        mouse->RegisterRemovedHandler(MouseRemovedHandler, (void*)(uintptr)(slot + 1));
+        // ハンドラの関数と引数は別々に書かれるので、割り込みを止めて登録する (キーボードと同じ)
+        EnterCritical();
+        mouse->RegisterStatusHandler(MouseStatusHandler, (void*)(uintptr)(slot + 1));
+        LeaveCritical();
+        m_Logger.Write(FromKernel, LogNotice, "mouse attached (%s)", (const char*)name);
     }
     // ゲームパッド: upad1 から upad4 のうち、まだ使っていないものを空いている枠 (ジョイスティック 1、2) に入れる
     for (unsigned n = 1; n <= 4; n++) {
@@ -1755,6 +1972,13 @@ void CKernel::SetupKeyLayout(int slot, const char* name) {
     EnterCritical();
     m_KeyRemap[slot].setLayout(layout);
     m_KeyMerge.clear(slot);
+#if RASPPI == 5
+    m_KeyRereadLogged[slot] = false;
+    m_KeyTrustLogged[slot] = platform::KeyReread::UNKNOWN;
+    memset(m_KeyLast[slot], 0, sizeof m_KeyLast[slot]);
+    if (dev != nullptr) // 試験用の出力を出すときは、読み直せるキーボードかを、つないだときに 1 回確かめる
+        m_KeyReread[slot].reset(dev->m_Pix68kState.nLost, dev->m_Pix68kState.nMaybeLost, g_bPix68kUSBLog);
+#endif
     LeaveCritical();
     m_Leds[slot].reset();
     m_KbdZuiki[slot] = platform::isZuikiKeyboard((uint16_t)vid, (uint16_t)pid);
@@ -1852,20 +2076,21 @@ void CKernel::PadAddressRemovedHandler(CDevice* device, void*) {
 void CKernel::KeyStatusHandlerRaw(unsigned char modifiers, const unsigned char rawKeys[6], void* arg) {
     const int slot = (int)(uintptr)arg - 1;
     if (slot < 0 || slot >= MaxKeyboards) return;
+#if RASPPI == 5
+    s_pThis->m_KeyReports[slot] = s_pThis->m_KeyReports[slot] + 1;
+    s_pThis->m_KeyLast[slot][0] = modifiers;
+    memcpy(s_pThis->m_KeyLast[slot] + 2, rawKeys, 6);
+#endif
     s_pThis->KeyReport(slot, modifiers, rawKeys);
     if (s_pThis->m_pEmulator != nullptr) return;
     // 前と同じ内容のレポートでは出さない
     if (!s_pThis->m_KeyLog[slot].changed(modifiers, rawKeys)) return;
-    CString msg;
-    msg.Format("key: mod=%02X", (unsigned)modifiers);
-    for (unsigned i = 0; i < 6; i++) {
-        if (rawKeys[i] != 0) {
-            CString k;
-            k.Format(" %02X", (unsigned)rawKeys[i]);
-            msg.Append(k);
-        }
-    }
-    s_pThis->m_Logger.Write(FromKernel, LogNotice, "%s (keyboard %d)", (const char*)msg, slot + 1);
+    platform::InputLogEntry e;
+    e.kind = platform::InputLogEntry::KEY;
+    e.slot = (uint8_t)(slot + 1);
+    e.mods = modifiers;
+    memcpy(e.keys, rawKeys, sizeof e.keys);
+    s_pThis->m_InputLog.push(e);
 }
 
 // キーボードを外した。そのキーボードで押していたキーだけを離したことにする (ほかのキーボードで押しているキーはそのまま)
@@ -1882,6 +2107,7 @@ void CKernel::KeyboardRemovedHandler(CDevice* device, void* context) {
     k->m_KeyLog[slot].reset();
     k->m_KeyRemap[slot].reset(); // 押していたキーの置き換え先と Num Lock の状態を忘れる
     k->m_KeyMerge.clear(slot);
+    k->m_VolumeKeys.set(slot, 0);
     k->DispatchKeys();
     LeaveCritical();
 }
@@ -1889,32 +2115,83 @@ void CKernel::KeyboardRemovedHandler(CDevice* device, void* context) {
 // USB マウス (USB の割り込み)。X68000 を動かしていれば、移動量とボタンをコア 1 に送る
 // (Circle のボタンのビット: bit0 左、bit1 右、bit2 中。InputSink::MOUSE_* と同じ)。
 // キューが満杯で送れなかった分は m_Mouse が溜めていて、コア 0 の主ループで送り直す
-void CKernel::MouseStatusHandler(unsigned buttons, int dx, int dy, int wheel) {
+void CKernel::MouseStatusHandler(unsigned buttons, int dx, int dy, int wheel, void* arg) {
+    const int slot = (int)(uintptr)arg - 1;
+    if (slot < 0 || slot >= MaxMice || s_pThis->m_pMouse[slot] == nullptr) return; // 外している途中なら使わない
+    // 何台かあれば、押しているボタンを合わせる
+    s_pThis->m_MouseHeld[slot] = (u8)(buttons & 7);
+    buttons = 0;
+    for (u8 b : s_pThis->m_MouseHeld) buttons |= b;
     if (s_pThis->m_pEmulator != nullptr) {
         const bool toMenu = s_pThis->InputToMenu() || s_pThis->m_MouseClosing;
-        const u8 send = s_pThis->m_MouseMask.report((u8)(buttons & 7), toMenu);
+        const u8 send = s_pThis->m_MouseMask.report((u8)buttons, toMenu);
         if (toMenu) return; // 設定メニューかミキサーを開いている間と、入力を捨て始めるところでは送らない
         Emulator* emu = s_pThis->m_pEmulator;
         s_pThis->m_Mouse.report(dx, dy, s_pThis->m_MouseButtons.set(platform::MouseButtons::USB, send),
                                 [emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
         return;
     }
-    s_pThis->m_Logger.Write(FromKernel, LogNotice, "mouse: buttons=%X dx=%d dy=%d wheel=%d", buttons, dx, dy, wheel);
+    s_pThis->m_MouseLog.push(buttons, dx, dy, wheel);
 }
 
-void CKernel::MouseRemovedHandler(CDevice*, void*) {
+void CKernel::MouseRemovedHandler(CDevice* device, void* context) {
+    const int slot = (int)(uintptr)context - 1;
+    if (slot < 0 || slot >= MaxMice || s_pThis->m_pMouse[slot] != (CMouseDevice*)device) return;
     s_pThis->m_Logger.Write(FromKernel, LogNotice, "mouse removed");
+    // 枠を空けてから送り終えるまで、USB の割り込みを止める (ほかのマウスの入力と入れ違わないように。キューの書き手も 1 つになる)
+    EnterCritical();
+    s_pThis->m_pMouse[slot] = nullptr; // このあと届いた入力は使わない
+    s_pThis->m_MouseHeld[slot] = 0;
     if (s_pThis->m_pEmulator != nullptr) {
-        // 押したままのボタンを離す (キューの書き手を 1 つにするため、USB の割り込みを止めて送る)
+        // 外したマウスで押したままのボタンを離す。ほかのマウスで押しているボタンは、そのまま
+        u8 buttons = 0;
+        for (u8 b : s_pThis->m_MouseHeld) buttons |= b;
+        const u8 send = s_pThis->m_MouseMask.report(buttons, s_pThis->InputToMenu() || s_pThis->m_MouseClosing);
         Emulator* emu = s_pThis->m_pEmulator;
-        EnterCritical();
-        s_pThis->m_MouseMask.reset();
-        s_pThis->m_Mouse.report(0, 0, s_pThis->m_MouseButtons.set(platform::MouseButtons::USB, 0),
+        s_pThis->m_Mouse.report(0, 0, s_pThis->m_MouseButtons.set(platform::MouseButtons::USB, send),
                                 [emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
-        LeaveCritical();
+#if RASPPI == 5
+        if (s_pThis->m_PtpDevice == (CMouseDevice*)device) { // ほかのマウスを外しても、使っているタッチパッドは止めない
+            s_pThis->m_TouchPacer.disconnect(platform::TouchMousePacer::USB_PAD);
+            s_pThis->PumpTouchMouse();
+        }
+#endif
     }
-    s_pThis->m_pMouse = nullptr;
+#if RASPPI == 5
+    if (s_pThis->m_PtpDevice == (CMouseDevice*)device) {
+        s_pThis->m_PtpMouse.reset();
+        s_pThis->m_PtpDevice = nullptr;
+    }
+#endif
+    LeaveCritical();
 }
+
+#if RASPPI == 5
+// USB のタッチパッドが絶対の座標で送ってきたレポート (USB の割り込み。tools/circle_dwc2.patch の usbmouse.cpp から。#797)
+void CKernel::PtpReportHandler(CMouseDevice* device, const platform::PtpLayout& layout, const u8* report, unsigned size) {
+    CKernel* k = s_pThis;
+    // 枠に入れていないもの (5 台目から) は使わない。外したときに、押したままのボタンを離せないため
+    bool known = false;
+    for (int s = 0; s < MaxMice; s++) known |= k->m_pMouse[s] == device;
+    if (!known) return;
+    if (k->m_PtpDevice != device) { // 別のタッチパッドに触れた。前のものの指の位置と比べず、押したままなら離す
+        if (k->m_PtpDevice != nullptr) k->m_TouchPacer.disconnect(platform::TouchMousePacer::USB_PAD);
+        k->m_PtpMouse.reset();
+        k->m_PtpDevice = device;
+    }
+    const bool blocked = k->m_pEmulator == nullptr || k->InputToMenu() || k->m_MouseClosing || k->m_pEmulator->discardingInput();
+    const unsigned ms = (unsigned)(CTimer::GetClockTicks64() / (CLOCKHZ / 1000));
+    const platform::PtpMouse::Result r = k->m_PtpMouse.report(layout, report, size, ms, blocked);
+    if (blocked) return;
+    constexpr int pad = platform::TouchMousePacer::USB_PAD;
+    k->m_TouchPacer.take(pad, r.move, blocked);
+    if (r.tap != 0) {
+        k->m_TouchPacer.add(pad, 0, 0, r.tap);
+        k->m_TouchPacer.add(pad, 0, 0, 0);
+    }
+    k->PumpTouchMouse();
+}
+#endif
 
 // USB ゲームパッド (USB の割り込み)。X68000 を動かしていればジョイスティックのビットに直してコア 1 に送り、
 // 動かしていなければボタンが変わったときだけログに出す (アナログ軸は値が細かく揺れるので出さない)
@@ -1938,7 +2215,7 @@ void CKernel::GamePadStatusHandler(unsigned index, const TGamePadState* state) {
 void CKernel::UpdatePadTouch(int slot, const platform::Ds4State& state) {
     // X68000 を動かす前と、設定メニューやミキサーを開いている間と、FUK の読み出しなどで入力を捨てている間は動かさない
     const bool blocked = m_pEmulator == nullptr || InputToMenu() || m_MouseClosing || m_pEmulator->discardingInput();
-    const bool cyber = m_Settings.joy[slot] != 0;
+    const bool cyber = m_Settings.joy[slot] == platform::JOY_CYBER;
     platform::sonyTouchThrottle(m_CyberTouch[slot], state, blocked || !cyber);
     const platform::PadMap* map = m_PadMap[slot];
     const bool click = (state.buttons & platform::DS4_TOUCHPAD) != 0 && !(map != nullptr && platform::padMapUsesTouchClick(*map, state.kind));
@@ -1988,7 +2265,12 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     if (k->m_PadLog && (state->buttons != k->m_LastPadButtons[slot] || rawHat != k->m_LastPadHat[slot])) {
         k->m_LastPadButtons[slot] = state->buttons;
         k->m_LastPadHat[slot] = rawHat;
-        k->m_Logger.Write(FromKernel, LogNotice, "gamepad %d: buttons=%X hat=%d", slot + 1, state->buttons, rawHat);
+        platform::InputLogEntry e;
+        e.kind = platform::InputLogEntry::PAD;
+        e.slot = (uint8_t)(slot + 1);
+        e.buttons = state->buttons;
+        e.hat = rawHat;
+        k->m_InputLog.push(e);
     }
     // USB の CYBER STICK (#591) がまれに送る、中身の違うレポートは捨てる (platform::cyberUsbReportValid())
     if (k->m_PadCyberUsb[slot] && !platform::cyberUsbReportValid(state->buttons, rawHat < 0 ? 8 : rawHat)) {
@@ -1997,8 +2279,13 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
         k->m_CyberUsbDropped[slot]++;
         if (now - k->m_CyberUsbDropLogTicks[slot] >= 5 * CLOCKHZ) {
             k->m_CyberUsbDropLogTicks[slot] = now;
-            k->m_Logger.Write(FromKernel, LogNotice, "CYBER STICK %d: report dropped (buttons=%X hat=%d, %u so far)", slot + 1,
-                              state->buttons, rawHat, k->m_CyberUsbDropped[slot]);
+            platform::InputLogEntry e;
+            e.kind = platform::InputLogEntry::PAD_DROPPED;
+            e.slot = (uint8_t)(slot + 1);
+            e.buttons = state->buttons;
+            e.hat = rawHat;
+            e.count = k->m_CyberUsbDropped[slot];
+            k->m_InputLog.push(e);
         }
         return;
     }
@@ -2024,7 +2311,7 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     // USB の CYBER STICK (#591) は、pads.txt の割り当てがあっても、軸とボタンをそのまま渡す。
     // USB の DualSense (#737) は Circle が配置を知らないが、軸の並びが分かっているので使える (m_PadSticks)
     k->m_CyberEligible[slot] =
-        k->m_Settings.joy[slot] && ((k->m_PadSticks[slot] && map == nullptr) || k->m_PadCyberUsb[slot]);
+        k->m_Settings.joy[slot] == platform::JOY_CYBER && ((k->m_PadSticks[slot] && map == nullptr) || k->m_PadCyberUsb[slot]);
     // タッチパッドを押し込むと、スロットルを中央に戻す (Circle の GamePadButtonTouchpad)。押し込んだ瞬間だけ
     // 見る: 設定メニューやミキサーを開いている間や、入力を捨てている間に押し込んだまま戻ってきても、中央に戻さない
     {
@@ -2044,6 +2331,7 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
         in = platform::cyberUsbPadInput(CyberUsbReportOf(raw, hat0));
     } else {
         in.known = k->m_PadKnown[slot] || layout != nullptr;
+        in.eastA = k->m_PadNintendo[slot];
         in.sony = k->m_PadSony[slot]; // ○ が決定 (トリガ A)、× が戻る (トリガ B)
         in.buttons = platform::padButtonsByPosition(platform::standardPadButtons(layout, raw.buttons, hat0), k->m_PadNintendo[slot]);
         in.nhats = raw.nhats;
@@ -2063,10 +2351,13 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     const bool comboOk = k->m_pEmulator != nullptr && !k->InputToMenu();
     const bool reset = platform::padResetAccepted(combo, k->m_pEmulator != nullptr, k->InputToMenu(), k->m_PadSaveActive);
     if (combo != platform::PadResetCombo::NONE && k->m_pEmulator != nullptr) {
-        char text[96];
-        platform::MenuText t(text, sizeof text);
-        k->m_PadReset[slot].describe(combo, t);
-        k->m_Logger.Write(FromKernel, LogNotice, "gamepad %d: %s%s", slot + 1, text, comboOk || reset ? "" : " (menu open or saving)");
+        auto& log = k->m_PadComboLog[slot];
+        if (!__atomic_load_n(&log.pending, __ATOMIC_ACQUIRE)) {
+            platform::MenuText t(log.text, sizeof log.text);
+            k->m_PadReset[slot].describe(combo, t);
+            log.refused = !comboOk && !reset;
+            __atomic_store_n(&log.pending, true, __ATOMIC_RELEASE);
+        }
     }
     if (comboOk && combo == platform::PadResetCombo::UNCLEAR) k->m_PadComboHint = true; // 案内は主ループが出す
     if (reset) __atomic_store_n(&k->m_PadResetRequested, true, __ATOMIC_RELEASE);
@@ -2077,9 +2368,14 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     // (押したまま X68000 が動き出しても、離して押し直すまでは開かない)
     u8 out = 0, events[platform::PadMenuInput::MAX_EVENTS];
     int nEvents = 0;
+    // 6 ボタンのコントローラーにしたポートでは、X68000 に送るビットだけを替える (メニューの操作は同じ)
+    if (combo != platform::PadResetCombo::NONE) k->m_PadMenu[slot].comboPressed();
+    const bool sixPort = platform::joySixButton(k->m_Settings.joy[slot]);
+    const uint16_t six = platform::sixButtonBits(in);
+    uint16_t sixOut = 0;
     const platform::PadMenuInput::Result r =
         k->m_PadMenu[slot].update(in.known, in.buttons, bits, k->m_pEmulator == nullptr || k->InputToMenu(), out, events,
-                                  nEvents);
+                                  nEvents, sixPort ? &six : nullptr, &sixOut);
     if (k->m_pEmulator == nullptr) k->m_PadMenu[slot].forgetHeld(); // 設定メニューの繰り返しには使わない
     if (comboOk && combo == platform::PadResetCombo::SAVE) {
         // 主ループ (ServicePadSave()) がコア 1 を止めて保存する。メニューを開くときと同じく、押しているものを離したことにする
@@ -2116,8 +2412,14 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
             for (int i = 0; i < nEvents; i++) k->PushMenuKey(events[i]);
             return;
         case platform::PadMenuInput::PASS:
-            k->m_PadWant[slot] = out;
-            k->m_PadTurbo[slot] = platform::joystickTurboBits(in);
+            if (sixPort) {
+                uint16_t turbo = 0; // 位置ごとに送るボタンと、そのうちの連射 (joy1_map= / joy2_map=)
+                k->m_PadWant[slot] = k->m_SixMap[slot].apply(sixOut, turbo);
+                k->m_PadTurbo[slot] = turbo;
+            } else {
+                k->m_PadWant[slot] = out;
+                k->m_PadTurbo[slot] = platform::joystickTurboBits(in);
+            }
             k->SendGamePad(slot);
             // サイバースティックにしたポート (joy1= / joy2=): Circle が配置を知っているゲームパッドの軸とボタンをそのまま渡す
             k->m_CyberLive[slot] = k->m_CyberEligible[slot];
@@ -2133,7 +2435,12 @@ void CKernel::HandlePadState(int slot, unsigned index, const TGamePadState* stat
     }
     if (k->m_PadLog || state->buttons == k->m_LastPadButtons[slot]) return;
     k->m_LastPadButtons[slot] = state->buttons;
-    k->m_Logger.Write(FromKernel, LogNotice, "gamepad %u: buttons=%X", index, state->buttons);
+    platform::InputLogEntry e;
+    e.kind = platform::InputLogEntry::PAD;
+    e.slot = (uint8_t)index;
+    e.buttons = state->buttons;
+    e.hat = platform::InputLogEntry::NO_HAT;
+    k->m_InputLog.push(e);
 }
 
 int CKernel::CyberUsbThrottle(int slot) const {

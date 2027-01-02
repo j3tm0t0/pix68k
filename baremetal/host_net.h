@@ -161,6 +161,7 @@ public:
     // 音を鳴らしたまま変えるミキサー (platform/mixer_web.h。#364)。X68000 がまだ動いていなければ false
     virtual bool netMixerJson(char* out, unsigned size) = 0;
     virtual bool netMixerSet(int group, int dB) = 0;
+    virtual const char* netOutputSet(const platform::MixerWebRequest& r) = 0; // 出力先の音量。できれば nullptr、できなければ理由 (503)
     virtual platform::WebSave* netMixerSave() = 0; // 主ループへの保存の頼み
 };
 
@@ -224,6 +225,13 @@ private:
     u64 m_NextEthernetCheck = 0;
 #endif
     void ServiceWifiReconnect();
+    void ServiceWifiDiag();
+    void LogWifiRadio();
+    unsigned m_WifiDiag = 0;           // 試験用の pix68k_wifi_diag= (秒。0 はなし、59 までは走査しない)
+    u64 m_NextWifiTx = 0, m_NextWifiScan = 0;
+    unsigned m_WifiRadioSeq = 0;       // 電波の様子を最後にログに出したときの connected_seq
+    unsigned m_WifiMeasureSeq = 0;     // 測る走査を頼んだときの scan_seq
+    bool m_bWifiMeasuring = false;
     bool m_bWifi = false;       // wifi=on
     bool m_bWifiActive = false; // Wi-Fi を使っている (有線に切り替えたら false)
     // Wi-Fi を使っていない理由 (設定メニューに出す)

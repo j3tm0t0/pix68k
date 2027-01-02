@@ -971,6 +971,14 @@ void testVideoScale() {
         CHECK_EQ(f.srcW == fw && f.srcH == fh && f.kx == 0, true);
     }
     {
+        // 1920x1200 (#796): aspect は高さいっぱいの 1600x1200、full は表示いっぱい
+        const FrameScale base = computeFrameScale(768, 512, 1920, 1200, true, 4092);
+        const FrameScale s = videoFrameScale(VIDEO_SCALE_ASPECT, base, 768, 512, 1920, 1200, 4092);
+        CHECK_EQ(s.dstW == 1600 && s.dstH == 1200 && s.dstX == 160 && s.dstY == 0, true);
+        const FrameScale f = videoFrameScale(VIDEO_SCALE_FULL, base, 768, 512, 1920, 1200, 4092);
+        CHECK_EQ(f.dstW == 1920 && f.dstH == 1200 && f.dstX == 0 && f.dstY == 0, true);
+    }
+    {
         // 4K は高さを kCrtFillMaxH にする (full は表示の縦横比のまま)
         const FrameScale base = computeFrameScale(768, 512, 3840, 2160, true, 4092);
         const FrameScale s = videoFrameScale(VIDEO_SCALE_ASPECT, base, 768, 512, 3840, 2160, 4092);

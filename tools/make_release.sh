@@ -266,6 +266,9 @@ WLAN_ADDED=$(sed -n 's#^cp "\$HERE/\([^"]*\)" "\$2/\$D/\([^"]*\)"$#tools/\1 -> '
 [ -n "$WLAN_D" ] && [ "$(echo "$WLAN_PATCHED" | wc -l)" -ge 10 ] && ! echo "$WLAN_PATCHED" | grep -q '\$' &&
   [ "$(echo "$WLAN_ADDED" | grep -c ' -> ')" -eq "$(grep -c '^cp ' tools/circle_wlan_patch.sh)" ] ||
   { echo "tools/circle_wlan_patch.sh から書き換えるファイルの一覧を読めない" >&2; exit 1; }
+# tools/circle_dwc2_patch.sh (Pi 5 版だけ) が書き換えるファイルの一覧
+DWC2_PATCHED=$(sed -n 's|^+++ b/||p' tools/circle_dwc2.patch)
+[ -n "$DWC2_PATCHED" ] || { echo "tools/circle_dwc2.patch から書き換えるファイルの一覧を読めない" >&2; exit 1; }
 CIRCLE_COMMIT=$(git -C "$CIRCLE" rev-parse HEAD)
 HOSTAP_COMMIT=$(git -C "$HOSTAP" rev-parse HEAD)
 YAC68K_COMMIT=$(git -C "$YAC68K" rev-parse HEAD)
@@ -295,7 +298,7 @@ if [ -n "$TAG" ]; then WHERE="タグ ${TAG} (コミット ${COMMIT})"; else WHER
   echo "  yac68k (68000 のコア。MIT、licenses/yac68k-LICENSE.txt): https://github.com/j3tm0t0/yac68k のコミット ${YAC68K_COMMIT} (external/yac68k)"
   # この一覧が tools/build_baremetal.sh と食い違うと、tests/tools/release_circle_list_test.sh が失敗する
   echo "  ビルドのとき、tools/build_baremetal.sh は Circle を写した先の次のファイルを書き換える"
-  echo "    addon/fatfs/ffconf.h include/circle/timer.h lib/bcm54213.cpp lib/dmachannel.cpp lib/dma4channel.cpp"
+  echo "    addon/fatfs/ffconf.h addon/fatfs/ff.c include/circle/timer.h lib/bcm54213.cpp lib/dmachannel.cpp lib/dma4channel.cpp"
   echo "    lib/sound/dmasoundbuffers.cpp lib/usb/usbfloppydevice.cpp include/circle/usb/usbfloppydevice.h lib/usb/xhciendpoint.cpp"
   echo "    lib/usb/usbserialhost.cpp include/circle/usb/usbserialhost.h lib/usb/xhcirootport.cpp lib/usb/usbstandardhub.cpp"
   echo "    lib/usb/usbdevice.cpp lib/usb/xhcicommandmanager.cpp include/circle/usb/xhcicommandmanager.h lib/usb/xhciusbdevice.cpp"
@@ -303,9 +306,16 @@ if [ -n "$TAG" ]; then WHERE="タグ ${TAG} (コミット ${COMMIT})"; else WHER
   echo "    lib/usb/usbdevicefactory.cpp include/circle/usb/usbrequest.h lib/usb/xhcieventmanager.cpp include/circle/usb/xhciendpoint.h"
   echo "    lib/usb/usbkeyboard.cpp lib/timer.cpp lib/bcmframebuffer.cpp"
   echo "    lib/usb/usbgamepad.cpp include/circle/usb/usbgamepad.h lib/usb/usbgamepadps4.cpp"
+  echo "    lib/usb/usbhiddevice.cpp include/circle/usb/usbhiddevice.h"
+  echo "  kernel7.img と kernel8.img では、次のファイルも書き換える (USB のキーボードやゲームパッドのレポートが抜けないように)"
+  echo "    lib/usb/dwhciframeschedper.cpp lib/usb/dwhcidevice.cpp"
   echo "  また、pix68k のソースの次のファイルを、写した先に足す (左が pix68k のソース、右が足す先。ufi_gate.h は Pi 4 / 5 版だけ)"
   echo "    src/platform/counter_ticks.h -> include/circle/pix68k_counter_ticks.h"
   echo "    src/platform/ufi_gate.h -> include/circle/usb/pix68k_ufi_gate.h"
+  echo "    src/platform/ptp.h -> include/circle/usb/pix68k_ptp.h"
+  echo "    src/platform/usb_load.h -> include/circle/usb/pix68k_usb_load.h"
+  echo "  kernel_2712.img では、続けて tools/circle_dwc2_patch.sh で、次のファイルも書き換える (CM5 の USB 2.0 の口)"
+  echo "$DWC2_PATCHED" | xargs -n 3 echo | sed 's/^/    /'
   echo "  (Circle のリポジトリの中身は変えない。書き換えの中身は tools/build_baremetal.sh にある)。"
   echo
   echo "kernel8.img、kernel8-rpi4.img、kernel_2712.img は、上に加えて Wi-Fi のために Circle の addon/wlan と、その submodule の hostap (wpa_supplicant) を使う。"

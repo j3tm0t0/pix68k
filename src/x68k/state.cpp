@@ -572,15 +572,18 @@ void SysPort::state(StateIO& s) {
     if (s.version() < STATE_CONTRAST && contrast_ == 0) contrast_ = CONTRAST_POWER_ON;
 }
 void Ioc::state(StateIO& s) { s.raw(*this); }
-// 版 25 までは joy_、portC_、control_ の 4 バイトを丸ごと書いていた。版 26 から、サイバースティックの転送の状態を足す
+// 版 25 までは joy_、portC_、control_ の 4 バイトを丸ごと書いていた。版 26 から、サイバースティックの転送の状態を、版 38 から、
+// メガドライブのパッドが数えている 8 番ピンの回数を足す
 // (つなぐもの、クロック、今の軸とボタンは設定とフロントエンドが決めるので入れない)
 void Ppi::state(StateIO& s) {
     s.io(joy_);
     s.io(portC_);
     s.io(control_);
     if (s.version() < STATE_CYBER_STICK) {
-        if (s.applying() && s.ok())
+        if (s.applying() && s.ok()) {
             for (Stick& st : stick_) st = Stick();
+            for (MdCounter& c : md_) c = MdCounter();
+        }
         return;
     }
     for (Stick& st : stick_) {
@@ -594,6 +597,15 @@ void Ppi::state(StateIO& s) {
         if (s.ok() && picked > 3 && picked != PICK_NONE) s.fail("bad Cyber Stick state");
         if (s.applying() && s.ok()) st.picked = picked;
         s.range(st.speed, 0, 3);
+    }
+    if (s.version() < STATE_SIX_BUTTON) {
+        if (s.applying() && s.ok())
+            for (MdCounter& c : md_) c = MdCounter();
+        return;
+    }
+    for (MdCounter& c : md_) {
+        s.time(c.first); // CPU の時刻で持っている値
+        s.range(c.rises, 0, MD_RISES_MAX);
     }
 }
 // 版 6 までは、アレイチェーンの BTC を、表を読んだときではなくブロックの終わりに減らしていた。ブロックの転送の途中
@@ -960,11 +972,25 @@ void Fdc::state(StateIO& s) {
         fddIrq_ = false;
         for (int d = 0; d < DRIVES; d++) swapLines_[d] = 0;
     }
+    // ソフトウェアが排出して、入っていないように見せているドライブ (版 37 から)。前の版では、排出を指示してもディスクは入った
+    // ままに見え、ホスト版とベアメタル版では依頼のビットが残り続けた。どちらも消して、入ったままにする
+    if (s.version() >= STATE_SOFT_EJECT) {
+        s.range(softEjected_, (uint8_t)0, (uint8_t)((1 << DRIVES) - 1));
+    } else if (s.applying()) {
+        softEjected_ = 0;
+        ejectReq_ = 0;
+    }
     if (!s.applying()) return;
-    // ドライブのイメージは今のものを使う。入っているように見せるかは、隠しているラスタ数で決め直す
+    // ドライブのイメージは今のものを使う。入っているように見せるかは、隠しているラスタ数と、
+    // ソフトウェアが排出したかで決め直す
     for (int d = 0; d < DRIVES; d++) {
-        if (!drive_[d] || !drive_[d]->loaded()) swapLines_[d] = 0;
-        inserted_[d] = drive_[d] && drive_[d]->loaded() && swapLines_[d] == 0;
+        if (!drive_[d] || !drive_[d]->loaded()) {
+            swapLines_[d] = 0;
+            softEjected_ &= (uint8_t)~(1 << d);
+            ejectReq_ &= (uint8_t)~(1 << d);
+        }
+        if (softEjected(d)) swapLines_[d] = 0;
+        inserted_[d] = drive_[d] && drive_[d]->loaded() && swapLines_[d] == 0 && !softEjected(d);
     }
     sector_ = nullptr;
     const FloppyImage* img = drive_[us()];

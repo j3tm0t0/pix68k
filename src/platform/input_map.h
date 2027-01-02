@@ -79,7 +79,7 @@ public:
         return (uint8_t)(buttons & ~masked_);
     }
     void closed() { masked_ = raw_; }
-    void reset() { raw_ = masked_ = 0; } // マウスが外れたとき
+    void reset() { raw_ = masked_ = 0; } // 全部のボタンを離したことにするとき (ホスト版)
 
 private:
     uint8_t raw_ = 0, masked_ = 0;
@@ -93,6 +93,8 @@ struct GamePadInput {
     // ソニーのゲームパッド (DualShock など): ○ (B のビット) をトリガ A、× (A のビット) をトリガ B にする。日本のソニーの
     // ゲーム機では ○ が決定、× が戻るなので、設定メニューの決定 / 戻る (トリガ A / B) もそれに合う。□ と △ (連射) は変えない
     bool sony = false;
+    // A のビットが右のボタン、B のビットが下のボタン (任天堂の並び)。false なら A が下、B が右。sixButtonBits() だけが見る
+    bool eastA = false;
     unsigned buttons = 0;
     int nhats = 0;
     int hat = 8;   // 最初のハット: 0 上、1 右上、2 右 ... 7 左上 (時計回り)。それ以外は離している
@@ -331,6 +333,27 @@ inline uint8_t joystickTurboBits(const GamePadInput& in) {
     return v;
 }
 
+// 6 ボタンのコントローラーにしたポート (joySixButton()) に送る、InputSink::JOY_* のビット。ボタンは位置で決める
+// (右が A、下が B、上が X、左が Y)。連射にはしない (joy1_map= で連射にするのは、このあとの SixMap)。Start / Select も送る。
+// pads.txt のゲームパッドは、a、b、turbo_a、turbo_b、l、r に決めたボタンが A、B、X、Y、L、R になる。
+// 配置が分からないゲームパッドは、joystickBits() と同じく 1 番目と 2 番目のボタンだけ
+inline uint16_t sixButtonBits(const GamePadInput& in) {
+    typedef InputSink S;
+    const uint8_t two = joystickBits(in);
+    if (!in.known) return two;
+    uint16_t v = two & (S::JOY_UP | S::JOY_DOWN | S::JOY_LEFT | S::JOY_RIGHT);
+    const unsigned east = in.eastA ? 1u << 9 : 1u << 8, south = in.eastA ? 1u << 8 : 1u << 9;
+    if (in.buttons & east) v |= S::JOY_A;
+    if (in.buttons & south) v |= S::JOY_B;
+    if (in.buttons & (1u << 7)) v |= S::JOY_X;
+    if (in.buttons & (1u << 10)) v |= S::JOY_Y;
+    if (in.buttons & (1u << 5)) v |= S::JOY_L;
+    if (in.buttons & (1u << 6)) v |= S::JOY_R;
+    if (in.buttons & ((1u << 14) | (1u << 19))) v |= S::JOY_START;  // Start か +
+    if (in.buttons & ((1u << 11) | (1u << 20))) v |= S::JOY_SELECT; // Select か -
+    return v;
+}
+
 // 連射の押す / 離す: 連射にしているボタン (ビットごと) を、押したフレームから数えて 2 フレーム押し、2 フレーム離すのを
 // 繰り返す (60Hz で 1 秒に 15 回。押す / 離すが 2 フレームずつ続くので、フレームごとに読むゲームが取りこぼさない。
 // 押したフレームから「押す」で始まるので、短く押しても 1 回は届く)。ボタンごとに数えるので、連射のボタンを足しても、
@@ -355,6 +378,17 @@ public:
 private:
     unsigned long at_[16] = {};
     uint16_t seen_ = 0;
+};
+
+// ベアメタル版で、USB を受けるコアから X68000 のコアに渡すジョイスティックの 1 語: bit 0〜11 がボタンと方向、bit 12 がポート、
+// bit 16〜21 が連射にするボタン (JOY_A から JOY_R までの 6 つ)。bit 28 から上は、イベントの種類に空けておく
+struct JoyWord {
+    static constexpr uint32_t pack(int port, uint16_t bits, uint16_t turbo) {
+        return (uint32_t)((turbo >> 4) & 0x3f) << 16 | (uint32_t)(port & 1) << 12 | (bits & 0xfffu);
+    }
+    static constexpr int port(uint32_t v) { return (int)((v >> 12) & 1); }
+    static constexpr uint16_t bits(uint32_t v) { return (uint16_t)(v & 0xfff); }
+    static constexpr uint16_t turbo(uint32_t v) { return (uint16_t)(((v >> 16) & 0x3f) << 4 & bits(v)); }
 };
 
 // 配置の分かるゲームパッド → サイバースティック (InputSink::AnalogStick。ポートを joy1= / joy2= で cyber にしたとき)。
@@ -645,6 +679,11 @@ static constexpr uint32_t HOME = 1u << 0, LT = 1u << 3, RT = 1u << 4, LB = 1u <<
 // レポート記述子 (0x01 の、軸 6 本、1 バイト、ハット、ボタン 15 個) と、Bluetooth の 0x31 の本体 (bt_dualsense.h) が同じ
 // 並びになる。ミュートは Bluetooth と同じく使わない。DualSense Edge (0df2) の記述子は手に入れていない。
 // controllers.fandom.com の Sony_DualSense の構造体では、Edge の背面と Fn のボタンはミュートより後ろにあり、ほかは同じ
+//
+// iBuffalo の 2 軸 8 ボタンのゲームパッド (0583:2060、スーパーファミコン型。#820) は、ハットがなく、十字キーは最初の 2 本の軸
+// (joystickBits() が見る)。Home もないので、設定メニューは Select + 上で開く。
+//   実物で確かめた値: A = 0、B = 1、Select = 6、Start = 7、上 = x1-、下 = x1+、左 = x0-、右 = x0+
+//   X = 2、Y = 3、L = 4、R = 5 (2027-01-02 に Pi 5 で確かめた)
 inline const PadLayout* findPadLayout(uint16_t vid, uint16_t pid) {
     using namespace pad_bit;
     static const PadLayout kLayouts[] = {
@@ -653,6 +692,7 @@ inline const PadLayout* findPadLayout(uint16_t vid, uint16_t pid) {
         // HORI の PCエンジン用のパッド (PCEngine PAD) も同じ並びで、I が A (ビット 2)、II が B (ビット 1)、
         // SELECT が - (ビット 8)、RUN が + (ビット 9) (pad_log で確かめた)。ほかのビットは使わない
         {0x0f0d, 0x0138, "PCEngine PAD", PadLayout::NINTENDO, 10, {0, B, A, 0, 0, 0, 0, 0, MINUS, PLUS}},
+        {0x0583, 0x2060, "iBuffalo SFC pad", PadLayout::NINTENDO, 8, {A, B, X, Y, LB, RB, SELECT, START}},
         {0x054c, 0x0ce6, "DualSense", PadLayout::SONY, 15,
          {X, A, B, Y, LB, RB, LT, RT, SELECT, START, L3, R3, HOME, TOUCHPAD, 0}},
         {0x054c, 0x0df2, "DualSense Edge", PadLayout::SONY, 15,
@@ -791,6 +831,15 @@ inline bool takePadReset(bool& requested, bool saving, bool blocked) {
     return !blocked;
 }
 
+// joy_menu_ok=cross: ソニーのゲームパッドのメニューで、× を決定、○ を戻るにする (PS5 の本体と同じ)。key はパッドから作った
+// メニューのキー、circle と cross はそのとき ○ と × を押しているか。ジョイスティックのビットは変えないので、ゲームのトリガは
+// そのまま。△ (決定) と □ (戻る) で出たキーは、○ と × を押していないので変わらない
+inline uint8_t padMenuKeyCrossOk(uint8_t key, bool circle, bool cross) {
+    if (key == menu_key::ENTER && circle) return menu_key::ESC;
+    if (key == menu_key::ESC && cross) return menu_key::ENTER;
+    return key;
+}
+
 // ゲームパッドで設定メニューを開き、操作する。ゲームパッドごとに 1 つ持つ。
 // 開く / 閉じる: Home (TGamePadButton の Home、bit0。PS ボタン、Xbox のガイドボタン、Switch Pro の Home) を押すか、
 // Select (bit11 か Minus の bit20。Circle は Switch Pro の Capture も bit11 で返す) を押しながら上を押す (Home のないパッド向け)。
@@ -815,15 +864,22 @@ public:
 
     // ゲームパッドの状態 (known、buttons) と、そこから作ったジョイスティックのビット (joystickBits()) を受け取る。
     // menuOpen: いまメニューを開いているか (開くと決めて、まだ開いていないときも true)
+    // six: 6 ボタンのコントローラーにしたポートなら sixButtonBits() の値。X68000 には outBits ではなく sixOut (メニューを閉じた
+    // ときに押していたものを、離すまで除いたもの) を送る。ほかのポートなら nullptr。
+    // 6 ボタンのポートでは Select がゲームのボタンでもあるので、Select + 上で開くのは、前のレポートで Select をもう押していたとき
+    // だけ (上を押したままのジャンプの途中や、同じレポートで両方を押したときは開かない)
     Result update(bool known, unsigned buttons, uint8_t bits, bool menuOpen, uint8_t& outBits, uint8_t events[MAX_EVENTS],
-                  int& nEvents) {
+                  int& nEvents, const uint16_t* six = nullptr, uint16_t* sixOut = nullptr) {
         typedef InputSink S;
         nEvents = 0;
         outBits = 0;
+        if (sixOut) *sixOut = 0;
+        const bool notSelectFirst = six && !menuOpen && !select_;
+        select_ = known && (buttons & SELECT_BITS) != 0;
         const bool home = known && (buttons & HOME_BITS) != 0;
         const bool combo = known && (buttons & SELECT_BITS) != 0 && (bits & S::JOY_UP) != 0;
         const bool start = known && (buttons & PadResetCombo::START_BITS) != 0;
-        const bool toggle = (home && !home_) || (combo && !combo_ && !start);
+        const bool toggle = (home && !home_) || (combo && !combo_ && !start && !notSelectFirst);
         const uint8_t pressed = (uint8_t)(bits & ~bits_);
         const unsigned pages = known ? buttons & (PAGE_UP_BITS | PAGE_DOWN_BITS) : 0, pagePressed = pages & ~pages_;
         pages_ = pages;
@@ -833,6 +889,8 @@ public:
         bits_ = bits;
         mask_ &= bits;     // 離した方向とボタンは隠すのをやめる
         menuHeld_ &= bits; // 離した方向は繰り返さない
+        six_ = six ? *six : 0;
+        sixMask_ &= six_;
         if (!menuOpen) menuHeld_ = 0, pagesHeld_ = 0;
         if (menuOpen) {
             if (toggle) {
@@ -853,12 +911,17 @@ public:
         }
         if (toggle) return OPEN;
         outBits = (uint8_t)(bits & ~mask_);
+        if (sixOut) *sixOut = (uint16_t)(six_ & ~sixMask_);
         return PASS;
     }
+    // Start と Select を両方押した (PadResetCombo が NONE 以外を返した)。update() の前に呼ぶ。リセット、保存、案内のための操作なので、
+    // 6 ボタンのポートでも、それぞれ離すまで X68000 に送らない (ほぼ同時に押して案内を出したときに、ゲームが一時停止しないように)
+    void comboPressed() { sixMask_ |= InputSink::JOY_START | InputSink::JOY_SELECT; }
     // メニューを閉じた。いま押している方向とボタンは、一度離すまで送らない (次の update() の outBits から除く)。
     // 押し続けの繰り返しもやめる (次のレポートが来る前にメニューを開き直したときに、前の押したままを繰り返さないように)
     void closed() {
         mask_ = bits_;
+        sixMask_ = six_;
         menuHeld_ = 0;
         pagesHeld_ = 0;
     }
@@ -881,15 +944,18 @@ public:
     // つないだとき、外したときに呼ぶ。変わったときだけレポートを送るゲームパッドでは最初のレポートが押したときなので、
     // 最初のレポートで Home を押していれば開く (押したままつないだときも開くが、メニューが出るだけ)
     void reset() {
-        home_ = combo_ = false;
+        home_ = combo_ = select_ = false;
         bits_ = mask_ = menuHeld_ = 0;
+        six_ = sixMask_ = 0;
         pages_ = pagesHeld_ = 0;
     }
 
 private:
     bool home_ = false, combo_ = false; // 前のレポートで Home、Select + 上を押していた
+    bool select_ = false;               // 前のレポートで Select を押していた
     uint8_t bits_ = 0;                // 前のレポートのジョイスティックのビット
     uint8_t mask_ = 0;                // メニューを閉じたときに押していて、まだ離していないビット
+    uint16_t six_ = 0, sixMask_ = 0;  // bits_ と mask_ の、6 ボタンのポートに送るビット (sixButtonBits()) の分
     uint8_t menuHeld_ = 0;            // メニューの中で新しく押して、まだ離していない方向とボタン
     unsigned pages_ = 0, pagesHeld_ = 0; // L1 / R1 の、前のレポートで押していたものと、メニューの中で押してまだ離していないもの
 };
@@ -915,6 +981,23 @@ inline void changePad(bool samePad, PadMenuInput& menu, PadResetCombo& reset, Cy
     click = false;
 }
 
+// ステートを読んだあと: 保存したときのジョイスティックのボタンが X68000 に戻っているので、最後に送ったもの (sent。ポートごと) を
+// 入れ直す。ふだんは変わったときしか送らないので、入れ直さないと、次に変わるまで保存したときのボタンが押されたままになる
+inline void resendJoysticks(InputSink& sink, const uint16_t sent[2]) {
+    for (int port = 0; port < 2; port++) sink.onJoystick(port, sent[port]);
+}
+
+// 6 ボタンのポートに送る six の Start と Select を、組み合わせの判定 (PadResetCombo。buttons の、いま押しているか) にそろえる (ホスト版)。
+// six には、もう離した短い押下も入っている。判定では両方を押したことになっていないのに、ゲームにだけ両方が同時に届かないように、
+// 両方が入っていて、いま両方は押していなければ、いま押しているものだけを残す
+inline uint16_t sixStartSelect(uint16_t six, unsigned buttons) {
+    constexpr uint16_t BOTH = InputSink::JOY_START | InputSink::JOY_SELECT;
+    if ((six & BOTH) != BOTH) return six;
+    if (!(buttons & PadResetCombo::START_BITS)) six &= (uint16_t)~InputSink::JOY_START;
+    if (!(buttons & PadResetCombo::SELECT_BITS)) six &= (uint16_t)~InputSink::JOY_SELECT;
+    return six;
+}
+
 // 2 台のゲームパッドの、1 回の入力の更新でのリセット (PadResetCombo) と設定メニュー (PadMenuInput) の判定 (ホスト版。
 // SDL のイベントを受けるたびに、2 台の今の状態をまとめて渡す)。リセットするかは、更新を始めたときにメニューを開いていたか
 // (menuOpen) で決める。同じ更新の中で 1 台目がメニューを閉じても、2 台目の Start + Select ではリセットしない。
@@ -926,12 +1009,16 @@ public:
         bool present = false; // つないでいる (配置は分かっているものとする)
         unsigned buttons = 0; // TGamePadButton のビット (Home、Select、Start、L1、R1 だけ見る)
         uint8_t bits = 0;     // ジョイスティックのビット
+        bool sixPort = false; // 6 ボタンのコントローラーにしたポート (joySixButton())
+        uint16_t six = 0;     // そのときに X68000 に送るビット (sixButtonBits() と同じ並び。短い押下も入れてよい。sixStartSelect())
+        bool crossOk = false; // メニューの決定を × にする (joy_menu_ok=cross で、ソニーのゲームパッド)
+        bool circle = false, cross = false; // ○ と × を押しているか (crossOk のときだけ見る)
     };
     struct Result {
         bool reset = false, save = false, open = false;
         bool unclear = false; // Start と Select の順番がはっきりしなかった (案内を出す)
         PadResetCombo::Result combo[2] = {PadResetCombo::NONE, PadResetCombo::NONE}; // パッドごとの判定 (ログ用。メニューを開いていても入る)
-        uint8_t joy[2] = {0, 0}; // X68000 に送るジョイスティックのビット
+        uint16_t joy[2] = {0, 0}; // X68000 に送るジョイスティックのビット (6 ボタンのポートなら six のうち送るもの)
         uint8_t events[2 * PadMenuInput::MAX_EVENTS]; // メニューに渡すキー (1 台目、2 台目の順)
         int nEvents = 0;
         int from = 0; // メニューを開いたか、最後のキーを出したパッド (操作の案内を合わせる)
@@ -945,21 +1032,28 @@ public:
         for (int i = 0; i < 2; i++) {
             const PadResetCombo::Result combo = reset_[i].update(pads[i].present, pads[i].buttons, nowMs);
             r.combo[i] = combo;
+            if (combo != PadResetCombo::NONE) menu_[i].comboPressed();
             if (combo == PadResetCombo::UNCLEAR && !menuOpen) r.unclear = true;
             if (combo == PadResetCombo::RESET && !menuOpen) r.reset = true;
             if (combo == PadResetCombo::SAVE && !menuOpen) r.save = true;
             uint8_t out = 0;
+            const uint16_t sixIn = sixStartSelect(pads[i].six, pads[i].buttons);
+            uint16_t six = 0;
             int n = 0;
-            switch (menu_[i].update(pads[i].present, pads[i].buttons, pads[i].bits, menuOpen, out, r.events + r.nEvents, n)) {
+            switch (menu_[i].update(pads[i].present, pads[i].buttons, pads[i].bits, menuOpen, out, r.events + r.nEvents, n,
+                                    pads[i].sixPort ? &sixIn : nullptr, &six)) {
             case PadMenuInput::OPEN:
                 r.open = true;
                 r.from = i;
                 break;
             case PadMenuInput::MENU:
+                // 2 台が同じ更新で操作しても、入れ替えるのは crossOk のパッドのキーだけ
+                for (int e = r.nEvents; pads[i].crossOk && e < r.nEvents + n; e++)
+                    r.events[e] = padMenuKeyCrossOk(r.events[e], pads[i].circle, pads[i].cross);
                 r.nEvents += n;
                 if (n > 0) r.from = i;
                 break;
-            case PadMenuInput::PASS: r.joy[i] = out; break;
+            case PadMenuInput::PASS: r.joy[i] = pads[i].sixPort ? six : out; break;
             }
         }
         if (r.reset) r.save = false;

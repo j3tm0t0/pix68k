@@ -57,6 +57,8 @@ public:
         return true;
     }
     const char* diskName(int drive) override { return disk[drive]; }
+    bool ejected[2] = {}; // X68000 のソフトが排出した
+    bool diskEjected(int drive) override { return ejected[drive]; }
     // CD-ROM 装置: cdResult が 0 ならつないでいない、1 なら入れ替える、-1 なら読めない
     int cdResult = 0, cdChanges = 0;
     bool cdLocked = false; // X68000 が取り出しを禁止していた
@@ -478,6 +480,35 @@ void testRollback() {
     CHECK_EQ(m.isOpen(), false);
     CHECK_EQ(m.restartRequested(), true);
     CHECK_EQ(host.restarts, 0); // pix68k.cfg は書かない
+}
+
+// X68000 のソフトが排出したディスクは、名前の前に (ejected) と出す (#818)
+void testEjectedLabel() {
+    printf("ejected label\n");
+    FakeHost host;
+    Menu m(host);
+    Settings s;
+    m.open(s, s);
+    char buf[128];
+    CHECK_EQ(strcmp(m.currentLabel(), "FD0"), 0);
+    copyString(host.disk[0], sizeof host.disk[0], "dir/game1.xdf");
+    m.open(s, s);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "game1.xdf"), 0);
+    host.ejected[0] = true;
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "(ejected) game1.xdf"), 0);
+    // FD1 だけが排出された: FD0 には付かない
+    host.ejected[0] = false;
+    host.ejected[1] = true;
+    copyString(host.disk[1], sizeof host.disk[1], "game2.xdf");
+    m.open(s, s);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "game1.xdf"), 0);
+    m.key(mk::DOWN);
+    CHECK_EQ(strcmp(m.currentLabel(), "FD1"), 0);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "(ejected) game2.xdf"), 0);
+    host.ejected[0] = true;
+    host.disk[0][0] = 0; // ディスクがなければ出さない
+    m.open(s, s);
+    CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "(empty)"), 0);
 }
 
 void testNavigate() {
@@ -1114,6 +1145,43 @@ void testResample() {
     m.key(mk::ESC);
     m.key(mk::ESC);
     CHECK_EQ(m.inLeavePrompt(), true);
+}
+
+// HDMI の解像度 (hdmi_mode=)。hasHdmiMode() のとき (Pi 5) だけ出し、再起動で反映する項目として「*」を付ける
+void testHdmiMode() {
+    printf("hdmi mode\n");
+    using namespace platform;
+    struct HdmiHost : FakeHost {
+        bool has = true;
+        bool hasVideo() const override { return true; }
+        bool hasHdmiMode() const override { return has; }
+    } host;
+    Settings s;
+    static Menu::View v;
+    for (bool has : {true, false}) {
+        host.has = has;
+        Menu m(host);
+        m.open(s, s);
+        if (!moveTo(m, "Display")) return;
+        m.key(mk::ENTER);
+        m.buildView(v);
+        int found = 0;
+        for (int i = 0; i < v.count; i++) found += strcmp(v.rows[i].label, "HDMI mode") == 0;
+        CHECK_EQ(found, has ? 1 : 0);
+        if (!has) continue;
+        if (!moveTo(m, "HDMI mode")) return;
+        char buf[64];
+        const char* const* const names = settings_detail::kHdmiModeChoices;
+        for (int n = 0; names[n] != nullptr; n++) {
+            CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), names[n]), 0);
+            m.buildView(v);
+            CHECK_EQ(v.restartNeeded, n != 0);
+            m.key(mk::RIGHT);
+        }
+        CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "off"), 0); // 一周した
+        m.key(mk::LEFT);
+        CHECK_EQ(strcmp(m.currentValue(buf, sizeof buf), "native-55"), 0);
+    }
 }
 
 // arcade_crt_glow= (CRT glow)。Arcade CRT が on のときだけ、そのすぐ下に出す。変えたらすぐに知らせ、保存していなければ尋ねる
@@ -3842,6 +3910,36 @@ void testCursorNumpadItem() {
     CHECK_EQ(host.saved.cursorNumpad, 1);
 }
 
+// Menu OK button (joy_menu_ok=): ホスト版だけ出す。変えるとすぐ知らせ、Save settings で保存する
+void testJoyMenuOkItem() {
+    printf("joy_menu_ok item\n");
+    class Host : public FakeHost {
+    public:
+        int cross = -1;
+        bool hasJoyMenuOk() const override { return true; }
+        void joyMenuOkChanged(int v) override { cross = v; }
+    } host;
+    Menu m(host);
+    Settings running, saved;
+    m.open(running, saved);
+    if (!moveTo(m, "Input")) return;
+    m.key(mk::ENTER);
+    if (!moveTo(m, "Menu OK button")) return;
+    char value[Menu::LINE_BYTES];
+    CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "circle"), 0);
+    m.key(mk::RIGHT);
+    CHECK_EQ(host.cross, 1);
+    CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "cross"), 0);
+    m.key(mk::ESC);
+    m.key(mk::ESC);
+    CHECK_EQ(m.inLeavePrompt(), true);
+    running.joyMenuOk = 1;
+    m.open(running, saved);
+    if (!moveTo(m, "Save settings")) return;
+    m.key(mk::ENTER);
+    CHECK_EQ(host.saved.joyMenuOk, 1);
+}
+
 // 入力のページ (#526、#676): 主のページの「Input」から入る。Joystick 1 / 2、Cyber Stick: swap sticks、
 // Cyber Stick: invert Y、(ベアメタル版だけ Gamepad setup)、Back
 void testJoystickPage() {
@@ -3860,6 +3958,19 @@ void testJoystickPage() {
     {
         char value[32];
         CHECK_EQ(strcmp(m.currentValue(value, sizeof value), "digital"), 0); // 既定はふつうのジョイスティック
+    }
+    // 右で digital、Cyber Stick、Capcom 6B、Mega Drive の順に回り、左で戻る
+    {
+        static const char* const kNames[] = {"Cyber Stick", "Capcom 6B", "Mega Drive", "digital"};
+        char value[32];
+        for (int i = 0; i < 4; i++) {
+            m.key(mk::RIGHT);
+            CHECK_EQ(m.pending().joy[0], (i + 1) % 4);
+            CHECK_EQ(strcmp(m.currentValue(value, sizeof value), kNames[i]), 0);
+        }
+        m.key(mk::LEFT);
+        CHECK_EQ(m.pending().joy[0], platform::JOY_MEGADRIVE);
+        m.key(mk::RIGHT);
     }
     m.key(mk::RIGHT);
     CHECK_EQ(m.pending().joy[0], 1);
@@ -3912,7 +4023,7 @@ void testJoystickPage() {
     }
     CHECK_EQ(m.isOpen(), 1);
     // cyber_swap / cyber_invert_y はすぐに反映する項目 (Restart は要らない) で、ホスト版でも使う
-    static const char* const kLive[] = {"cyber_swap", "cyber_invert_y", "cursor_numpad"};
+    static const char* const kLive[] = {"cyber_swap", "cyber_invert_y", "cursor_numpad", "joy_menu_ok"};
     for (const char* key : kLive) {
         const SettingKey* k = findSettingKey(key);
         CHECK_EQ(k != nullptr && !k->restart && k->host, 1);
@@ -3978,6 +4089,35 @@ void pagedOpen(Menu& m) {
     m.open(s, s);
 }
 
+// Quit (ホスト版だけ): 最初のページの Close の上に出て、選ぶと閉じて quitRequested() が true になる
+void testQuit() {
+    struct QuitHost : PagedHost {
+        bool hasQuit() const override { return true; }
+    } host;
+    Menu m(host);
+    const auto at = [&m](const char* label) { return strcmp(m.currentLabel(), label) == 0; };
+    pagedOpen(m);
+    m.key(mk::UP);
+    CHECK_EQ(at("Close"), 1); // 「↑、Enter」は、いままでどおり閉じるだけ
+    m.key(mk::UP);
+    CHECK_EQ(at("Quit"), 1);
+    CHECK_EQ(m.quitRequested(), 0);
+    CHECK_EQ(m.key(mk::ENTER), 0);
+    CHECK_EQ(m.isOpen(), 0);
+    CHECK_EQ(m.quitRequested(), 1);
+    CHECK_EQ(m.restartRequested(), 0);
+    pagedOpen(m); // 開き直したら取り消し。Quit の行は覚えない
+    CHECK_EQ(m.quitRequested(), 0);
+    CHECK_EQ(at("Quit"), 0);
+    // 終われない環境 (ベアメタル版) には出さない
+    PagedHost bare;
+    Menu b(bare);
+    pagedOpen(b);
+    b.key(mk::UP);
+    b.key(mk::UP);
+    CHECK_EQ(strcmp(b.currentLabel(), "Restart"), 0);
+}
+
 // ---- 起動の組み合わせの一覧 (#696) ----
 class ProfileHost : public PagedHost {
 public:
@@ -4038,7 +4178,8 @@ void testSaveTo() {
         bool canSaveProfile() const override { return can; }
         bool unreadable = false, replaced = false, uncertain = false;
         bool saveUncertain() const override { return uncertain; }
-        ProfileFound findProfile(const char* n) override { return unreadable ? ProfileFound::UNKNOWN : strcmp(n, "human") == 0 ? ProfileFound::YES : ProfileFound::NO; }
+        const char* blocked = "";
+        ProfileFound findProfile(const char* n) override { return strcmp(n, blocked) == 0 ? ProfileFound::BLOCKED : unreadable ? ProfileFound::UNKNOWN : strcmp(n, "human") == 0 ? ProfileFound::YES : ProfileFound::NO; }
         const char* diskName(int d) override { return d == 0 ? fd0 : ""; }
         bool saveSettings(const Settings& s, MenuText&) override { return got = s, over++, true; }
         bool saveSettingsAs(const Settings& s, const char* n, const char* t, bool replace, MenuText& msg) override {
@@ -4149,6 +4290,20 @@ void testSaveTo() {
     CHECK_EQ(h.made, 1);
     CHECK_EQ(strcmp(m.status(), "not saved; cannot check the name (SD card?)"), 0);
     h.unreadable = false;
+    // 組み合わせに使えない名前も同じ
+    h.blocked = "human";
+    m.key(mk::ENTER);
+    CHECK_EQ(m.inNameEditor(), 1);
+    CHECK_EQ(h.made, 1);
+    CHECK_EQ(strcmp(m.status(), PROFILE_BLOCKED_TEXT), 0);
+    // 案は、使えない名前を避ける
+    h.blocked = "star-ship";
+    open();
+    m.key(mk::DOWN), m.key(mk::ENTER);
+    CHECK_EQ(strcmp(m.newProfileName(), "star-ship-2"), 0);
+    h.blocked = "";
+    for (int i = 0; i < 40; i++) m.key(mk::BACKSPACE);
+    type("human");
     // 書けない: 理由を出して名前のページに残る
     h.failure = "cannot write pix68k-human.cfg";
     m.key(mk::ENTER), m.key(mk::DOWN), m.key(mk::ENTER);
@@ -5614,6 +5769,7 @@ void testGlyphs() {
 
 int main() {
     testPaged();
+    testQuit();
     testProfiles();
     testSaveTo();
     testSwitchDiscard();
@@ -5632,6 +5788,7 @@ int main() {
     testJoystickPage();
     testJoystickPageLeavePrompt();
     testCursorNumpadItem();
+    testJoyMenuOkItem();
     testBoards();
     testBoardsMainRow();
     testFit480();
@@ -5640,6 +5797,7 @@ int main() {
     testFitPages();
     testScale();
     testResample();
+    testHdmiMode();
     testArcadeGlow();
     testMixer();
     testSoundWindow();
@@ -5652,6 +5810,7 @@ int main() {
     testDiscardConfirm();
     testLeavePrompt();
     testNavigate();
+    testEjectedLabel();
     testClock060();
     testFloppyWrite();
     testUpdateCheck();

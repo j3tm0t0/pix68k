@@ -27,7 +27,7 @@ namespace {
 
 struct wpa_global* s_global = nullptr;
 pix68k_wpa_snapshot s_snap;
-volatile int s_reqScan = 0, s_reqReload = 0;
+volatile int s_reqScan = 0, s_reqReload = 0, s_reqMeasure = 0;
 int s_lastState = -1;
 bool s_polling = false;
 
@@ -45,6 +45,46 @@ unsigned char Security(const struct wpa_bss* bss) {
     if (wpa_bss_get_vendor_ie(bss, WPA_IE_VENDOR_TYPE) != nullptr) return PIX68K_WPA_PSK; // WPA (1)
     if (bss->caps & IEEE80211_CAP_PRIVACY) return PIX68K_WPA_WEP;
     return PIX68K_WPA_OPEN;
+}
+
+// つながっている網の電波と、周波数ごとの様子 (SSID と BSSID は写さない)
+void FillRadio(struct wpa_supplicant* wpa_s) {
+    pix68k_wpa_snapshot& s = s_snap;
+    s.freq = s.age = 0;
+    s.has_vht = 0;
+    os_memset(s.ht, 0, sizeof s.ht);
+    os_memset(s.vht, 0, sizeof s.vht);
+    const struct wpa_bss* cur = wpa_s->current_bss;
+    if (cur != nullptr && s.state == PIX68K_WPA_COMPLETED) {
+        s.freq = cur->freq;
+        struct os_reltime now;
+        os_get_reltime(&now);
+        s.age = (int)(now.sec - cur->last_update.sec);
+        const u8* ht = wpa_bss_get_ie(cur, WLAN_EID_HT_OPERATION);
+        if (ht != nullptr && ht[1] >= sizeof s.ht) os_memcpy(s.ht, ht + 2, sizeof s.ht);
+        const u8* vht = wpa_bss_get_ie(cur, WLAN_EID_VHT_OPERATION);
+        if (vht != nullptr && vht[1] >= sizeof s.vht) {
+            os_memcpy(s.vht, vht + 2, sizeof s.vht);
+            s.has_vht = 1;
+        }
+    }
+    int n = 0;
+    struct wpa_bss* bss;
+    dl_list_for_each(bss, &wpa_s->bss, struct wpa_bss, list) {
+        int i = 0;
+        while (i < n && s.radio[i].freq != bss->freq) i++;
+        if (i == PIX68K_WPA_MAX_RADIO) continue;
+        pix68k_wpa_radio& r = s.radio[i];
+        if (i == n) {
+            n++;
+            r.freq = bss->freq;
+            r.count = 0;
+            r.level = -32768;
+        }
+        r.count++;
+        if ((short)bss->level > r.level) r.level = (short)bss->level;
+    }
+    s.radio_count = n;
 }
 
 void Fill(struct wpa_supplicant* wpa_s) {
@@ -93,6 +133,7 @@ void Fill(struct wpa_supplicant* wpa_s) {
         s.bss[found].security = Security(bss);
     }
     s.bss_count = n;
+    FillRadio(wpa_s);
     s.seq++;
 }
 
@@ -111,6 +152,17 @@ void Poll(void* eloop_ctx, void* timeout_ctx) {
             // ctrl_iface.c の SCAN と同じ条件 (つないでいる途中は走査しない)
             if (!wpa_s->scanning && !wpa_s->sched_scanning &&
                 (wpa_s->wpa_state <= WPA_SCANNING || wpa_s->wpa_state == WPA_COMPLETED)) {
+                if (wpa_s->scan_res_handler == scan_only_handler) wpa_s->scan_res_handler = nullptr; // 前の測るだけの走査が失敗していた
+                wpa_s->normal_scans = 0;
+                wpa_s->scan_req = wpa_supplicant::MANUAL_SCAN_REQ;
+                wpa_supplicant_req_scan(wpa_s, 0, 0);
+            }
+        }
+        if (s_reqMeasure) {
+            s_reqMeasure = 0;
+            // 測るだけ: scan_only_handler なら、結果を見て網を選び直さない (ctrl_iface.c の SCAN TYPE=ONLY と同じ)
+            if (!wpa_s->scanning && !wpa_s->sched_scanning && wpa_s->wpa_state == WPA_COMPLETED) {
+                wpa_s->scan_res_handler = scan_only_handler;
                 wpa_s->normal_scans = 0;
                 wpa_s->scan_req = wpa_supplicant::MANUAL_SCAN_REQ;
                 wpa_supplicant_req_scan(wpa_s, 0, 0);
@@ -128,6 +180,8 @@ extern "C" {
 const struct pix68k_wpa_snapshot* pix68k_wpa_get(void) { return &s_snap; }
 
 void pix68k_wpa_request_scan(void) { s_reqScan = 1; }
+
+void pix68k_wpa_request_measure(void) { s_reqMeasure = 1; }
 
 void pix68k_wpa_request_reload(void) { s_reqReload = 1; }
 

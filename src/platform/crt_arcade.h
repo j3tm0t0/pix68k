@@ -16,10 +16,11 @@
 // 広い光は変わっていない行にも届く。前に写したときの halo (縮めた絵。整数) を持っておき、表示の行が使う元の行か halo の行の
 // どちらかが 1 でも変わったら書き直す。どのフレームでも、すべての行を書いたときと同じ絵になる (tests/unit/crt_arcade_test.cpp)。
 //
-// 行の計算は 2 通りある。使うのは 16 ビットの浮動小数の版 (PIX68K_ARCADE_CRT_FP16) で、その NEON の命令がある CPU
-// (Cortex-A76 の Pi 5、Apple シリコン) 向けのビルドに入る。もう 1 つの固定小数の版は SIMD を使わず、遅い。効果を選べない機種
-// でもビルドできるようにするのと、どのコンパイラでも同じ絵になるので、試験で比べる元にするために残してある。2 つの絵の差は
-// 8 ビットで平均 0.2 段より小さい。
+// 行の計算は 3 通りある。使うのは浮動小数の 2 つで、16 ビットの版 (PIX68K_ARCADE_CRT_FP16) は、その NEON の命令がある CPU
+// (Cortex-A76 の Pi 5、Apple シリコン) 向けのビルドに入る。AVX2 の版 (PIX68K_ARCADE_CRT_X86。platform/crt_arcade_x86.h) は
+// x86_64 向けのビルドに入り、CPU が AVX2、FMA、F16C に対応しているときに使う。もう 1 つの固定小数の版は SIMD を使わず、遅い。
+// 効果を選べない機種でもビルドできるようにするのと、どのコンパイラでも同じ絵になるので、試験で比べる元にするために残してある。
+// 固定小数の版と浮動小数の版の絵の差は、8 ビットで平均 0.2 段より小さい。
 // 表は、どちらの版でも浮動小数で作る。例外、RTTI、STL、libm は使わない (ヘッダだけ)。
 #pragma once
 
@@ -32,15 +33,38 @@
 #if defined(PIX68K_CRT_NEON) && defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
 #define PIX68K_ARCADE_CRT_FP16 1
 #endif
+// PIX68K_ARCADE_CRT_NO_AVX2 を定義すると、x86_64 でも固定小数の版だけにする (試験で確かめるため)
+#if defined(__x86_64__) && !defined(PIX68K_ARCADE_CRT_NO_AVX2)
+#define PIX68K_ARCADE_CRT_X86 1
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 
 namespace platform {
 
-// ホスト版で選べるか。固定小数の版は 1 フレームに 100ms を超えるので選べない
-#if defined(PIX68K_ARCADE_CRT_FP16)
-static constexpr bool kArcadeCrtOnHost = true;
-#else
-static constexpr bool kArcadeCrtOnHost = false;
+#if defined(PIX68K_ARCADE_CRT_X86)
+// この CPU と OS で AVX2 の版を使えるか
+inline bool cpuHasAvx2() {
+    static const bool has = [] {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __get_cpuid(1, &a, &b, &c, &d) &&
+               (c & bit_F16C) != 0;
+    }();
+    return has;
+}
 #endif
+
+// ホスト版で選べるか。固定小数の版は 1 フレームの時間に収まらないので、浮動小数の版を使えるときだけ
+inline bool arcadeCrtOnHost() {
+#if defined(PIX68K_ARCADE_CRT_FP16)
+    return true;
+#elif defined(PIX68K_ARCADE_CRT_X86)
+    return cpuHasAvx2();
+#else
+    return false;
+#endif
+}
 
 // 見た目の強さ (調整するときは、ここだけを変える)
 struct ArcadeCrtParams {
@@ -137,8 +161,11 @@ inline F8 widen(uint8x16_t v, bool high) {
 #endif
 inline F8 loadF(const void* p) { return vreinterpretq_f16_u16(vld1q_u16((const uint16_t*)p)); }
 inline void storeF(void* p, F8 v) { vst1q_u16((uint16_t*)p, vreinterpretq_u16_f16(v)); }
-#else
-inline int16_t coef(double x) { return q15(x); }
+#endif
+#if defined(PIX68K_ARCADE_CRT_X86)
+static constexpr double kFpOne = 16384; // 表示する光の量の 1.0 (16 ビットの版と同じ)
+static constexpr double kEncScale = 0.0704540, kEncMid = 4.11724, kEncTop = 23.9200;
+static constexpr float kLin[4] = {0.508728f, 1.269604f, -1.363020f, 0.588028f};
 #endif
 inline int32_t mulh32(int32_t a, int32_t b) { return (int32_t)(((int64_t)a * b + (1ll << 30)) >> 31); }
 inline int sat16(int v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
@@ -166,12 +193,28 @@ struct ArcadeCrtMap {
     int16_t one;            // base の 1.0 (Q14。広い光の分だけ小さい)
     int16_t nearC;          // near の倍率
     uint8_t noise[kArcadeCrtNoise][kArcadeCrtNoise + 16];
-#if defined(PIX68K_ARCADE_CRT_FP16)
+#if defined(PIX68K_ARCADE_CRT_FP16) || defined(PIX68K_ARCADE_CRT_X86)
     // 浮動小数の版の値 (ビットの並び)
     int16_t fMix[3][3], fFill[2], fNearLin[3], fOne, fNearC, fSpill;
+#if defined(PIX68K_ARCADE_CRT_FP16)
     uint8_t fEncT[64]; // 2 の累乗ごとの倍率 (下の 8 ビットが 32 個、上の 8 ビットが 32 個)
+#endif
     int16_t fNoise[kArcadeCrtNoise][kArcadeCrtNoise + 16]; // -0.5 から 0.5
 #endif
+#if defined(PIX68K_ARCADE_CRT_X86)
+    float encLo[8], encHi[8]; // 2 の累乗ごとの倍率 (指数の下の 3 ビットと、その上)
+    bool avx2 = false;        // AVX2 の版を使う (arcadeCrtInit() が決める)
+#endif
+    // 表と作業場所が、浮動小数の版の形か
+    bool floating() const {
+#if defined(PIX68K_ARCADE_CRT_FP16)
+        return true;
+#elif defined(PIX68K_ARCADE_CRT_X86)
+        return avx2;
+#else
+        return false;
+#endif
+    }
     // 大きさごとの表
     uint16_t* blockA = nullptr;  // 8 画素ごとの、元の桁の始まり
     uint8_t* shufA = nullptr;    // 8 画素ごとの、始まりからの位置 (バイト。16 個)
@@ -270,11 +313,10 @@ inline size_t layout(ArcadeCrtMap& m, uintptr_t base, int maxW, int maxH, int ma
     take(m.blockA, w / 8);
     take(m.shufA, w * 2);
     take(m.wP0, w * 12);
-#if defined(PIX68K_ARCADE_CRT_FP16) // [8 画素ごと][色][wP0、wP1、wU0、wU1][8]
-    m.wP1 = m.wP0 + 8, m.wU0 = m.wP0 + 16, m.wU1 = m.wP0 + 24;
-#else
-    m.wP1 = m.wP0 + w * 3, m.wU0 = m.wP0 + w * 6, m.wU1 = m.wP0 + w * 9;
-#endif
+    if (m.floating()) // [8 画素ごと][色][wP0、wP1、wU0、wU1][8]
+        m.wP1 = m.wP0 + 8, m.wU0 = m.wP0 + 16, m.wU1 = m.wP0 + 24;
+    else
+        m.wP1 = m.wP0 + w * 3, m.wU0 = m.wP0 + w * 6, m.wU1 = m.wP0 + w * 9;
     take(m.blockN, w / 8);
     take(m.shufN, w * 2);
     take(m.wN0, w);
@@ -366,6 +408,9 @@ inline bool arcadeCrtHelp(ArcadeCrtPool& q) {
 // 大きさによらない表を作る。mem は arcadeCrtBytes() バイト
 inline void arcadeCrtInit(ArcadeCrtMap& m, void* mem, int maxW, int maxH, int maxSrcW) {
     using namespace arcade_crt_detail;
+#if defined(PIX68K_ARCADE_CRT_X86)
+    m.avx2 = cpuHasAvx2();
+#endif
     layout(m, (uintptr_t)mem, maxW, maxH, maxSrcW);
     m.maxW = maxW;
     m.maxH = maxH;
@@ -374,7 +419,26 @@ inline void arcadeCrtInit(ArcadeCrtMap& m, void* mem, int maxW, int maxH, int ma
     m.inited = false;
 }
 
+#if defined(PIX68K_ARCADE_CRT_X86)
+} // namespace platform
+#include "platform/crt_arcade_x86.h"
+namespace platform {
+#endif
+
 namespace arcade_crt_detail {
+// 重みの表の値 (浮動小数の版は半精度、固定小数の版は Q15)
+inline int16_t tableCoef(const ArcadeCrtMap& m, double x) {
+#if defined(PIX68K_ARCADE_CRT_FP16)
+    (void)m;
+    return coef(x);
+#elif defined(PIX68K_ARCADE_CRT_X86)
+    return (m.avx2) ? x86::f16bits(x) : q15(x);
+#else
+    (void)m;
+    return q15(x);
+#endif
+}
+
 inline void initTables(ArcadeCrtMap& m, const ArcadeCrtParams& p) {
     for (int i = 0; i < 256; i++) {
         const double l = powd(i / 255.0, 2.2);
@@ -469,6 +533,9 @@ inline void initTables(ArcadeCrtMap& m, const ArcadeCrtParams& p) {
     for (int y = 0; y < kArcadeCrtNoise; y++)
         for (int x = 0; x < kArcadeCrtNoise + 16; x++) m.fNoise[y][x] = f16bits((m.noise[y][x] + 0.5) / 256 - 0.5);
 #endif
+#if defined(PIX68K_ARCADE_CRT_X86)
+    if (m.avx2) x86::initTables(m, p, keep);
+#endif
     m.inited = true;
 }
 
@@ -520,11 +587,7 @@ inline bool arcadeCrtBuild(ArcadeCrtMap& m, int srcW, int srcH, int dstW, int ds
         m.shufA[x * 2] = (uint8_t)(k * 2);
         m.shufA[x * 2 + 1] = (uint8_t)(k * 2 + 1);
         for (int c = 0; c < 3; c++) {
-#if defined(PIX68K_ARCADE_CRT_FP16)
-            const int wi = (x & ~7) * 12 + c * 32 + (x & 7);
-#else
-            const int wi = c * S + x;
-#endif
+            const int wi = (m.floating()) ? (x & ~7) * 12 + c * 32 + (x & 7) : c * S + x;
             double w[2] = {0, 0}, u[2] = {0, 0};
             for (int s = 0; s < 4 && in; s++) {
                 const int64_t num = (int64_t)(8 * x + 2 * s + 1) * srcW, den = 8 * (int64_t)dstW;
@@ -539,10 +602,10 @@ inline bool arcadeCrtBuild(ArcadeCrtMap& m, int srcW, int srcH, int dstW, int ds
                 w[o] += ph / 4;
                 u[o] += (1 - ph) / 4;
             }
-            m.wP0[wi] = coef(w[0]);
-            m.wP1[wi] = coef(w[1]);
-            m.wU0[wi] = coef(u[0]);
-            m.wU1[wi] = coef(u[1]);
+            m.wP0[wi] = tableCoef(m, w[0]);
+            m.wP1[wi] = tableCoef(m, w[1]);
+            m.wU0[wi] = tableCoef(m, u[0]);
+            m.wU1[wi] = tableCoef(m, u[1]);
         }
         // near の双線形 (左の端は、元の桁の 1 つ左 (端の画素と同じ) から)
         const int64_t pos = in ? (int64_t)(2 * x + 1) * srcW - dstW : 0, den = 2 * (int64_t)dstW; // 元の桁の真ん中から
@@ -552,8 +615,8 @@ inline bool arcadeCrtBuild(ArcadeCrtMap& m, int srcW, int srcH, int dstW, int ds
         m.shufN[x * 2] = (uint8_t)(kn * 2);
         m.shufN[x * 2 + 1] = (uint8_t)(kn * 2 + 1);
         const double wn = (double)(pos - j * den) / den;
-        m.wN0[x] = coef(1 - wn);
-        m.wN1[x] = coef(wn);
+        m.wN0[x] = tableCoef(m, 1 - wn);
+        m.wN1[x] = tableCoef(m, wn);
     }
     // 縦: 行からの距離 d の重み * 明るさの倍率を、c0 + c1 * L (L は A の値) で近似する。L が 0.25 と 1 で合わせる
     {
@@ -572,7 +635,7 @@ inline bool arcadeCrtBuild(ArcadeCrtMap& m, int srcW, int srcH, int dstW, int ds
             const int r1 = (int)(c + 1.5) - 2; // c - 0.5 の切り捨て
             m.rowTap[y] = (int16_t)(r1 - 1);
             const double t = c - 0.5 - r1;
-            m.rowT[y] = coef(t);
+            m.rowT[y] = tableCoef(m, t);
             for (int j = 0; j < 4; j++) {
                 double a = 0, b = 0;
                 for (int s = 0; s < 4; s++) {
@@ -585,13 +648,13 @@ inline bool arcadeCrtBuild(ArcadeCrtMap& m, int srcW, int srcH, int dstW, int ds
                     b += (qb[i] + (qb[i + 1] - qb[i]) * (d - i)) / 4;
                 }
                 const double c1 = (b - a) / (1 - la);
-#if defined(PIX68K_ARCADE_CRT_FP16)
-                m.rowC[y * 8 + j * 2] = f16bits((a - c1 * la) * kFpOne);
-                m.rowC[y * 8 + j * 2 + 1] = f16bits(c1 * kFpOne);
-#else
-                m.rowC[y * 8 + j * 2] = q15((a - c1 * la) / 2); // Q14
-                m.rowC[y * 8 + j * 2 + 1] = q15(c1 / 2);
+                // 浮動小数の版は 1.0 が kFpOne、固定小数の版は Q14
+                double scale = 0.5;
+#if defined(PIX68K_ARCADE_CRT_FP16) || defined(PIX68K_ARCADE_CRT_X86)
+                if (m.floating()) scale = kFpOne;
 #endif
+                m.rowC[y * 8 + j * 2] = tableCoef(m, (a - c1 * la) * scale);
+                m.rowC[y * 8 + j * 2 + 1] = tableCoef(m, c1 * scale);
             }
         }
     }
@@ -632,7 +695,7 @@ inline bool arcadeCrtBuild(ArcadeCrtMap& m, int srcW, int srcH, int dstW, int ds
             if ((x & 7) == 0) m.blockU[x / 8] = (uint16_t)i;
             m.shufU[x * 2] = (uint8_t)((i - m.blockU[x / 8]) * 2);
             m.shufU[x * 2 + 1] = (uint8_t)(m.shufU[x * 2] + 1);
-            m.wU[x] = coef(w / 4096.0);
+            m.wU[x] = tableCoef(m, w / 4096.0);
         }
         while (cur < m.gw) m.segX[++cur] = (uint16_t)W8;
     }
@@ -1203,13 +1266,19 @@ inline void clearTags(ArcadeCrtMap& m) {
 // 表示の y 行目を作る。前の行で作ったものを使い回す
 template <class Emit>
 inline void renderRow(ArcadeCrtMap& m, const uint32_t* src, int srcPitch, int y, uint32_t* out, Emit&& emit) {
+// x86_64 では、CPU が対応していれば AVX2 の版を呼ぶ
+#if defined(PIX68K_ARCADE_CRT_X86)
+#define PIX68K_ARCADE_CRT_CALL(f, ...) ((m.avx2) ? x86::f(__VA_ARGS__) : f(__VA_ARGS__))
+#else
+#define PIX68K_ARCADE_CRT_CALL(f, ...) f(__VA_ARGS__)
+#endif
     const int first = m.rowTap[y];
     int a[4], h[2];
     for (int j = 0; j < 4; j++) {
         const int r = clampRow(first + j, m.srcH);
         a[j] = r & 3;
         if (m.aTag[a[j]] != r) {
-            makeA(m, src + (size_t)r * srcPitch, a[j]);
+            PIX68K_ARCADE_CRT_CALL(makeA, m, src + (size_t)r * srcPitch, a[j]);
             m.aTag[a[j]] = r;
         }
     }
@@ -1222,7 +1291,7 @@ inline void renderRow(ArcadeCrtMap& m, const uint32_t* src, int srcPitch, int y,
             const int q = clampRow(r - 3 + i, m.srcH);
             n[i] = q & 7;
             if (m.nTag[n[i]] != q) {
-                makeNearH(m, src + (size_t)q * srcPitch, n[i]);
+                PIX68K_ARCADE_CRT_CALL(makeNearH, m, src + (size_t)q * srcPitch, n[i]);
                 m.nTag[n[i]] = q;
             }
         }
@@ -1230,13 +1299,14 @@ inline void renderRow(ArcadeCrtMap& m, const uint32_t* src, int srcPitch, int y,
         const int g1 = g + 1 < m.gh ? g + 1 : g;
         for (int q = g; q <= g1; q++)
             if (m.uTag[q & 3] != q) {
-                makeU(m, q, q & 3);
+                PIX68K_ARCADE_CRT_CALL(makeU, m, q, q & 3);
                 m.uTag[q & 3] = q;
             }
-        makeH(m, r, n, g & 3, g1 & 3, w, h[j]);
+        PIX68K_ARCADE_CRT_CALL(makeH, m, r, n, g & 3, g1 & 3, w, h[j]);
         m.hTag[h[j]] = r;
     }
-    makeRow(m, y, a, h[0], h[1], out, emit);
+    PIX68K_ARCADE_CRT_CALL(makeRow, m, y, a, h[0], h[1], out, emit);
+#undef PIX68K_ARCADE_CRT_CALL
 }
 } // namespace arcade_crt_detail
 

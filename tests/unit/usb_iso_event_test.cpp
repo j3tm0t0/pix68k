@@ -237,6 +237,10 @@ static void testCancel() {
         // 取り消せなかった転送は、あとで終われば終わりになる。取り消したものは何も呼ばない
         e.event(1, last);
         CHECK_EQ(a.calls + b.calls, c.ok ? 0 : 2);
+        // もう一度呼んで成功すれば、また使える
+        e.device.m.stopResult = e.device.m.dequeueResult = 1;
+        CHECK_EQ(e.Pix68kCancel(), TRUE);
+        CHECK_EQ(e.m_bPix68kStuck, FALSE);
     }
 }
 

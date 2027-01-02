@@ -22,15 +22,14 @@ static_assert(CUSBRequest::MaxIsoPackets >= USB_AUDIO_MAX_PACKETS, "tools/circle
 
 // USB Audio Class の要求
 static constexpr u8 CLASS_SET_INTERFACE = 0x21, CLASS_GET_INTERFACE = 0xa1, CLASS_SET_ENDPOINT = 0x22;
-static constexpr u8 UAC1_SET_CUR = 0x01, UAC1_GET_MIN = 0x82, UAC1_GET_MAX = 0x83;
+static constexpr u8 UAC1_SET_CUR = 0x01, UAC1_GET_MIN = 0x82, UAC1_GET_MAX = 0x83, UAC1_GET_RES = 0x84;
 static constexpr u8 UAC2_CUR = 0x01, UAC2_RANGE = 0x02;
-// 機器への 1 つの要求を待つ時間。Circle の 3 秒では、答えない機器をつないだときに主ループが長く止まる。
-// 周波数の切り替えに時間のかかる機器があるので、あまり短くしない
-static constexpr unsigned CONTROL_TIMEOUT_MS = 500;
 // つないだときの時計の確かめと、1 回の Start() で、要求の答えを待つ時間の合計の上限。3 回やり直しても約 2 秒になる。
 // xHCI のコントローラが命令 (転送の取り消しや、失敗のあとの復旧) に答えないときの待ち時間は、これに入らない
 static constexpr unsigned SETUP_MS = 650;
 static constexpr unsigned REQUIRED_MIN_MS = 50, VOLUME_MIN_MS = 200; // 残りがこれより短ければ頼まない
+static constexpr unsigned RUN_VOLUME_MS = 100; // 音を出している間に音量を変えるとき
+static constexpr unsigned VOLUME_RES_MS = 100; // 音量の刻みを聞くとき (なくてもよい)
 static constexpr unsigned CONTROL_BYTES = 512;
 static constexpr u16 RATE_CONTROL = 0x0100, SELECTOR_CONTROL = 0x0100, MUTE_CONTROL = 0x0100, VOLUME_CONTROL = 0x0200;
 
@@ -113,6 +112,7 @@ boolean CUsbAudioDevice::Configure() {
                          (unsigned)m_Format.interfaceNumber, (unsigned)m_Format.alternate, (unsigned)m_Format.channels,
                          (unsigned)m_Format.bits, m_Format.bytes * 8u,
                          m_Format.feedback ? "with feedback" : "without feedback");
+    m_VolumeKey.Format("usb-%04x:%04x", (unsigned)desc->idVendor, (unsigned)desc->idProduct);
     m_Serial = ++s_LastSerial;
     for (CUsbAudioDevice*& d : s_Device) {
         if (d != nullptr) continue;
@@ -126,10 +126,10 @@ boolean CUsbAudioDevice::Configure() {
 
 // ---------------------------------------------------------------- 機器の設定 (主ループ。答えを待つ)
 
-int CUsbAudioDevice::Control(u8 type, u8 request, u16 value, u16 index, void* data, u16 length) {
-    if (length > CONTROL_BYTES || m_Unresponsive || m_Stuck) return -1;
+int CUsbAudioDevice::Control(u8 type, u8 request, u16 value, u16 index, void* data, u16 length, unsigned maxMs) {
+    if (length > CONTROL_BYTES || m_Unresponsive || m_Stuck || m_ControlStuck) return -1;
     const u64 start = CTimer::GetClockTicks64();
-    const unsigned limit = m_Deadline.timeoutMs(start, CONTROL_TIMEOUT_MS, m_ControlMinMs);
+    const unsigned limit = m_Deadline.timeoutMs(start, maxMs, m_ControlMinMs);
     if (limit == 0) {
         m_Late = true;
         return -1;
@@ -164,6 +164,12 @@ int CUsbAudioDevice::Control(u8 type, u8 request, u16 value, u16 index, void* da
     }
     if (in && n > 0) memcpy(data, buf, n);
     return n;
+}
+
+// 音を出している間の音量の要求を取り消せていなければ、もう一度取り消す
+bool CUsbAudioDevice::RecoverControl() {
+    if (m_ControlStuck && GetEndpoint0()->GetXHCIEndpoint()->Pix68kCancel()) m_ControlStuck = false;
+    return !m_ControlStuck;
 }
 
 bool CUsbAudioDevice::SetInterface(u8 alternate) {
@@ -247,20 +253,33 @@ bool CUsbAudioDevice::SetRate() {
     return Le(now, 4) == USB_AUDIO_RATE;
 }
 
-// 消音を解き、音量を 0dB (なければ、それにいちばん近い値) にする。できなくても続ける
-void CUsbAudioDevice::SetUpVolume() {
+// 消音を解き、音量を dB (platform/output_volume.h) にする。動かすのは、全体か左右の音量を持つはじめの Feature Unit で、全体の音量か、
+// それがなければ左右の音量。ほかの音量は 0dB (なければ、それにいちばん近い値) にする。動かせなければ、それも 0dB にする。
+// できなくても続ける。時間が足りなくなっても残りやすいよう、動かす音量は、範囲を読んだらすぐに送る
+void CUsbAudioDevice::SetUpVolume(int dB) {
+    m_Volume.reset();
+    m_Volume.set(dB);
     const TUSBConfigurationDescriptor* config = GetDevice()->GetConfigurationDescriptor();
     const UsbAudioTopology topology((const u8*)config, config->wTotalLength, m_Format.controlInterface, m_Format.uac2);
     u8 units[4];
     const int n = topology.featureUnits(m_Format.terminalLink, units, 4);
+    const unsigned sides = m_Format.channels < 2 ? m_Format.channels : 2; // 音を入れるチャンネル (convertUsbAudio())
+    int moved = -1;
+    for (int i = 0; i < n && moved < 0; i++)
+        if (topology.hasVolume(units[i], 0) || (topology.hasVolume(units[i], 1) && topology.hasVolume(units[i], sides))) moved = i;
+    int res = 0; // 刻み。読めなければ、前のチャンネルの値か 1 dB とみなす
+    bool askRes = true;
     for (int i = 0; i < n; i++) {
         const u16 index = (u16)(units[i] << 8 | m_Format.controlInterface);
+        const unsigned last = i != moved ? 0 : topology.hasVolume(units[i], 0) ? 0 : sides; // 動かす最後のチャンネル
+        if (i == moved) m_VolumeIndex = index;
         for (unsigned ch = 0; ch <= m_Format.channels; ch++) {
             if (topology.hasMute(units[i], ch)) {
                 u8 off = 0;
                 Control(CLASS_SET_INTERFACE, UAC1_SET_CUR, (u16)(MUTE_CONTROL | ch), index, &off, 1); // 1.0 と 2.0 で同じ
             }
             if (!topology.hasVolume(units[i], ch)) continue;
+            const bool move = i == moved && ch <= last;
             const u16 value = (u16)(VOLUME_CONTROL | ch);
             u8 b[8] = {};
             bool ok;
@@ -269,11 +288,73 @@ void CUsbAudioDevice::SetUpVolume() {
             else
                 ok = Control(CLASS_GET_INTERFACE, UAC1_GET_MIN, value, index, b + 2, 2) == 2 &&
                      Control(CLASS_GET_INTERFACE, UAC1_GET_MAX, value, index, b + 4, 2) == 2;
-            if (!ok) continue;
-            const s16 v = usbAudioVolume((s16)Le(b + 2, 2), (s16)Le(b + 4, 2));
-            u8 set[2] = {(u8)v, (u8)((u16)v >> 8)};
-            Control(CLASS_SET_INTERFACE, UAC1_SET_CUR, value, index, set, 2);
+            DeviceVolumeRange r;
+            r.lo = (s16)Le(b + 2, 2);
+            r.hi = (s16)Le(b + 4, 2);
+            if (!move) {
+                if (ok) SendVolumeValue(value, index, r.top());
+                continue;
+            }
+            if (ok) {
+                if (!m_Format.uac2 && askRes) {
+                    askRes = Control(CLASS_GET_INTERFACE, UAC1_GET_RES, value, index, b + 6, 2, VOLUME_RES_MS) == 2;
+                    m_Unresponsive = false; // 刻みだけを答えない機器でも、音は出す (範囲は答えている)
+                }
+                if (m_Format.uac2 || askRes) res = (int)Le(b + 6, 2);
+                r.res = res;
+                m_Volume.add(value, r);
+            } else {
+                m_Volume.refuse();
+            }
+            if (ch == last) SendVolumes();
         }
+    }
+    CLogger::Get()->Write(From, LogNotice, "volume: %s: %d dB (device %d/256 dB, calculated %d/256 dB)", (const char*)m_VolumeKey, dB,
+                          m_Volume.usable() ? m_Volume.value() : 0, m_Volume.soft(0));
+}
+
+// 始めるときに、動かす音量を送る。動かせないか、途中で断られたら、0 dB にする
+void CUsbAudioDevice::SendVolumes() {
+    const unsigned min = m_ControlMinMs;
+    m_ControlMinMs = REQUIRED_MIN_MS;
+    for (int i; (i = m_Volume.next()) >= 0 && SendVolume(i);) {}
+    for (int i = 0; i < m_Volume.channels(); i++)
+        if (m_Volume.needsZero(i) && SendVolumeValue(m_Volume.control(i), m_VolumeIndex, m_Volume.zero(i))) m_Volume.done(i, m_Volume.zero(i));
+    m_ControlMinMs = min;
+}
+
+bool CUsbAudioDevice::SendVolumeValue(u16 value, u16 index, int v) {
+    u8 set[2] = {(u8)v, (u8)((u16)(s16)v >> 8)};
+    return Control(CLASS_SET_INTERFACE, UAC1_SET_CUR, value, index, set, 2) >= 0;
+}
+
+bool CUsbAudioDevice::SendVolume(int i) {
+    const int v = m_Volume.value();
+    if (SendVolumeValue(m_Volume.control(i), m_VolumeIndex, v)) {
+        m_Volume.done(i, v);
+        return true;
+    }
+    if (m_Unresponsive) m_Volume.timedOut(i, v);
+    else m_Volume.refuse();
+    CLogger::Get()->Write(From, LogWarning, "volume: %s the setting; only the calculated volume is used until the device is started again",
+                          m_Unresponsive ? "the device did not answer" : m_Late ? "no time left for" : "the device refused");
+    return false;
+}
+
+void CUsbAudioDevice::UpdateVolume(int dB) {
+    m_Volume.set(dB);
+    const int i = m_Volume.next();
+    if (i < 0) return;
+    m_Deadline.start(CTimer::GetClockTicks64(), RUN_VOLUME_MS); // Start() の分は、もう過ぎている
+    m_ControlMinMs = REQUIRED_MIN_MS;
+    m_Late = false;
+    if (SendVolume(i)) return;
+    // 音量を変えられないだけで、音は出ている。止めるとき (Park()) と、次の Start() の要求は、いつものように出す
+    // (音を出している間は、CancelPending() が m_Stuck を立てることはない)
+    m_Unresponsive = m_Late = false;
+    if (m_Stuck) {
+        m_Stuck = false;
+        m_ControlStuck = true;
     }
 }
 
@@ -312,9 +393,13 @@ const char* CUsbAudioDevice::StartError() const {
                             : "";
 }
 
-bool CUsbAudioDevice::Start(AudioSource* source, void (*queued)(void*, unsigned), void* context) {
+bool CUsbAudioDevice::Start(AudioSource* source, void (*queued)(void*, unsigned), void* context, int volumeDb) {
     m_Running = false;
     if (m_Stuck) return false;
+    if (!RecoverControl()) {
+        m_Stuck = true;
+        return false;
+    }
     m_Unresponsive = m_Late = false;
     m_Deadline.start(CTimer::GetClockTicks64(), SETUP_MS);
     m_ControlMinMs = REQUIRED_MIN_MS;
@@ -338,8 +423,8 @@ bool CUsbAudioDevice::Start(AudioSource* source, void (*queued)(void*, unsigned)
     if (!SetInterface(m_Format.alternate)) return false;
     if (!m_Format.uac2 && !SetRate()) return false;
     m_ControlMinMs = VOLUME_MIN_MS;
-    SetUpVolume();
-    if (m_Unresponsive) return false;
+    SetUpVolume(volumeDb);
+    if (m_Unresponsive || m_Stuck) return false;
     if (m_Late) CLogger::Get()->Write(From, LogWarning, "slow device: the volume is not set completely");
 
     m_pSource = source;
@@ -360,7 +445,7 @@ bool CUsbAudioDevice::Start(AudioSource* source, void (*queued)(void*, unsigned)
 void CUsbAudioDevice::Stop() { m_Running = false; }
 
 void CUsbAudioDevice::Park() {
-    if (!CancelPending()) return; // 止まった機器では、転送が残っていることがある
+    if (!CancelPending() || !RecoverControl()) return; // 止まった機器では、転送が残っていることがある
     m_Deadline.start(CTimer::GetClockTicks64(), CONTROL_TIMEOUT_MS);
     m_ControlMinMs = REQUIRED_MIN_MS;
     SetInterface(0);
@@ -461,9 +546,26 @@ void CUsbAudio::Queued(void* context, unsigned frames) {
     if (self->Playing()) self->m_Latency.add(self->m_pFill(self->m_pFillContext) + frames);
 }
 
-CUsbAudio::CUsbAudio() { g_pPix68kNewUsbAudio = NewDevice; }
+CUsbAudio::CUsbAudio() {
+    g_pPix68kNewUsbAudio = NewDevice;
+    m_Volume.setSource(&m_Router.usb);
+}
 
-void CUsbAudio::Service(CLogger& logger, bool wanted) {
+// 音を出している (始めた) 機器の音量。start: 始めたばかりで、まだ音を取り出していない
+void CUsbAudio::ApplyVolume(const OutputVolume& volume, bool start) {
+    if (!start) m_pActive->UpdateVolume(volume.levelOf(m_VolumeKey, m_QuietDefault));
+    u32 gain[2];
+    for (int i = 0; i < 2; i++) gain[i] = volume.muted() ? 0 : volumeGain16(m_pActive->SoftVolume(i));
+    if (!start) {
+        m_Volume.setGain(gain[0], gain[1]);
+        return;
+    }
+    EnterCritical();
+    m_Volume.jump(gain[0], gain[1]);
+    LeaveCritical();
+}
+
+void CUsbAudio::Service(CLogger& logger, bool wanted, const OutputVolume& volume) {
     CUsbAudioDevice* device = CUsbAudioDevice::Current();
     // 外れて消えた機器には触らない (つなぎ直すと番号が変わる)
     if (m_pActive != nullptr && (device == nullptr || device->Serial() != m_ActiveSerial)) m_pActive = nullptr;
@@ -472,8 +574,11 @@ void CUsbAudio::Service(CLogger& logger, bool wanted) {
     switch (m_Route.poll(now, wanted, id, device != nullptr ? device->GetStats().good : 0)) {
     case UsbAudioRoute::START:
         m_Park.cancel();
-        if (device->Start(&m_Router.usb, Queued, this)) {
+        m_VolumeKey = device->VolumeKey();
+        m_QuietDefault = device->QuietDefault();
+        if (device->Start(&m_Volume, Queued, this, volume.levelOf(m_VolumeKey, m_QuietDefault))) {
             m_pActive = device;
+            ApplyVolume(volume, true);
             m_ActiveSerial = device->Serial();
             m_Route.started(CTimer::GetClockTicks64(), device->GoodAtStart());
         } else {
@@ -522,6 +627,7 @@ void CUsbAudio::Service(CLogger& logger, bool wanted) {
     default:
         break;
     }
+    if (m_pActive != nullptr) ApplyVolume(volume, false);
     // 止めたあと、出してあった転送が終わったら、機器の口を閉じる
     if (device == nullptr) m_Park.cancel();
     else if (m_Park.poll(wanted, device->Serial(), device->OutPending(), device->FeedbackPending())) device->Park();

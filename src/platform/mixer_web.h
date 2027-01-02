@@ -5,6 +5,7 @@
 
 #include "platform/mixer.h"
 #include "platform/net_http.h"
+#include "platform/output_volume.h"
 
 namespace platform {
 
@@ -69,24 +70,37 @@ inline const char* mixerChannelName(int group) {
     return kNames[group];
 }
 
-// POST /mixer?ch=midi&db=-3 (db=off も)。読めなければ false (error に理由)
+// POST /mixer?ch=midi&db=-3 (db=off も)。読めなければ false (error に理由)。
+// ch=output は、ミキサーとは別の、出力先の音量 (platform/output_volume.h)。db=-30 (消音も解く)、mute=on、mute=off のどれか 1 つ
+static constexpr int MIXER_OUTPUT = MIXER_GROUPS; // MixerWebRequest::group の値
 struct MixerWebRequest {
+    enum Output : uint8_t { LEVEL, MUTE, UNMUTE } output = LEVEL;
     int group = -1, dB = 0;
     const char* error = "";
 };
 inline bool parseMixerRequest(const char* query, MixerWebRequest& r) {
     r = MixerWebRequest();
     char v[16];
-    if (queryValue(query, "ch", v, sizeof v))
+    if (queryValue(query, "ch", v, sizeof v)) { // 読めなかったときの v には、途中までの文字が残っている
         for (int i = 0; i < MIXER_GROUPS; i++)
             if (strcmp(v, mixerChannelName(i)) == 0) r.group = i;
-    if (r.group < 0) {
-        r.error = "ch= is opm, adpcm, mercury, ymf288, midi, cd or master\n";
+        if (strcmp(v, "output") == 0) r.group = MIXER_OUTPUT;
+    }
+    if (r.group == MIXER_OUTPUT) {
+        r.error = "db= is -50 to 0, or mute= is on or off\n";
+        if (queryHas(query, "mute")) { // 値を読めなくても、ないことにはしない
+            if (queryHas(query, "db") || !queryValue(query, "mute", v, sizeof v)) return false;
+            r.output = strcmp(v, "on") == 0 ? MixerWebRequest::MUTE : MixerWebRequest::UNMUTE;
+            return r.output == MixerWebRequest::MUTE || strcmp(v, "off") == 0;
+        }
+    } else if (r.group < 0) {
+        r.error = "ch= is opm, adpcm, mercury, ymf288, midi, cd, master or output\n";
         return false;
     }
-    r.error = "db= is -40 to 12, or off\n";
+    const bool output = r.group == MIXER_OUTPUT;
+    if (!output) r.error = "db= is -40 to 12, or off\n";
     if (!queryValue(query, "db", v, sizeof v)) return false;
-    if (strcmp(v, "off") == 0) {
+    if (!output && strcmp(v, "off") == 0) {
         r.dB = Settings::VOLUME_OFF;
         return true;
     }
@@ -97,19 +111,27 @@ inline bool parseMixerRequest(const char* query, MixerWebRequest& r) {
     for (; *p >= '0' && *p <= '9' && digits < 3; p++, digits++) n = n * 10 + (*p - '0');
     if (digits == 0 || *p != 0) return false;
     if (neg) n = -n;
-    if (n < VOLUME_MIN_DB || n > VOLUME_MAX_DB) return false;
+    if (n < (output ? OUTPUT_MIN_DB : VOLUME_MIN_DB) || n > (output ? 0 : VOLUME_MAX_DB)) return false;
     r.dB = n;
     return true;
 }
 
-static constexpr size_t MIXER_JSON_SIZE = 1024;
-// GET /mixer の応答 (JSON)。level は 0 から MIXER_STEPS (画面の棒と同じ段)。db の off は null
-inline void formatMixerJson(char* out, size_t size, const MixerControl& c, const x68k::Sound::Levels& lv, bool unsaved) {
+static constexpr size_t MIXER_JSON_SIZE = 1152;
+// GET /mixer の応答 (JSON)。level は 0 から MIXER_STEPS (画面の棒と同じ段)。db の off は null。output は出力先の音量で、
+// 音を出していなければ null
+inline void formatMixerJson(char* out, size_t size, const MixerControl& c, const x68k::Sound::Levels& lv, bool unsaved, const OutputVolume& output) {
     const SoundSources src = c.mixerSources();
     uint32_t peak[MIXER_GROUPS];
     mixerPeaks(lv, peak);
     MenuText t(out, size);
-    t.add("{\"unsaved\":").add(unsaved ? "true" : "false").add(",\"steps\":").add((long)MIXER_STEPS).add(",\"ch\":[");
+    t.add("{\"unsaved\":").add(unsaved ? "true" : "false").add(",\"steps\":").add((long)MIXER_STEPS).add(",\"output\":");
+    if (output.selected()) {
+        t.add("{\"name\":\"").add(output.key()).add("\",\"db\":").add((long)output.level()).add(",\"muted\":");
+        t.add(output.muted() ? "true" : "false").add(",\"min\":").add((long)OUTPUT_MIN_DB).add(",\"max\":0}");
+    } else {
+        t.add("null");
+    }
+    t.add(",\"ch\":[");
     for (int i = 0; i < MIXER_GROUPS; i++) {
         const bool present = mixerPresent(src, i);
         const char* note = i == x68k::Sound::VOL_MIDI && src.midi ? osdMidiFaultText(src.midiOut, src.midiFault) : nullptr;
@@ -142,8 +164,10 @@ inline const char* mixerPage() {
 :root{color-scheme:light dark}body{font:15px system-ui,sans-serif;max-width:34rem;margin:1rem auto;padding:0 16px}
 .r{display:grid;grid-template-columns:4.5rem 1fr 4rem;gap:.2rem .6rem;align-items:center;margin:.5rem 0}
 .r input{width:100%}.r output{text-align:right;font-variant-numeric:tabular-nums}
-meter{grid-column:2;width:100%;height:.7rem}.off{opacity:.5}input[type=password]{width:12rem}
-</style><h1>Mixer</h1><div id="rows"></div>
+.r[hidden]{display:none}#on{grid-column:2}meter{grid-column:2;width:100%;height:.7rem}.off{opacity:.5}input[type=password]{width:12rem}
+</style><h1>Mixer</h1>
+<div class="r" id="out" hidden><label for="ov">output</label><input id="ov" type="range"><output id="oo"></output>
+<small id="on"></small><button id="om"></button></div><div id="rows"></div>
 <p><button id="save">Save</button> <span id="st" role="status"></span></p>
 <p><label>net_token <input id="tok" type="password" autocomplete="off"></label></p>
 <script>
@@ -163,8 +187,16 @@ i.onpointerup=i.onpointercancel=i.onblur=()=>{clearTimeout(t);t=setTimeout(()=>x
 i.oninput=()=>{o.textContent=label(val())};
 i.onchange=async()=>{const v=val();x.drag=0;busy++;await post('/mixer?ch='+c.name+'&db='+(v===null?'off':v));busy--};
 return x}
+const O={drag:0,muted:false};{const i=$('ov');let t;i.onpointerdown=()=>{clearTimeout(t);O.drag=1};
+i.onpointerup=i.onpointercancel=i.onblur=()=>{clearTimeout(t);t=setTimeout(()=>O.drag=0,100)};
+i.oninput=()=>{$('oo').textContent=label(+i.value)};
+i.onchange=async()=>{const v=i.value;O.drag=0;busy++;await post('/mixer?ch=output&db='+v);busy--};
+$('om').onclick=async()=>{busy++;await post('/mixer?ch=output&mute='+(O.muted?'off':'on'));busy--}}
+function output(c){$('out').hidden=!c;if(!c)return;O.muted=c.muted;$('ov').min=c.min;$('ov').max=c.max;
+if(!O.drag){$('ov').value=c.db;$('oo').textContent=c.muted?'mute':label(c.db)}
+$('on').textContent=c.name;$('om').textContent=c.muted?'Unmute':'Mute'}
 async function poll(){if(!document.hidden&&!busy){try{const r=await fetch('/mixer',{cache:'no-store'});
-if(!r.ok)lost((await r.text()).trim());else{if(failed)say('');const j=await r.json();if(!busy)for(const c of j.ch){const x=R[c.name]||row(c);
+if(!r.ok)lost((await r.text()).trim());else{if(failed)say('');const j=await r.json();if(!busy)output(j.output);if(!busy)for(const c of j.ch){const x=R[c.name]||row(c);
 if(!x.drag){x.i.value=c.db===null?-41:c.db;x.o.textContent=label(c.db)}
 x.m.max=j.steps;x.m.value=c.level;x.d.classList.toggle('off',!c.present);
 x.w.textContent=c.note||(c.present?(c.clip?'clip':''):'-')}

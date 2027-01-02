@@ -23,7 +23,7 @@
 
 ベアメタル版では、Circle (ベアメタル版が使っている USB のライブラリ) がボタンと軸の配置を知っているゲームパッド
 (DualShock 4 など) と、USB の DualSense、Bluetooth の DualShock 4 / DualSense で使える。ホスト版では、SDL がゲームコントローラとして扱う機器で使える。
-`pads.txt` でボタンの並びを決めたゲームパッドと、軸の配置が分からないゲームパッド (HORIPAD S、PCEngine PAD など、pix68k が
+`pads.txt` でボタンの並びを決めたゲームパッドと、軸の配置が分からないゲームパッド (HORIPAD S、PCEngine PAD、iBuffalo の 0583:2060 など、pix68k が
 ボタンの並びだけを知っているものも含む) では、スティックは中央のまま動かない。
 `joy1=cyber` / `joy2=cyber` のポートで、USB の DualShock 4 / DualSense に `pads.txt` の割り当てがあるときも同じで、タッチパッドは
 スロットルにもマウスにもならない。
@@ -97,7 +97,7 @@ USB のレポートの中身は Raspberry Pi 3 の Linux で実物から読ん�
 | ポートの設定 | 動き |
 | --- | --- |
 | `joy1=cyber` (`joy2=cyber`) | サイバースティックのアナログモード。スティック、スロットル、A〜E2、START、SELECT をそのまま渡す |
-| `joy1=digital` (既定) | ふつうのジョイスティック。スティックを軸の 1/4 より奥 (左)、3/4 より手前 (右) に倒すと上下左右、A がトリガ A、B がトリガ B |
+| `joy1=digital` (既定。`capcom` と `megadrive` は [six-button-pad.md](six-button-pad.md)) | ふつうのジョイスティック。スティックを軸の 1/4 より奥 (左)、3/4 より手前 (右) に倒すと上下左右、A がトリガ A、B がトリガ B |
 
 本体の MODE スイッチは、ふだん ANALOG にしておく。DIGITAL にしても USB はつなぎ直されず、レポートの形も同じで、
 軸の値が 0 / 128 / 255 の 3 つになる (X は左 0、右 255。Y は奥 0、手前 255。Rz は奥 255、手前 0。中立は 128)。

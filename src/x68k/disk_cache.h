@@ -11,9 +11,8 @@
 // 読み直しを頼む。コマンドが頼んだ読み込み (lookup() の load) か、その読み直しが失敗したときだけ failed を返す。
 // 失敗が続いたら (FAIL_STREAK 回) 先読みをやめ、読めたら戻す (SD カードが壊れているときに読み続けないため)。
 // 先読みで読めなかったチャンクは、失敗が続いていても 1 回はコマンドの読み込みとして頼む (先読みだけで failed にしない)。
-// 枠がすべてのチャンクに足りるイメージ (whole()) は、読んだチャンクを空けない。コア 1 がフレームの切れ目で fillAhead() を呼び、
-// まだ読んでいないチャンクを先頭から順に少しずつ頼むので、しばらくするとイメージの全体がメモリに入る (それからは待たない)。
-// コマンドが読みたいチャンクは、これまでどおり lookup() がすぐに頼む。
+// 枠がすべてのチャンクに足りるイメージ (whole()) は、読んだチャンクを空けない (同じところの 2 回目からはファイルを読まない)。
+// 頼まれていないチャンクを裏で読むことはしない (遅い USB メモリで、起動から何分もコア 0 がふさがったため。#801)。
 // 枠を空けるのはコア 1 だけ。読み込み中の枠、X68000 が書いてまだ書き戻していない枠 (DirtyMap の dirty フラグが立っているか、
 // 書き戻しの途中のもの)、いまコントローラが読み書きしている枠は空けない。空けられる枠がなければ pressure を立て、
 // コア 0 はすぐに書き戻す (platform/disk_sync.h)。
@@ -89,12 +88,6 @@ public:
         hand_ = 0;
         pinned_ = ~0u;
         failStreak_ = 0;
-        __atomic_store_n(&fillNext_, 0u, __ATOMIC_RELAXED);
-        fillMisses_ = misses_;
-        fillLast_ = NO_CHUNK;
-        fillFails_ = 0;
-        fillStopped_ = false;
-        __atomic_store_n(&okLoads_, 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&tail_, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&head_, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&pressure_, 0u, __ATOMIC_RELEASE);
@@ -112,7 +105,7 @@ public:
     }
     void setDirtyMap(const DirtyMap* m) { dirty_ = m; }
     unsigned slots() const { return nslots_; }
-    // 枠がすべてのチャンクに足りる (読んだチャンクを空けない。fillAhead() が残りを順に頼む)
+    // 枠がすべてのチャンクに足りる (読んだチャンクを空けない)
     bool whole() const { return nslots_ != 0 && nslots_ >= chunks_; }
 
     // ---- コア 1 ----
@@ -165,43 +158,6 @@ public:
         if (head_ - __atomic_load_n(&tail_, __ATOMIC_ACQUIRE) >= QUEUE / 2) return;
         request(c, false);
     }
-    // 枠がすべてのチャンクに足りるイメージ (whole()) で、まだ読んでいないチャンクを先頭から順に max 個まで頼む
-    // (フレームの切れ目で呼ぶ)。コマンドの読み込みをその後ろで待たせないよう、頼みが残っている間と、前に呼んでから
-    // コマンドが読み込みを頼んだ間は、足さない。読めないことが続いている間 (FAIL_STREAK) も頼まない。
-    // 読めなかったチャンクは、先読みと同じく、コマンドが読むときに読み直す。前の回の最後に頼んだチャンクが読めないことが
-    // FAIL_STREAK 回続いたら、裏で読むのをやめる (SD カードが壊れているときに、イメージの終わりまで読み続けないため。
-    // 作り直す (reinit()) まで戻さない)
-    void fillAhead(unsigned max) {
-        if (fillStopped_ || fillNext_ >= chunks_ || nslots_ < chunks_ || failStreak_ >= FAIL_STREAK) return;
-        const uint32_t m = misses_;
-        const bool waited = m != fillMisses_;
-        fillMisses_ = m;
-        if (waited || head_ != __atomic_load_n(&tail_, __ATOMIC_ACQUIRE)) return;
-        if (fillLast_ != NO_CHUNK && map_[fillLast_]) {
-            const unsigned st = __atomic_load_n(&slots_[map_[fillLast_] - 1u].state, __ATOMIC_ACQUIRE);
-            if (st == LOADING) return; // コア 0 が取り出したが、まだ読み終えていない
-            if (st != FAILED) fillFails_ = 0;
-            else if (++fillFails_ >= FAIL_STREAK) {
-                fillStopped_ = true;
-                return;
-            }
-            fillLast_ = NO_CHUNK;
-        }
-        // 読んであるチャンクを飛ばす数にも上限を置く (1 回の呼び出しを短くする)
-        unsigned n = 0;
-        for (unsigned scanned = 0; n < max && fillNext_ < chunks_ && scanned < FILL_SCAN; scanned++) {
-            const uint32_t c = fillNext_;
-            if (!map_[c]) {
-                request(c, false);
-                if (!map_[c]) break; // 頼めなかった (次に呼ばれたときにもう一度)
-                fillLast_ = c;
-                n++;
-            }
-            __atomic_store_n(&fillNext_, c + 1, __ATOMIC_RELAXED);
-        }
-    }
-    // fillAhead() が頼み終えた (すべてのチャンクを読んだか、読み込みを頼んである。読めたかどうかは allLoaded())
-    bool fillDone() const { return __atomic_load_n(&fillNext_, __ATOMIC_RELAXED) >= chunks_; }
     // 書き戻しの途中 (コア 0 に渡したが、まだ書き終えていない) のチャンクは空けない
     void setInFlight(uint32_t c, bool on) {
         if (c < chunks_ && map_[c]) slots_[map_[c] - 1u].inFlight = on;
@@ -221,11 +177,8 @@ public:
         return true;
     }
     void loaded(unsigned slot, bool ok) {
-        if (ok) __atomic_store_n(&okLoads_, okLoads_ + 1, __ATOMIC_RELAXED);
         setState(slot, ok ? READY : FAILED);
     }
-    // すべてのチャンクが読めて、メモリにある (whole() のキャッシュは読めたチャンクを空けないので、読めた数で分かる)
-    bool allLoaded() const { return whole() && __atomic_load_n(&okLoads_, __ATOMIC_RELAXED) >= chunks_; }
     // 読み込みを頼まれている (nextLoad() で取り出すものがある)
     bool loadQueued() const { return tail_ != __atomic_load_n(&head_, __ATOMIC_ACQUIRE); }
     // 空けられる枠がなかった (書き戻すまで待っている)。読むと消える
@@ -236,8 +189,6 @@ public:
 
 private:
     enum : unsigned { FREE = 0, LOADING = 1, READY = 2, FAILED = 3 };
-    static constexpr unsigned FILL_SCAN = 4096;
-    static constexpr uint32_t NO_CHUNK = 0xffffffffu;
     struct Slot {
         uint32_t chunk = 0;
         unsigned state = FREE; // コア 1 が FREE と LOADING を、コア 0 が READY と FAILED を書く
@@ -308,17 +259,11 @@ private:
     // 続けて読めなかった回数。lookup() が FAILED の枠を見たときに増やし、READY の枠を見たときに 0 に戻す
     // (コア 0 が読めたときではなく、コア 1 が lookup() でそれを見たときに戻る)
     unsigned failStreak_ = 0;
-    uint32_t fillNext_ = 0;   // fillAhead() が次に見るチャンク (コア 1 が書く)
-    uint32_t fillMisses_ = 0; // 前に fillAhead() を呼んだときの misses_
-    uint32_t fillLast_ = NO_CHUNK; // fillAhead() が最後に頼んだチャンク (結果を次の回に見る)
-    unsigned fillFails_ = 0;       // それが続けて読めなかった回数
-    bool fillStopped_ = false;     // 読めないことが続いたので、裏で読むのをやめた
     Request queue_[QUEUE] = {};
     unsigned head_ = 0; // コア 1 が書く
     unsigned tail_ = 0; // コア 0 が書く
     unsigned pressure_ = 0;
     uint32_t hits_ = 0, misses_ = 0;
-    uint32_t okLoads_ = 0; // 読めたチャンクの数 (コア 0 が書く。reinit() で 0 に戻す)
 };
 
 } // namespace x68k

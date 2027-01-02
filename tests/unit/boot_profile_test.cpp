@@ -183,8 +183,9 @@ void testHdmiChoices() {
         CHECK_EQ(settings_detail::kHdmiModeValues[n], n);
         HdmiMode m;
         uint32_t f, d;
-        CHECK_EQ(hdmiParseMode(names[n], m), n != 0);
-        if (n != 0) CHECK_EQ(hdmiClockFor(m.clockKHz, f, d), true);
+        const bool named = n != 0 && hdmiNativeKind(names[n]) == HDMI_NATIVE_NO; // native と native-55 は EDID のタイミングを使う
+        CHECK_EQ(hdmiParseMode(names[n], m), named);
+        if (named) CHECK_EQ(hdmiClockFor(m.clockKHz, f, d), true);
     }
     CHECK_EQ(n, (int)(sizeof settings_detail::kHdmiModeValues / sizeof(int)));
     ConfigText base;
@@ -470,6 +471,58 @@ void testSaveAsProfile() {
     }
 }
 
+// 設定メニューにない joy1_map= / joy2_map= (#828) の行は、Save settings と「新しく保存」のあとも残り、読み直すと同じ値になる。
+// pix68k.cfg と組み合わせで値が違えば、それぞれのファイルの値のまま
+void testJoyMapSave() {
+    printf("joy1_map after saving\n");
+    const auto warn = [](bool, const char*, const char*, SettingResult) {};
+    const auto bad = [](bool, const char*) {};
+    const char* const kBase = "joy1 = megadrive\njoy1_map = right:b down:c # 共有\nclock = 16\n";
+    const char* const kProfile = "# 題\njoy1 = capcom\njoy1_map = up:b* l:r\njoy2 = megadrive\njoy2_map = r:c*\n";
+    const char* const kMap[2][2] = {{"right:b down:c", ""}, {"up:b* l:r", "r:c*"}};
+    for (int prof = 0; prof < 2; prof++) {
+        const auto check = [&](const ConfigText& b, const ConfigText* p, const Settings& want) {
+            Settings s;
+            readProfileSettings(b, p, s, false, warn, bad);
+            for (int i = 0; i < 2; i++) CHECK_EQ(strcmp(s.joyMap[i], kMap[prof][i]), 0);
+            CHECK_EQ(anySettingDiffers(s, want), 0);
+        };
+        ConfigText base, cur;
+        load(base, kBase);
+        load(cur, kProfile);
+        Settings saved;
+        readProfileSettings(base, prof ? &cur : nullptr, saved, false, warn, bad);
+        check(base, prof ? &cur : nullptr, saved);
+        Settings s = saved;
+        s.ramMB = 8;
+        s.videoScale = VIDEO_SCALE_OFF; // 共通の項目 (pix68k.cfg に書く)
+        // 「新しく保存」: 元のファイルの行が、新しいファイルにも写る
+        ConfigText made;
+        CHECK_EQ(made.load(prof ? cur.data() : base.data(), prof ? cur.size() : base.size()), 1);
+        CHECK_EQ(makeNewProfile(made, prof == 0, "新しい題"), 1);
+        ConfigText base2;
+        load(base2, kBase);
+        bool cb = false, cp = false;
+        CHECK_EQ(writeProfileSettings(base2, made, s, saved, cb, cp), 1);
+        CHECK_EQ(cb && cp, 1);
+        check(base2, &made, s);
+        // Save settings: 開いているファイルに書く
+        if (prof) {
+            CHECK_EQ(writeProfileSettings(base, cur, s, saved, cb, cp), 1);
+        } else {
+            CHECK_EQ(writeSettings(base, s, saved), 1);
+        }
+        check(base, prof ? &cur : nullptr, s);
+        // 共有の行は、どの保存でも変わらない
+        const ConfigText* const both[] = {&base, &base2};
+        for (const ConfigText* t : both) {
+            char v[Settings::PATH_SIZE] = "";
+            CHECK_EQ(t->get("joy1_map", v, sizeof v), 1);
+            CHECK_EQ(strcmp(v, kMap[0][0]), 0);
+        }
+    }
+}
+
 // 同じ手順を、作り物のファイルシステムの上で最後まで動かし、ファイルの操作を 1 つずつ失敗させる。
 // 1 回だけの失敗なら、どこでも「両方とも前のまま」か「両方とも新しい」。そこから先が全部失敗しても (電源が切れたときと
 // 同じ)、どのファイルも前のままか、最後まで書いた新しいもの。確かめられなければ BASE_LEFT か UNKNOWN になる
@@ -710,7 +763,7 @@ void testEveryKeyAfterUnknown() {
             set = !sameSetting(s, unset, k);
         };
         if (k.kind == SettingKey::PATH) {
-            attempt("X.XDF"), attempt("scsi0"), attempt("hd0"), attempt("fd0"), attempt("1234:5678"), attempt("none");
+            attempt("X.XDF"), attempt("scsi0"), attempt("hd0"), attempt("fd0"), attempt("1234:5678"), attempt("none"), attempt("right:a");
         } else if (k.kind == SettingKey::INT) {
             for (int i = k.lo; i <= k.hi && !set; i++) formatDecimal(i, v, sizeof v), attempt(v);
         } else if (k.kind == SettingKey::ONOFF) {
@@ -1662,6 +1715,7 @@ int main() {
     testWriteProfileBom();
     testNewProfile();
     testSaveAsProfile();
+    testJoyMapSave();
     testSaveAsProfileFailures();
     testSaveAfterUnknown();
     testEveryKeyAfterUnknown();

@@ -130,6 +130,132 @@ int main() {
         CHECK_EQ(f.timeouts, 0u);
         CHECK_EQ(f.waitMaxUs <= FakeHw::kPeriod, true);
     }
+    { // 写す役を取る前に待つとき (waitSwitch()): 役を取ってからは待たず、待った時間は同じように数える
+        FakeHw hw, hw2;
+        HdmiFlip f = ready(), g = ready();
+        for (int i = 0; i < 100; i++) {
+            const int shows = hw.shows;
+            f.waitSwitch(hw);
+            CHECK_EQ(hw.shows, shows);           // 何も頼まない
+            CHECK_EQ(hw.showing, (int)f.front);  // 終わっている
+            const uint64_t t0 = hw.now;
+            CHECK_EQ((int)f.begin(hw, true), (int)HdmiFlip::DRAW_OTHER);
+            CHECK_EQ(hw.now, t0); // 時計も見ない
+            CHECK_EQ(i == 0 || (f.blockedUs > 0 && f.blockedUs <= FakeHw::kPeriod), true);
+            hw.advance(3000);
+            f.end(hw);
+            g.begin(hw2, true);
+            hw2.advance(3000);
+            g.end(hw2);
+            CHECK_EQ(hw.showing, hw2.showing); // 切り替わる時刻は、写し始めてから待つときと変わらない
+            CHECK_EQ(hw.now > hw2.now ? hw.now - hw2.now <= 200 : hw2.now - hw.now <= 200, true);
+        }
+        CHECK_EQ(f.waited, 99u);
+        CHECK_EQ(f.waited, g.waited);
+        CHECK_EQ(f.waitedBefore, 99u);
+        CHECK_EQ(g.waitedBefore, 0u);
+        CHECK_EQ(f.timeouts + f.replaced, 0u);
+        const uint32_t a = f.waitTotalUs / f.waited, b = g.waitTotalUs / g.waited;
+        CHECK_EQ(a > b ? a - b <= 200 : b - a <= 200, true);
+    }
+    { // 切り替えが壊れた: waitSwitch() は時間切れで戻るだけで、2 枚をやめるのは begin()
+        FakeHw hw;
+        HdmiFlip f = ready();
+        f.begin(hw, true);
+        f.end(hw);
+        hw.dead = true;
+        const uint64_t t0 = hw.now;
+        f.waitSwitch(hw);
+        CHECK_EQ(hw.now - t0 <= HdmiFlip::kTimeoutUs + 200, true);
+        CHECK_EQ(f.on, true);
+        CHECK_EQ(f.timeouts, 0u);
+        CHECK_EQ(hw.stops, 0);
+        CHECK_EQ((int)f.begin(hw, true), (int)HdmiFlip::DRAW_ONE);
+        CHECK_EQ(f.timeouts, 1u);
+        CHECK_EQ(hw.now - t0 <= HdmiFlip::kTimeoutUs + 400, true); // 期限は waitSwitch() と合わせて 1 つ
+        CHECK_EQ(f.waited, 1u); // 待ったのも 1 回
+        CHECK_EQ(f.waitedBefore, 1u);
+        CHECK_EQ(f.waitTotalUs, f.blockedUs);
+        CHECK_EQ(f.waitMaxUs, f.blockedUs);
+        CHECK_EQ(f.blockedUs >= HdmiFlip::kTimeoutUs && f.blockedUs <= HdmiFlip::kTimeoutUs + 400, true);
+        const uint64_t t1 = hw.now;
+        f.waitSwitch(hw); // 1 枚になったら待たない
+        CHECK_EQ(hw.now, t1);
+    }
+    { // 同じ切り替えを waitSwitch() が 2 回待っても、期限は 1 つ
+        FakeHw hw;
+        HdmiFlip f = ready();
+        f.begin(hw, true);
+        f.end(hw);
+        hw.dead = true;
+        const uint64_t t0 = hw.now;
+        f.waitSwitch(hw);
+        f.waitSwitch(hw);
+        CHECK_EQ((int)f.begin(hw, true), (int)HdmiFlip::DRAW_ONE);
+        CHECK_EQ(hw.now - t0 <= HdmiFlip::kTimeoutUs + 600, true);
+    }
+    { // 待っている間にほかのコアが 1 枚か 2 枚進めた: 待った時間は次の切り替えに持ち越さず、次は期限いっぱいまで待つ。
+      // 2 枚なら front は元の番号に戻るので、front だけでは見分けられない
+        struct Racing : FakeHw {
+            HdmiFlip* other = nullptr;
+            int steps = 0;
+            uint64_t at = 0;
+            uint64_t nowUs() {
+                const uint64_t t = FakeHw::nowUs();
+                if (other != nullptr && t >= at) {
+                    HdmiFlip* const f = other;
+                    other = nullptr;
+                    for (int i = 0; i < steps; i++) {
+                        showing = asked; // ほかのコアが見たときには終わっていた
+                        f->begin(static_cast<FakeHw&>(*this), true);
+                        f->end(static_cast<FakeHw&>(*this));
+                    }
+                }
+                return t;
+            }
+        };
+        for (int steps = 1; steps <= 2; steps++) {
+            Racing hw;
+            HdmiFlip f = ready();
+            f.begin(hw, true);
+            f.end(hw);
+            hw.dead = true;
+            hw.other = &f, hw.steps = steps, hw.at = hw.now + 30000;
+            const uint64_t t0 = hw.now;
+            f.waitSwitch(hw);
+            CHECK_EQ(f.shown, 1u + steps);
+            CHECK_EQ(hw.now - t0 <= 30400, true); // すぐやめる
+            hw.showing = 1 - (int)f.front; // 新しい切り替えは終わらない
+            const uint64_t t1 = hw.now;
+            CHECK_EQ((int)f.begin(hw, true), (int)HdmiFlip::DRAW_ONE);
+            CHECK_EQ(hw.now - t1 >= HdmiFlip::kTimeoutUs, true);
+            CHECK_EQ(f.blockedUs <= HdmiFlip::kTimeoutUs + 200, true);
+        }
+    }
+    { // waitSwitch() で待った時間は、次の begin() が 1 回だけ受け取る。その次の begin() では 0
+        FakeHw hw;
+        HdmiFlip f = ready();
+        f.begin(hw, true);
+        f.end(hw);
+        f.waitSwitch(hw);
+        f.begin(hw, true); // その時間を受け取る
+        CHECK_EQ(f.blockedUs > 0, true);
+        f.end(hw);
+        hw.advance(FakeHw::kPeriod);
+        f.begin(hw, true);
+        CHECK_EQ(f.blockedUs, 0u);
+    }
+    { // 待つ前に表示を変えられていた: 待たない
+        FakeHw hw;
+        HdmiFlip f = ready();
+        f.begin(hw, true);
+        f.end(hw);
+        hw.taken = true;
+        const uint64_t t0 = hw.now;
+        f.waitSwitch(hw);
+        CHECK_EQ(hw.now, t0);
+        CHECK_EQ(hw.afterTaken, 0);
+    }
     { // HDMI のほうが遅いとき: 前の頼みを取り消して、同じ 1 枚に描く。見せているほうには描かない
         FakeHw hw;
         HdmiFlip f = ready();

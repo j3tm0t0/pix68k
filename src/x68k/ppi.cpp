@@ -31,6 +31,7 @@ void Ppi::reset(uint64_t now) {
 
 void Ppi::powerOn() {
     for (int port = 0; port < 2; port++) {
+        md_[port] = MdCounter();
         stick_[port] = Stick();
         transfers_[port] = 0;
     }
@@ -39,6 +40,7 @@ void Ppi::powerOn() {
 void Ppi::setDevice(int port, Device d) {
     if (port < 0 || port > 1) return;
     device_[port] = (uint8_t)d;
+    md_[port] = MdCounter();
     stick_[port] = Stick();
     transfers_[port] = 0;
 }
@@ -151,23 +153,77 @@ uint8_t Ppi::portValue(uint8_t bits) {
     return v;
 }
 
-void Ppi::setJoystick(int port, uint8_t bits) {
+uint8_t Ppi::capcomPins(uint16_t bits, bool pin8) {
+    if (!pin8) return portValue((uint8_t)(bits & 0x3f));
+    uint8_t v = 0xff;
+    if (bits & JOY_R) v &= (uint8_t)~0x01;
+    if (bits & JOY_Y) v &= (uint8_t)~0x02;
+    if (bits & JOY_X) v &= (uint8_t)~0x04;
+    if (bits & JOY_SELECT) v &= (uint8_t)~0x08;
+    if (bits & JOY_L) v &= (uint8_t)~0x20;
+    if (bits & JOY_START) v &= (uint8_t)~0x40;
+    return v;
+}
+
+// ゲームパッドのボタンは位置で割り当てる: 下の段の左から A、B、C = 下、右、R、上の段の左から X、Y、Z = 左、上、L
+uint8_t Ppi::megaDrivePins(uint16_t bits, bool pin8, int rises) {
+    uint8_t v = 0xff;
+    if (pin8) {
+        if (bits & JOY_A) v &= (uint8_t)~0x20; // B
+        if (bits & JOY_R) v &= (uint8_t)~0x40; // C
+        if (rises == 3) {
+            if (bits & JOY_L) v &= (uint8_t)~0x01;      // Z
+            if (bits & JOY_X) v &= (uint8_t)~0x02;      // Y
+            if (bits & JOY_Y) v &= (uint8_t)~0x04;      // X
+            if (bits & JOY_SELECT) v &= (uint8_t)~0x08; // MODE
+        } else {
+            v &= (uint8_t)~(bits & 0x0f);
+        }
+        return v;
+    }
+    if (bits & JOY_B) v &= (uint8_t)~0x20; // A
+    if (bits & JOY_START) v &= (uint8_t)~0x40;
+    if (rises == 2) v &= 0xf0;
+    else if (rises != 3) v &= (uint8_t)~(0x0c | (bits & 0x03));
+    return v;
+}
+
+// 最初に上がってから MD_WINDOW_NS たっていれば、数え始めに戻す。今より後の時刻が入っていれば (壊れたステートなど)、それも戻す
+void Ppi::expireMd(MdCounter& c, uint64_t now) const {
+    if (c.rises && (now < c.first || toNs(now - c.first) >= MD_WINDOW_NS)) c = MdCounter();
+}
+
+uint8_t Ppi::pins(int port, uint64_t now) {
+    const uint16_t bits = (uint16_t)(joyHigh_[port] << 8 | joy_[port]);
+    switch (device_[port]) {
+    case CYBER: return stickPins(port, now);
+    case CAPCOM: return capcomPins(bits, reqLevel(control_, portC_, port));
+    case MEGADRIVE:
+        expireMd(md_[port], now);
+        return megaDrivePins(bits, reqLevel(control_, portC_, port), md_[port].rises);
+    default: return portValue((uint8_t)(bits & 0x3f));
+    }
+}
+
+void Ppi::setJoystick(int port, uint16_t bits) {
     if (port < 0 || port > 1) return;
     // 上と下、左と右を同時に押すことはできない (ゲームが混乱する) ので、両方なら両方離したことにする
-    if ((bits & (JOY_UP | JOY_DOWN)) == (JOY_UP | JOY_DOWN)) bits &= (uint8_t)~(JOY_UP | JOY_DOWN);
-    if ((bits & (JOY_LEFT | JOY_RIGHT)) == (JOY_LEFT | JOY_RIGHT)) bits &= (uint8_t)~(JOY_LEFT | JOY_RIGHT);
-    joy_[port] = bits & 0x3f;
+    if ((bits & (JOY_UP | JOY_DOWN)) == (JOY_UP | JOY_DOWN)) bits &= (uint16_t)~(JOY_UP | JOY_DOWN);
+    if ((bits & (JOY_LEFT | JOY_RIGHT)) == (JOY_LEFT | JOY_RIGHT)) bits &= (uint16_t)~(JOY_LEFT | JOY_RIGHT);
+    bits &= JOY_MASK;
+    joy_[port] = (uint8_t)bits;
+    joyHigh_[port] = (uint8_t)(bits >> 8);
 }
 
 uint8_t Ppi::read(uint32_t offset, uint64_t now) {
     switch (offset & 7) {
     case 1: {
-        uint8_t v = device_[0] == CYBER ? stickPins(0, now) : portValue(joy_[0]);
+        uint8_t v = pins(0, now);
         // ポート C の bit6 / bit7 でジョイスティック 1 のトリガ A / B の線を L にできる
         v &= (uint8_t)~((portC_ >> 1) & 0x60);
         return v;
     }
-    case 3: return device_[1] == CYBER ? stickPins(1, now) : portValue(joy_[1]);
+    case 3: return pins(1, now);
     case 5: return portC_;
     default: return 0xff;
     }
@@ -194,9 +250,18 @@ void Ppi::write(uint32_t offset, uint8_t v, uint64_t now) {
         break;
     }
     for (int port = 0; port < 2; port++) {
-        if (device_[port] != CYBER) continue;
+        if (device_[port] != CYBER && device_[port] != MEGADRIVE) continue;
         const bool was = reqLevel(oldCtl, oldC, port), is = reqLevel(control_, portC_, port);
-        if (was != is) reqEdge(port, is, now);
+        if (was == is) continue;
+        if (device_[port] == CYBER) {
+            reqEdge(port, is, now);
+            continue;
+        }
+        MdCounter& c = md_[port];
+        expireMd(c, now);
+        if (!is) continue;
+        if (c.rises == 0) c.first = now;
+        if (c.rises < MD_RISES_MAX) c.rises++;
     }
 }
 

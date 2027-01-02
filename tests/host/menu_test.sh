@@ -11,6 +11,8 @@
 #   8. SRAM の保存先 (--sram、--sram-dir、sram=、sram_dir=)
 #   9. 起動の組み合わせ (System のページの Boot profile) を切り替える
 #  10. コマンドラインの指定、SRAM の保存先、起動の組み合わせを同時に使う
+#  11. 「Save as new」で新しい組み合わせを作り、切り替える
+#  12. 「Quit」で、ウィンドウを閉じたときと同じように終わる
 # 使い方: menu_test.sh <pix68k> [IPLROM30.DAT] [no-fpu-board] 。IPLROM30.DAT がなければ ROM のディレクトリのものを使い、
 # それもなければ 68030 と 68060 で動かす試験を飛ばす (68000 だけのビルドでは空にして、いつも飛ばす)。no-fpu-board は、数値演算プロセッサボードを外したビルド。ROM がなければ 77 (ctest の SKIP_RETURN_CODE)
 set -eu
@@ -22,7 +24,7 @@ ROM_DIR=${PIX68K_ROM_DIR:-$HOME/.cache/pix68k/rom}
 [ -f "$IPL30" ] || IPL30=
 [ -f "$ROM_DIR/IPLROM.DAT" ] || { echo "SKIP: no IPLROM.DAT"; exit 77; }
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+trap 'chmod -R u+w "$WORK"; rm -rf "$WORK"' EXIT # 書けなくしたディレクトリ (Save as new の試験) が残っていても消せるように
 export SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy
 cd "$WORK"
 mkdir images
@@ -36,16 +38,17 @@ want() { grep -qF -- "$1" out.txt || { echo "NG: $1"; exit 1; }; }
 # 設定ファイルと --image-dir は絶対パスにするので、メニューが出すパスも絶対パスになる (#419)
 wantre() { grep -qE -- "$1" out.txt || { echo "NG: $1"; exit 1; }; }
 
-# 最初のページ: FD0 FD1 State Disks Input Display Sound System Save-settings Reset Restart Close。英数字のキーは、その字で始まる次の
+# 最初のページ: FD0 FD1 State Disks Input Display Sound System Save-settings Reset Restart Quit Close。英数字のキーは、その字で始まる次の
 # 項目に動く (16 は S、07 は D、05 は B、06 は C、0c は I)。System のページは CPU Clock RAM ...
-run 200 menu,16,16,16,enter,down,left,esc,end,up,up,up,enter,esc
+# Save settings は Enter を 2 回: 保存先のページが出て、はじめは Overwrite
+run 200 menu,16,16,16,enter,down,left,esc,end,up,up,up,up,enter,enter,esc
 wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^# メニューの試験$' images/pix68k.cfg || { echo "NG: comment lost"; exit 1; }
 grep -q '^mystery = 1   # 知らないキー$' images/pix68k.cfg || { echo "NG: unknown key lost"; exit 1; }
 grep -q '^clock=10$' images/pix68k.cfg || { echo "NG: clock=10 not written"; cat images/pix68k.cfg; exit 1; }
 
 # Input のページ: Joystick-1 Joystick-2 swap-sticks invert-Y Cursor-keys-as-numpad Back。on にして保存する
-run 200 menu,0c,enter,down,down,down,down,right,esc,end,up,up,up,enter,esc
+run 200 menu,0c,enter,down,down,down,down,right,esc,end,up,up,up,up,enter,enter,esc
 wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^cursor_numpad=on$' images/pix68k.cfg || { echo "NG: cursor_numpad=on not written"; cat images/pix68k.cfg; exit 1; }
 
@@ -140,7 +143,7 @@ run 200 menu,esc,menu,esc,menu,down,esc,menu,menu,esc,menu,esc
 
 # images/ の中のイメージを FD1 に入れて保存すると、設定ファイルからの相対パス (GAME.XDF) で書く
 head -c 1261568 /dev/zero > images/GAME.XDF
-run 200 menu,down,enter,down,enter,end,up,up,up,enter,esc
+run 200 menu,down,enter,down,enter,end,up,up,up,up,enter,enter,esc
 wantre 'menu: fd1: /.*/images/GAME\.XDF$'
 grep -q '^fd1=GAME.XDF$' images/pix68k.cfg || { echo "NG: fd1 path"; cat images/pix68k.cfg; exit 1; }
 # 次の起動で読める (images/ が二重に付かない)
@@ -153,7 +156,7 @@ grep -qi 'cannot' out.txt && { cat out.txt; echo "NG: cannot load"; exit 1; }
 # FPU board を外したビルド (第 3 引数が no-fpu-board) では、FPU board は off のままにして、ほかを同じに試す
 fpu_on=right,
 [ "$FPU_BOARD" = no-fpu-board ] && fpu_on=
-run 200 "menu,16,16,16,enter,05,enter,${fpu_on}down,right,esc,esc,up,enter,down,right,down,right,right,esc,end,up,up,up,enter,end,up,enter"
+run 200 "menu,16,16,16,enter,05,enter,${fpu_on}down,right,esc,esc,up,enter,down,right,down,right,right,esc,end,up,up,up,up,enter,enter,end,up,up,enter"
 wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 for line in ${fpu_on:+fpu_board=on} mercury=on midi=on midi_out=mt32; do
   grep -q "^$line\$" images/pix68k.cfg || { echo "NG: $line not written"; cat images/pix68k.cfg; exit 1; }
@@ -172,7 +175,7 @@ want 'Mercury Unit at $ECC080'
 
 # 音のミキサー: Sound のページの Sound mixer で Enter。OPM を 3dB 下げ (左 3 回)、Master (下に 6 つ) を 2dB 上げ、
 # Esc で戻って保存する。再起動は要らない
-run 200 menu,16,16,enter,enter,left,left,left,down,down,down,down,down,down,right,right,esc,esc,end,up,up,up,enter,esc
+run 200 menu,16,16,enter,enter,left,left,left,down,down,down,down,down,down,right,right,esc,esc,end,up,up,up,up,enter,enter,esc
 wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^vol_opm=-3$' images/pix68k.cfg || { echo "NG: vol_opm=-3 not written"; cat images/pix68k.cfg; exit 1; }
 grep -q '^vol_master=2$' images/pix68k.cfg || { echo "NG: vol_master=2 not written"; cat images/pix68k.cfg; exit 1; }
@@ -184,7 +187,7 @@ grep -qi 'bad value\|unknown key: vol' out.txt && { cat out.txt; echo "NG: vol_ 
 # Scale-up Scale-down Scanlines Curve Mask Back。Scale を full に (ホスト版の既定の aspect の次)、Scale up を linear に (sharp の前)、
 # Scale down を nearest に (area の次。最初に戻る)、Scanlines と Mask を on にし、Esc で戻って保存する。
 # 次の起動でも設定ファイルから読む (読めない値なら bad value と出る)
-run 200 menu,07,07,enter,right,down,left,down,right,down,right,down,down,right,esc,end,up,up,up,enter,esc
+run 200 menu,07,07,enter,right,down,left,down,right,down,right,down,down,right,esc,end,up,up,up,up,enter,enter,esc
 wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
 grep -q '^video_scale=full$' images/pix68k.cfg || { echo "NG: video_scale=full not written"; cat images/pix68k.cfg; exit 1; }
 for line in scale_up=linear scale_down=nearest; do
@@ -197,7 +200,7 @@ grep -qF 'bad value' out.txt && { cat out.txt; echo "NG: video settings not read
 # crt= (公開版に出ていない) は読み替えずに知らせて無視する。v0.1.0 の scale= と scanline= は、v0.1.0 のホスト版と同じく
 # 読まない (知らせない)。どちらも保存で書き直さない (ベアメタル版と共用の pix68k.cfg を変えない)
 printf 'clock=10\ncrt = geom  # 前の書き方\nscanline=on\n' > images/pix68k.cfg
-run 200 menu,end,up,up,up,enter,esc
+run 200 menu,end,up,up,up,up,enter,enter,esc
 want 'crt=geom is no longer supported; use video_filter= and video_scale= (ignored)'
 grep -qF 'scanline=on' out.txt && { cat out.txt; echo "NG: scanline= warned on the host"; exit 1; }
 wantre 'menu: settings saved to /.*/images/pix68k\.cfg$'
@@ -250,7 +253,7 @@ bad --fuk-lead -1
 printf 'fpu030=off\nboot_warn=off\nscale_up=nearest\n' > cli.cfg
 "$PIX68K" -r "$ROM_DIR" --config cli.cfg --no-sram --no-wait --no-audio --frames 200 --window-size 320x240 --scale-up linear --scale-down nearest \
   --video-scale full --video-filter mask --osd off --cyber-usb-deadzone 5 --fuk-lead 100 --boot-warn --fpu \
-  --press-after 60 --press menu,end,up,up,up,enter,esc > out.txt 2>&1 || { cat out.txt; echo "NG: command line settings"; exit 1; }
+  --press-after 60 --press menu,end,up,up,up,up,enter,enter,esc > out.txt 2>&1 || { cat out.txt; echo "NG: command line settings"; exit 1; }
 for line in scale_up=linear scale_down=nearest video_scale=full video_filter=mask osd=off; do
   grep -q "^$line\$" cli.cfg || { echo "NG: $line not taken from the command line"; cat out.txt cli.cfg; exit 1; }
 done
@@ -261,14 +264,14 @@ cli() {
     > out.txt 2>&1 || { cat out.txt; echo "NG: command line in the menu"; exit 1; }
 }
 printf 'clock=24\n' > cli.cfg
-cli --clock 10 --press menu,end,up,up,up,enter,esc
+cli --clock 10 --press menu,end,up,up,up,up,enter,enter,esc
 grep -q '^clock=24$' cli.cfg || { cat out.txt cli.cfg; echo "NG: the command line clock was saved"; exit 1; }
 # System のページの Clock で → を 1 回押して保存する。出ているのがコマンドラインの 10 なら 16 になる (24 からなら 10)
-cli --clock 10 --press menu,16,16,16,enter,down,right,esc,end,up,up,up,enter,esc
+cli --clock 10 --press menu,16,16,16,enter,down,right,esc,end,up,up,up,up,enter,enter,esc
 grep -q '^clock=16$' cli.cfg || { cat out.txt cli.cfg; echo "NG: the menu did not show the command line clock"; exit 1; }
 # メニューの Restart でも、コマンドラインの指定は残る
 printf '# Restart\n' > cli.cfg
-cli --mercury --press menu,end,up,enter
+cli --mercury --press menu,end,up,up,enter
 [ "$(grep -c '^Mercury Unit at ' out.txt)" = 2 ] || { cat out.txt; echo "NG: Restart dropped --mercury"; exit 1; }
 
 # SRAM の保存先 (--sram、--sram-dir、sram=、sram_dir=)。新しい SRAM は IPL ROM が初期化するので、終了時に保存する
@@ -319,7 +322,7 @@ sram_run --no-sram
 # Save settings は sram= と sram_dir= の行を変えず、--sram-dir の値を書かない
 rm sr/pix68k-*.cfg # 組み合わせがあると、System のページの項目がずれる (Boot profile)
 printf 'sram_dir=cfgdir\nsram=one.dat\n' > sr/pix68k.cfg
-sram_run --sram-dir sr/clidir --press-after 60 --press menu,16,16,16,enter,down,left,esc,end,up,up,up,enter,esc
+sram_run --sram-dir sr/clidir --press-after 60 --press menu,16,16,16,enter,down,left,esc,end,up,up,up,up,enter,enter,esc
 want 'menu: settings saved to '
 grep -q '^clock=10$' sr/pix68k.cfg || { cat out.txt sr/pix68k.cfg; echo "NG: clock not saved"; exit 1; }
 [ "$(grep sram sr/pix68k.cfg)" = "$(printf 'sram_dir=cfgdir\nsram=one.dat')" ] || { cat sr/pix68k.cfg; echo "NG: sram lines changed"; exit 1; }
@@ -369,7 +372,7 @@ want 'restarting with profile alpha'
 same mix/pix68k.cfg "$base"
 same mix/pix68k-alpha.cfg "$alpha"
 # 組み合わせで動かし、RAM だけを変えて保存する。--clock と --sram-dir の値は、どちらのファイルにも書かない
-mix --sram-dir mix/x --clock 10 --profile alpha --press menu,16,16,16,enter,down,down,down,right,esc,end,up,up,up,enter,esc
+mix --sram-dir mix/x --clock 10 --profile alpha --press menu,16,16,16,enter,down,down,down,right,esc,end,up,up,up,up,enter,enter,esc
 want 'menu: settings saved to '
 same mix/pix68k.cfg "$base"
 same mix/pix68k-alpha.cfg "$alpha\nram=5"
@@ -390,7 +393,7 @@ mkdir -p "$long"
 printf 'midi=on\nmidi_out=sc55\nmidi_sc55=r\n' > "$long/pix68k.cfg"
 printf '# base\n' > short.cfg
 restart_midi() {
-  "$PIX68K" -r "$ROM_DIR" "$@" --no-sram --no-wait --wav midi.wav --frames 200 --press-after 60 --press menu,end,up,enter \
+  "$PIX68K" -r "$ROM_DIR" "$@" --no-sram --no-wait --wav midi.wav --frames 200 --press-after 60 --press menu,end,up,up,enter \
     > out.txt 2>&1 || { cat out.txt; echo "NG: Restart with a long path"; exit 1; }
   [ "$(grep -c "^midi: .*/$long/r: no " out.txt)" = 2 ] || { cat out.txt; echo "NG: Restart changed the long path"; exit 1; }
 }
@@ -409,7 +412,7 @@ restart_images() {
   shift
   for c in short.cfg mix/pix68k.cfg; do
     "$PIX68K" -r "$ROM_DIR" --config $c --read-only --no-sram --no-wait --no-audio --frames 200 --press-after 60 \
-      --press menu,end,up,enter "$@" > out.txt 2>&1 || { cat out.txt; echo "NG: Restart with long image paths"; exit 1; }
+      --press menu,end,up,up,enter "$@" > out.txt 2>&1 || { cat out.txt; echo "NG: Restart with long image paths"; exit 1; }
     for f in $files; do
       [ "$(grep -cE "^S[AC]SI ID [0-9]( \(built-in\))?: $rel/$f \(" out.txt)" = 2 ] || { cat out.txt; echo "NG: Restart changed the path of $f"; exit 1; }
     done
@@ -423,7 +426,166 @@ if [ -n "$IPL30" ]; then
   # cpu=68030 では clock= を使わないが、メニューには設定ファイルの値を出す。68000 にして → を押すと 24 から 10 になる
   printf 'cpu=68030\nclock=24\n' > cpu.cfg
   "$PIX68K" -r "$ROM_DIR" --ipl "$IPL30" --config cpu.cfg --no-sram --no-wait --no-audio --frames 200 --press-after 60 \
-    --press menu,16,16,16,enter,left,down,right,esc,end,up,up,up,enter,esc > out.txt 2>&1 || { cat out.txt; echo "NG: cpu run"; exit 1; }
+    --press menu,16,16,16,enter,left,down,right,esc,end,up,up,up,up,enter,enter,esc > out.txt 2>&1 || { cat out.txt; echo "NG: cpu run"; exit 1; }
   same cpu.cfg 'cpu=68000\nclock=10'
 fi
+# Save as new: 保存先のページで下に 1 つ。名前の案は入っている FD から作る (Game.xdf → game)。はじめは Save を選んであるので、
+# 続けて Enter で保存する。元が pix68k.cfg だけなら、共通の項目 (osd) は写さない。--clock の値は書かない。
+# 保存したあとに変えて Save settings (Overwrite) すると、新しい組み合わせに書く (組み合わせができたので、System のページの先頭に
+# Boot profile が増える)。Restart でもそれを使い続ける
+mkdir new
+head -c 1261568 /dev/zero > new/Game.xdf
+base='# base\nosd=off\nclock=16\nmystery=1\nfd1=Game.xdf'
+printf "$base\n" > new/pix68k.cfg
+new() {
+  "$PIX68K" -r "$ROM_DIR" --config new/pix68k.cfg --no-sram --no-wait --no-audio --frames 300 --press-after 60 "$@" \
+    > out.txt 2>&1 || { cat out.txt; echo "NG: Save as new"; exit 1; }
+}
+system=menu,16,16,16,enter
+save=end,up,up,up,up,enter
+new --clock 10 --press $system,down,down,right,esc,$save,down,enter,enter,16,16,16,enter,home,down,down,down,right,esc,$save,enter,end,up,up,enter
+wantre 'menu: settings saved to /.*/new/pix68k-game\.cfg; now using profile game '
+wantre 'menu: settings saved to /.*/new/pix68k-game\.cfg$'
+want 'restarting with the new settings (profile game)'
+same new/pix68k.cfg "$base"
+same new/pix68k-game.cfg '# Game\n# base\nclock=16\nmystery=1\nfd1=Game.xdf\nram=6'
+# 作った組み合わせで起動する。同じ名前の案は避けて番号が付く。共通の項目 (osd) の変更は pix68k.cfg に、ほかは新しいほうに書き、
+# 元の組み合わせは変えない
+cp new/pix68k-game.cfg game.cfg
+new --profile game --osd on --press $system,down,down,down,right,esc,$save,down,enter,enter,esc
+wantre 'menu: settings saved to /.*/new/pix68k-game-?2\.cfg; now using profile '
+cmp new/pix68k-game.cfg game.cfg || { echo "NG: the old profile was changed"; exit 1; }
+grep -q '^osd=on$' new/pix68k.cfg || { cat new/pix68k.cfg; echo "NG: osd not in pix68k.cfg"; exit 1; }
+grep -q '^ram=7$' new/pix68k-game*2.cfg || { cat new/pix68k-game*2.cfg; echo "NG: ram not in the new profile"; exit 1; }
+# 同じ名前を打つと、置き換えてよいかを尋ねる (題は、案の名前 game-3 のときのまま)。はじめは No で、名前に戻るだけ。Yes なら置き換える (0a,04,10,08 は g a m e)
+ram="$system,home,down,down,down,right,esc" # 組み合わせがあるときの RAM を 1 つ増やす
+del=2a,2a,2a,2a # Backspace
+name="$save,down,enter,$del,$del,$del,0a,04,10,08,enter" # 案の名前を消して game と打ち、Save
+cp -R new before
+new --press $ram,$name,enter,esc,esc,esc,esc
+diff -r new before || { echo "NG: replaced without a yes"; exit 1; }
+new --press $ram,$name,down,enter,esc
+wantre 'menu: settings saved to /.*/new/pix68k-game\.cfg; now using profile game '
+same new/pix68k-game.cfg '# Game (3)\n# base\nclock=16\nmystery=1\nfd1=Game.xdf\nram=5'
+[ "$(ls new)" = "$(ls before)" ] || { ls new; echo "NG: replacing made another file"; exit 1; }
+# 動いている組み合わせと同じ名前なら、Overwrite と同じ
+new --profile game --press $ram,$name,down,enter,esc
+wantre 'menu: settings saved to /.*/new/pix68k-game\.cfg$'
+same new/pix68k-game.cfg '# Game (3)\n# base\nclock=16\nmystery=1\nfd1=Game.xdf\nram=6'
+# 大文字と小文字だけが違う名前も同じ組み合わせとみなす: 案は番号で避け、打てば尋ねて、その綴りのファイルを置き換える
+mkdir case
+cp new/Game.xdf case/Game.xdf
+printf "$base\n" > case/pix68k.cfg
+printf 'clock=24\n' > case/pix68k-GAME.cfg
+if [ ! -e case/pix68k-game.cfg ]; then
+  # 大文字と小文字を区別するファイルシステムで、「Replace?」に答えるまでの間に pix68k-game.cfg ができたら、どちらも置き換えない。
+  # もう一度 Save を選ぶと尋ね直し、Yes なら、いま名前が合うほうを置き換える
+  export PIX68K_TEST_NEW_PROFILE=ask=pix68k-game.cfg
+  new --config case/pix68k.cfg --press $ram,$name,down,enter,esc,esc,esc,esc
+  same case/pix68k-GAME.cfg 'clock=24'
+  same case/pix68k-game.cfg other
+  rm case/pix68k-game.cfg
+  new --config case/pix68k.cfg --press $ram,$name,down,enter,enter,down,enter,esc
+  unset PIX68K_TEST_NEW_PROFILE
+  want 'now using profile game '
+  same case/pix68k-GAME.cfg 'clock=24'
+  rm case/pix68k-game.cfg
+else
+  echo 'skipped: names differing only in case, made while asking (case-insensitive file system)'
+fi
+new --config case/pix68k.cfg --press $ram,$name,enter,esc,esc,esc,esc
+same case/pix68k-GAME.cfg 'clock=24'
+new --config case/pix68k.cfg --press $ram,$name,down,enter,esc
+want 'now using profile GAME (start with --profile GAME next time)'
+grep -q '^ram=5$' case/pix68k-GAME.cfg || { cat case/pix68k-GAME.cfg; echo "NG: GAME was not replaced"; exit 1; }
+new --config case/pix68k.cfg --press menu,$save,down,enter,enter,esc
+want 'now using profile game-2 '
+[ "$(ls case | LC_ALL=C sort | tr '\n' ' ')" = 'Game.xdf pix68k-GAME.cfg pix68k-game-2.cfg pix68k.cfg ' ] || { ls case; echo "NG: names differing only in case"; exit 1; }
+# --config のファイル自身になる名前、それを指すシンボリックリンク、リンク先のないシンボリックリンクは断る。案の名前も避ける
+mkdir self self/link self/dangling
+printf "$base\n" > self/pix68k-game.cfg
+cp self/pix68k-game.cfg self/link/pix68k-game.cfg
+ln -s pix68k-game.cfg self/link/main.cfg
+cp self/pix68k-game.cfg self/dangling/pix68k.cfg
+ln -s nowhere.cfg self/dangling/pix68k-game.cfg
+for d in self self/link self/dangling; do cp new/Game.xdf $d/Game.xdf; done
+cp -R self self.before
+for c in self/pix68k-game.cfg self/link/main.cfg self/dangling/pix68k.cfg; do
+  # 断らなければ、確かめ (Yes) まで進んで置き換える並び
+  new --config $c --press $ram,$name,down,enter,esc,esc,esc,esc
+  grep -q 'settings saved' out.txt && { echo "NG: saved over $c"; exit 1; }
+done
+for f in pix68k-game.cfg link/pix68k-game.cfg dangling/pix68k.cfg; do
+  cmp self/$f self.before/$f || { echo "NG: self/$f was changed"; exit 1; }
+done
+[ -L self/link/main.cfg ] && [ "$(readlink self/dangling/pix68k-game.cfg)" = nowhere.cfg ] || { echo "NG: a link was replaced"; exit 1; }
+[ "$(cd self && find . | sort)" = "$(cd self.before && find . | sort)" ] || { find self; echo "NG: files made"; exit 1; }
+new --config self/pix68k-game.cfg --press menu,$save,down,enter,enter,esc
+want 'now using profile game-2 '
+cmp self/pix68k-game.cfg self.before/pix68k-game.cfg || { echo "NG: the --config file was changed"; exit 1; }
+# 名前を確かめたあとに、ほかのプログラムが同じ名前のファイルを作ったら、置き換えない。先に書いた共通の項目 (osd) も元に戻す。
+# 失敗したあとの Overwrite は、前の組み合わせに書く
+mkdir race
+cp new/Game.xdf race/Game.xdf
+printf "$base\n" > race/pix68k.cfg
+printf 'clock=24\nfd1=Game.xdf\n' > race/pix68k-old.cfg
+export PIX68K_TEST_NEW_PROFILE=commit=pix68k-game.cfg
+new --config race/pix68k.cfg --profile old --osd on --press $ram,$save,down,enter,enter,esc,esc,esc,esc
+want 'not saved; already exists: pix68k-game.cfg'
+same race/pix68k-game.cfg other
+same race/pix68k.cfg "$base"
+same race/pix68k-old.cfg 'clock=24\nfd1=Game.xdf'
+[ "$(ls race | wc -l)" -eq 4 ] || { ls race; echo "NG: work files left"; exit 1; }
+rm race/pix68k-game.cfg
+new --config race/pix68k.cfg --profile old --press $ram,$save,down,enter,enter,esc,esc,$save,enter,esc
+unset PIX68K_TEST_NEW_PROFILE
+want 'not saved; already exists: pix68k-game.cfg'
+wantre 'menu: settings saved to /.*/race/pix68k-old\.cfg$'
+same race/pix68k-old.cfg 'clock=24\nfd1=Game.xdf\nram=5'
+same race/pix68k-game.cfg other
+# 書けなければ、どのファイルも変えずに、作業ファイルも残さない (root は書けるので試さない)
+if [ "$(id -u)" != 0 ]; then
+  rm -r before; cp -R new before
+  chmod a-w new
+  new --press $ram,$save,down,enter,enter,esc,esc,esc
+  chmod u+w new
+  want 'not saved; cannot write pix68k-'
+  diff -r new before || { echo "NG: files changed"; exit 1; }
+fi
+# --config がなければ、保存先は選べない
+"$PIX68K" -r "$ROM_DIR" --no-sram --no-wait --no-audio --frames 200 --press-after 60 --press menu,$save,esc > out.txt 2>&1 ||
+  { cat out.txt; echo "NG: no --config"; exit 1; }
+want 'no settings file (use --config)'
+
+# Quit: --frames を待たずに、作り直さずに、正常に終わる。SRAM も書く
+"$PIX68K" -r "$ROM_DIR" --sram quit.dat --no-wait --no-audio --frames 2000 --press-after 200 --press menu,end,up,enter > out.txt 2>&1 ||
+  { cat out.txt; echo "NG: Quit failed"; exit 1; }
+want 'menu: closed'
+grep -q '^restarting' out.txt && { cat out.txt; echo "NG: Quit restarted"; exit 1; }
+frames=$(sed -n 's/^\([0-9]*\) frames: .*/\1/p' out.txt)
+[ -n "$frames" ] && [ "$frames" -lt 2000 ] || { cat out.txt; echo "NG: Quit did not exit"; exit 1; }
+# 終わるときに出す速さに、メニューを開いていた間を入れない (入れると 300 フレーム/秒を超える)
+run 400 menu
+sed -n 's/^400 frames: .* \([0-9.]*\) frames\/s emulated (menu: .*/\1/p' out.txt | awk '$1 > 45 && $1 < 70 { ok = 1 } END { exit !ok }' ||
+  { echo "NG: the time in the menu was counted"; exit 1; }
+[ -s quit.dat ] || { cat out.txt; echo "NG: Quit did not save SRAM"; exit 1; }
+# --write-back のディスクも書き、変えた設定は捨てる。FD は、起動すると自分 (先頭のセクタ) を次のセクタに書いて止まる:
+#   bra.s +2 / nop / lea $2000.w,a1 / move.w #$9070,d1 / move.l #$03000002,d2 / move.l #1024,d3 / moveq #$45,d0 (_B_WRITE) / trap #15 / bra.s *
+mkdir quit
+printf 'clock=16\nfd0=boot.xdf\n' > quit/pix68k.cfg
+{ printf '\140\002\116\161\103\370\040\000\062\074\220\160\044\074\003\000\000\002\046\074\000\000\004\000\160\105\116\117\140\376'
+  head -c 1261538 /dev/zero; } > quit/boot.xdf
+head -c 1024 quit/boot.xdf > sector
+cp quit/boot.xdf boot.xdf
+for wb in '' --write-back; do
+  "$PIX68K" -r "$ROM_DIR" --config quit/pix68k.cfg $wb --no-sram --no-wait --no-audio --frames 3000 --press-after 900 \
+    --press $system,down,left,esc,end,up,enter > out.txt 2>&1 || { cat out.txt; echo "NG: Quit with a disk"; exit 1; }
+  same quit/pix68k.cfg 'clock=16\nfd0=boot.xdf'
+  if [ -z "$wb" ]; then
+    want 'was written, but not saved (use --write-back)'
+    cmp quit/boot.xdf boot.xdf || { echo "NG: Quit saved the disk without --write-back"; exit 1; }
+  fi
+done
+wantre '^disk saved: /.*/quit/boot\.xdf$'
+tail -c +1025 quit/boot.xdf | head -c 1024 | cmp - sector || { echo "NG: Quit did not save the disk"; exit 1; }
 echo OK

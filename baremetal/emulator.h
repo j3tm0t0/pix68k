@@ -25,6 +25,7 @@
 // FatFs、ログ、USB、ヒープ (Circle の new はスピンロックを使う) はコア 0 だけが使う。
 #pragma once
 
+#include <circle/timer.h>
 #include <circle/memio.h>
 #include <stdint.h>
 
@@ -221,9 +222,9 @@ public:
         height = (int)(v & 0xffff);
     }
     // ジョイスティック (port は 0 か 1、bits は InputSink::JOY_*)
-    // turbo は、bits のうち連射にするトリガ (JOY_A / JOY_B)。フレームごとに押す / 離すを繰り返す (dispatchAnalog())
-    bool joystickEvent(int port, uint8_t bits, uint8_t turbo = 0) {
-        return discard() || input_.push(EV_JOY | (uint32_t)(turbo & 0x3f) << 16 | (uint32_t)(port & 1) << 8 | bits);
+    // turbo は、bits のうち連射にするボタン (JOY_A から JOY_R まで。方向と Start / Select は連射にしない)。フレームごとに押す / 離すを繰り返す (dispatchAnalog())
+    bool joystickEvent(int port, uint16_t bits, uint16_t turbo = 0) {
+        return discard() || input_.push(EV_JOY | platform::JoyWord::pack(port, bits, turbo));
     }
     // サイバースティックにしたポートの、今の軸とボタン (USB の割り込みから。値が細かく揺れるのでリングには積まず、
     // 最新の値だけを置く。コア 1 がフレームの切れ目で Machine に渡す。軸とボタンは別々の 32 ビットで、片方だけ新しい
@@ -265,8 +266,11 @@ public:
     // コア 0 が USB の転送で長く止まる間 (装置を探す、キーボードの LED を送る) は takeFrame() を呼べず、フレームが
     // 置き換わって表示されなくなるので、その間は合成するコアが publishFrame() の中で fn(ctx, フレーム) を呼んで写す。
     // 受け渡しの順序とメモリのバリアは platform/frame_handoff.h に書いた。setPresenter() はコア 1 を起動する前に 1 回呼ぶ
-    void setPresenter(void (*fn)(void* ctx, const Frame& frame), void* ctx) {
+    // before があれば、合成するコアが自分で写すフレームごとに、写し始める前に呼ぶ (FrameHandoff::publish()。前の絵が出るのを待つなど、
+    // 画面に書かずに済むことをする。写し始めてから待つと、endComposerPresent() でコア 0 も一緒に待つことになる)
+    void setPresenter(void (*fn)(void* ctx, const Frame& frame), void* ctx, void (*before)(void* ctx) = nullptr) {
         presentFn_ = fn;
+        beforePresentFn_ = before;
         presentCtx_ = ctx;
     }
     // コア 0 で呼ぶ。呼んだあと endComposerPresent() が返るまで、コア 0 は takeFrame() を呼ばず、フレームバッファに書かない
@@ -278,10 +282,23 @@ public:
     bool hasPresenter() const { return presentFn_ != nullptr; }
     // コア 0 で呼ぶ。写す役をコア 0 に戻す。合成するコアが写している途中なら、写し終えるまで wait(ctx) を繰り返し呼ぶ
     void endComposerPresent(void (*wait)(void* ctx), void* ctx) {
+        uint64_t t0 = 0;
         handoff_.end([&] {
+            if (t0 == 0) t0 = CTimer::GetClockTicks64();
             if (wait != nullptr) wait(ctx);
         });
+        if (t0 == 0) return;
+        const uint32_t us = (uint32_t)((CTimer::GetClockTicks64() - t0) / (CLOCKHZ / 1000000));
+        handBack_.count++;
+        handBack_.totalUs += us;
+        if (us > handBack_.maxUs) handBack_.maxUs = us;
     }
+    // endComposerPresent() で、写し終えるのをコア 0 が待った回数と時間 (コア 0 が書いて読む。ログ用)
+    struct HandBack {
+        uint32_t count = 0, maxUs = 0;
+        uint64_t totalUs = 0;
+    };
+    const HandBack& handBack() const { return handBack_; }
     // コア 0 で、beginComposerPresent() のあとに呼ぶ。役を一度戻してフレームを受け取り (受け渡し中に残っていてそれが
     // いちばん新しければそれ、なければ次に合成し終えたもの)、show(ctx, フレーム) で写してから、また任せる
     // (platform::FrameHandoff::takeWhileHanded())。合成するコアが写し終えるのを待つ間は waitPresent(ctx) を呼ぶ
@@ -328,7 +345,7 @@ public:
     void requestPause(bool on) { __atomic_store_n(&pauseReq_, on ? 1u : 0u, __ATOMIC_RELEASE); }
     bool paused() const { return __atomic_load_n(&pausedAck_, __ATOMIC_ACQUIRE) != 0; }
     // 止めている間に Machine の状態を丸ごと替えた (ステートを読んだ) あとに呼ぶ。コア 2 の Video の写しと
-    // コア 3 の音の合成の状態を、Machine のものに合わせる
+    // コア 3 の音の合成の状態を、Machine のものに合わせる。ジョイスティックは、最後に送ったボタンを入れ直す
     void resyncAfterLoad();
     // 止めている間、ステートを保存する前に呼ぶ。音をコア 3 で合成しているときは、Machine の Sound は CPU から見える
     // 状態 (タイマなど) しか進めないので、コア 3 の合成の状態 (鳴っている音のエンベロープなど) を Machine に写す
@@ -589,15 +606,16 @@ private:
     // 入力のリングバッファの値: bit31-28 が種類
     static constexpr uint32_t EV_KEY = 0u << 28, EV_MOUSE = 1u << 28, EV_JOY = 2u << 28;
     InputRing input_;
-    uint8_t joyBits_[2] = {0, 0}, joyTurbo_[2] = {0, 0}, joySent_[2] = {0, 0}; // ジョイスティックの連射 (コア 1 だけが使う)
+    uint16_t joyBits_[2] = {0, 0}, joySent_[2] = {0, 0};
+    uint16_t joyTurbo_[2] = {0, 0}; // ジョイスティックの連射 (コア 1 だけが使う)
     platform::TurboPhase joyPhase_[2], analogPhase_[2]; // 連射の押す / 離す (ふつうのジョイスティックと、サイバースティック)
     unsigned long analogFrame_ = 0; // dispatchAnalog() を呼んだ回数 (連射の押す / 離すを決める)
     static constexpr uint32_t ANALOG_CENTER = 0x80808080u;
     uint32_t analogAxes_[2] = {ANALOG_CENTER, ANALOG_CENTER}, analogButtons_[2] = {0, 0};          // USB の割り込みが書く
     uint32_t analogStored_[2] = {0, 0};  // setAnalogStick() が最後に置いたボタン (呼ぶ側のコア 0 だけが使う)
     uint32_t analogPressed_[2] = {0, 0}; // 前のフレームの切れ目のあとに押されたボタン (USB の割り込みが足し、コア 1 が取る)
-    uint8_t joyTurboSeen_[2] = {0, 0};
-    uint8_t joyTurboPressed_[2] = {0, 0}; // 同じく、ふつうのジョイスティックの連射のトリガ (コア 1 だけが使う)
+    uint16_t joyTurboSeen_[2] = {0, 0};
+    uint16_t joyTurboPressed_[2] = {0, 0}; // 同じく、ふつうのジョイスティックの連射のトリガ (コア 1 だけが使う)
     uint32_t analogAxesSent_[2] = {ANALOG_CENTER, ANALOG_CENTER}, analogButtonsSent_[2] = {0, 0}; // コア 1 が Machine に渡した値
     uint16_t leds_ = 0xff; // 下位 8 ビットが Keyboard::leds()、上位が Keyboard::ledBrightness()
     uint32_t mousePackets_ = 0;
@@ -621,6 +639,8 @@ private:
     Frame frames_[FRAME_COUNT];
     platform::FrameHandoff handoff_;
     void (*presentFn_)(void* ctx, const Frame& frame) = nullptr;
+    void (*beforePresentFn_)(void* ctx) = nullptr;
+    HandBack handBack_;
     void* presentCtx_ = nullptr;
 
     platform::DiskChannel* disks_ = nullptr;

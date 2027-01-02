@@ -77,7 +77,7 @@ struct Rig {
     void toConfirm() {
         begin();
         dirs();
-        for (int b : {2, 1, 9, 8, 12}) button(b);
+        for (int b : {2, 1, 9, 8, 3, 0, 4, 5, 12}) button(b);
         CHECK(s.state() == PS::CONFIRM);
     }
 };
@@ -92,6 +92,8 @@ static void testFull() {
         CHECK(m.src[PadMap::RIGHT].dir == 2);
         CHECK(m.src[PadMap::A].kind == PadSource::BUTTON && m.src[PadMap::A].index == 2);
         CHECK(m.src[PadMap::HOME].index == 12);
+        CHECK(m.src[PadMap::TURBO_A].index == 3 && m.src[PadMap::TURBO_B].index == 0 && m.src[PadMap::L].index == 4 &&
+              m.src[PadMap::R].index == 5);
         r.button(2, 500);
         CHECK(!r.s.takeSave());
         r.button(2, 1200);
@@ -111,7 +113,7 @@ static void testFull() {
         const size_t n = formatPadLine(m, line, sizeof line);
         PadMap back;
         CHECK(n > 0 && parsePadLine(line, n, back) == PadLineResult::OK);
-        CHECK(back.src[PadMap::LEFT] == m.src[PadMap::LEFT]);
+        for (int i = 0; i < PadMap::ITEMS; i++) CHECK(back.src[i] == m.src[i]);
     }
 }
 
@@ -179,7 +181,9 @@ static void testSkipBackDuplicate() {
     r.run(50);
     r.raw().buttons = 0;
     r.run(50);
-    CHECK(r.s.item() == PadMap::HOME && r.s.map().src[PadMap::HOME].kind == PadSource::NONE);
+    CHECK(r.s.item() == PadMap::TURBO_A && r.s.map().src[PadMap::TURBO_A].kind == PadSource::NONE);
+    for (int i = PadMap::TURBO_A; i < PadMap::HOME; i++) r.s.key(mk::ENTER, r.now);
+    CHECK(r.s.item() == PadMap::HOME);
     r.s.key(mk::ENTER, r.now);
     CHECK(r.s.state() == PS::CONFIRM);
     r.s.key(mk::ESC, r.now);
@@ -191,6 +195,49 @@ static void testSkipBackDuplicate() {
     CHECK(c.s.state() == PS::ITEM && c.s.item() == PadMap::UP);
     c.s.key(mk::ESC, c.now);
     CHECK(!c.s.isOpen());
+}
+
+// 連射の項目からは、残りをまとめて飛ばせる (#820)
+static void testSkipRest() {
+    for (bool key : {false, true}) {
+        Rig r;
+        r.begin();
+        r.dirs();
+        r.button(2);
+        r.s.key(mk::END, r.now); // 連射より前では効かない
+        CHECK(r.s.item() == PadMap::B);
+        r.run(20);
+        r.button(7, 4500); // 4 秒押しても 1 つだけ
+        CHECK(r.s.state() == PS::ITEM && r.s.item() == PadMap::START);
+        r.button(9);
+        r.button(8);
+        CHECK(r.s.item() == PadMap::TURBO_A);
+        r.button(3);
+        CHECK(r.s.item() == PadMap::TURBO_B);
+        if (key) {
+            r.s.key(mk::END, r.now);
+        } else {
+            r.raw().buttons = 1u << 2; // 割り当てたボタンでもよい
+            r.run(3900);
+            CHECK(r.s.state() == PS::ITEM);
+            r.run(200);
+            r.raw().buttons = 0;
+            r.run(50);
+        }
+        CHECK(r.s.state() == PS::CONFIRM);
+        const PadMap& m = r.s.map();
+        CHECK(m.src[PadMap::SELECT].index == 8 && m.src[PadMap::TURBO_A].index == 3 && m.hatMin == 0);
+        for (int i : {PadMap::TURBO_B, PadMap::L, PadMap::R, PadMap::HOME}) CHECK(m.src[i].kind == PadSource::NONE);
+        r.run(50);
+        r.button(2, 1200); // そのまま保存できる
+        CHECK(r.s.takeSave());
+    }
+    Rig one; // 2 秒以上 4 秒未満なら 1 つだけ
+    one.begin();
+    one.dirs();
+    for (int b : {2, 1, 9, 8}) one.button(b);
+    one.button(3, 3000);
+    CHECK(one.s.state() == PS::ITEM && one.s.item() == PadMap::TURBO_B);
 }
 
 static void testAxes() {
@@ -494,7 +541,7 @@ static void testText() {
     CHECK(row(r, 1).find("Hold any button") == 0);
     CHECK(row(r, 5).find("joy1 0f0d:0138") == 0);
     r.begin();
-    CHECK(row(r, 1).find("Press: Up") == 0 && row(r, 1).find("(1/9)") == 22);
+    CHECK(row(r, 1).find("Press: Up") == 0 && row(r, 1).find("(1/13)") == 22);
     CHECK(row(r, 2).find("required") == 0);
     r.raw().buttons = 0xffffffffu;
     for (int i = 0; i < 3; i++) r.raw().axes[i].value = -2147483647;
@@ -521,12 +568,39 @@ static void testText() {
     c.raw().buttons = 1u << 2;
     c.run(10);
     CHECK(row(c, 1).find("Try: A") == 0);
+    c.raw().buttons = (1u << 3) | (1u << 0) | (1u << 4) | (1u << 5);
+    c.run(10);
+    CHECK(row(c, 1).find("Try: tA tB L R ") == 0);
+    Rig t;
+    t.begin();
+    t.dirs();
+    for (int b : {2, 1, 9, 8, 3}) t.button(b);
+    CHECK(row(t, 1).find("Press: Turbo B") == 0 && row(t, 1).find("(10/13)") == 21);
+    CHECK(row(t, 3).find("hold 4 s or End: skip rest") == 0);
+    t.raw().buttons = 1u << 7;
+    t.run(2100);
+    CHECK(row(t, 4).find("release: skip this one") == 0);
+    t.run(2000);
+    CHECK(row(t, 4).find("release: skip the rest") == 0);
     CHECK(row(c, 4).find_first_not_of(' ') == std::string::npos);
+    // 最後の Home では、まとめて飛ばす案内を出さない (4 秒の長押しは 1 つ飛ばすのと同じ)
+    Rig h;
+    h.begin();
+    h.dirs();
+    for (int b : {2, 1, 9, 8, 3, 0, 4, 5}) h.button(b);
+    CHECK(row(h, 1).find("Press: Home") == 0);
+    CHECK(row(h, 3).find("skip rest") == std::string::npos);
+    h.raw().buttons = 1u << 7;
+    h.run(4100);
+    CHECK(row(h, 4).find("release: skip this one") == 0);
+    h.raw().buttons = 0;
+    h.run(100);
+    CHECK(h.s.state() == PS::CONFIRM);
     Rig w;
     w.begin();
     w.dirs();
     w.button(2);
-    for (int i = 0; i < 4; i++) w.s.key(mk::ENTER, w.now);
+    for (int i = 0; i < 8; i++) w.s.key(mk::ENTER, w.now);
     CHECK(w.s.state() == PS::CONFIRM && row(w, 4).find("No Home/Select: no pad menu") == 0);
 }
 
@@ -561,6 +635,7 @@ int main() {
     testSelect();
     testHeldAtOpen();
     testSkipBackDuplicate();
+    testSkipRest();
     testAxes();
     testCloses();
     testFlapping();

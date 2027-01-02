@@ -1,0 +1,3294 @@
+pix68k (#797): changes to Circle (GPLv3, https://github.com/rsta2/circle), commit 7a81e1b480fe7d19fc1fc695b89bff0a0848f44b (Step51.1.1).
+They apply on top of the other changes of pix68k to that commit, see tools/circle_dwc2_patch.sh.
+
+--- a/include/circle/bcm2711int.h
++++ b/include/circle/bcm2711int.h
+@@ -68,6 +68,7 @@
+ 
+ #else
+ 
++#define ARM_IRQ_USB		GIC_SPI (73)	// pix68k (#797)
+ #define ARM_IRQ_DMA0		GIC_SPI (80)
+ #define ARM_IRQ_DMA1		GIC_SPI (81)
+ #define ARM_IRQ_DMA2		GIC_SPI (82)
+--- a/include/circle/bcm2835.h
++++ b/include/circle/bcm2835.h
+@@ -223,7 +223,11 @@
+ //
+ // USB Host Controller
+ //
++#if RASPPI == 5
++#define ARM_USB_BASE		0x1000480000UL		// pix68k (#797): USB 2.0 port of the CM5
++#else
+ #define ARM_USB_BASE		(ARM_IO_BASE + 0x980000)
++#endif
+ 
+ #define ARM_USB_CORE_BASE	ARM_USB_BASE
+ #define ARM_USB_HOST_BASE	(ARM_USB_BASE + 0x400)
+--- a/include/circle/usb/dwhci.h
++++ b/include/circle/usb/dwhci.h
+@@ -40,6 +40,7 @@
+ 	#define DWHCI_CORE_USB_CFG_ULPI_CLK_SUS_M	(1 << 19)
+ 	#define DWHCI_CORE_USB_CFG_ULPI_EXT_VBUS_DRV	(1 << 20)
+ 	#define DWHCI_CORE_USB_CFG_TERM_SEL_DL_PULSE	(1 << 22)
++	#define DWHCI_CORE_USB_CFG_FORCE_HOST_MODE	(1 << 29)	// pix68k (#797)
+ 	#define DWHCI_CORE_USB_CFG_FORCE_DEV_MODE	(1 << 30)
+ #define DWHCI_CORE_RESET		(ARM_USB_CORE_BASE + 0x010)
+ 	#define DWHCI_CORE_RESET_SOFT_RESET		(1 << 0)
+--- a/include/circle/usb/dwhcidevice.h
++++ b/include/circle/usb/dwhcidevice.h
+@@ -35,8 +35,26 @@
+ #include <circle/spinlock.h>
+ #include <circle/mphi.h>
+ #include <circle/sysconfig.h>
++#include <circle/string.h>
++#include <circle/usb/pix68k_usb_load.h>	// pix68k (#797)
+ #include <circle/types.h>
+ 
++struct TPix68kDWHCIStats	// pix68k (#797): counted in the interrupt handler, since the start
++{
++	unsigned nInterrupts, nSOF, nChannel;
++	u64	 nTicks;			// time spent in the interrupt handler (CNTPCT)
++	unsigned nMaxTicks;
++	unsigned nStartSplit, nCompleteSplit;
++	unsigned nACK, nNAK, nNYET, nHaltedOnly;
++	unsigned nStall, nXactError, nBabble, nOverrun, nToggle, nAHB;
++	unsigned nIntOK, nIntFailed;		// completed requests of interrupt endpoints
++	unsigned nBlockingStages;		// a control or block transfer, somebody is waiting for
++	unsigned nSplitExpired;			// no result of an interrupt endpoint from the hub, a report may be lost
++	unsigned nNoAnswer;			// an interrupt endpoint failed 20 times in a row
++	u64	 nPnPTicks;			// time spent in UpdatePlugAndPlay ()
++	unsigned nMaxPnPTicks;
++};
++
+ #define DWHCI_WAIT_BLOCKS	DWHCI_MAX_CHANNELS
+ 
+ class CDWHCIDevice : public CUSBHostController
+@@ -57,6 +75,10 @@
+ 
+ 	void CancelDeviceTransactions (CUSBDevice *pUSBDevice);
+ 
++	void GetReport (CString *pReport);	// pix68k (#797): the load since the last call
++
++	boolean IsDWHCI (void) const	{ return TRUE; }	// pix68k (#797)
++
+ private:
+ 	boolean DeviceConnected (void);
+ 	TUSBSpeed GetPortSpeed (void);
+@@ -65,8 +87,18 @@
+ 	friend class CDWHCIRootPort;
+ 
+ 	void BeginRecoveryBackoff (void);
+-	void AbortActiveChannels (void);
++	void AbortActiveChannels (CUSBDevice *pUSBDevice = 0, CUSBRequest *pURB = 0);	// pix68k (#797): 0: all
++	boolean CancelRequest (CUSBRequest *pURB, unsigned nWaitBlock);			// pix68k (#797)
++	void GiveUp (const char *pReason);		// pix68k (#797)
+ 
++	// pix68k (#797): load of core 0
++	void SetSOFInterrupt (boolean bEnable);
++	static void TickHandler (void);
++	void CheckLoad (u64 nStart);
++	void WriteFailures (void);
++	void WriteLost (void);
++	boolean RemoveAfterGiveUp (void);
++
+ 	void ResetRecoveryState (void)			// called on genuine unplug
+ 	{
+ 		m_nRecoveryAttempts = 0;
+@@ -125,6 +157,7 @@
+ 
+ 	unsigned AllocateChannel (void);
+ 	void FreeChannel (unsigned nChannel);
++	void DeleteStageData (unsigned nChannel);	// pix68k (#797)
+ 
+ 	unsigned AllocateWaitBlock (void);
+ 	void FreeWaitBlock (unsigned nWaitBlock);
+@@ -134,12 +167,12 @@
+ 			    boolean	    bWaitUntilSet,
+ 			    unsigned	    nMsTimeout);
+ 
+-	void LogTransactionFailed (u32 nStatus);
++	void LogTransactionFailed (u32 nStatus, CDWHCITransferStageData *pStageData);	// pix68k (#797)
+ 
+ 	void CompleteRequest (CUSBRequest *pURB);
+ 
+ #ifndef NDEBUG
+-	void DumpRegister (const char *pName, u32 nAddress);
++	void DumpRegister (const char *pName, uintptr nAddress);
+ 	void DumpStatus (unsigned nChannel = 0);
+ #endif
+ 	
+@@ -156,6 +189,7 @@
+ #endif
+ 
+ 	CDWHCITransferStageData *m_pStageData[DWHCI_MAX_CHANNELS];
++	u8 *m_pLateBuffer[DWHCI_MAX_CHANNELS];		// pix68k (#797): see DeleteStageData ()
+ 
+ 	CSpinLock m_IntMaskSpinLock;
+ 
+@@ -163,6 +197,32 @@
+ 	volatile unsigned m_nWaitBlockAllocated;	// one bit per wait block, set if allocated
+ 	CSpinLock m_WaitBlockSpinLock;
+ 
++	// pix68k (#797)
++	static CDWHCIDevice *s_pTickDevice;
++	volatile boolean m_bSOFInterrupt;		// is the SOF interrupt enabled?
++	CUSBEndpoint *m_pCompletingEndpoint;		// interrupt endpoint, whose completion routine is running
++	unsigned m_usLastPeriodicStart;			// frame of the last periodic start split
++	TPix68kDWHCIStats m_Stats, m_LastStats;
++	u64 m_nLastReportTicks;
++	u64 m_nWindowStart, m_nWindowTicks;		// the last second for CheckLoad ()
++	unsigned m_nWindowInterrupts, m_nWindowBlocking;
++	platform::UsbLoad m_Load;			// level 0: normal, 1: intervals * 4, 2: intervals * 16
++	unsigned m_nLevelWritten;			// to the log
++	const char * volatile m_pLoadStop;		// the interrupt handler has stopped the controller, reason
++	u64 m_nPnPWindowStart, m_nPnPWindowTicks;
++	struct TFailure
++	{
++		u32 nStatus, nState, nChannel, nCharacter, nSplit, nSize, nAsked, nDone, nMs;
++	}
++	m_Failure[24];
++	volatile unsigned m_nFailures;
++	unsigned m_nFailuresWritten;
++	unsigned m_nToggleWritten, m_nExpiredWritten;
++	u64 m_nLostWrittenTicks;
++	unsigned m_nNoAnswerWritten;
++	boolean m_bRemoved;
++	CUSBRequest *m_pCancelURB;			// see CancelRequest ()
++
+ 	CDWHCIRootPort m_RootPort;
+ 	volatile boolean m_bRootPortEnabled;
+ 
+--- a/include/circle/usb/dwhciframeschedper.h
++++ b/include/circle/usb/dwhciframeschedper.h
+@@ -42,6 +42,8 @@
+ 	u16 GetFrameNumber (void);
+ 
+ 	void PeriodicDelay (u16 usFrameOffset);
++
++	void SetStartFrame (u16 usFrameNumber)	{ m_usNextFrame = usFrameNumber; }	// pix68k (#797)
+ #endif
+ 
+ 	boolean IsOddFrame (void) const;
+--- a/include/circle/usb/dwhciframescheduler.h
++++ b/include/circle/usb/dwhciframescheduler.h
+@@ -38,6 +38,8 @@
+ 	virtual u16 GetFrameNumber (void) = 0;
+ 
+ 	virtual void PeriodicDelay (u16 usFrameOffset) = 0;
++
++	virtual void SetStartFrame (u16 usFrameNumber) {}	// pix68k (#797): frame, the start split is sent in
+ #endif
+ 
+ 	virtual boolean IsOddFrame (void) const = 0;
+--- a/include/circle/usb/dwhciregister.h
++++ b/include/circle/usb/dwhciregister.h
+@@ -26,8 +26,8 @@
+ class CDWHCIRegister
+ {
+ public:
+-	CDWHCIRegister (u32 nAddress);
+-	CDWHCIRegister (u32 nAddress, u32 nValue);
++	CDWHCIRegister (uintptr nAddress);
++	CDWHCIRegister (uintptr nAddress, u32 nValue);
+ 	~CDWHCIRegister (void);
+ 
+ 	u32 Read (void);
+@@ -52,7 +52,7 @@
+ 	
+ private:
+ 	boolean	m_bValid;
+-	u32	m_nAddress;
++	uintptr	m_nAddress;
+ 	u32	m_nBuffer;
+ };
+ 
+--- a/include/circle/usb/dwhcirootport.h
++++ b/include/circle/usb/dwhcirootport.h
+@@ -39,6 +39,8 @@
+ 
+ 	void HandlePortStatusChange (void);
+ 
++	u8 GetPortID (void) const	{ return 9; }	// pix68k (#797): used in log messages only
++
+ private:
+ 	CDWHCIDevice *m_pHost;
+ 
+--- a/include/circle/usb/dwhcixactqueue.h
++++ b/include/circle/usb/dwhcixactqueue.h
+@@ -29,6 +29,7 @@
+ #ifdef USE_USB_SOF_INTR
+ 
+ class CUSBDevice;
++class CUSBRequest;
+ 
+ class CDWHCITransactionQueue		// Queues coming USB transactions (FIFO)
+ {
+@@ -39,16 +40,23 @@
+ 
+ 	// remove all entries
+ 	void Flush (void);
++	void Abandon (void);	// pix68k (#797): empty the queue, leave the requests alone
+ 
+ 	// remove entries for device
+ 	void FlushDevice (CUSBDevice *pUSBDevice);
+ 
++	// pix68k (#797): remove the entry for a request, but do not delete the request. Returns FALSE, if it is not queued
++	boolean RemoveRequest (CUSBRequest *pURB);
++
+ 	// enqueue transaction to be processed at usFrameNumber
+ 	void Enqueue (CDWHCITransferStageData *pStageData, u16 usFrameNumber);
+ 
+ 	// dequeue next transaction to be processed at usFrameNumber (or earlier)
+ 	CDWHCITransferStageData *Dequeue (u16 usFrameNumber);
+ 
++	// pix68k (#797): is there a transaction to be processed at usFrameNumber (or earlier)?
++	boolean IsDue (u16 usFrameNumber);
++
+ private:
+ 	CPtrListFIQ m_List;
+ 
+--- a/include/circle/usb/dwhcixferstagedata.h
++++ b/include/circle/usb/dwhcixferstagedata.h
+@@ -43,6 +43,8 @@
+ 	void TransactionComplete (u32 nStatus, u32 nPacketsLeft, u32 nBytesLeft);
+ 	void SetSplitComplete (boolean bComplete);
+ 
++	u8 *DetachBuffer (void);			// pix68k (#797): the caller has to free it (CMemorySystem::HeapFree ())
++
+ 	void SetState (unsigned nState);
+ 	unsigned GetState (void) const;
+ 	void SetSubState (unsigned nSubState);
+@@ -117,6 +119,21 @@
+ 	DMA_BUFFER (u32, m_TempBuffer, 1);
+ 	void		*m_pBufferPointer;
+ 
++	// pix68k (#797): The controller never gets the address of a buffer of the driver, which may be on the stack or may be
++	// deleted, when the controller cannot be stopped (see CDWHCIDevice::GiveUp ()). It uses this one, which belongs to the
++	// transfer, and is not given back to the heap then. Blocks of more than 512 KB would be lost when freed (see
++	// CHeapAllocator::Free ()), so the system is stopped before, if a transfer is longer than the length register can hold
++	// (0x7FFFF). Circle would cut the length. The callers stay far below: USB memory 64 KB (FatFs without exFAT: one cluster of up
++	// to 128 sectors), LAN 1608 bytes, control, HID and USB audio control less than 64 KB (16-bit lengths)
++	// If there is no memory, the system is stopped, as for every other allocation in Circle. To go on without this buffer only would
++	// not help: the log needs memory of the heap too, and CUSBRequest has its own pool, which stops the system when empty.
++	// The heap does not run out in normal use, because the blocks are used again: there are not more than PIX68K_TRANSACTIONS (64) transfers and DWHCI_MAX_CHANNELS (16) late
++	// buffers at once. That is 10 KB with the usual reports (up to 64 bytes). It would be 70 MB, if that many of each
++	// block size up to 512 KB had been used. About 930 MB of the low heap were free on a CM5 with 16 GB after the start
++	u8		*m_pDMABuffer;
++	u8		*m_pUserBuffer;			// 0: nothing to be copied back
++	u32		 m_nDMABufferSize;
++
+ 	unsigned	 m_nStartTicksHZ;
+ 
+ 	CDWHCIFrameScheduler *m_pFrameScheduler;
+--- a/include/circle/usb/usbdevice.h
++++ b/include/circle/usb/usbdevice.h
+@@ -42,9 +42,21 @@
+ class CUSBStandardHub;
+ class CUSBEndpoint;
+ 
++struct TPix68kDeviceState	// pix68k (#797): used for DWHCI only
++{
++	unsigned nTimeouts = 0;			// control transfers, which did not end, in a row
++	u64 nTimeoutTicks = 0;			// CTimer::GetClockTicks64 () of the last one
++	unsigned nDataTimeouts = 0;		// other blocking transfers, which did not end, in a row
++	volatile unsigned nLost = 0;		// reports of interrupt endpoints, lost for sure
++	volatile unsigned nMaybeLost = 0;
++	u64 nControlDeadline = 0;		// CTimer::GetClockTicks64 (), when a control transfer is cancelled, 0: after 5 s per stage
++};
++
+ class CUSBDevice
+ {
+ public:
++	TPix68kDeviceState m_Pix68kState;	// pix68k (#797)
++
+ 	CUSBDevice (CUSBHostController *pHost, TUSBSpeed Speed, CUSBHCIRootPort *pRootPort);
+ 	CUSBDevice (CUSBHostController *pHost, TUSBSpeed Speed,
+ 		    CUSBStandardHub *pHub, unsigned nHubPortIndex);
+@@ -84,7 +96,7 @@
+ 	void LogWrite (TLogSeverity Severity, const char *pMessage, ...);
+ 
+ #if RASPPI >= 4
+-	virtual boolean EnableHubFunction (void) = 0;
++	virtual boolean EnableHubFunction (void)	{ return TRUE; }	// pix68k (#797): nothing to do on DWHCI
+ 
+ 	unsigned GetRootHubPortID (void) const		{ return m_nRootHubPortID; }
+ 	u32 GetRouteString (void) const			{ return m_nRouteString; }
+@@ -132,7 +144,7 @@
+ 	u32	 m_nRouteString;
+ #endif
+ 
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
+ 	static CNumberPool s_DeviceAddressPool;
+ #endif
+ };
+--- a/include/circle/usb/usbendpoint.h
++++ b/include/circle/usb/usbendpoint.h
+@@ -42,6 +42,8 @@
+ 
+ 	CUSBDevice *GetDevice (void) const;
+ 
++	volatile unsigned m_nPix68kFailures = 0;	// pix68k (#797): interrupt endpoint on DWHCI, without an answer in a row
++
+ 	u8 GetNumber (void) const;
+ 	TEndpointType GetType (void) const;
+ 	boolean IsDirectionIn (void) const;
+@@ -49,7 +51,7 @@
+ 	boolean SetMaxPacketSize (u32 nMaxPacketSize);
+ 	u32 GetMaxPacketSize (void) const;
+ 
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
+ 	unsigned GetInterval (void) const;		// Milliseconds
+ 
+ 	TUSBPID GetNextPID (boolean bStatusStage);
+@@ -58,7 +60,7 @@
+ 	void ResetPID (void);
+ 
+ #if RASPPI >= 4
+-	CXHCIEndpoint *GetXHCIEndpoint (void);
++	CXHCIEndpoint *GetXHCIEndpoint (void);	// pix68k (#797): not allowed on DWHCI
+ #endif
+ 
+ private:
+@@ -67,7 +69,7 @@
+ 	TEndpointType	 m_Type;
+ 	boolean		 m_bDirectionIn;
+ 	u32		 m_nMaxPacketSize;
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
+ 	unsigned	 m_nInterval;			// Milliseconds
+ 	TUSBPID		 m_NextPID;
+ #endif
+--- a/include/circle/usb/usbhostcontroller.h
++++ b/include/circle/usb/usbhostcontroller.h
+@@ -71,6 +71,8 @@
+ 
+ 	virtual void CancelDeviceTransactions (CUSBDevice *pUSBDevice) {}
+ 
++	virtual boolean IsDWHCI (void) const	{ return FALSE; }	// pix68k (#797): xHCI otherwise
++
+ public:
+ 	boolean IsPlugAndPlay (void) const;
+ 
+--- a/include/circle/usb/usbmouse.h
++++ b/include/circle/usb/usbmouse.h
+@@ -22,6 +22,7 @@
+ 
+ #include <circle/usb/usbhiddevice.h>
+ #include <circle/input/mouse.h>
++#include <circle/usb/pix68k_ptp.h>	// pix68k (#797)
+ #include <circle/types.h>
+ 
+ enum TMouseReportType
+@@ -47,6 +48,20 @@
+ 	TMouseReportItem items[MouseItemCount];
+ };
+ 
++struct TPix68kMouseReport	// pix68k (#797): see usbmouse.cpp
++{
++	unsigned nMs;
++	u8 ucAddress, ucSize, ucData[8];
++};
++extern TPix68kMouseReport g_Pix68kMouseReport[48];
++extern volatile unsigned g_nPix68kMouseReports;
++extern boolean g_bPix68kUSBLog;		// usbsubsystem.cpp
++
++// touchpads, which send absolute positions (HID usage 0D:05)
++typedef void TPix68kPtpHandler (CMouseDevice *pDevice, const platform::PtpLayout &Layout, const u8 *pReport, unsigned nReportSize);
++extern TPix68kPtpHandler *volatile g_pPix68kPtpHandler;
++extern unsigned g_nPix68kPtpMode;	// Input Mode to be set: 0 mouse, 3 touchpad
++
+ class CUSBMouseDevice : public CUSBHIDDevice
+ {
+ public:
+@@ -68,6 +83,9 @@
+ 	u16 m_usReportDescriptorLength;
+ 
+ 	TMouseReport m_MouseReport;
++
++	void Pix68kSetupPtp (void);		// pix68k (#797)
++	platform::PtpLayout m_Pix68kPtp;
+ };
+ 
+ #endif
+--- a/include/circle/usb/usbstandardhub.h
++++ b/include/circle/usb/usbstandardhub.h
+@@ -67,6 +67,10 @@
+ 	CUSBDevice *m_pDevice[USB_HUB_MAX_PORTS];
+ 	TUSBPortStatus *m_pStatus[USB_HUB_MAX_PORTS];
+ 	boolean m_bPortConfigured[USB_HUB_MAX_PORTS];
++	void Pix68kClearHubChange (void);		// pix68k (#797)
++	unsigned m_nPix68kDisabledAt[USB_HUB_MAX_PORTS] = {0};	// pix68k (#797): CTimer::GetTicks ()
++	unsigned m_nPix68kRounds[USB_HUB_MAX_PORTS] = {0};	// pix68k (#797): devices given up so far
++	unsigned m_nPix68kFailures[USB_HUB_MAX_PORTS] = {};	// pix68k (#797): DWHCI only, 2: leave the port alone
+ 
+ #if RASPPI >= 4
+ 	TUSBHubInfo *m_pHubInfo;
+--- a/include/circle/usb/usbsubsystem.h
++++ b/include/circle/usb/usbsubsystem.h
+@@ -28,6 +28,7 @@
+ #include <circle/usb/usbcontroller.h>
+ #include <circle/usb/xhcisharedmemallocator.h>
+ #include <circle/usb/xhcidevice.h>
++#include <circle/usb/dwhcidevice.h>
+ #include <circle/types.h>
+ 
+ class CUSBSubSystem : public CUSBController	/// USB sub-system of the Raspberry Pi 5
+@@ -53,6 +54,10 @@
+ 
+ 	static CUSBSubSystem *Get (void);
+ 
++	// pix68k (#797): the USB 2.0 port of the CM5. The report is written to the log 5, 20 and 60 seconds after the start and
++	// every minute then. Returns the number of reports so far
++	unsigned GetPix68kReport (CString *pReport) const;
++
+ #ifndef NDEBUG
+ 	void DumpStatus (void);
+ #endif
+@@ -60,6 +65,8 @@
+ private:
+ 	static const unsigned NumDevices = 2;
+ 
++	void StartDWHCI (boolean bScanDevices);		// pix68k (#797)
++
+ private:
+ 	boolean m_bPlugAndPlay;
+ 
+@@ -69,6 +76,19 @@
+ 
+ 	CXHCIDevice *m_pXHCIDevice[NumDevices];
+ 
++	// pix68k (#797): the USB 2.0 port of the CM5 (DWC2 in the BCM2712)
++	CInterruptSystem *m_pInterruptSystem;
++	CTimer *m_pTimer;
++	CDWHCIDevice *m_pDWHCIDevice = nullptr;
++	boolean m_bDWHCIReady = FALSE;
++	void Pix68kReport (void);
++	u64 m_nDWHCIStarted = 0;			// CTimer::GetClockTicks64 ()
++	unsigned m_nReports = 0;
++	unsigned m_nNextReport = 5;			// seconds after the start
++	unsigned m_nMouseReportsWritten = 0;
++	CString m_Report;
++	unsigned m_nDWHCIStartTime = 0;			// uptime in seconds, 0: not waiting
++
+ 	static CUSBSubSystem *s_pThis;
+ };
+ 
+--- a/lib/usb/Makefile
++++ b/lib/usb/Makefile
+@@ -45,6 +45,10 @@
+ 
+ ifeq ($(strip $(RASPPI)),5)
+ OBJS	+= usbsubsystem.o
++# pix68k (#797): the USB 2.0 port of the CM5
++OBJS	+= dwhcidevice.o dwhciframeschednper.o dwhciframeschednsplit.o dwhciframeschedper.o \
++	   dwhcirootport.o dwhcixactqueue.o dwhcicompletionqueue.o \
++	   dwhcixferstagedata.o dwhciframeschediso.o
+ endif
+ 
+ # using coherent memory region
+--- a/lib/usb/dwhcidevice.cpp
++++ b/lib/usb/dwhcidevice.cpp
+@@ -29,6 +29,7 @@
+ #include <circle/logger.h>
+ #include <circle/koptions.h>
+ #include <circle/sysconfig.h>
++#include <circle/memory.h>
+ #include <circle/atomic.h>
+ #include <circle/debug.h>
+ #include <assert.h>
+@@ -68,6 +69,36 @@
+ 
+ LOGMODULE ("dwhci");
+ 
++// pix68k (#797): The SOF interrupt comes 8000 times per second at high speed. It is needed only, when a transaction has to
++// be started soon. So it is masked, when the first transaction in the queue is more than this number of microframes away.
++// The 100 Hz timer interrupt (TickHandler ()) enables it again.
++#define PIX68K_SOF_SLACK	16
++
++// pix68k (#797): The allocators stop the kernel, when they are empty. There is one transaction for each interrupt endpoint of
++// all devices, so the number of channels is not enough.
++#define PIX68K_TRANSACTIONS	64
++
++unsigned g_nPix68kSplitNoAck = 0, g_nPix68kSplitInvalid = 0, g_nPix68kSplitLastStatus = 0;	// dwhciframeschedper.cpp
++unsigned g_nPix68kSplitLate = 0, g_nPix68kSplitMaxLate = 0;					// dwhcixactqueue.cpp
++
++CDWHCIDevice *CDWHCIDevice::s_pTickDevice = 0;
++
++extern void (*volatile g_pPix68kXHCIWaitHook) (void);	// xhciendpoint.cpp: called in long waits, for the watchdog
++
++static inline u64 Pix68kTicks (void)
++{
++	u64 nResult;
++	asm volatile ("mrs %0, cntpct_el0" : "=r" (nResult));
++	return nResult;
++}
++
++static inline u64 Pix68kTicksPerSecond (void)
++{
++	u64 nResult;
++	asm volatile ("mrs %0, cntfrq_el0" : "=r" (nResult));
++	return nResult;
++}
++
+ CDWHCIDevice::CDWHCIDevice (CInterruptSystem *pInterruptSystem, CTimer *pTimer, boolean bPlugAndPlay)
+ :	CUSBHostController (bPlugAndPlay),
+ 	m_pInterruptSystem (pInterruptSystem),
+@@ -76,11 +107,33 @@
+ 	m_nChannelAllocated (0),
+ 	m_ChannelSpinLock (MAX_TARGET_LEVEL),
+ #ifdef USE_USB_SOF_INTR
+-	m_TransactionQueue (DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL),
++	m_TransactionQueue (PIX68K_TRANSACTIONS, MAX_TARGET_LEVEL),
+ #endif
+ 	m_IntMaskSpinLock (MAX_TARGET_LEVEL),
+ 	m_nWaitBlockAllocated (0),
+ 	m_WaitBlockSpinLock (TASK_LEVEL),
++	m_bSOFInterrupt (FALSE),
++	m_pCompletingEndpoint (0),
++	m_usLastPeriodicStart (0),
++	m_Stats {},
++	m_LastStats {},
++	m_nLastReportTicks (Pix68kTicks ()),
++	m_nWindowStart (m_nLastReportTicks),
++	m_nWindowTicks (0),
++	m_nWindowInterrupts (0),
++	m_nWindowBlocking (0),
++	m_nLevelWritten (0),
++	m_pLoadStop (0),
++	m_nPnPWindowStart (m_nLastReportTicks),
++	m_nPnPWindowTicks (0),
++	m_nFailures (0),
++	m_nFailuresWritten (0),
++	m_nToggleWritten (0),
++	m_nExpiredWritten (0),
++	m_nLostWrittenTicks (0),
++	m_nNoAnswerWritten (0),
++	m_bRemoved (FALSE),
++	m_pCancelURB (0),
+ 	m_RootPort (this),
+ 	m_bRootPortEnabled (FALSE),
+ 	m_nRecoveryAttempts (0),
+@@ -99,6 +152,7 @@
+ 	for (unsigned nChannel = 0; nChannel < DWHCI_MAX_CHANNELS; nChannel++)
+ 	{
+ 		m_pStageData[nChannel] = 0;
++		m_pLateBuffer[nChannel] = 0;
+ 	}
+ 
+ 	for (unsigned nWaitBlock = 0; nWaitBlock < DWHCI_WAIT_BLOCKS; nWaitBlock++)
+@@ -107,9 +161,52 @@
+ 	}
+ }
+ 
++// pix68k (#797): stop the controller for good. Called at TASK_LEVEL, when a transfer never completes. The kernel has
++// to go on without the devices on this port. The core is reset, so that it does not write to memory any more. This may fail too, so
++// the buffers, which the channels use (see CDWHCITransferStageData), are never given back to the heap: m_pStageData[] stays as it
++// is, and the interrupt handler does nothing any more. So the caller may return, and the devices can be deleted.
++// The transfers in the queue are kept too (see Abandon ()). One, which is repeated, was on a channel before, and it is not known
++// for sure any more, that this does not write. This happens once only, and there are at most PIX68K_TRANSACTIONS of them.
++void CDWHCIDevice::GiveUp (const char *pReason)
++{
++	if (m_bShutdown)
++	{
++		return;
++	}
++
++	WriteFailures ();
++
++	CDWHCIRegister IntStatus (DWHCI_CORE_INT_STAT);
++	CDWHCIRegister IntMask (DWHCI_CORE_INT_MASK);
++	CDWHCIRegister HostPort (DWHCI_HOST_PORT);
++	CDWHCIRegister AllChan (DWHCI_HOST_ALLCHAN_INT);
++	LOGERR ("%s; giving up this USB port (int 0x%08X mask 0x%08X port 0x%08X chan 0x%X alloc 0x%X)", pReason,
++		IntStatus.Read (), IntMask.Read (), HostPort.Read (), AllChan.Read (), m_nChannelAllocated);
++
++	EnterCritical ();
++
++	m_bShutdown = TRUE;
++	m_bRootPortEnabled = FALSE;
++
++	CDWHCIRegister AHBConfig (DWHCI_CORE_AHB_CFG);
++	AHBConfig.Read ();
++	AHBConfig.And (~DWHCI_CORE_AHB_CFG_GLOBALINT_MASK);
++	AHBConfig.Write ();
++
++	LeaveCritical ();
++
++	if (!Reset ())
++	{
++		LOGERR ("The controller cannot be reset; its buffers are not used again");
++	}
++
++	m_TransactionQueue.Abandon ();
++}
++
+ CDWHCIDevice::~CDWHCIDevice (void)
+ {
+ 	m_bShutdown = TRUE;
++	s_pTickDevice = 0;
+ 
+ 	assert (m_pTimer != 0);
+ 	m_pTimer->MsDelay (200);	// wait for completion of all transactions
+@@ -144,18 +241,26 @@
+ #endif
+ 
+ 	// init class-specific allocators in USB library
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CUSBRequest, DWHCI_MAX_CHANNELS*2, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCITransferStageData, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerNonPeriodic, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerPeriodic, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerNoSplit, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
+-	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerIsochronous, DWHCI_MAX_CHANNELS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CUSBRequest, PIX68K_TRANSACTIONS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCITransferStageData, PIX68K_TRANSACTIONS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerNonPeriodic, PIX68K_TRANSACTIONS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerPeriodic, PIX68K_TRANSACTIONS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerNoSplit, PIX68K_TRANSACTIONS, MAX_TARGET_LEVEL);
++	INIT_PROTECTED_CLASS_ALLOCATOR (CDWHCIFrameSchedulerIsochronous, PIX68K_TRANSACTIONS, MAX_TARGET_LEVEL);
+ 
+ 	PeripheralEntry ();
+ 
+ 	assert (m_pInterruptSystem != 0);
+ 	assert (m_pTimer != 0);
+ 
++	// pix68k (#797): the power first (the registers may not answer without it). Not fatal: the ID below tells
++	LOGNOTE ("Powering on");
++	if (!PowerOn ())
++	{
++		LOGNOTE ("The firmware does not report the power state");	// seen on a CM5 Lite, which works
++	}
++
++	LOGNOTE ("Reading the vendor ID");
+ 	CDWHCIRegister VendorId (DWHCI_CORE_VENDOR_ID);
+ 	if (   VendorId.Read () != 0x4F54280A
+ 	    && VendorId.Get ()  != 0x4F54294A)		// QEMU
+@@ -164,11 +269,12 @@
+ 		return FALSE;
+ 	}
+ 
+-	if (!PowerOn ())
+-	{
+-		LOGERR ("Cannot power on");
+-		return FALSE;
+-	}
++	CDWHCIRegister HWConfig2 (DWHCI_CORE_HW_CFG2);
++	CDWHCIRegister HWConfig3 (ARM_USB_CORE_BASE + 0x4C);
++	CDWHCIRegister USBConfig (DWHCI_CORE_USB_CFG);
++	CDWHCIRegister HostPort (DWHCI_HOST_PORT);
++	LOGNOTE ("Vendor 0x%08X hwcfg2 0x%08X hwcfg3 0x%08X usbcfg 0x%08X port 0x%08X", VendorId.Get (),
++		 HWConfig2.Read (), HWConfig3.Read (), USBConfig.Read (), HostPort.Read ());
+ 	
+ 	// Disable all interrupts
+ 	CDWHCIRegister AHBConfig (DWHCI_CORE_AHB_CFG);
+@@ -191,6 +297,8 @@
+ 	}
+ 	
+ 	EnableGlobalInterrupts ();
++
++	LOGNOTE ("Core initialized (%u channels)", m_nChannels);
+ 	
+ 	if (!InitHost ())
+ 	{
+@@ -200,12 +308,19 @@
+ 
+ 	PeripheralExit ();
+ 
++	s_pTickDevice = this;		// pix68k (#797)
++	m_pTimer->RegisterPeriodicHandler (TickHandler);
++
++	LOGNOTE ("Host initialized (port 0x%08X)", HostPort.Read ());
++
+ 	if (   !IsPlugAndPlay ()
+ 	    || bScanDevices)
+ 	{
+ 		ReScanDevices ();
+ 	}
+ 
++	LOGNOTE ("Scanned (port 0x%08X)", HostPort.Read ());
++
+ 	return TRUE;
+ }
+ 
+@@ -275,8 +390,56 @@
+ // Piggy-backs on this hook, which is guaranteed to be called at TASK_LEVEL
+ boolean CDWHCIDevice::UpdatePlugAndPlay (void)
+ {
++	if (m_bShutdown)	// pix68k (#797): see GiveUp ()
++	{
++		return RemoveAfterGiveUp ();
++	}
++
++	const u64 nStart = Pix68kTicks ();
++
+ 	boolean bResult = CUSBHostController::UpdatePlugAndPlay ();	// existing hot-plug handling is unchanged
+ 
++	// pix68k (#797): the main loop of core 0 stands still, while devices are scanned
++	const u64 nEnd = Pix68kTicks ();
++	if (nEnd - nStart >= Pix68kTicksPerSecond () / 1000)
++	{
++		m_Stats.nPnPTicks += nEnd - nStart;
++	}
++	if (nEnd - nStart > m_Stats.nMaxPnPTicks)
++	{
++		m_Stats.nMaxPnPTicks = nEnd - nStart;
++	}
++
++	WriteFailures ();
++	WriteLost ();
++
++	if (nEnd - nStart >= Pix68kTicksPerSecond () / 1000)		// nothing to do otherwise
++	{
++		m_nPnPWindowTicks += nEnd - nStart;
++	}
++	if (nEnd - m_nPnPWindowStart >= 30 * Pix68kTicksPerSecond ())
++	{
++		if (   !m_bShutdown
++		    && m_nPnPWindowTicks * 2 > nEnd - m_nPnPWindowStart)
++		{
++			GiveUp ("Scanning the devices does not end");
++		}
++
++		m_nPnPWindowStart = nEnd;
++		m_nPnPWindowTicks = 0;
++	}
++
++	if (   m_pLoadStop != 0
++	    && !m_bShutdown)
++	{
++		GiveUp (m_pLoadStop);
++	}
++
++	if (m_bShutdown)
++	{
++		return RemoveAfterGiveUp ();
++	}
++
+ 	if (   !m_bRootPortEnabled
+ 	    && !m_bRecoveryGiveUp
+ 	    && m_nRecoveryAttempts > 0)
+@@ -343,6 +506,10 @@
+ 				}
+ 			}
+ 		}
++
++		// pix68k (#797): all stages are done, see TransferStage (). Not after each stage, the data stage of a device, which accepts
++		// the request, but does not answer it, would be waited for again and again
++		pURB->GetEndpoint ()->GetDevice ()->m_Pix68kState.nTimeouts = 0;
+ 	}
+ 	else
+ 	{
+@@ -389,10 +556,51 @@
+ #ifdef USE_USB_SOF_INTR
+ 	m_TransactionQueue.FlushDevice (pUSBDevice);
+ #endif
+-	AbortActiveChannels ();
++	if (m_bShutdown)	// pix68k (#797): see GiveUp ()
++	{
++		return;
++	}
++
++	// pix68k (#797): leave the transactions of other devices alone. A report of a keyboard, which the hub has already, would
++	// be lost. All have to end, if the root port is off, because no interrupt comes any more then
++	AbortActiveChannels (m_bRootPortEnabled ? pUSBDevice : 0);
++
++	// pix68k (#797): a transaction which was on a channel is queued again (or completed and restarted) by the
++	// interrupt handler. The device is about to be deleted, so wait until nothing refers to it any more
++	for (unsigned nTry = 0; nTry < 100; nTry++)
++	{
++		boolean bActive = FALSE;
++
++		EnterCritical ();
++
++		for (unsigned nChannel = 0; nChannel < m_nChannels; nChannel++)
++		{
++			if (   m_pStageData[nChannel] != 0
++			    && m_pStageData[nChannel]->GetDevice () == pUSBDevice)
++			{
++				bActive = TRUE;
++			}
++		}
++
++		// before LeaveCritical (), because the SOF interrupt moves transactions from the queue to a channel
++#ifdef USE_USB_SOF_INTR
++		m_TransactionQueue.FlushDevice (pUSBDevice);
++#endif
++
++		LeaveCritical ();
++
++		if (!bActive)
++		{
++			return;
++		}
++
++		CTimer::SimpleMsDelay (1);
++	}
++
++	GiveUp ("A transaction of a removed device does not end");
+ }
+ 
+-void CDWHCIDevice::AbortActiveChannels (void)
++void CDWHCIDevice::AbortActiveChannels (CUSBDevice *pUSBDevice, CUSBRequest *pURB)
+ {
+ 	// Force-disable any channel which is still actively transferring for a
+ 	// device that is being removed. Once !m_bRootPortEnabled (already set by
+@@ -403,9 +611,14 @@
+ 	// was in flight when the device disappeared would spin forever in
+ 	// TransferStage()'s "while (m_bWaiting[nWaitBlock])" loop, since no
+ 	// further interrupt would ever arrive for that channel.
++	EnterCritical ();		// pix68k (#797): the interrupt handler frees and allocates channels
++
+ 	for (unsigned nChannel = 0; nChannel < m_nChannels; nChannel++)
+ 	{
+-		if (m_pStageData[nChannel] == 0)
++		CDWHCITransferStageData *pStageData = m_pStageData[nChannel];
++		if (   pStageData == 0
++		    || (pUSBDevice != 0 && pStageData->GetDevice () != pUSBDevice)	// pix68k (#797)
++		    || (pURB != 0 && pStageData->GetURB () != pURB))
+ 		{
+ 			continue;
+ 		}
+@@ -421,8 +634,78 @@
+ 			CDWHCIRegister ChanInterruptMask (DWHCI_HOST_CHAN_INT_MASK (nChannel));
+ 			ChanInterruptMask.Set (DWHCI_HOST_CHAN_INT_HALTED);
+ 			ChanInterruptMask.Write ();
++		}
++	}
++
++	LeaveCritical ();
++}
++
++// pix68k (#797): Give up one request, which the caller of TransferStage () is waiting for. The request is on his stack, so nothing
++// may refer to it afterwards. Returns FALSE, if this cannot be reached. The request may have been completed in the meantime.
++boolean CDWHCIDevice::CancelRequest (CUSBRequest *pURB, unsigned nWaitBlock)
++{
++	boolean bResult = FALSE;
++
++	for (unsigned nTry = 0; !bResult && nTry < 100; nTry++)
++	{
++		if (nTry > 0)
++		{
++			CTimer::SimpleMsDelay (1);
++		}
++
++		EnterCritical ();
++
++		if (!m_bWaiting[nWaitBlock])
++		{
++			bResult = TRUE;			// completed, or cancelled by ChannelInterruptHandler ()
++		}
++		else
++		{
++			boolean bRemoved = m_TransactionQueue.RemoveRequest (pURB);
++
++			// a halted channel, whose interrupt does not come
++			for (unsigned nChannel = 0; nTry >= 50 && !bRemoved && nChannel < m_nChannels; nChannel++)
++			{
++				CDWHCIRegister Character (DWHCI_HOST_CHAN_CHARACTER (nChannel));
++				if (   m_pStageData[nChannel] != 0
++				    && m_pStageData[nChannel]->GetURB () == pURB
++				    && !(Character.Read () & DWHCI_HOST_CHAN_CHARACTER_ENABLE))
++				{
++					DisableChannelInterrupt (nChannel);
++
++					delete m_pStageData[nChannel];	// the channel is halted, see DeleteStageData ()
++					m_pStageData[nChannel] = 0;
++
++					FreeChannel (nChannel);
++
++					bRemoved = TRUE;
++				}
++			}
++
++			if (bRemoved)
++			{
++				pURB->SetStatus (0);
++				pURB->SetUSBError (USBErrorTimeout);
++				m_bWaiting[nWaitBlock] = FALSE;
++
++				bResult = TRUE;
++			}
++			else
++			{
++				m_pCancelURB = pURB;
++				AbortActiveChannels (0, pURB);
++			}
++		}
++
++		if (bResult)
++		{
++			m_pCancelURB = 0;
+ 		}
++
++		LeaveCritical ();
+ 	}
++
++	return bResult;			// otherwise the caller stops the whole controller
+ }
+ 
+ boolean CDWHCIDevice::DeviceConnected (void)
+@@ -513,7 +796,17 @@
+ 	USBConfig.Read ();
+ 	USBConfig.And (~DWHCI_CORE_USB_CFG_ULPI_UTMI_SEL);	// select UTMI+
+ 	USBConfig.And (~DWHCI_CORE_USB_CFG_PHYIF);		// UTMI width is 8
++	USBConfig.And (~DWHCI_CORE_USB_CFG_FORCE_DEV_MODE);	// pix68k (#797): do not rely on the ID pin
++	USBConfig.Or (DWHCI_CORE_USB_CFG_FORCE_HOST_MODE);
+ 	USBConfig.Write ();
++
++	m_pTimer->MsDelay (50);		// pix68k (#797): the mode changes after up to 25 ms
++	CDWHCIRegister CurrentMode (DWHCI_CORE_INT_STAT);
++	if (!WaitForBit (&CurrentMode, DWHCI_CORE_INT_STAT_CUR_MODE_HOST, TRUE, 100))
++	{
++		LOGERR ("Not in host mode (int 0x%08X usbcfg 0x%08X)", CurrentMode.Get (), USBConfig.Read ());
++		return FALSE;
++	}
+ 
+ 	// Internal DMA mode only
+ 	CDWHCIRegister HWConfig2 (DWHCI_CORE_HW_CFG2);
+@@ -668,7 +961,9 @@
+ 	TPropertyTagPowerState PowerState;
+ 	PowerState.nDeviceId = DEVICE_ID_USB_HCD;
+ 	PowerState.nState = POWER_STATE_ON | POWER_STATE_WAIT;
+-	if (   !Tags.GetTag (PROPTAG_SET_POWER_STATE, &PowerState, sizeof PowerState)
++	boolean bOK = Tags.GetTag (PROPTAG_SET_POWER_STATE, &PowerState, sizeof PowerState);
++	LOGNOTE ("Power state: %s, 0x%X", bOK ? "answered" : "no answer", PowerState.nState);	// pix68k (#797)
++	if (   !bOK
+ 	    ||  (PowerState.nState & POWER_STATE_NO_DEVICE)
+ 	    || !(PowerState.nState & POWER_STATE_ON))
+ 	{
+@@ -739,6 +1034,7 @@
+ 		    | DWHCI_CORE_INT_MASK_SOF_INTR
+ #endif
+ 		   );
++	m_bSOFInterrupt = TRUE;		// pix68k (#797): masked by the handler, when there is nothing to do
+ 	if (IsPlugAndPlay ())
+ 	{
+ 		IntMask.Or (  DWHCI_CORE_INT_MASK_PORT_INTR
+@@ -747,6 +1043,214 @@
+ 	IntMask.Write ();
+ }
+ 
++// pix68k (#797): called from UpdatePlugAndPlay (), where nothing refers to the devices any more. Remove them, so that no
++// key or button remains pressed
++boolean CDWHCIDevice::RemoveAfterGiveUp (void)
++{
++	if (m_bRemoved)
++	{
++		return FALSE;
++	}
++
++	m_bRemoved = TRUE;
++	m_RootPort.RemoveDevice ();
++
++	return TRUE;
++}
++
++// pix68k (#797)
++void CDWHCIDevice::SetSOFInterrupt (boolean bEnable)
++{
++	if (m_bSOFInterrupt == bEnable)
++	{
++		return;
++	}
++
++	CDWHCIRegister IntMask (DWHCI_CORE_INT_MASK);
++
++	m_IntMaskSpinLock.Acquire ();
++
++	m_bSOFInterrupt = bEnable;
++
++	IntMask.Read ();
++	if (bEnable)
++	{
++		IntMask.Or (DWHCI_CORE_INT_MASK_SOF_INTR);
++	}
++	else
++	{
++		IntMask.And (~DWHCI_CORE_INT_MASK_SOF_INTR);
++	}
++	IntMask.Write ();
++
++	m_IntMaskSpinLock.Release ();
++}
++
++// pix68k (#797): called at 100 Hz from the timer interrupt on core 0, as the USB interrupt
++void CDWHCIDevice::TickHandler (void)
++{
++	CDWHCIDevice *pThis = s_pTickDevice;
++	if (   pThis == 0
++	    || pThis->m_bShutdown
++	    || pThis->m_pLoadStop != 0
++	    || pThis->m_bSOFInterrupt)
++	{
++		return;
++	}
++
++	PeripheralEntry ();
++
++	CDWHCIRegister FrameNumber (DWHCI_HOST_FRM_NUM);
++	u16 usFrameNumber = DWHCI_HOST_FRM_NUM_NUMBER (FrameNumber.Read ());
++	if (pThis->m_TransactionQueue.IsDue ((usFrameNumber+PIX68K_SOF_SLACK) & DWHCI_MAX_FRAME_NUMBER))
++	{
++		pThis->SetSOFInterrupt (TRUE);
++	}
++
++	PeripheralExit ();
++}
++
++// pix68k (#797): protect core 0 (network, display, menu). Called at the end of the interrupt handler
++void CDWHCIDevice::CheckLoad (u64 nStart)
++{
++	const u64 nNow = Pix68kTicks ();
++	const u64 nTicks = nNow - nStart;
++
++	m_Stats.nInterrupts++;
++	m_Stats.nTicks += nTicks;
++	if (nTicks > m_Stats.nMaxTicks)
++	{
++		m_Stats.nMaxTicks = nTicks;
++	}
++
++	m_nWindowInterrupts++;
++	m_nWindowTicks += nTicks;
++
++	const u64 nSecond = Pix68kTicksPerSecond ();
++	const u64 nElapsed = nNow - m_nWindowStart;
++	if (nElapsed < nSecond)
++	{
++		return;
++	}
++
++	const unsigned nPercent = m_nWindowTicks * 100 / nElapsed;
++	const unsigned nRate = m_nWindowInterrupts * nSecond / nElapsed;
++	// Somebody is waiting for a transfer (a control transfer, or the blocks of a USB drive): this needs the SOF interrupt all
++	// the time (8000 per second and some more)
++	const boolean bBlocking = m_Stats.nBlockingStages != m_nWindowBlocking;
++
++	m_nWindowStart = nNow;
++	m_nWindowTicks = 0;
++	m_nWindowInterrupts = 0;
++	m_nWindowBlocking = m_Stats.nBlockingStages;
++
++	if (m_Load.update (nPercent, nRate, bBlocking) != platform::UsbLoad::STOP)
++	{
++		return;
++	}
++
++	CDWHCIRegister AHBConfig (DWHCI_CORE_AHB_CFG);		// the rest is done at TASK_LEVEL
++	AHBConfig.Read ();
++	AHBConfig.And (~DWHCI_CORE_AHB_CFG_GLOBALINT_MASK);
++	AHBConfig.Write ();
++
++	m_pLoadStop = nPercent >= 50 ? "The interrupts take too much time" : "Too many interrupts";
++}
++
++void CDWHCIDevice::GetReport (CString *pReport)
++{
++	assert (pReport != 0);
++
++	EnterCritical ();
++	const TPix68kDWHCIStats s = m_Stats;
++	m_Stats.nMaxTicks = 0;
++	m_Stats.nMaxPnPTicks = 0;
++	LeaveCritical ();
++
++	const u64 nNow = Pix68kTicks ();
++	const u64 nPerMs = Pix68kTicksPerSecond () / 1000;
++	unsigned nMs = (nNow - m_nLastReportTicks) / nPerMs;
++	if (nMs == 0)
++	{
++		nMs = 1;
++	}
++	m_nLastReportTicks = nNow;
++
++	const TPix68kDWHCIStats &l = m_LastStats;
++#define PER_SECOND(x)	((unsigned) ((u64) (s.x - l.x) * 1000 / nMs))
++	CString Line;
++	Line.Format ("last %u ms: %u int/s (SOF %u channel %u), handler %u us/s max %u us, scan %u ms max %u ms, slow %u%s\n",
++		     nMs, PER_SECOND (nInterrupts), PER_SECOND (nSOF), PER_SECOND (nChannel),
++		     (unsigned) ((s.nTicks - l.nTicks) * 1000000 / nPerMs / nMs), (unsigned) (s.nMaxTicks * 1000ULL / nPerMs),
++		     (unsigned) ((s.nPnPTicks - l.nPnPTicks) / nPerMs), (unsigned) (s.nMaxPnPTicks / nPerMs),
++		     m_Load.level (), m_bShutdown ? ", stopped" : "");
++	pReport->Append (Line);
++	Line.Format ("per second: ssplit %u csplit %u ack %u nak %u nyet %u int ok %u failed %u blocking %u\n",
++		     PER_SECOND (nStartSplit), PER_SECOND (nCompleteSplit), PER_SECOND (nACK), PER_SECOND (nNAK),
++		     PER_SECOND (nNYET), PER_SECOND (nIntOK), PER_SECOND (nIntFailed), PER_SECOND (nBlockingStages));
++	pReport->Append (Line);
++	Line.Format ("total: int ok %u failed %u, halted only %u stall %u xact %u babble %u overrun %u toggle %u ahb %u, "
++		     "split expired %u, "
++		     "split without ack %u invalid %u (0x%X), complete split late %u max %u microframes\n",
++		     s.nIntOK, s.nIntFailed, s.nHaltedOnly, s.nStall, s.nXactError, s.nBabble, s.nOverrun, s.nToggle, s.nAHB,
++		     s.nSplitExpired,
++		     g_nPix68kSplitNoAck, g_nPix68kSplitInvalid, g_nPix68kSplitLastStatus, g_nPix68kSplitLate,
++		     g_nPix68kSplitMaxLate);
++	pReport->Append (Line);
++#undef PER_SECOND
++
++	m_LastStats = s;
++}
++
++void CDWHCIDevice::WriteFailures (void)
++{
++	const unsigned nMax = sizeof m_Failure / sizeof m_Failure[0];
++	while (   m_nFailuresWritten < m_nFailures
++	       && m_nFailuresWritten < nMax)
++	{
++		const TFailure &f = m_Failure[m_nFailuresWritten++];
++		LOGWARN ("Transaction failed at %u ms: status 0x%X %s chan %u char 0x%08X split 0x%08X size 0x%08X asked %u done %u",
++			 f.nMs, f.nStatus,
++			   f.nState == StageStateStartSplit    ? "start split"
++			 : f.nState == StageStateCompleteSplit ? "complete split" : "no split",
++			 f.nChannel, f.nCharacter, f.nSplit, f.nSize, f.nAsked, f.nDone);
++	}
++}
++
++// Reports of a keyboard or mouse, which are lost for sure (toggle) or may be lost (the hub did not have the result in time). Not more
++// than one line per minute
++void CDWHCIDevice::WriteLost (void)
++{
++	const unsigned nLevel = m_Load.level ();
++	if (nLevel != m_nLevelWritten)
++	{
++		m_nLevelWritten = nLevel;
++		LOGNOTE ("The devices are polled %s", nLevel == 0 ? "at the normal rate again"
++				: nLevel == 1 ? "4 times slower (high interrupt load)" : "16 times slower (high interrupt load)");
++	}
++
++	const unsigned nToggle = m_Stats.nToggle;
++	const unsigned nExpired = m_Stats.nSplitExpired;
++	const unsigned nNoAnswer = m_Stats.nNoAnswer;
++	if (nNoAnswer != m_nNoAnswerWritten && m_nNoAnswerWritten < 20)
++	{
++		m_nNoAnswerWritten = nNoAnswer;
++		LOGWARN ("An input device does not answer (%u times so far). It is polled less often, until it does", nNoAnswer);
++	}
++
++	const u64 nNow = Pix68kTicks ();
++	if (   (nToggle == m_nToggleWritten && nExpired == m_nExpiredWritten)
++	    || (m_nLostWrittenTicks != 0 && nNow - m_nLostWrittenTicks < 60 * Pix68kTicksPerSecond ()))
++	{
++		return;
++	}
++
++	LOGNOTE ("Input reports: %u sequence errors, %u without a result from the hub so far", nToggle, nExpired);
++	m_nToggleWritten = nToggle;
++	m_nExpiredWritten = nExpired;
++	m_nLostWrittenTicks = nNow;
++}
++
+ void CDWHCIDevice::EnableChannelInterrupt (unsigned nChannel)
+ {
+ 	CDWHCIRegister AllChanInterruptMask (DWHCI_HOST_ALLCHAN_INT_MASK);
+@@ -806,6 +1310,30 @@
+ boolean CDWHCIDevice::TransferStage (CUSBRequest *pURB, boolean bIn, boolean bStatusStage,
+ 				     unsigned nTimeoutMs)
+ {
++	// pix68k (#797): do not wait for a device again and again, which does not answer. The main loop stands still meanwhile
++	const boolean bControl = pURB->GetEndpoint ()->GetType () == EndpointTypeControl;
++	TPix68kDeviceState &rDevice = pURB->GetEndpoint ()->GetDevice ()->m_Pix68kState;
++	unsigned &rTimeouts = bControl ? rDevice.nTimeouts : rDevice.nDataTimeouts;
++	const u64 nStart = CTimer::GetClockTicks64 ();
++	// The driver wants to wait for a shorter time (the whole transfer), and decides itself, when it asks the device again
++	const boolean bDeadline = bControl && rDevice.nControlDeadline != 0;
++	if (   bControl
++	    && rTimeouts >= 2
++	    && nStart - rDevice.nTimeoutTicks >= 60 * (u64) CLOCKHZ)
++	{
++		rTimeouts = 1;			// one more try, a built-in device cannot be unplugged
++	}
++
++	if (   rTimeouts >= 2
++	    && !bDeadline)
++	{
++		pURB->SetUSBError (USBErrorTimeout);
++
++		return FALSE;
++	}
++
++	m_Stats.nBlockingStages = m_Stats.nBlockingStages + 1;	// pix68k (#797)
++
+ 	unsigned nWaitBlock = AllocateWaitBlock ();
+ 	if (nWaitBlock >= DWHCI_WAIT_BLOCKS)
+ 	{
+@@ -826,15 +1354,70 @@
+ 		return FALSE;
+ 	}
+ 
++	// pix68k (#797): do not wait forever. A control transfer has to end within 5 seconds (USB 2.0, 9.2.6.1). A drive may need more
++	// time to spin up. Only this request is given up then, the other devices (the keyboard) go on
++	const unsigned nLimitSeconds = bControl ? 5 : 30;
++	u64 nLimit = (u64) CLOCKHZ / 1000 * (nTimeoutMs + nLimitSeconds * 1000);
++	if (bDeadline)
++	{
++		nLimit = rDevice.nControlDeadline > nStart ? rDevice.nControlDeadline - nStart : 0;
++	}
+ 	while (m_bWaiting[nWaitBlock])
+ 	{
+ #ifdef NO_BUSY_WAIT
+ 		CScheduler::Get ()->Yield ();
+ #endif
++		void (*pHook) (void) = g_pPix68kXHCIWaitHook;
++		if (   !bControl
++		    && pHook != 0)
++		{
++			(*pHook) ();
++		}
++
++		if (m_pLoadStop != 0)
++		{
++			GiveUp (m_pLoadStop);
++
++			return FALSE;		// the wait block stays in use
++		}
++
++		if (CTimer::GetClockTicks64 () - nStart >= nLimit)
++		{
++			if (!CancelRequest (pURB, nWaitBlock))
++			{
++				GiveUp ("A transfer cannot be stopped");
++
++				return FALSE;	// the wait block stays in use
++			}
++
++			if (   !pURB->GetStatus ()
++			    && !bDeadline)
++			{
++				rTimeouts++;
++				if (bControl)
++				{
++					rDevice.nTimeoutTicks = CTimer::GetClockTicks64 ();
++				}
++
++				LOGWARN ("Device %u does not answer (%s transfer, %u s)%s",
++					 (unsigned) pURB->GetEndpoint ()->GetDevice ()->GetAddress (),
++					 bControl ? "control" : "data", nLimitSeconds,
++					 rTimeouts < 2 ? ""
++					 : bControl ? "; it is not asked for 60 s" : "; it is not asked any more");
++			}
++
++			break;
++		}
+ 	}
+ 
+ 	FreeWaitBlock (nWaitBlock);
+ 
++	if (   !bControl
++	    && pURB->GetStatus ())
++	{
++		rTimeouts = 0;			// pix68k (#797): a drive, which was slow once
++	}
++
+ 	return pURB->GetStatus ();
+ }
+ 
+@@ -889,7 +1472,13 @@
+ #ifndef USE_USB_SOF_INTR
+ 	StartTransaction (pStageData);
+ #else
+-	if (   (CKernelOptions::Get ()->GetUSBBoost () & USB_MIDI_BOOST_NOSPLIT_BULK_IMMEDIATE)
++	// pix68k (#797): the completion routine of an interrupt endpoint starts the next request at once, also after an error.
++	// Do not poll the device more often than it asks for
++	if (pURB->GetEndpoint () == m_pCompletingEndpoint)
++	{
++		QueueDelayedTransaction (pStageData);
++	}
++	else if (   (CKernelOptions::Get ()->GetUSBBoost () & USB_MIDI_BOOST_NOSPLIT_BULK_IMMEDIATE)
+ 	    && !pStageData->IsSplit ()
+ 	    && pStageData->GetEndpointType () == DWHCI_HOST_CHAN_CHARACTER_EP_TYPE_BULK)
+ 	{
+@@ -939,6 +1528,7 @@
+ 	}
+ 
+ 	m_TransactionQueue.Enqueue (pStageData, usFrameNumber);
++	SetSOFInterrupt (TRUE);			// pix68k (#797)
+ }
+ 
+ void CDWHCIDevice::QueueDelayedTransaction (CDWHCITransferStageData *pStageData)
+@@ -947,12 +1537,25 @@
+ 	CUSBRequest *pURB = pStageData->GetURB ();
+ 	assert (pURB != 0);
+ 
+-	u16 usFrameOffset = (u16) pURB->GetEndpoint ()->GetInterval ();
++	// pix68k (#797): a hub may ask for 4096 ms, which does not fit into the 14-bit frame number and was polled all the time
++	unsigned nInterval = pURB->GetEndpoint ()->GetInterval ();
++	u16 usFrameOffset = nInterval < 512 ? nInterval : 512;
+ 	CDWHCIRegister HostPort (DWHCI_HOST_PORT);
+ 	if (DWHCI_HOST_PORT_SPEED (HostPort.Read ()) == DWHCI_HOST_PORT_SPEED_HIGH)
+ 	{
+ 		usFrameOffset *= 8;
+ 	}
++	// pix68k (#797): the transaction is started at the first SOF after a 100 Hz tick. Allow some time for the last one
++	if (usFrameOffset >= 2*PIX68K_SOF_SLACK)
++	{
++		usFrameOffset -= PIX68K_SOF_SLACK;
++	}
++	// see CheckLoad () and CompleteRequest ()
++	const unsigned nShift = 2*m_Load.level () + pURB->GetEndpoint ()->m_nPix68kFailures / 10;
++	for (unsigned i = 0; i < nShift && usFrameOffset < 4096; i++)
++	{
++		usFrameOffset *= 2;
++	}
+ 	assert (usFrameOffset < DWHCI_MAX_FRAME_NUMBER/2);
+ 
+ 	u16 usFrameNumber;
+@@ -978,6 +1581,11 @@
+ 	}
+ 
+ 	m_TransactionQueue.Enqueue (pStageData, usFrameNumber);
++
++	if (usFrameOffset < PIX68K_SOF_SLACK)		// pix68k (#797): otherwise TickHandler () does it
++	{
++		SetSOFInterrupt (TRUE);
++	}
+ }
+ 
+ #endif
+@@ -1017,6 +1625,9 @@
+ 	
+ 	pStageData->SetSubState (StageSubStateWaitForTransactionComplete);
+ 
++	CMemorySystem::HeapFree (m_pLateBuffer[nChannel]);	// pix68k (#797): see DeleteStageData (), the channel is halted now
++	m_pLateBuffer[nChannel] = 0;
++
+ 	// reset all pending channel interrupts
+ 	CDWHCIRegister ChanInterrupt (DWHCI_HOST_CHAN_INT (nChannel));
+ 	ChanInterrupt.SetAll ();
+@@ -1032,7 +1643,7 @@
+ 
+ 	// set DMA address
+ 	CDWHCIRegister DMAAddress (DWHCI_HOST_CHAN_DMA_ADDR (nChannel),
+-				   BUS_ADDRESS (pStageData->GetDMAAddress ()));
++				   pStageData->GetDMAAddress ());
+ 	DMAAddress.Write ();
+ 
+ 	CleanAndInvalidateDataCacheRange (pStageData->GetDMAAddress (), pStageData->GetBytesToTransfer ());
+@@ -1139,19 +1750,26 @@
+ 	}
+ 
+ 	CDWHCITransferStageData *pStageData = m_pStageData[nChannel];
+-	assert (pStageData != 0);
++	if (pStageData == 0)		// pix68k (#797): a late interrupt of a channel, which is free already
++	{
++		DisableChannelInterrupt (nChannel);
++
++		return;
++	}
+ 	CUSBRequest *pURB = pStageData->GetURB ();
+ 	assert (pURB != 0);
+ 
+-	if (!m_bRootPortEnabled)
++	// pix68k (#797): A halted channel may still have a NAK in its status, which would be taken for a success below, so that a cancelled
++	// request has to be handled here
++	if (   !m_bRootPortEnabled
++	    || pURB == m_pCancelURB)
+ 	{
+ 		DisableChannelInterrupt (nChannel);
+ 
+ 		pURB->SetStatus (0);
+-		pURB->SetUSBError (USBErrorAborted);
++		pURB->SetUSBError (m_bRootPortEnabled ? USBErrorTimeout : USBErrorAborted);
+ 
+-		delete pStageData;
+-		m_pStageData[nChannel] = 0;
++		DeleteStageData (nChannel);
+ 
+ 		FreeChannel (nChannel);
+ 
+@@ -1174,9 +1792,31 @@
+ 
+ 		CDWHCIRegister ChanInterrupt (DWHCI_HOST_CHAN_INT (nChannel));
+ 
++		if (ChanInterrupt.Read () == 0)		// pix68k (#797): nothing has happened, there is an assert () later
++		{
++			return;
++		}
++
+ 		// restart halted transaction
+-		if (ChanInterrupt.Read () == DWHCI_HOST_CHAN_INT_HALTED)
++		if (ChanInterrupt.Get () == DWHCI_HOST_CHAN_INT_HALTED)
+ 		{
++			m_Stats.nHaltedOnly++;		// pix68k (#797)
++			if (pStageData->IsPeriodic ())
++			{
++				if (   pStageData->IsSplit ()
++				    && pStageData->IsSplitComplete ())
++				{
++					m_Stats.nSplitExpired++;	// the hub may have had a report
++					pStageData->GetDevice ()->m_Pix68kState.nMaybeLost++;
++				}
++
++				m_pStageData[nChannel] = 0;
++				FreeChannel (nChannel);
++
++				QueueDelayedTransaction (pStageData);
++
++				return;
++			}
+ #ifndef USE_USB_SOF_INTR
+ 			StartTransaction (pStageData);
+ #else
+@@ -1188,10 +1828,44 @@
+ 			return;
+ 		}
+ 
+-		assert (   !pStageData->IsPeriodic ()
+-			||    DWHCI_HOST_CHAN_XFER_SIZ_PID (TransferSize.Get ())
+-			   != DWHCI_HOST_CHAN_XFER_SIZ_PID_MDATA);
++		// pix68k (#797): no assert (), that the PID of a periodic transfer is not MDATA. It comes from the device, and is not used
+ 
++		// pix68k (#797)
++		const u32 nInt = ChanInterrupt.Get ();
++		if (nInt & DWHCI_HOST_CHAN_INT_ACK)			m_Stats.nACK++;
++		if (nInt & DWHCI_HOST_CHAN_INT_NAK)			m_Stats.nNAK++;
++		if (nInt & DWHCI_HOST_CHAN_INT_NYET)			m_Stats.nNYET++;
++		if (nInt & DWHCI_HOST_CHAN_INT_ERROR_MASK)
++		{
++			if (nInt & DWHCI_HOST_CHAN_INT_STALL)		m_Stats.nStall++;
++			if (nInt & DWHCI_HOST_CHAN_INT_XACT_ERROR)	m_Stats.nXactError++;
++			if (nInt & DWHCI_HOST_CHAN_INT_BABBLE_ERROR)	m_Stats.nBabble++;
++			if (nInt & DWHCI_HOST_CHAN_INT_FRAME_OVERRUN)	m_Stats.nOverrun++;
++			if (nInt & DWHCI_HOST_CHAN_INT_DATA_TOGGLE_ERROR) m_Stats.nToggle++;
++			if (nInt & DWHCI_HOST_CHAN_INT_AHB_ERROR)	m_Stats.nAHB++;
++
++			// A report of a keyboard, which was not accepted. With DATA0 and DATA1 in the wrong order, the one before
++			// has been lost too. Without a result of the complete split it is not known, if there was one. See key_reread.h
++			if (pStageData->GetEndpointType () == DWHCI_HOST_CHAN_CHARACTER_EP_TYPE_INTERRUPT)
++			{
++				TPix68kDeviceState &rState = pStageData->GetDevice ()->m_Pix68kState;
++				if (nInt & DWHCI_HOST_CHAN_INT_DATA_TOGGLE_ERROR)
++				{
++					rState.nLost++;
++				}
++				else
++				{
++					rState.nMaybeLost++;
++				}
++			}
++		}
++		else if (   pStageData->GetEndpointType () == DWHCI_HOST_CHAN_CHARACTER_EP_TYPE_INTERRUPT
++			 && pStageData->GetState () != StageStateStartSplit	// this is answered by the hub
++			 && !(nInt & DWHCI_HOST_CHAN_INT_NYET))
++		{
++			pURB->GetEndpoint ()->m_nPix68kFailures = 0;		// the device has answered
++		}
++
+ 		pStageData->TransactionComplete (ChanInterrupt.Read (),
+ 			DWHCI_HOST_CHAN_XFER_SIZ_PACKETS (TransferSize.Get ()),
+ 			TransferSize.Get () & DWHCI_HOST_CHAN_XFER_SIZ_BYTES__MASK);
+@@ -1228,7 +1902,7 @@
+ 		}
+ 		else if (nStatus & DWHCI_HOST_CHAN_INT_ERROR_MASK)
+ 		{
+-			LogTransactionFailed (nStatus);
++			LogTransactionFailed (nStatus, pStageData);
+ 
+ 			pURB->SetStatus (0);
+ 			pURB->SetUSBError (pStageData->GetUSBError ());
+@@ -1297,8 +1971,7 @@
+ 		}
+ #endif
+ 
+-		delete pStageData;
+-		m_pStageData[nChannel] = 0;
++		DeleteStageData (nChannel);
+ 
+ 		FreeChannel (nChannel);
+ 
+@@ -1311,15 +1984,14 @@
+ 		    || (nStatus & DWHCI_HOST_CHAN_INT_NAK)
+ 		    || (nStatus & DWHCI_HOST_CHAN_INT_NYET))
+ 		{
+-			LogTransactionFailed (nStatus);
++			LogTransactionFailed (nStatus, pStageData);
+ 
+ 			pURB->SetStatus (0);
+ 			pURB->SetUSBError (pStageData->GetUSBError ());
+ 
+ 			DisableChannelInterrupt (nChannel);
+ 
+-			delete pStageData;
+-			m_pStageData[nChannel] = 0;
++			DeleteStageData (nChannel);
+ 
+ 			FreeChannel (nChannel);
+ 
+@@ -1357,15 +2029,14 @@
+ 		nStatus = pStageData->GetTransactionStatus ();
+ 		if (nStatus & DWHCI_HOST_CHAN_INT_ERROR_MASK)
+ 		{
+-			LogTransactionFailed (nStatus);
++			LogTransactionFailed (nStatus, pStageData);
+ 
+ 			pURB->SetStatus (0);
+ 			pURB->SetUSBError (pStageData->GetUSBError ());
+ 
+ 			DisableChannelInterrupt (nChannel);
+ 
+-			delete pStageData;
+-			m_pStageData[nChannel] = 0;
++			DeleteStageData (nChannel);
+ 
+ 			FreeChannel (nChannel);
+ 
+@@ -1411,6 +2082,14 @@
+ 			}
+ 			else
+ 			{
++				// pix68k (#797): the hub answers NAK, if the device had nothing to send. Otherwise it was asked
++				// for the result too early or too late, and a report, which it had, is lost
++				if (!(nStatus & DWHCI_HOST_CHAN_INT_NAK))
++				{
++					m_Stats.nSplitExpired++;
++					pStageData->GetDevice ()->m_Pix68kState.nMaybeLost++;
++				}
++
+ 				if (pStageData->IsTimeout ())
+ 				{
+ 					DisableChannelInterrupt (nChannel);
+@@ -1418,8 +2097,7 @@
+ 					pURB->SetStatus (0);
+ 					pURB->SetUSBError (USBErrorTimeout);
+ 
+-					delete pStageData;
+-					m_pStageData[nChannel] = 0;
++					DeleteStageData (nChannel);
+ 
+ 					FreeChannel (nChannel);
+ 
+@@ -1453,8 +2131,7 @@
+ 		}
+ 		pURB->SetStatus (1);
+ 
+-		delete pStageData;
+-		m_pStageData[nChannel] = 0;
++		DeleteStageData (nChannel);
+ 
+ 		FreeChannel (nChannel);
+ 
+@@ -1482,6 +2159,29 @@
+ 	CDWHCITransferStageData *pStageData;
+ 	while ((pStageData = m_TransactionQueue.Dequeue (usFrameNumber)) != 0)
+ 	{
++		// pix68k (#797): The start of a periodic split transaction may be late here, so check the frame again. Start one
++		// of them per microframe only, because the hub handles them one after the other on its low-speed side
++		if (   pStageData->IsSplit ()
++		    && pStageData->IsPeriodic ()
++		    && !pStageData->IsSplitComplete ())
++		{
++			if (   (usFrameNumber & 7) == 6
++			    || m_usLastPeriodicStart == usFrameNumber)
++			{
++				m_TransactionQueue.Enqueue (pStageData, (usFrameNumber+1) & DWHCI_MAX_FRAME_NUMBER);
++
++				continue;
++			}
++
++			m_usLastPeriodicStart = usFrameNumber;
++			pStageData->GetFrameScheduler ()->SetStartFrame (usFrameNumber);
++		}
++		if (pStageData->IsSplit ())
++		{
++			if (pStageData->IsSplitComplete ())	m_Stats.nCompleteSplit++;
++			else					m_Stats.nStartSplit++;
++		}
++
+ #if 0
+ 		if (pStageData->IsPeriodic ())
+ 		{
+@@ -1502,7 +2202,7 @@
+ #endif
+ 
+ 		unsigned nChannel = AllocateChannel ();
+-		assert (nChannel < m_nChannels);	// too many parallel transactions otherwise
++		// pix68k (#797): no assert (). The CM5 has 8 channels; wait for the next frame, if all are in use
+ 
+ 		if (nChannel >= m_nChannels)
+ 		{
+@@ -1524,6 +2224,12 @@
+ 		EnableChannelInterrupt (nChannel);
+ 
+ 		StartTransaction (pStageData);
++	}
++
++	// pix68k (#797): nothing to do soon
++	if (!m_TransactionQueue.IsDue ((usFrameNumber+PIX68K_SOF_SLACK) & DWHCI_MAX_FRAME_NUMBER))
++	{
++		SetSOFInterrupt (FALSE);
+ 	}
+ }
+ 
+@@ -1531,14 +2237,18 @@
+ 
+ void CDWHCIDevice::InterruptHandler (void)
+ {
++	const u64 nStart = Pix68kTicks ();		// pix68k (#797)
++
+ 	PeripheralEntry ();
+ 
+ 	CDWHCIRegister IntStatus (DWHCI_CORE_INT_STAT);
+ 	IntStatus.Read ();
+ 
+ #ifdef USE_USB_SOF_INTR
+-	if (IntStatus.Get () & DWHCI_CORE_INT_STAT_SOF_INTR)
++	if (   (IntStatus.Get () & DWHCI_CORE_INT_STAT_SOF_INTR)
++	    && m_bSOFInterrupt)				// pix68k (#797): the status is set, even if masked
+ 	{
++		m_Stats.nSOF++;
+ #ifndef NDEBUG
+ 		//debug_click (DEBUG_CLICK_LEFT);
+ #endif
+@@ -1549,6 +2259,7 @@
+ 
+ 	if (IntStatus.Get () & DWHCI_CORE_INT_STAT_HC_INTR)
+ 	{
++		m_Stats.nChannel++;			// pix68k (#797)
+ 		CDWHCIRegister AllChanInterrupt (DWHCI_HOST_ALLCHAN_INT);
+ 		AllChanInterrupt.Read ();
+ 		AllChanInterrupt.Write ();
+@@ -1607,6 +2318,8 @@
+ 
+ 	IntStatus.Write ();
+ 
++	CheckLoad (nStart);		// pix68k (#797)
++
+ 	PeripheralExit ();
+ 
+ #ifdef USE_USB_FIQ
+@@ -1646,8 +2359,7 @@
+ 		pURB->SetStatus (0);
+ 		pURB->SetUSBError (USBErrorAborted);
+ 
+-		delete pStageData;
+-		m_pStageData[nChannel] = 0;
++		DeleteStageData (nChannel);
+ 
+ 		FreeChannel (nChannel);
+ 
+@@ -1744,6 +2456,24 @@
+ 	return DWHCI_MAX_CHANNELS;
+ }
+ 
++// pix68k (#797): A channel may still be enabled here, and may write to the buffer of the transfer, until it is halted. Keep the buffer
++// then, until the channel is started the next time. StartTransaction () waits for the halt before
++void CDWHCIDevice::DeleteStageData (unsigned nChannel)
++{
++	assert (nChannel < m_nChannels);
++	assert (m_pStageData[nChannel] != 0);
++
++	CDWHCIRegister Character (DWHCI_HOST_CHAN_CHARACTER (nChannel));
++	if (   (Character.Read () & DWHCI_HOST_CHAN_CHARACTER_ENABLE)
++	    && m_pLateBuffer[nChannel] == 0)
++	{
++		m_pLateBuffer[nChannel] = m_pStageData[nChannel]->DetachBuffer ();
++	}
++
++	delete m_pStageData[nChannel];
++	m_pStageData[nChannel] = 0;
++}
++
+ void CDWHCIDevice::FreeChannel (unsigned nChannel)
+ {
+ 	assert (nChannel < m_nChannels);
+@@ -1821,12 +2551,27 @@
+ 	return TRUE;
+ }
+ 
+-void CDWHCIDevice::LogTransactionFailed (u32 nStatus)
++void CDWHCIDevice::LogTransactionFailed (u32 nStatus, CDWHCITransferStageData *pStageData)
+ {
+-	if (   CurrentExecutionLevel () < FIQ_LEVEL
+-	    && (nStatus & (DWHCI_HOST_CHAN_INT_AHB_ERROR | DWHCI_HOST_CHAN_INT_STALL)))
++	// pix68k (#797): the first failures in detail. A line in the log takes 10 ms on the UART, see WriteFailures ()
++	if (m_nFailures < sizeof m_Failure / sizeof m_Failure[0])
+ 	{
+-		LOGWARN ("Transaction failed (status 0x%X)", nStatus);
++		unsigned nChannel = pStageData->GetChannelNumber ();
++		CDWHCIRegister Character (DWHCI_HOST_CHAN_CHARACTER (nChannel));
++		CDWHCIRegister SplitControl (DWHCI_HOST_CHAN_SPLIT_CTRL (nChannel));
++		CDWHCIRegister TransferSize (DWHCI_HOST_CHAN_XFER_SIZ (nChannel));
++		TFailure &f = m_Failure[m_nFailures];
++		f.nStatus = nStatus;
++		f.nState = pStageData->GetState ();
++		f.nChannel = nChannel;
++		f.nCharacter = Character.Read ();
++		f.nSplit = SplitControl.Read ();
++		f.nSize = TransferSize.Read ();
++		f.nAsked = pStageData->GetURB ()->GetBufLen ();
++		f.nDone = pStageData->GetResultLen ();
++		f.nMs = (unsigned) (CTimer::GetClockTicks64 () / (CLOCKHZ / 1000));
++
++		m_nFailures = m_nFailures + 1;
+ 	}
+ }
+ 
+@@ -1835,6 +2580,40 @@
+ 	assert (pURB != 0);
+ 
+ #ifndef USE_USB_FIQ
++	// pix68k (#797): see TransferStageAsync ()
++	if (pURB->GetEndpoint ()->GetType () == EndpointTypeInterrupt)
++	{
++		if (pURB->GetStatus ())
++		{
++			m_Stats.nIntOK++;
++		}
++		else
++		{
++			m_Stats.nIntFailed++;
++
++			// The driver starts the next request again and again. The interval gets longer (QueueDelayedTransaction ()), up to
++			// 1 second. The release of a key may have been missed meanwhile, so have the keyboard read once (key_reread.h)
++			CUSBEndpoint *pEndpoint = pURB->GetEndpoint ();
++			if (   pURB->GetUSBError () != USBErrorFrameOverrun
++			    && pEndpoint->m_nPix68kFailures < 1000)
++			{
++				pEndpoint->m_nPix68kFailures = pEndpoint->m_nPix68kFailures + 1;
++				if (pEndpoint->m_nPix68kFailures == 20)
++				{
++					m_Stats.nNoAnswer++;
++					TPix68kDeviceState &rState = pEndpoint->GetDevice ()->m_Pix68kState;
++					rState.nLost++;
++				}
++			}
++		}
++
++		m_pCompletingEndpoint = pURB->GetEndpoint ();
++		pURB->CallCompletionRoutine ();			// deletes pURB
++		m_pCompletingEndpoint = 0;
++
++		return;
++	}
++
+ 	pURB->CallCompletionRoutine ();
+ #else
+ 	if (pURB->IsCompleteImmediately ())
+@@ -1850,7 +2629,7 @@
+ 
+ #ifndef NDEBUG
+ 
+-void CDWHCIDevice::DumpRegister (const char *pName, u32 nAddress)
++void CDWHCIDevice::DumpRegister (const char *pName, uintptr nAddress)
+ {
+ 	CDWHCIRegister Register (nAddress);
+ 
+--- a/lib/usb/dwhciframeschednper.cpp
++++ b/lib/usb/dwhciframeschednper.cpp
+@@ -24,6 +24,9 @@
+ #include <circle/logger.h>
+ #include <assert.h>
+ 
++// pix68k (#797): dwhcidevice.cpp. A log line takes 5 ms on the UART, so do not write any in the interrupt handler
++extern unsigned g_nPix68kSplitNoAck, g_nPix68kSplitInvalid, g_nPix68kSplitLastStatus;
++
+ #define uFRAME			125		// micro seconds
+ 
+ enum TFrameSchedulerState
+@@ -105,7 +108,11 @@
+ 	switch (m_nState)
+ 	{
+ 	case StateStartSplit:
+-		assert (nStatus & DWHCI_HOST_CHAN_INT_ACK);
++		if (!(nStatus & DWHCI_HOST_CHAN_INT_ACK))	// pix68k (#797): no assert ()
++		{
++			g_nPix68kSplitNoAck++;
++			g_nPix68kSplitLastStatus = nStatus;
++		}
+ 		m_nState = StateStartSplitComplete;
+ 		break;
+ 
+@@ -140,8 +147,10 @@
+ 		}
+ 		else
+ 		{
+-			CLogger::Get ()->Write ("dwsched", LogError, "Invalid status 0x%X", nStatus);
+-			assert (0);
++			g_nPix68kSplitInvalid++;
++			g_nPix68kSplitLastStatus = nStatus;
++			m_usFrameOffset = 5;		// pix68k (#797): start again, no assert ()
++			m_nState = StateCompleteSplitFailed;
+ 		}
+ 		break;
+ 		
+--- a/lib/usb/dwhciframeschedper.cpp
++++ b/lib/usb/dwhciframeschedper.cpp
+@@ -23,6 +23,9 @@
+ #include <circle/logger.h>
+ #include <assert.h>
+ 
++// pix68k (#797): dwhcidevice.cpp. A log line takes 5 ms on the UART, so do not write any in the interrupt handler
++extern unsigned g_nPix68kSplitNoAck, g_nPix68kSplitInvalid, g_nPix68kSplitLastStatus;
++
+ #define uFRAME			125		// micro seconds
+ 
+ #define FRAME_UNSET		(DWHCI_MAX_FRAME_NUMBER+1)
+@@ -119,7 +122,11 @@
+ 	switch (m_nState)
+ 	{
+ 	case StateStartSplit:
+-		assert (nStatus & DWHCI_HOST_CHAN_INT_ACK);
++		if (!(nStatus & DWHCI_HOST_CHAN_INT_ACK))	// pix68k (#797): no assert ()
++		{
++			g_nPix68kSplitNoAck++;
++			g_nPix68kSplitLastStatus = nStatus;
++		}
+ 		m_nState = StateStartSplitComplete;
+ 		break;
+ 
+@@ -157,8 +164,10 @@
+ 		}
+ 		else
+ 		{
+-			CLogger::Get ()->Write ("dwsched", LogError, "Invalid status 0x%X", nStatus);
+-			assert (0);
++			g_nPix68kSplitInvalid++;
++			g_nPix68kSplitLastStatus = nStatus;
++			m_usFrameOffset = 5;		// pix68k (#797): start again, no assert ()
++			m_nState = StateCompleteSplitFailed;
+ 		}
+ 		break;
+ 		
+--- a/lib/usb/dwhciregister.cpp
++++ b/lib/usb/dwhciregister.cpp
+@@ -22,13 +22,13 @@
+ #include <circle/logger.h>
+ #include <assert.h>
+ 
+-CDWHCIRegister::CDWHCIRegister (u32 nAddress)
++CDWHCIRegister::CDWHCIRegister (uintptr nAddress)
+ :	m_bValid (FALSE),
+ 	m_nAddress (nAddress)
+ {
+ }
+ 
+-CDWHCIRegister::CDWHCIRegister (u32 nAddress, u32 nValue)
++CDWHCIRegister::CDWHCIRegister (uintptr nAddress, u32 nValue)
+ :	m_bValid (TRUE),
+ 	m_nAddress (nAddress),
+ 	m_nBuffer (nValue)
+--- a/lib/usb/dwhcixactqueue.cpp
++++ b/lib/usb/dwhcixactqueue.cpp
+@@ -39,6 +39,8 @@
+ 
+ IMPLEMENT_CLASS_ALLOCATOR (TQueueEntry)
+ 
++extern unsigned g_nPix68kSplitLate, g_nPix68kSplitMaxLate;	// pix68k (#797): dwhcidevice.cpp
++
+ // Returns TRUE if usFrameNumber1 is greater than usFrameNumber2
+ static inline boolean FrameNumberGreater (u16 usFrameNumber1, u16 usFrameNumber2)
+ {
+@@ -98,6 +100,23 @@
+ 	m_SpinLock.Release ();
+ }
+ 
++// pix68k (#797): the host controller has been given up. A request may be on the stack of the caller waiting for it,
++// so it must not be deleted here. The stage data with its DMA buffer is kept on purpose, see CDWHCIDevice::GiveUp ().
++void CDWHCITransactionQueue::Abandon (void)
++{
++	m_SpinLock.Acquire ();
++
++	TPtrListElement *pElement;
++	while ((pElement = m_List.GetFirst ()) != 0)
++	{
++		TQueueEntry *pEntry = (TQueueEntry *) m_List.GetPtr (pElement);
++		m_List.Remove (pElement);
++		delete pEntry;
++	}
++
++	m_SpinLock.Release ();
++}
++
+ void CDWHCITransactionQueue::FlushDevice (CUSBDevice *pUSBDevice)
+ {
+ 	assert (pUSBDevice != 0);
+@@ -136,6 +155,32 @@
+ 	m_SpinLock.Release ();
+ }
+ 
++// pix68k (#797)
++boolean CDWHCITransactionQueue::RemoveRequest (CUSBRequest *pURB)
++{
++	boolean bResult = FALSE;
++
++	m_SpinLock.Acquire ();
++
++	for (TPtrListElement *pElement = m_List.GetFirst (); pElement != 0; pElement = m_List.GetNext (pElement))
++	{
++		TQueueEntry *pEntry = (TQueueEntry *) m_List.GetPtr (pElement);
++		if (pEntry->pStageData->GetURB () == pURB)
++		{
++			m_List.Remove (pElement);
++			delete pEntry->pStageData;
++			delete pEntry;
++			bResult = TRUE;
++
++			break;
++		}
++	}
++
++	m_SpinLock.Release ();
++
++	return bResult;
++}
++
+ void CDWHCITransactionQueue::Enqueue (CDWHCITransferStageData *pStageData, u16 usFrameNumber)
+ {
+ 	assert (pStageData != 0);
+@@ -180,6 +225,19 @@
+ 	m_SpinLock.Release ();
+ }
+ 
++boolean CDWHCITransactionQueue::IsDue (u16 usFrameNumber)
++{
++	m_SpinLock.Acquire ();
++
++	TPtrListElement *pElement = m_List.GetFirst ();
++	boolean bResult =    pElement != 0
++			  && !FrameNumberGreater (((TQueueEntry *) m_List.GetPtr (pElement))->usFrameNumber, usFrameNumber);
++
++	m_SpinLock.Release ();
++
++	return bResult;
++}
++
+ CDWHCITransferStageData *CDWHCITransactionQueue::Dequeue (u16 usFrameNumber)
+ {
+ 	m_SpinLock.Acquire ();
+@@ -210,6 +268,21 @@
+ 	CDWHCITransferStageData *pStageData = pEntry->pStageData;
+ 	assert (pStageData != 0);
+ 
++	// pix68k (#797): how late is a complete split started? In microframes
++	if (   pStageData->IsSplit ()
++	    && pStageData->IsSplitComplete ())
++	{
++		unsigned nLate = (usFrameNumber - pEntry->usFrameNumber) & DWHCI_MAX_FRAME_NUMBER;
++		if (nLate > 0)
++		{
++			g_nPix68kSplitLate++;
++		}
++		if (nLate > g_nPix68kSplitMaxLate)
++		{
++			g_nPix68kSplitMaxLate = nLate;
++		}
++	}
++
+ #ifndef NDEBUG
+ 	pEntry->nMagic = 0;
+ #endif
+--- a/lib/usb/dwhcixferstagedata.cpp
++++ b/lib/usb/dwhcixferstagedata.cpp
+@@ -27,6 +27,8 @@
+ #include <circle/sysconfig.h>
+ #include <circle/logger.h>
+ #include <circle/timer.h>
++#include <circle/memory.h>
++#include <circle/util.h>
+ #include <assert.h>
+ 
+ #define MAX_ISO_SPLIT_PAYLOAD	188
+@@ -50,6 +52,9 @@
+ 	m_nSubState (0),
+ 	m_nTransactionStatus (0),
+ 	m_nErrorCount (0),
++	m_pDMABuffer (0),
++	m_pUserBuffer (0),
++	m_nDMABufferSize (0),
+ 	m_nStartTicksHZ (0),
+ 	m_pFrameScheduler (0)
+ {
+@@ -76,7 +81,29 @@
+ 		{
+ 			m_pBufferPointer = pURB->GetBuffer ();
+ 			m_nTransferSize = pURB->GetBufLen ();
++		}
++
++		// pix68k (#797): see the header file
++		assert (m_pBufferPointer != 0);
++		if (m_nTransferSize > DWHCI_HOST_CHAN_XFER_SIZ_BYTES__MASK)
++		{
++			CLogger::Get ()->WriteNoAlloc ("dwhci", LogPanic, "Transfer is too long");	// does not return
++		}
++		m_nDMABufferSize = m_nTransferSize;
++		// Circle stops the system itself, if there is no memory, but returns 0, when this happens again (the reserve is used for
++		// the message then), for example on another core meanwhile. Not "new", for which the compiler may assume, that the
++		// result is never 0
++		m_pDMABuffer = (u8 *) CMemorySystem::HeapAllocate (m_nDMABufferSize, HEAP_DMA30);
++		if (m_pDMABuffer == 0)
++		{
++			CLogger::Get ()->WriteNoAlloc ("dwhci", LogPanic, "No memory for a transfer");	// does not return
++		}
++		memcpy (m_pDMABuffer, m_pBufferPointer, m_nDMABufferSize);
++		if (m_bIn)
++		{
++			m_pUserBuffer = (u8 *) m_pBufferPointer;
+ 		}
++		m_pBufferPointer = m_pDMABuffer;
+ 
+ 		m_nPackets = (m_nTransferSize + m_nMaxPacketSize - 1) / m_nMaxPacketSize;
+ 		
+@@ -181,11 +208,22 @@
+ 
+ 	m_pBufferPointer = 0;
+ 
++	CMemorySystem::HeapFree (m_pDMABuffer);		// pix68k (#797), may be 0
++	m_pDMABuffer = 0;
++
+ 	m_pEndpoint = 0;
+ 	m_pDevice = 0;
+ 	m_pURB = 0;
+ }
+ 
++u8 *CDWHCITransferStageData::DetachBuffer (void)
++{
++	u8 *pBuffer = m_pDMABuffer;
++	m_pDMABuffer = 0;
++
++	return pBuffer;
++}
++
+ void CDWHCITransferStageData::SetChannelNumber (unsigned nChannel)
+ {
+ 	m_nChannel = nChannel;
+@@ -242,7 +280,19 @@
+ 		else if (IsIsochronous ())
+ 		{
+ 			nBytesTransfered = m_nBytesPerTransaction * nPacketsTransfered;
++		}
++	}
++
++	// pix68k (#797): the lengths come from the device
++	if (   m_pUserBuffer != 0
++	    && m_nTotalBytesTransfered < m_nDMABufferSize)
++	{
++		u32 nCopy = m_nDMABufferSize - m_nTotalBytesTransfered;
++		if (nCopy > nBytesTransfered)
++		{
++			nCopy = nBytesTransfered;
+ 		}
++		memcpy (m_pUserBuffer + m_nTotalBytesTransfered, m_pDMABuffer + m_nTotalBytesTransfered, nCopy);
+ 	}
+ 
+ 	m_nTotalBytesTransfered += nBytesTransfered;
+@@ -441,6 +491,8 @@
+ {
+ 	assert (m_pBufferPointer != 0);
+ 
++	assert ((uintptr) m_pBufferPointer <= 0xFFFFFFFFUL);	// pix68k (#797): 32-bit DMA
++
+ 	return (u32) (uintptr) m_pBufferPointer;
+ }
+ 
+--- a/lib/usb/usbdevice.cpp
++++ b/lib/usb/usbdevice.cpp
+@@ -40,7 +40,9 @@
+ unsigned g_nPix68kHotplugPort = 0;
+ volatile int g_bPix68kHotplugConfigured = 0;
+ 
+-#if RASPPI <= 3
++extern void (*volatile g_pPix68kXHCIDeviceRemoving) (CUSBDevice *pDevice);	// xhciusbdevice.cpp
++
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
+ CNumberPool CUSBDevice::s_DeviceAddressPool (USB_FIRST_DEDICATED_ADDRESS, USB_MAX_ADDRESS);
+ #endif
+ 
+@@ -131,6 +133,15 @@
+ CUSBDevice::~CUSBDevice (void)
+ {
+ 	assert (m_pHost != 0);
++	if (m_pHost->IsDWHCI ())		// pix68k (#797): CXHCIUSBDevice does this in its destructor
++	{
++		void (*pRemoving) (CUSBDevice *) = g_pPix68kXHCIDeviceRemoving;
++		if (pRemoving != 0)
++		{
++			(*pRemoving) (this);
++		}
++	}
++
+ 	m_pHost->CancelDeviceTransactions (this);
+ 
+ 	for (unsigned nFunction = 0; nFunction < USBDEV_MAX_FUNCTIONS; nFunction++)
+@@ -149,8 +160,9 @@
+ 		delete pNames;
+ 	}
+ 
+-#if RASPPI <= 3
+-	if (m_ucAddress != USB_DEFAULT_ADDRESS)
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
++	if (   m_pHost->IsDWHCI ()
++	    && m_ucAddress != USB_DEFAULT_ADDRESS)
+ 	{
+ 		s_DeviceAddressPool.FreeNumber (m_ucAddress);
+ 	}
+@@ -242,7 +254,9 @@
+ 	//debug_hexdump (m_pDeviceDesc, sizeof *m_pDeviceDesc, FromDevice);
+ #endif
+ 
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
++	if (m_pHost->IsDWHCI ())
++	{
+ 	unsigned nAddress = s_DeviceAddressPool.AllocateNumber (FALSE);
+ 	if (nAddress == CNumberPool::Invalid)
+ 	{
+@@ -261,6 +275,7 @@
+ 	}
+ 	
+ 	SetAddress ((u8) nAddress);
++	}
+ #endif
+ 
+ 	assert (m_pConfigDesc == 0);
+@@ -299,7 +314,16 @@
+ 	    || m_pConfigDesc->bDescriptorType != DESCRIPTOR_CONFIGURATION
+ 	    || m_pConfigDesc->wTotalLength    >  MAX_CONFIG_DESC_SIZE)
+ 	{
+-		LogWrite (LogError, "Invalid configuration descriptor");
++		if (m_pHost->IsDWHCI ())		// pix68k (#797)
++		{
++			LogWrite (LogError, "Invalid configuration descriptor (length %u type %u total %u, limit %u)",
++				  (unsigned) m_pConfigDesc->bLength, (unsigned) m_pConfigDesc->bDescriptorType,
++				  (unsigned) m_pConfigDesc->wTotalLength, MAX_CONFIG_DESC_SIZE);
++		}
++		else
++		{
++			LogWrite (LogError, "Invalid configuration descriptor");
++		}
+ 		
+ 		delete m_pConfigDesc;
+ 		m_pConfigDesc = 0;
+@@ -649,7 +673,7 @@
+ #if RASPPI <= 3
+ 	assert (ucAddress <= USB_MAX_ADDRESS);
+ #else
+-	assert (XHCI_IS_SLOTID (ucAddress));
++	assert (m_pHost->IsDWHCI () ? ucAddress <= USB_MAX_ADDRESS : XHCI_IS_SLOTID (ucAddress));	// pix68k (#797)
+ #endif
+ 	m_ucAddress = ucAddress;
+ 
+--- a/lib/usb/usbdevicefactory.cpp
++++ b/lib/usb/usbdevicefactory.cpp
+@@ -88,7 +88,15 @@
+ 	else if (   pName->Compare ("int8-4-0") == 0
+ 		 || pName->Compare ("int8-4-1") == 0)
+ 	{
+-		pResult = new CUSBFloppyDiskDevice (pParent);
++		if (pParent->GetHost ()->IsDWHCI ())	// pix68k (#797): the driver needs xHCI
++		{
++			pParent->GetDevice ()->LogWrite (LogWarning,
++				"USB floppy drives are not supported on the USB 2.0 port of the CM5");
++		}
++		else
++		{
++			pResult = new CUSBFloppyDiskDevice (pParent);
++		}
+ 	}
+ #endif
+ #ifndef EXCLUDE_USB_KEYB
+@@ -223,7 +231,12 @@
+ 	else if (   pName->Compare ("int1-2-0") == 0
+ 		 || pName->Compare ("int1-2-20") == 0)
+ 	{
+-		if (g_pPix68kNewUsbAudio != 0)	// pix68k (#650)
++		if (pParent->GetHost ()->IsDWHCI ())	// pix68k (#797): the driver needs xHCI
++		{
++			pParent->GetDevice ()->LogWrite (LogWarning,
++				"USB audio is not supported yet on the USB 2.0 port of the CM5");
++		}
++		else if (g_pPix68kNewUsbAudio != 0)	// pix68k (#650)
+ 		{
+ 			pResult = (*g_pPix68kNewUsbAudio) (pParent);
+ 		}
+--- a/lib/usb/usbendpoint.cpp
++++ b/lib/usb/usbendpoint.cpp
+@@ -18,6 +18,7 @@
+ // along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ //
+ #include <circle/usb/usbendpoint.h>
++#include <circle/usb/usbhostcontroller.h>
+ #include <circle/sysconfig.h>
+ #include <circle/logger.h>
+ #include <assert.h>
+@@ -28,7 +29,7 @@
+ 	m_Type (EndpointTypeControl),
+ 	m_bDirectionIn (FALSE),
+ 	m_nMaxPacketSize (USB_DEFAULT_MAX_PACKET_SIZE)
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
+ 	, m_nInterval (1),
+ 	m_NextPID (USBPIDSetup)
+ #endif
+@@ -36,20 +37,28 @@
+ 	assert (m_pDevice != 0);
+ 
+ #if RASPPI >= 4
+-	m_pXHCIEndpoint = new CXHCIEndpoint ((CXHCIUSBDevice *) m_pDevice,
+-					     (CXHCIDevice *) m_pDevice->GetHost ());
++	m_pXHCIEndpoint = 0;
++	if (!m_pDevice->GetHost ()->IsDWHCI ())		// pix68k (#797)
++	{
++		m_pXHCIEndpoint = new CXHCIEndpoint ((CXHCIUSBDevice *) m_pDevice,
++						     (CXHCIDevice *) m_pDevice->GetHost ());
++	}
+ #endif
+ }
+ 
+ CUSBEndpoint::CUSBEndpoint (CUSBDevice *pDevice, const TUSBEndpointDescriptor *pDesc)
+ :	m_pDevice (pDevice)
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
+ 	, m_nInterval (1),
+ 	m_NextPID (USBPIDData0)
+ #endif
+ {
+ 	assert (m_pDevice != 0);
+ 
++#if RASPPI == 5
++	m_pXHCIEndpoint = 0;		// pix68k (#797)
++#endif
++
+ 	assert (pDesc != 0);
+ 	assert (pDesc->bLength >= sizeof *pDesc);	// may have class-specific trailer
+ 	assert (pDesc->bDescriptorType == DESCRIPTOR_ENDPOINT);
+@@ -77,7 +86,7 @@
+ 	m_bDirectionIn   = pDesc->bEndpointAddress & 0x80 ? TRUE : FALSE;
+ 	m_nMaxPacketSize = pDesc->wMaxPacketSize & 0x7FF;
+ 
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
+ 	if (   m_Type == EndpointTypeInterrupt
+ 	    || m_Type == EndpointTypeIsochronous)
+ 	{
+@@ -133,7 +142,7 @@
+ 			m_nMaxPacketSize = 8;
+ 		}
+ 
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
+ #ifdef USE_USB_SOF_INTR
+ 		m_nInterval = 1;
+ #else
+@@ -142,9 +151,20 @@
+ #endif
+ 	}
+ 
++#if RASPPI == 5
++	if (   m_nMaxPacketSize == 0			// pix68k (#797): is used as a divisor by DWHCI
++	    && m_pDevice->GetHost ()->IsDWHCI ())
++	{
++		m_nMaxPacketSize = USB_DEFAULT_MAX_PACKET_SIZE;
++	}
++#endif
++
+ #if RASPPI >= 4
+-	m_pXHCIEndpoint = new CXHCIEndpoint ((CXHCIUSBDevice *) m_pDevice, pDesc,
+-					     (CXHCIDevice *) m_pDevice->GetHost ());
++	if (!m_pDevice->GetHost ()->IsDWHCI ())		// pix68k (#797)
++	{
++		m_pXHCIEndpoint = new CXHCIEndpoint ((CXHCIUSBDevice *) m_pDevice, pDesc,
++						     (CXHCIDevice *) m_pDevice->GetHost ());
++	}
+ #endif
+ }
+ 
+@@ -181,10 +201,24 @@
+ 
+ boolean CUSBEndpoint::SetMaxPacketSize (u32 nMaxPacketSize)
+ {
++#if RASPPI >= 4
++	if (m_pXHCIEndpoint == 0)			// pix68k (#797): DWHCI
++	{
++		if (nMaxPacketSize == 0)		// is used as a divisor
++		{
++			return FALSE;
++		}
++
++		m_nMaxPacketSize = nMaxPacketSize;
++
++		return TRUE;
++	}
++#endif
++
+ 	m_nMaxPacketSize = nMaxPacketSize;
+ 
+ #if RASPPI >= 4
+-	assert (m_pXHCIEndpoint != 0);
++
+ 	return m_pXHCIEndpoint->SetMaxPacketSize (nMaxPacketSize);
+ #else
+ 	return TRUE;
+@@ -196,7 +230,7 @@
+ 	return m_nMaxPacketSize;
+ }
+ 
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5	// pix68k (#797): xHCI and DWHCI
+ 
+ unsigned CUSBEndpoint::GetInterval (void) const
+ {
+@@ -274,6 +308,13 @@
+ 	assert (   m_Type == EndpointTypeControl
+ 		|| m_Type == EndpointTypeBulk);
+ 
++	if (m_pXHCIEndpoint == 0)			// pix68k (#797): DWHCI
++	{
++		m_NextPID = m_Type == EndpointTypeControl ? USBPIDSetup : USBPIDData0;
++
++		return;
++	}
++
+ 	// Recover from a Stall/error: the xHC halts the endpoint at the hardware level
+ 	// (even EP0), and every later transfer on it silently times out until this runs.
+ 	assert (m_pXHCIEndpoint != 0);
+--- a/lib/usb/usbhiddevice.cpp
++++ b/lib/usb/usbhiddevice.cpp
+@@ -249,7 +249,9 @@
+ 			}
+ 			m_nLastErrorTicksHZ = nNowHZ;
+ 
+-			if (++m_nErrorCount >= MaxConsecutiveErrors)
++			// pix68k (#797): DWHCI goes on with a longer interval, see CDWHCIDevice::CompleteRequest ()
++			if (   ++m_nErrorCount >= MaxConsecutiveErrors
++			    && !GetHost ()->IsDWHCI ())
+ 			{
+ 				bRestart = FALSE;
+ 			}
+--- a/lib/usb/usbhostcontroller.cpp
++++ b/lib/usb/usbhostcontroller.cpp
+@@ -21,6 +21,7 @@
+ #include <circle/usb/usbhcirootport.h>
+ #include <circle/usb/usbstandardhub.h>
+ #include <circle/timer.h>
++#include <circle/logger.h>
+ #include <assert.h>
+ 
+ struct TPortStatusEvent
+@@ -121,6 +122,24 @@
+ 		assert (pEndpoint != 0);
+ 		pEndpoint->ResetPID ();
+ 	}
++
++	// pix68k (#797): tell what failed. A shorter string descriptor is normal
++	static unsigned nPix68kLogged = 0;
++	if (   IsDWHCI ()
++	    && (   nResult < 0
++		|| (   ucRequest == GET_DESCRIPTOR
++		    && (usValue >> 8) != DESCRIPTOR_STRING
++		    && nResult < (int) usDataSize))
++	    && nPix68kLogged < 40)
++	{
++		nPix68kLogged++;
++		CLogger::Get ()->Write ("dwhci", LogWarning,
++			"Control request failed: addr %u req %02X %02X val %04X idx %u asked %u got %d (URB len %u err %u)",
++			(unsigned) pEndpoint->GetDevice ()->GetAddress (), (unsigned) ucRequestType, (unsigned) ucRequest,
++			(unsigned) usValue, (unsigned) usIndex, (unsigned) usDataSize, nResult,
++			URB.GetStatus () ? (unsigned) URB.GetResultLength () : 0,	// asserts, if it has failed
++			URB.GetStatus () ? 0 : (unsigned) URB.GetUSBError ());		// asserts, if it has not
++	}
+ 	
+ 	delete pSetup;
+ 
+--- a/lib/usb/usbmidihost.cpp
++++ b/lib/usb/usbmidihost.cpp
+@@ -372,7 +372,10 @@
+ 	// controller has dropped the transfer, and no event for it is passed on any more. Nobody else frees the request.
+ 	if (m_bPix68kSending)
+ 	{
+-		delete m_pPix68kURB;
++		if (!GetHost ()->IsDWHCI ())	// pix68k (#797): CancelDeviceTransactions () has deleted it on DWHCI
++		{
++			delete m_pPix68kURB;
++		}
+ 		m_bPix68kSending = FALSE;
+ 	}
+ 	m_pPix68kURB = 0;
+--- a/lib/usb/usbmouse.cpp
++++ b/lib/usb/usbmouse.cpp
+@@ -23,6 +23,8 @@
+ #include <circle/usb/usbmouse.h>
+ #include <circle/usb/usbhid.h>
+ #include <circle/logger.h>
++#include <circle/timer.h>
++#include <circle/string.h>
+ #include <assert.h>
+ 
+ // HID Report Items from HID 1.11 Section 6.2.2
+@@ -46,11 +48,117 @@
+ #define HID_USAGE_WHEEL     0x38
+ 
+ static const char FromUSBMouse[] = "umouse";
++
++// pix68k (#797): the first reports of the mice on the USB 2.0 port of the CM5, and those, which change the button byte.
++// Written to the log by CUSBSubSystem::UpdatePlugAndPlay ()
++TPix68kMouseReport g_Pix68kMouseReport[48];
++volatile unsigned g_nPix68kMouseReports = 0;
++
++static void Pix68kKeepReport (u8 ucAddress, const u8 *pReport, unsigned nSize)
++{
++	static unsigned nCount[2];		// first reports of a device
++	static u8 ucAddr[2], ucLast[2];
++	unsigned i = ucAddr[0] == 0 || ucAddr[0] == ucAddress ? 0 : 1;
++	const u8 ucButton = nSize > 1 ? pReport[1] : 0;
++	if (ucAddr[i] != ucAddress)
++	{
++		ucAddr[i] = ucAddress;
++		nCount[i] = 0;
++	}
++	if (   g_nPix68kMouseReports >= sizeof g_Pix68kMouseReport / sizeof g_Pix68kMouseReport[0]
++	    || (nCount[i] >= 6 && ucButton == ucLast[i]))
++	{
++		return;
++	}
++	nCount[i]++;
++	ucLast[i] = ucButton;
++
++	TPix68kMouseReport &r = g_Pix68kMouseReport[g_nPix68kMouseReports];
++	r.nMs = (unsigned) (CTimer::GetClockTicks64 () / (CLOCKHZ / 1000));
++	r.ucAddress = ucAddress;
++	r.ucSize = nSize;
++	for (unsigned n = 0; n < sizeof r.ucData; n++)
++	{
++		r.ucData[n] = n < nSize ? pReport[n] : 0;
++	}
++	g_nPix68kMouseReports = g_nPix68kMouseReports + 1;
++}
++
++TPix68kPtpHandler *volatile g_pPix68kPtpHandler = 0;
++unsigned g_nPix68kPtpMode = 0;
++
++// write the report descriptor and the Input Mode of the touchpad to the log, and set the mode
++void CUSBMouseDevice::Pix68kSetupPtp (void)
++{
++	CLogger *pLogger = CLogger::Get ();
++	for (unsigned i = 0; g_bPix68kUSBLog && i < m_usReportDescriptorLength; i += 32)
++	{
++		CString Line, Byte;
++		for (unsigned n = i; n < i + 32 && n < m_usReportDescriptorLength; n++)
++		{
++			Byte.Format (" %02X", (unsigned) m_pHIDReportDescriptor[n]);
++			Line.Append (Byte);
++		}
++		pLogger->Write (FromUSBMouse, LogNotice, "report descriptor %3u:%s", i, (const char *) Line);
++	}
++
++	const platform::PtpLayout &l = m_Pix68kPtp;
++	pLogger->Write (FromUSBMouse, LogNotice,
++			"touchpad: report %u, %u bytes, %d finger(s), %d x %d, %d.%d x %d.%d mm; mouse: report %u, %u bytes",
++			(unsigned) l.reportId, (unsigned) l.bytes, l.fingers, l.maxX, l.maxY,
++			l.sizeX / 100, l.sizeX / 10 % 10, l.sizeY / 100, l.sizeY / 10 % 10,
++			m_MouseReport.id, m_MouseReport.byteSize);
++
++	// The Input Mode may be in another HID interface of the device (the one with the configuration of the touchpad)
++	u8 ucInterface = GetInterfaceNumber ();
++	const TUSBConfigurationDescriptor *pConfig = GetDevice ()->GetConfigurationDescriptor ();
++	platform::HidInterfaces Interfaces ((const u8 *) pConfig, pConfig->wTotalLength);
++	while (   l.modeBytes == 0
++	       && Interfaces.next ())
++	{
++		if (   Interfaces.number == GetInterfaceNumber ()
++		    || Interfaces.reportLength == 0
++		    || Interfaces.reportLength > 4096)
++		{
++			continue;
++		}
++
++		u8 *pDescriptor = new u8[Interfaces.reportLength];
++		assert (pDescriptor != 0);
++		if (GetHost ()->GetDescriptor (GetEndpoint0 (), Interfaces.reportType, DESCRIPTOR_INDEX_DEFAULT, pDescriptor,
++					       Interfaces.reportLength, REQUEST_IN | REQUEST_TO_INTERFACE, Interfaces.number)
++		    == Interfaces.reportLength)
++		{
++			if (m_Pix68kPtp.takeMode (platform::parsePtp (pDescriptor, Interfaces.reportLength)))
++			{
++				ucInterface = Interfaces.number;
++			}
++		}
++		delete [] pDescriptor;
++	}
++
++	alignas (64) u8 Buffer[64];
++	const unsigned nSize = platform::ptpModeReport (l, g_nPix68kPtpMode, Buffer, 64);
++	if (nSize == 0)
++	{
++		pLogger->Write (FromUSBMouse, LogNotice, "touchpad: no Input Mode");
++		return;
++	}
++
++	const u16 usValue = 0x300 | l.modeId;		// feature report
++	// The mode is not read back. There are touchpads, which do not answer that
++	int nResult = GetHost ()->ControlMessage (GetEndpoint0 (),
++						  REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_INTERFACE,
++						  SET_REPORT, usValue, ucInterface, Buffer, nSize);
++	pLogger->Write (FromUSBMouse, LogNotice, "touchpad: set Input Mode %u (interface %u, report %u, %u bytes): %s",
++			g_nPix68kPtpMode, (unsigned) ucInterface, (unsigned) l.modeId, nSize, nResult < 0 ? "failed" : "ok");
++}
+ 
+ CUSBMouseDevice::CUSBMouseDevice (CUSBFunction *pFunction)
+ :	CUSBHIDDevice (pFunction),
+ 	m_pMouseDevice (0),
+-	m_pHIDReportDescriptor (0)
++	m_pHIDReportDescriptor (0),
++	m_MouseReport {}		// pix68k (#797): not all mice have all items
+ {
+ }
+ 
+@@ -97,8 +205,16 @@
+ 		return FALSE;
+ 	}
+ 
+-	if (!CUSBHIDDevice::ConfigureHID (m_MouseReport.byteSize))
++	// pix68k (#797): the reports of the touchpad may be longer than those of the mouse. Only tried on the USB 2.0 port of the CM5
++	if (GetHost ()->IsDWHCI ())
+ 	{
++		m_Pix68kPtp = platform::parsePtp (m_pHIDReportDescriptor, m_usReportDescriptorLength);
++	}
++	const unsigned nMaxSize =    m_Pix68kPtp.valid
++				  && m_Pix68kPtp.maxBytes > m_MouseReport.byteSize
++				? m_Pix68kPtp.maxBytes : m_MouseReport.byteSize;
++	if (!CUSBHIDDevice::ConfigureHID (nMaxSize))
++	{
+ 		CLogger::Get ()->Write (FromUSBMouse, LogError, "Cannot configure HID device");
+ 
+ 		return FALSE;
+@@ -109,12 +225,47 @@
+ 					  m_MouseReport.items[MouseItemWheel].bitSize != 0, this);
+ 	assert (m_pMouseDevice != 0);
+ 
++	if (m_Pix68kPtp.valid)		// pix68k (#797)
++	{
++		Pix68kSetupPtp ();
++	}
++
+ 	return StartRequest ();
+ }
+ 
+ void CUSBMouseDevice::ReportHandler (const u8 *pReport, unsigned nReportSize)
+ {
++	if (   pReport != 0		// pix68k (#797)
++	    && g_bPix68kUSBLog
++	    && GetHost ()->IsDWHCI ())
++	{
++		Pix68kKeepReport (GetDevice ()->GetAddress (), pReport, nReportSize);
++	}
++
+ 	if (   pReport != 0
++	    && nReportSize > 0
++	    && GetHost ()->IsDWHCI ())
++	{
++		if (m_Pix68kPtp.matches (pReport, nReportSize))
++		{
++			TPix68kPtpHandler *pHandler = g_pPix68kPtpHandler;
++			if (pHandler != 0)
++			{
++				(*pHandler) (m_pMouseDevice, m_Pix68kPtp, pReport, nReportSize);
++			}
++
++			return;
++		}
++
++		// other reports come from the same endpoint (touchpad, media keys)
++		if (   m_MouseReport.id != 0
++		    && pReport[0] != m_MouseReport.id)
++		{
++			return;
++		}
++	}
++
++	if (   pReport != 0
+ 	    && nReportSize == m_MouseReport.byteSize)
+ 	{
+ 		if (m_pMouseDevice != 0)
+@@ -243,6 +394,12 @@
+ 	{
+ 		item = *pHIDReportDescriptor++;
+ 		usReportDescriptorLength--;
++
++		// pix68k (#797): the descriptor comes from the device. Do not read beyond its end
++		if (usReportDescriptorLength < ((item & 0x03) == 3 ? 4 : item & 0x03))
++		{
++			break;
++		}
+ 
+ 		switch(item & 0x03)
+ 		{
+@@ -323,8 +480,10 @@
+ 			switch(arg)
+ 			{
+ 			case HID_USAGE_PAGE_BUTTONS:
+-				itemIndexes[itemIndex] = MouseItemButtons;
+-				itemIndex++;
++				if (itemIndex < MouseItemCount)		// pix68k (#797)
++				{
++					itemIndexes[itemIndex++] = MouseItemButtons;
++				}
+ 				break;
+ 			}
+ 			break;
+@@ -332,16 +491,22 @@
+ 			switch(arg)
+ 			{
+ 			case HID_USAGE_X:
+-				itemIndexes[itemIndex] = MouseItemXAxis;
+-				itemIndex++;
++				if (itemIndex < MouseItemCount)		// pix68k (#797)
++				{
++					itemIndexes[itemIndex++] = MouseItemXAxis;
++				}
+ 				break;
+ 			case HID_USAGE_Y:
+-				itemIndexes[itemIndex] = MouseItemYAxis;
+-				itemIndex++;
++				if (itemIndex < MouseItemCount)		// pix68k (#797)
++				{
++					itemIndexes[itemIndex++] = MouseItemYAxis;
++				}
+ 				break;
+ 			case HID_USAGE_WHEEL:
+-				itemIndexes[itemIndex] = MouseItemWheel;
+-				itemIndex++;
++				if (itemIndex < MouseItemCount)		// pix68k (#797)
++				{
++					itemIndexes[itemIndex++] = MouseItemWheel;
++				}
+ 				break;
+ 			}
+ 			break;
+@@ -352,13 +517,22 @@
+ 			count = arg;
+ 			break;
+ 		case HID_INPUT:
++			// pix68k (#797): a report cannot be that long. Do not use the device (byteSize is 0)
++			if (   size > 0xFFFF
++			    || count > 0xFFFF
++			    || offset + (u64) count * size > 0xFFFF)
++			{
++				CLogger::Get ()->Write (FromUSBMouse, LogWarning, "Invalid report descriptor");
++				return;
++			}
++
+ 			if ((arg & 0x03) == 0x02)
+ 			{
+ 				u32 bitOffset = offset;
+ 				u32 bitSize = 0;
+ 				u32 index = 0;
+ 				u32 item = 0;
+-				assert(itemIndex < MouseItemCount);
++				assert(itemIndex <= MouseItemCount);	// pix68k (#797): all four are allowed
+ 				while (index < itemIndex)
+ 				{
+ 					item = itemIndexes[index];
+@@ -368,7 +542,8 @@
+ 					{
+ 						bitSize = count;
+ 					}
+-					m_MouseReport.items[item].bitSize = bitSize;
++					// pix68k (#797): ExtractUnsigned () takes 32 bits at most
++					m_MouseReport.items[item].bitSize = bitSize <= 32 ? bitSize : 0;
+ 					m_MouseReport.items[item].bitOffset = bitOffset;
+ 					bitOffset += bitSize;
+ 					index++;
+@@ -383,4 +558,15 @@
+ 
+ 	m_MouseReport.id = id;
+ 	m_MouseReport.byteSize = (offset + 7) / 8;
++
++	// pix68k (#797): there may be more usages than fields, so that an item would be read from behind the report
++	for (unsigned i = 0; i < MouseItemCount; i++)
++	{
++		TMouseReportItem &rItem = m_MouseReport.items[i];
++		if (rItem.bitOffset + rItem.bitSize > offset)
++		{
++			rItem.bitSize = 0;
++			rItem.bitOffset = 0;
++		}
++	}
+ }
+--- a/lib/usb/usbserialhost.cpp
++++ b/lib/usb/usbserialhost.cpp
+@@ -134,14 +134,14 @@
+ 	assert (pBuffer != 0);
+ 	assert (nCount > 0);
+ 
+-#if RASPPI <= 3
++#if RASPPI <= 3 || RASPPI == 5
+ 	// USB host controller does not allow concurrent split transactions
+ 	// to same device. Thus wait for completion of pending IN request.
+ 	do
+ 	{
+ 		DataMemBarrier ();
+ 	}
+-	while (m_bInRequestActive);
++	while (m_bInRequestActive && GetHost ()->IsDWHCI ());	// pix68k (#797)
+ #endif
+ 
+ 	CUSBHostController *pHost = GetHost ();
+--- a/lib/usb/usbstandardhub.cpp
++++ b/lib/usb/usbstandardhub.cpp
+@@ -26,6 +26,8 @@
+ #include <circle/koptions.h>
+ #include <circle/debug.h>
+ #include <circle/macros.h>
++#include <circle/synchronize.h>
++#include <circle/util.h>
+ #include <assert.h>
+ 
+ // pix68k (#308): see HandlePortStatusChange () and tools/circle_hotplug_patch.sh
+@@ -126,9 +128,10 @@
+ #endif
+ 
+ 	m_nPorts = m_pHubDesc->bNbrPorts;
+-	if (m_nPorts > USB_HUB_MAX_PORTS)
++	if (   m_nPorts > USB_HUB_MAX_PORTS
++	    || m_nPorts == 0)			// pix68k (#797): there is an assert () later
+ 	{
+-		CLogger::Get ()->Write (FromHub, LogError, "Too many ports (%u)", m_nPorts);
++		CLogger::Get ()->Write (FromHub, LogError, "Too many ports or none (%u)", m_nPorts);
+ 
+ 		delete m_pHubDesc;
+ 		m_pHubDesc = 0;
+@@ -236,6 +239,7 @@
+ 	}
+ 
+ 	m_bPortConfigured[nPortIndex] = FALSE;
++	m_nPix68kDisabledAt[nPortIndex] = CTimer::Get ()->GetTicks ();	// pix68k (#797)
+ 
+ 	return TRUE;
+ }
+@@ -298,7 +302,14 @@
+ 		if (m_pDevice[nPort] != 0)
+ 		{
+ 			m_pDevice[nPort]->ReScanDevices ();
++
++			continue;
++		}
+ 
++		// pix68k (#797): do not try a device again, which has failed already, until it is plugged in again
++		if (   m_nPix68kFailures[nPort] >= 2
++		    && (g_pPix68kHotplugParent != (const void *) this || g_nPix68kHotplugPort != nPort))
++		{
+ 			continue;
+ 		}
+ 
+@@ -318,12 +329,34 @@
+ 			continue;
+ 		}
+ 
++		// pix68k (#797): the port is switched off after an over-current condition, and nobody switches it on again
++		if (   pHost->IsDWHCI ()
++		    && !(m_pStatus[nPort]->wPortStatus & PORT_POWER__MASK))
++		{
++			if (m_nPix68kFailures[nPort] != 3)
++			{
++				m_nPix68kFailures[nPort] = 3;
++				CLogger::Get ()->Write (FromHub, LogWarning, "Port %u has no power", nPort+1);
++			}
++
++			continue;
++		}
++
+ 		assert (m_pStatus[nPort]->wPortStatus & PORT_POWER__MASK);
+ 		if (!(m_pStatus[nPort]->wPortStatus & PORT_CONNECTION__MASK))
+ 		{
+ 			continue;
+ 		}
+ 
++		// pix68k (#797): this connection is handled here. Otherwise the status change request reports it later, and
++		// the port is scanned again
++		if (pHost->IsDWHCI ())
++		{
++			pHost->ControlMessage (pEndpoint0,
++				REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_OTHER,
++				CLEAR_FEATURE, C_PORT_CONNECTION, nPort+1, 0, 0);
++		}
++
+ 		if (pHost->ControlMessage (pEndpoint0,
+ 			REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_OTHER,
+ 			SET_FEATURE, PORT_RESET, nPort+1, 0, 0) < 0)
+@@ -383,7 +416,14 @@
+ #if RASPPI <= 3
+ 		m_pDevice[nPort] = new CUSBDevice (pHost, Speed, this, nPort);
+ #else
+-		m_pDevice[nPort] = new CXHCIUSBDevice ((CXHCIDevice *) pHost, Speed, this, nPort);
++		if (pHost->IsDWHCI ())		// pix68k (#797)
++		{
++			m_pDevice[nPort] = new CUSBDevice (pHost, Speed, this, nPort);
++		}
++		else
++		{
++			m_pDevice[nPort] = new CXHCIUSBDevice ((CXHCIDevice *) pHost, Speed, this, nPort);
++		}
+ #endif
+ 		assert (m_pDevice[nPort] != 0);
+ 
+@@ -392,6 +432,22 @@
+ 			delete m_pDevice[nPort];
+ 			m_pDevice[nPort] = 0;
+ 
++			// pix68k (#797): the device still listens to its address, which is given to the next device now (xHCI
++			// never reuses it this way). Two devices with the same address disturb each other. So try once more at
++			// once (the port reset takes the address away), then disable the port
++			if (pHost->IsDWHCI ())
++			{
++				if (++m_nPix68kFailures[nPort] < 2)
++				{
++					nPort--;	// may wrap, is incremented by the loop
++				}
++				else
++				{
++					DisablePort (nPort);
++					m_nPix68kRounds[nPort]++;
++				}
++			}
++
+ 			continue;
+ 		}
+ 	}
+@@ -417,11 +473,19 @@
+ 			delete m_pDevice[nPort];
+ 			m_pDevice[nPort] = 0;
+ 
++			if (pHost->IsDWHCI ())		// pix68k (#797): see above, but there is no use in a second try
++			{
++				DisablePort (nPort);
++				m_nPix68kFailures[nPort] = 2;
++				m_nPix68kRounds[nPort]++;
++			}
++
+ 			continue;
+ 		}
+ 
+ 		// Leave failed configurations eligible for retry on the next scan.
+ 		m_bPortConfigured[nPort] = TRUE;
++		m_nPix68kFailures[nPort] = 0;		// pix68k (#797)
+ 		
+ 		CLogger::Get ()->Write (FromHub, LogDebug, "Port %u: Device configured", nPort+1);
+ 	}
+@@ -498,6 +562,11 @@
+ 		assert (m_pStatusChangeBuffer != 0);
+ 	}
+ 
++	if (GetHost ()->IsDWHCI ())		// pix68k (#797): the report of the hub may be shorter
++	{
++		memset (m_pStatusChangeBuffer, 0, nBufSize);
++	}
++
+ 	assert (m_pInterruptEndpoint != 0);
+ 	CUSBRequest *pURB = new CUSBRequest (m_pInterruptEndpoint, m_pStatusChangeBuffer, nBufSize);
+ 	assert (pURB != 0);
+@@ -512,6 +581,16 @@
+ 
+ 	if (pURB->GetStatus () != 0)
+ 	{
++		if (   GetHost ()->IsDWHCI ()			// pix68k (#797): the length comes from the hub
++		    && pURB->GetResultLength () == 0)
++		{
++			StartStatusChangeRequest ();
++
++			delete pURB;
++
++			return;
++		}
++
+ 		assert (pURB->GetResultLength () > 0);
+ 
+ 		GetHost ()->PortStatusChanged (this);
+@@ -535,6 +614,31 @@
+ 	pThis->CompletionRoutine (pURB);
+ }
+ 
++// pix68k (#797): the local power or the over-current condition of the whole hub has changed (USB 2.0, 11.24.2.6)
++void CUSBStandardHub::Pix68kClearHubChange (void)
++{
++	DMA_BUFFER (u8, Buffer, sizeof (TUSBHubStatus));
++	TUSBHubStatus *pStatus = (TUSBHubStatus *) Buffer;
++	if (GetHost ()->ControlMessage (GetEndpoint0 (), REQUEST_IN | REQUEST_CLASS, GET_STATUS, 0, 0,
++					pStatus, sizeof *pStatus) != (int) sizeof *pStatus)
++	{
++		CLogger::Get ()->Write (FromHub, LogError, "Cannot get hub status");
++
++		return;
++	}
++
++	for (u16 usFeature = 0; usFeature <= 1; usFeature++)	// C_HUB_LOCAL_POWER, C_HUB_OVER_CURRENT (table 11-17)
++	{
++		if (pStatus->wHubChange & (1 << usFeature))
++		{
++			GetHost ()->ControlMessage (GetEndpoint0 (), REQUEST_OUT | REQUEST_CLASS, CLEAR_FEATURE, usFeature, 0, 0, 0);
++		}
++	}
++
++	CLogger::Get ()->Write (FromHub, LogWarning, "Hub status 0x%04X, changed 0x%04X", (unsigned) pStatus->wHubStatus,
++				(unsigned) pStatus->wHubChange);
++}
++
+ void CUSBStandardHub::HandlePortStatusChange (void)
+ {
+ 	assert (m_pStatusChangeBuffer != 0);
+@@ -550,7 +654,14 @@
+ 
+ 	if (usStatusBitmap & 1)
+ 	{
+-		CLogger::Get ()->Write (FromHub, LogPanic, "Hub status change not handled");
++		if (GetHost ()->IsDWHCI ())
++		{
++			Pix68kClearHubChange ();
++		}
++		else
++		{
++			CLogger::Get ()->Write (FromHub, LogPanic, "Hub status change not handled");
++		}
+ 	}
+ 
+ 	for (unsigned nPort = 0; nPort < m_nPorts; nPort++)
+@@ -564,8 +675,10 @@
+ 			REQUEST_IN | REQUEST_CLASS | REQUEST_TO_OTHER,
+ 			GET_STATUS, 0, nPort+1, m_pStatus[nPort], 4) != 4)
+ 		{
+-			CLogger::Get ()->Write (FromHub, LogPanic,
++			CLogger::Get ()->Write (FromHub, GetHost ()->IsDWHCI () ? LogError : LogPanic,
+ 						"Cannot get port status (port %u)", nPort+1);
++
++			continue;		// pix68k (#797)
+ 		}
+ 
+ 		u16 usChangeStatus = m_pStatus[nPort]->wChangeStatus;
+@@ -573,16 +686,35 @@
+ 		//CLogger::Get ()->Write (FromHub, LogDebug, "Change status is 0x%04X (port %u)",
+ 		//			(unsigned) usChangeStatus, nPort+1);
+ 
+-		assert (!(usChangeStatus & C_PORT_SUSPEND__MASK));	// TODO
+-		assert (!(usChangeStatus & C_PORT_OVER_CURRENT__MASK));	// TODO
++		assert (GetHost ()->IsDWHCI () || !(usChangeStatus & C_PORT_SUSPEND__MASK));	// TODO
++		assert (GetHost ()->IsDWHCI () || !(usChangeStatus & C_PORT_OVER_CURRENT__MASK));	// TODO
+ 
++		// pix68k (#797): the hub reports a change again and again, until it is cleared (USB 2.0, 11.24.2.7.2)
++		if (   GetHost ()->IsDWHCI ()
++		    && (usChangeStatus & (C_PORT_SUSPEND__MASK | C_PORT_OVER_CURRENT__MASK)))
++		{
++			for (u16 usFeature = C_PORT_SUSPEND; usFeature <= C_PORT_OVER_CURRENT; usFeature++)
++			{
++				if (usChangeStatus & (1 << (usFeature - C_PORT_CONNECTION)))
++				{
++					GetHost ()->ControlMessage (GetEndpoint0 (),
++						REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_OTHER,
++						CLEAR_FEATURE, usFeature, nPort+1, 0, 0);
++				}
++			}
++
++			CLogger::Get ()->Write (FromHub, LogWarning, "Port %u: %s (status 0x%04X)", nPort+1,
++						usChangeStatus & C_PORT_OVER_CURRENT__MASK ? "over-current changed" : "resumed",
++						(unsigned) m_pStatus[nPort]->wPortStatus);
++		}
++
+ 		if (usChangeStatus & C_PORT_ENABLE__MASK)
+ 		{
+ 			if (GetHost ()->ControlMessage (GetEndpoint0 (),
+ 				REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_OTHER,
+ 				CLEAR_FEATURE, C_PORT_ENABLE, nPort+1, 0, 0) < 0)
+ 			{
+-				CLogger::Get ()->Write (FromHub, LogPanic,
++				CLogger::Get ()->Write (FromHub, GetHost ()->IsDWHCI () ? LogError : LogPanic,
+ 							"Cannot clear C_PORT_ENABLE (port %u)",
+ 							nPort+1);
+ 			}
+@@ -594,7 +726,7 @@
+ 				REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_OTHER,
+ 				CLEAR_FEATURE, C_PORT_RESET, nPort+1, 0, 0) < 0)
+ 			{
+-				CLogger::Get ()->Write (FromHub, LogPanic,
++				CLogger::Get ()->Write (FromHub, GetHost ()->IsDWHCI () ? LogError : LogPanic,
+ 							"Cannot clear C_PORT_RESET (port %u)",
+ 							nPort+1);
+ 			}
+@@ -606,11 +738,35 @@
+ 				REQUEST_OUT | REQUEST_CLASS | REQUEST_TO_OTHER,
+ 				CLEAR_FEATURE, C_PORT_CONNECTION, nPort+1, 0, 0) < 0)
+ 			{
+-				CLogger::Get ()->Write (FromHub, LogPanic,
++				CLogger::Get ()->Write (FromHub, GetHost ()->IsDWHCI () ? LogError : LogPanic,
+ 							"Cannot clear C_PORT_CONNECTION (port %u)",
+ 							nPort+1);
+ 			}
+ 
++			// pix68k (#797): A device, which cannot be used, is ignored until it is unplugged. The hub in the Argon ONE
++			// UP reports a disconnection and a new connection, when the port is disabled. So this is not taken for
++			// unplugging for 2 seconds. After 5 devices on the same port it is ignored for good
++			if (   m_nPix68kFailures[nPort] >= 2
++			    && m_pDevice[nPort] == 0)
++			{
++				if (   !(m_pStatus[nPort]->wPortStatus & PORT_CONNECTION__MASK)
++				    && CTimer::Get ()->GetTicks () - m_nPix68kDisabledAt[nPort] >= 2*HZ
++				    && m_nPix68kRounds[nPort] < 5)
++				{
++					m_nPix68kFailures[nPort] = 0;
++				}
++				else if (m_nPix68kFailures[nPort] == 2)
++				{
++					m_nPix68kFailures[nPort] = 3;		// tell it once
++					CLogger::Get ()->Write (FromHub, LogNotice,
++						"Port %u: this device cannot be used, ignored until it is unplugged", nPort+1);
++				}
++
++				continue;
++			}
++
++			m_nPix68kFailures[nPort] = 0;
++
+ 			if (m_pStatus[nPort]->wPortStatus & PORT_CONNECTION__MASK)
+ 			{
+ 				//CLogger::Get ()->Write (FromHub, LogDebug,
+@@ -626,7 +782,8 @@
+ 					g_nPix68kHotplugPort = nPort;
+ 					g_bPix68kHotplugConfigured = 0;
+ 					for (unsigned nTry = 0;
+-					     nTry < PIX68K_HOTPLUG_TRIES && m_pDevice[nPort] == 0 && !g_bPix68kHotplugConfigured;
++					     nTry < PIX68K_HOTPLUG_TRIES && m_pDevice[nPort] == 0 && !g_bPix68kHotplugConfigured
++					     && m_nPix68kFailures[nPort] < 2;		// pix68k (#797)
+ 					     nTry++)
+ 					{
+ 						CTimer::Get ()->MsDelay (nTry == 0 ? PIX68K_HOTPLUG_DEBOUNCE_MS : PIX68K_HOTPLUG_RETRY_MS);
+--- a/lib/usb/usbstring.cpp
++++ b/lib/usb/usbstring.cpp
+@@ -73,7 +73,8 @@
+ 
+ 	delete [] m_pUSBString;
+ #if RASPPI >= 4
+-	const unsigned nRequestLength = USBSTR_MAX_LENGTH;
++	const unsigned nRequestLength =		// pix68k (#797)
++		m_pDevice->GetHost ()->IsDWHCI () ? USBSTR_MIN_LENGTH : USBSTR_MAX_LENGTH;
+ #else
+ 	const unsigned nRequestLength = USBSTR_MIN_LENGTH;
+ #endif
+@@ -92,7 +93,8 @@
+ 
+ 	u8 ucLength = m_pUSBString->bLength;
+ #if RASPPI >= 4
+-	if ((unsigned) nResult < ucLength)
++	if (   !m_pDevice->GetHost ()->IsDWHCI ()		// pix68k (#797)
++	    && (unsigned) nResult < ucLength)
+ 	{
+ 		return FALSE;
+ 	}
+@@ -127,7 +129,10 @@
+ 	}
+ 
+ 	// convert into ASCII string
+-	assert (m_pUSBString->bLength > 2);
++	if (m_pUSBString->bLength <= 2)		// pix68k (#797): an empty string, no assert ()
++	{
++		return FALSE;
++	}
+ 	assert ((m_pUSBString->bLength & 1) == 0);
+ 	size_t nLength = (m_pUSBString->bLength-2) / 2;
+ 
+@@ -163,7 +168,8 @@
+ u16 CUSBString::GetLanguageID (void)
+ {
+ #if RASPPI >= 4
+-	const unsigned nRequestLength = USBSTR_MAX_LENGTH;
++	const unsigned nRequestLength =		// pix68k (#797)
++		m_pDevice->GetHost ()->IsDWHCI () ? USBSTR_MIN_LENGTH : USBSTR_MAX_LENGTH;
+ #else
+ 	const unsigned nRequestLength = USBSTR_MIN_LENGTH;
+ #endif
+@@ -183,7 +189,8 @@
+ 
+ 	u8 ucLength = pLanguageIDs->bLength;
+ #if RASPPI >= 4
+-	if ((unsigned) nResult < ucLength)
++	if (   !m_pDevice->GetHost ()->IsDWHCI ()		// pix68k (#797)
++	    && (unsigned) nResult < ucLength)
+ 	{
+ 		delete [] pLanguageIDs;
+ 
+--- a/lib/usb/usbsubsystem.cpp
++++ b/lib/usb/usbsubsystem.cpp
+@@ -18,8 +18,12 @@
+ // along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ //
+ #include <circle/usb/usbsubsystem.h>
++#include <circle/usb/usbmouse.h>
+ #include <circle/usb/xhciconfig.h>
+ #include <circle/memory.h>
++#include <circle/koptions.h>
++#include <circle/machineinfo.h>
++#include <circle/util.h>
+ #include <circle/logger.h>
+ #include <assert.h>
+ 
+@@ -27,13 +31,17 @@
+ 
+ CUSBSubSystem *CUSBSubSystem::s_pThis = nullptr;
+ 
++boolean g_bPix68kUSBLog = FALSE;	// pix68k (#797): write details for tests
++
+ CUSBSubSystem::CUSBSubSystem (CInterruptSystem *pInterruptSystem, CTimer *pTimer,
+ 			      boolean bPlugAndPlay)
+ :	m_bPlugAndPlay (bPlugAndPlay),
+ 	m_Southbridge (pInterruptSystem),
+ 	m_SharedMemAllocator (
+ 		CMemorySystem::GetCoherentPage (COHERENT_SLOT_XHCI_START),
+-		CMemorySystem::GetCoherentPage (COHERENT_SLOT_XHCI_END) + PAGE_SIZE - 1)
++		CMemorySystem::GetCoherentPage (COHERENT_SLOT_XHCI_END) + PAGE_SIZE - 1),
++	m_pInterruptSystem (pInterruptSystem),
++	m_pTimer (pTimer)
+ {
+ 	assert (!s_pThis);
+ 	s_pThis = this;
+@@ -46,8 +54,32 @@
+ 	}
+ }
+ 
++// pix68k (#797): the CM5 has a DWC2 USB 2.0 host controller of its own next to the xHCIs of the RP1. The internal
++// keyboard of the Argon ONE UP is there. The boot goes on without it, if it does not work.
++void CUSBSubSystem::StartDWHCI (boolean bScanDevices)
++{
++	m_nDWHCIStartTime = 0;
++	m_nDWHCIStarted = CTimer::GetClockTicks64 ();
++
++	assert (!m_pDWHCIDevice);
++	m_pDWHCIDevice = new CDWHCIDevice (m_pInterruptSystem, m_pTimer, m_bPlugAndPlay);
++	assert (m_pDWHCIDevice);
++
++	m_bDWHCIReady = m_pDWHCIDevice->Initialize (bScanDevices);
++	if (!m_bDWHCIReady)
++	{
++		LOGWARN ("The USB 2.0 port of the CM5 does not work");
++	}
++}
++
+ CUSBSubSystem::~CUSBSubSystem (void)
+ {
++	if (m_bDWHCIReady)
++	{
++		delete m_pDWHCIDevice;
++		m_pDWHCIDevice = nullptr;
++	}
++
+ 	for (int i = NumDevices-1; i >= 0; i--)
+ 	{
+ 		delete m_pXHCIDevice[i];
+@@ -59,6 +91,10 @@
+ 
+ boolean CUSBSubSystem::Initialize (boolean bScanDevices)
+ {
++	// pix68k (#797): any value of pix68k_dwc2= in cmdline.txt but off (pix68k_dwc2=log) enables the output for tests
++	const char *pOption = CKernelOptions::Get ()->GetAppOptionString ("pix68k_dwc2", "");
++	g_bPix68kUSBLog = *pOption && strcmp (pOption, "off") != 0;
++
+ 	if (!m_Southbridge.Initialize ())
+ 	{
+ 		LOGERR ("Cannot initialize RP1 device");
+@@ -81,6 +117,28 @@
+ 	DumpStatus ();
+ #endif
+ 
++	// pix68k (#797): pix68k_dwc2=off in cmdline.txt leaves the USB 2.0 port of the CM5 alone, pix68k_dwc2=N starts it
++	// N seconds after the boot
++	TMachineModel Model = CMachineInfo::Get ()->GetMachineModel ();
++	if (   Model == MachineModelCM5
++	    || Model == MachineModelCM5Lite)
++	{
++		unsigned nDelay = CKernelOptions::Get ()->GetAppOptionDecimal ("pix68k_dwc2", 0);
++		if (strcmp (pOption, "off") == 0)
++		{
++			LOGNOTE ("USB 2.0 port of the CM5: off");
++		}
++		else if (0 < nDelay && nDelay <= 600)
++		{
++			LOGNOTE ("USB 2.0 port of the CM5: starting at %u s", nDelay);
++			m_nDWHCIStartTime = nDelay;
++		}
++		else
++		{
++			StartDWHCI (bScanDevices);
++		}
++	}
++
+ 	return TRUE;
+ }
+ 
+@@ -98,9 +156,82 @@
+ 		}
+ 	}
+ 
++	// pix68k (#797)
++	if (   m_nDWHCIStartTime != 0
++	    && m_pTimer->GetUptime () >= m_nDWHCIStartTime)
++	{
++		StartDWHCI (TRUE);
++	}
++
++	if (   m_bDWHCIReady
++	    && m_pDWHCIDevice->UpdatePlugAndPlay ())
++	{
++		bResult = TRUE;
++	}
++
++	Pix68kReport ();
++
+ 	return bResult;
+ }
+ 
++void CUSBSubSystem::Pix68kReport (void)
++{
++	if (   !g_bPix68kUSBLog
++	    || !m_bDWHCIReady
++	    || CTimer::GetClockTicks64 () - m_nDWHCIStarted < (u64) m_nNextReport * CLOCKHZ)
++	{
++		return;
++	}
++
++	CString Report;
++	Report.Format ("USB 2.0 port, %u s after its start\n", m_nNextReport);
++	m_nNextReport = m_nNextReport == 5 ? 20 : m_nNextReport == 20 ? 60 : m_nNextReport + 60;
++
++	m_pDWHCIDevice->GetReport (&Report);
++
++	CString Line;
++	for (; m_nMouseReportsWritten < g_nPix68kMouseReports; m_nMouseReportsWritten++)
++	{
++		const TPix68kMouseReport &r = g_Pix68kMouseReport[m_nMouseReportsWritten];
++		Line.Format ("mouse report at %u ms: device %u, %u bytes: %02X %02X %02X %02X %02X %02X %02X %02X\n",
++			     r.nMs, (unsigned) r.ucAddress, (unsigned) r.ucSize, r.ucData[0], r.ucData[1], r.ucData[2],
++			     r.ucData[3], r.ucData[4], r.ucData[5], r.ucData[6], r.ucData[7]);
++		Report.Append (Line);
++	}
++
++	// one log message per line
++	const char *p = Report;
++	while (*p)
++	{
++		char Buffer[256];
++		unsigned n = 0;
++		for (; *p && *p != '\n'; p++)
++		{
++			if (n < sizeof Buffer-1)
++			{
++				Buffer[n++] = *p;
++			}
++		}
++		Buffer[n] = 0;
++		if (*p)
++		{
++			p++;
++		}
++		LOGNOTE ("%s", Buffer);
++	}
++
++	m_Report = Report;
++	m_nReports++;
++}
++
++unsigned CUSBSubSystem::GetPix68kReport (CString *pReport) const
++{
++	assert (pReport);
++	*pReport = m_Report;
++
++	return m_nReports;
++}
++
+ int CUSBSubSystem::GetDescriptor (CUSBEndpoint *pEndpoint,
+ 				  unsigned char ucType, unsigned char ucIndex,
+ 				  void *pBuffer, unsigned nBufSize,

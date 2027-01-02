@@ -102,6 +102,7 @@ public:
         return true;
     }
     const char* rollbackVersion() const override { return all ? "v0.2.8" : nullptr; }
+    bool hasQuit() const override { return true; }
     bool hasUpdateCheck() const override { return true; }
     const char* updateInfo() const override { return all ? "v0.3.0 available" : nullptr; }
     const char* updateVersion() const override { return all ? "v0.3.0" : nullptr; }

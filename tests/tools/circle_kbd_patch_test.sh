@@ -34,7 +34,13 @@ else
   ng 'SetLEDs() の呼び出しの数が変わった'
 fi
 
-for line in '	SetLEDs (m_ucLastLEDStatus);' 'boolean CUSBKeyboardDevice::ConfigureKeyboard (unsigned nReportSize)'; do
+# レポートプロトコルにしたキーボード (#805) の LED: Report ID があれば付けて送り、なければ元のまま送る
+awk 'index($0, "boolean CUSBKeyboardDevice::SetLEDs (") == 1 { on = 1 } on { print } on && $0 == "}" { exit }' "$T/out.cpp" > "$T/body"
+has 'if (ucReportID != 0)' 'Report ID があるときだけ'
+has 'SET_REPORT, REPORT_TYPE_OUTPUT << 8 | ucReportID,' 'Report ID を付ける'
+has '	DMA_BUFFER (u8, Buffer, 1) = {ucStatus};' '元の送り方が残っている'
+
+for line in '	DMA_BUFFER (u8, Buffer, 1) = {ucStatus};' '	SetLEDs (m_ucLastLEDStatus);' 'boolean CUSBKeyboardDevice::ConfigureKeyboard (unsigned nReportSize)'; do
   L=$line awk '$0 != ENVIRON["L"]' "$SRC" > "$T/bad.cpp"
   if sh "$PATCH" "$T/bad.cpp" "$T/o2.cpp" 2>/dev/null; then ng "行がなくても成功した: $line"; else ok "行がないと失敗する: $line"; fi
 done

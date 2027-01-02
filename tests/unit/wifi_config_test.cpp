@@ -1,4 +1,5 @@
 // platform/wifi_config.h (HTTP から Wi-Fi の設定のファイルに触らせない) のテスト
+#include "platform/wifi_channel.h"
 #include "platform/wifi_config.h"
 #include "test_check.h"
 
@@ -78,6 +79,29 @@ int main() {
     for (const char* s : none) {
         if (putDirsToMake(s, dirs) != 0) printf("  %s\n", s);
         CHECK_EQ(putDirsToMake(s, dirs), 0);
+    }
+    // AP のチャネルと幅 (#796)
+    const struct { uint8_t ht[2]; int vht[3]; int channel, freq, width, low, high; } kCh[] = {
+        {{0, 0}, {-1, 0, 0}, 0, 0, 0, 0, 0},
+        {{13, 0}, {-1, 0, 0}, 13, 2472, 20, 2462, 2482},
+        {{6, 7}, {-1, 0, 0}, 6, 2437, 40, 2407, 2447},      // 下に副チャネル
+        {{36, 5}, {0, 0, 0}, 36, 5180, 40, 5170, 5210},     // VHT だが 40MHz
+        {{36, 5}, {1, 42, 0}, 36, 5180, 80, 5170, 5250},
+        {{48, 7}, {1, 42, 0}, 48, 5240, 80, 5170, 5250},
+        {{36, 5}, {1, 42, 50}, 36, 5180, 160, 5170, 5330},
+        {{36, 5}, {2, 50, 0}, 36, 5180, 160, 5170, 5330},   // 古い書き方
+        {{36, 5}, {1, 42, 155}, 36, 5180, 160, 5170, 5250}, // 80+80 は初めの 80MHz
+        {{36, 1}, {-1, 0, 0}, 36, 5180, 20, 5170, 5190},    // 幅の印がない
+        {{200, 5}, {1, 42, 0}, 0, 0, 0, 0, 0},
+    };
+    for (const auto& t : kCh) {
+        const uint8_t vht[3] = {(uint8_t)t.vht[0], (uint8_t)t.vht[1], (uint8_t)t.vht[2]};
+        const WifiChannel c = wifiChannel(t.ht, t.vht[0] < 0 ? nullptr : vht);
+        CHECK_EQ(c.channel, t.channel);
+        CHECK_EQ(c.freq, t.freq);
+        CHECK_EQ(c.width, t.width);
+        CHECK_EQ(c.low, t.low);
+        CHECK_EQ(c.high, t.high);
     }
     return finish();
 }

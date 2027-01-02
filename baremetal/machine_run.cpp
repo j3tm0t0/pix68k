@@ -65,7 +65,11 @@
 //                         stereo_swap=off   on なら、左右の目を入れ替える
 //                         joy1=digital      ジョイスティックのポート 1 につなぐもの (joy2= はポート 2)。cyber ならサイバースティックの
 //                                           アナログモード (配置の分かるゲームパッドのスティック。cyber_swap=on で左右のスティックを入れ替え、
-//                                           cyber_invert_y=on で上下を反転する。docs/cyberstick.md)
+//                                           cyber_invert_y=on で上下を反転する。docs/cyberstick.md)。capcom はカプコンの
+//                                           6 ボタンのコントローラー、megadrive はメガドライブの 6 ボタンのパッド
+//                                           (docs/six-button-pad.md)
+//                         joy1_map=         capcom か megadrive にしたポートで、ゲームパッドの位置ごとに送るボタン (joy2_map= はポート 2)。
+//                                           「right:b down:c left:a up:b*」のように書く (* は連射。docs/six-button-pad.md)
 //                         neptune=off       on ならネットワークボード Neptune-X (NE2000 互換、$ECE000、IRQ2) をつなぐ。
 //                                           有線の Ethernet でフレームを出し入れする (net_bridge.h)
 //                         neptune_mac=...   ボードの MAC アドレス (既定 02:68:6b:00:00:01)。pi なら Pi の MAC アドレスを使う
@@ -110,11 +114,11 @@
 //                                           ハードディスクと CD-ROM のイメージは、全体を読まずに使うチャンクだけを読む
 //                                           (x68k/disk_cache.h。kStreamMinMB 以下なら全体をメモリに読む)。全体が
 //                                           メモリ (Pi 4 / Pi 5 は 1GB より上のヒープ、なければ 1GB より下) に入るなら、
-//                                           読んだチャンクはすべて残し、残りのチャンクも裏で読む。
+//                                           読んだチャンクはすべて残す (使わないチャンクは読まない)。
 //                                           cd= と sc<N>= が同じ ID なら cd= を使う
 //                         write_back=on     X68000 がディスクに書いた内容を、SD カードのイメージのファイルに書き戻す (既定)。
-//                                           off ならメモリの上だけで、電源を切ると消える (使うチャンクだけを読む大きな
-//                                           イメージは、書いた内容を残せないので書き込み禁止にする)
+//                                           off ならメモリの上だけで、電源を切ると消える (全体がメモリに
+//                                           入らないイメージは、書いた内容を残せないので書き込み禁止にする)
 //                         write_protect=    書き込み禁止にするディスク (「fd1,sc0」のように fd0 fd1 hd0 sc0〜sc6 を並べる)。
 //                                           ファイルの読み取り専用の属性と、D88 のヘッダの書き込み禁止でも書き込み禁止になる
 //                         autotype=         X68000 を動かし始めて autotype_wait= 秒 (既定 10) たったら打つ文字列
@@ -161,6 +165,7 @@
 #include <circle/heapallocator.h>
 #include <circle/memio.h>
 #include <circle/machineinfo.h>
+#include <circle/new.h>
 #include <circle/string.h>
 #include <circle/synchronize.h>
 #include <circle/usb/usbfloppydevice.h>
@@ -169,6 +174,7 @@
 #include "event_wait.h"
 #include "hdmi_signal.h"
 #include "kernel.h"
+#include "platform/osd_volume.h"
 #include "platform/sha256.h"
 #include "platform/cue_sheet.h"
 #include "platform/disk_cache_size.h"
@@ -211,12 +217,15 @@ const unsigned kMaxSpeedReportInterval = 2; // 最高速モードの CPU の速�
 alignas(16) uint32_t s_OsdImage[platform::OSD_IMAGE_PIXELS];
 // 画面の右下の使用率のバーの絵 (platform::renderOsdBars()。38KB)
 alignas(16) uint32_t s_BarsImage[platform::OSD_BAR_PIXELS];
-// TS-6BGA の上に重ねる隅の数字と負荷のバー (画面を共有するとき。#476)。X68000 の画面の分 (s_OsdImage など) は
+// 画面の左下の音量の棒の絵 (platform::renderOsdVolume()。33KB)。使い方は s_OsdImage と同じ
+alignas(16) uint32_t s_VolImage[platform::OSD_VOLUME_PIXELS];
+// TS-6BGA の上に重ねる隅の数字、負荷のバー、音量の棒 (画面を共有するとき。#476)。X68000 の画面の分 (s_OsdImage など) は
 // 合成するコアも書くので、分けて持つ。使うのはコア 0 だけ。初めて TS-6BGA を写すときにヒープに確保する
 struct TsOsdMem {
-    platform::OsdState osd, bars;
+    platform::OsdState osd, bars, vol;
     alignas(16) uint32_t osdImage[platform::OSD_IMAGE_PIXELS];
     alignas(16) uint32_t barsImage[platform::OSD_BAR_PIXELS];
+    alignas(16) uint32_t volImage[platform::OSD_VOLUME_PIXELS];
     alignas(16) uint32_t composed[4096]; // 数字を重ねた 1 行 (スタックに置かない。renderRows() の行も 16KB ある)
 };
 TsOsdMem* s_pTsOsd = nullptr;
@@ -520,15 +529,21 @@ struct CDiskFs : CFatOps {
     unsigned readMaxUs = 0;
     // 1GB より上のバッファ (イメージのキャッシュの枠) には、FatFs とドライバに直接読ませず、1GB より下のここに読んでから写す
     // (FatFs はセクタの倍数の読み込みを呼んだ側のバッファに直接読ませる。ドライバによっては、1GB より上のバッファに
-    // DMA で転送できない。写すのは 16KB で、読み込みの時間に比べて短い)
-    u8 bounce[x68k::DiskCache::CHUNK];
+    // DMA で転送できない。写すのは 16KB で、読み込みの時間に比べて短い)。16KB の境目にそろえる (64 バイトにそろい、64KB の境目を
+    // またがないので、続いているクラスタを 1 回で読める。tools/fatfs_run_patch.sh)。確保できなければ nullptr で、読み込みは失敗にする
+    u8* const bounce = allocBounce();
+    static u8* allocBounce() {
+        const uintptr size = x68k::DiskCache::CHUNK;
+        u8* const p = new (HEAP_DMA30) u8[2 * size]; // 開いている間ずっと使うので、返さない
+        return p == nullptr ? nullptr : (u8*)(((uintptr)p + size - 1) & ~(size - 1));
+    }
     bool readAt(FIL* f, uint64_t off, void* buf, uint32_t len) {
         if (broken(f)) return false;
         const u64 t0 = CTimer::GetClockTicks64();
-        FRESULT r = f_lseek(f, (FSIZE_t)off);
         const bool high = (uintptr)buf >= kHighHeapStart;
+        FRESULT r = high && bounce == nullptr ? FR_NOT_ENOUGH_CORE : f_lseek(f, (FSIZE_t)off);
         for (uint32_t done = 0; r == FR_OK && done < len;) {
-            const uint32_t n = high && len - done > sizeof bounce ? (uint32_t)sizeof bounce : len - done;
+            const uint32_t n = high && len - done > x68k::DiskCache::CHUNK ? (uint32_t)x68k::DiskCache::CHUNK : len - done;
             UINT got = 0;
             r = f_read(f, high ? (void*)bounce : (void*)((u8*)buf + done), n, &got);
             if (r == FR_OK && got != n) r = FR_INT_ERR;
@@ -542,6 +557,7 @@ struct CDiskFs : CFatOps {
         if (us > readMaxUs) readMaxUs = us;
         return r == FR_OK;
     }
+    uint64_t nowUs() { return CTimer::GetClockTicks64() / (CLOCKHZ / 1000000); }
     // ファイルの大きさは変えない (クラスタの並びと FAT を変えないため。イメージの後ろの端数は書かない)
     bool writeAt(FIL* f, uint64_t off, const void* p, uint32_t len) {
         if (broken(f)) return false;
@@ -1852,16 +1868,17 @@ int CKernel::OpenHardDiskImage(int disk, const char* name, bool cdrom, x68k::Har
     bool ro = cdrom || DiskReadOnly(disk, path, why);
     const bool fits = fileSize <= kMaxScsiImageBytes && HeapHasRoom((size_t)fileSize, freeBytes);
     bool stream = (uint64_t)fileSize > m_StreamMinBytes || !fits;
-    // write_back=off で書けるイメージは、書いた内容をメモリに残すため、入るなら全体を読む
-    if (stream && fits && !ro && !m_Settings.writeBack) stream = false;
-    // 全体がメモリに入るなら、すべてのチャンクの枠を用意する。一度読んだチャンクは空けず、残りのチャンクは X68000 を
-    // 動かしながら裏で順に読むので (DiskCache::fillAhead())、しばらくすると全体を読んだのと同じになる (メモリも同じだけ使う)。
+    // 全体がメモリに入るなら、すべてのチャンクの枠を用意する。一度読んだチャンクは空けない。使わないチャンクは読まない (#801)。
     // 枠の中身は、1GB より上のヒープ (Pi 4 / Pi 5) に入ればそこに、なければ 1GB より下のヒープに置く
     // (platform/disk_cache_size.h の planDiskCache())。入らなければ 4MB の枠にする
     const size_t heapFree = CMemorySystem::Get()->GetHeapFreeSpace(HEAP_LOW);
     const uint64_t room = heapFree >= kHeapReserve ? heapFree - kHeapReserve : 0;
     const platform::DiskCachePlan plan = platform::planDiskCache(fileSize, room, HighHeapRoom(), kHeapModel);
     const unsigned slots = plan.slots;
+    // write_back=off で書けるイメージは、書いた内容をメモリに残す。すべてのチャンクの枠があれば、書いたチャンクも空けないので、
+    // 使うチャンクだけを読む形で残せる。枠が足りなくても全体を読めるなら、全体を読む
+    const bool keepWrites = !ro && !m_Settings.writeBack;
+    if (stream && fits && keepWrites && !plan.whole) stream = false;
     const size_t need = !stream ? (size_t)fileSize
                         : plan.high ? (size_t)platform::diskCacheTableBytes(fileSize, slots, kHeapModel)
                                     : (size_t)platform::diskCacheHeapBytes(fileSize, slots, kHeapModel);
@@ -1870,7 +1887,7 @@ int CKernel::OpenHardDiskImage(int disk, const char* name, bool cdrom, x68k::Har
                        (const char*)path, (unsigned)need, (unsigned)freeBytes);
         return 0;
     }
-    if (stream && !ro && !m_Settings.writeBack) {
+    if (stream && keepWrites && !plan.whole) {
         // 書いた内容をメモリに残しておけないので、書き込み禁止にする
         ro = true;
         why = "write-protected (write_back=off; the image is read on demand)";
@@ -1908,10 +1925,10 @@ int CKernel::OpenHardDiskImage(int disk, const char* name, bool cdrom, x68k::Har
         if (writeBack) m_DiskPath[disk] = path;
         m_pDiskWriter->sync.addHard(disk, writeBack ? image : nullptr, f, cache);
         m_InUsePath[disk] = path;
-        m_Logger.Write(FromMachine, LogNotice, "%s: %s (%u bytes; read on demand, %u KB cache%s%s; %s)", label,
+        m_Logger.Write(FromMachine, LogNotice, "%s: %s (%u bytes; read on demand, %u KB cache%s, %u-byte clusters; %s)", label,
                        (const char*)path, (unsigned)fileSize, slots * (x68k::DiskCache::CHUNK / 1024),
-                       plan.high ? " above 1 GB" : "", plan.whole ? ", the rest is read in the background" : "",
-                       cdrom ? "CD-ROM" : ro ? why : "written back to the file");
+                       plan.high ? " above 1 GB" : "", (unsigned)f->obj.fs->csize * FF_MIN_SS,
+                       cdrom ? "CD-ROM" : ro ? why : writeBack ? "written back to the file" : "writes are not saved (write_back=off)");
         return 1;
     }
     const unsigned size = (unsigned)fileSize;
@@ -2141,7 +2158,7 @@ int CKernel::changeCd(const char* name, platform::MenuText& msg) {
         m_pCdCache = nullptr;
     }
     if (m_pCdCache == nullptr) {
-        // 1GB より上のヒープに全体が入れば、すべてのチャンクの枠をそこに置く (残りは裏で読む)。入らなければ 4MB の枠
+        // 1GB より上のヒープに全体が入れば、すべてのチャンクの枠をそこに置く。入らなければ 4MB の枠
         // (1GB より下のヒープには、メニューから入れ替えるときは全体の枠を置かない。作り直すたびに減るため)。
         // 作った枠は、次の媒体にも使い回す (次の媒体のほうが大きければ、全体は入らず、使うチャンクだけを読む)
         size_t freeBytes = CMemorySystem::Get()->GetHeapFreeSpace(HEAP_LOW);
@@ -2184,9 +2201,8 @@ int CKernel::changeCd(const char* name, platform::MenuText& msg) {
     m.changeCd(m_pCdImage, toc);
     delete toc;
     platform::copyString(m_Settings.cd, sizeof m_Settings.cd, name);
-    m_Logger.Write(FromMachine, LogNotice, "%s: CD-ROM changed to %s (%u bytes; read on demand, %u KB cache%s)", label,
-                   (const char*)path, (unsigned)fileSize, m_pCdCache->slots() * (x68k::DiskCache::CHUNK / 1024),
-                   m_pCdCache->whole() ? ", the rest is read in the background" : "");
+    m_Logger.Write(FromMachine, LogNotice, "%s: CD-ROM changed to %s (%u bytes; read on demand, %u KB cache)", label,
+                   (const char*)path, (unsigned)fileSize, m_pCdCache->slots() * (x68k::DiskCache::CHUNK / 1024));
     if (prevented) {
         m_Logger.Write(FromMachine, LogNotice, "%s: the drive was locked by the X68000", label);
         platform::menuCdChangedText(msg, true, true);
@@ -2316,20 +2332,6 @@ void CKernel::SetupFastSeek(FIL* f, const char* label) {
 void CKernel::ReportDisks() {
     if (m_pDiskWriter == nullptr) return;
     CDiskFs& fs = m_pDiskWriter->fs;
-    // 裏で読んでいたイメージの全体がメモリに入ったら、1 回だけ出す (CD-ROM の媒体を入れ替えたら、読み終えたときにまた出す)
-    static const x68k::DiskCache* filled[platform::DiskChannel::MAX_DISKS];
-    for (int i = 0; i < platform::DiskChannel::MAX_DISKS; i++) {
-        const x68k::DiskCache* c = m_pDiskWriter->sync.cache(i);
-        // 頼み終えただけでなく、すべてのチャンクが読めたときに出す (読めなかったチャンクが残っていれば出さない)
-        if (c == nullptr || !c->allLoaded()) {
-            filled[i] = nullptr;
-            continue;
-        }
-        if (filled[i] == c) continue;
-        filled[i] = c;
-        m_Logger.Write(FromMachine, LogNotice, "%s: the whole image is in memory (%u KB)", kDiskNames[i],
-                       c->slots() * (x68k::DiskCache::CHUNK / 1024));
-    }
     static u64 shownReads = ~0ull, shownBytes = ~0ull;
     const u64 bytes = m_pDiskWriter->sync.bytesWritten();
     if (fs.readCount == shownReads && bytes == shownBytes) return;
@@ -2342,6 +2344,7 @@ void CKernel::ReportDisks() {
 
 // 書き戻すハードディスクのファイルを閉じる (再起動の前)
 void CKernel::CloseDiskFiles() {
+    SaveOutputVolume(); // 変えてから 3 秒たっていない音量
     for (FIL*& f : m_pDiskFile) {
         if (f == nullptr) continue;
         CloseFil(f);
@@ -2517,6 +2520,21 @@ bool CKernel::StartMachine() {
     }
     emu->setMaxSpeed(m_MaxSpeed);
     emu->setEventStream(m_EventStreamUs != 0);
+    // 6 ボタンのポートの割り当て。m_pEmulator を入れると、USB の割り込みがゲームパッドのボタンを送り始めるので、その前に決める
+    for (int port = 0; port < 2; port++) {
+        const int joy = m_Settings.joy[port];
+        const char* const map = m_Settings.joyMap[port];
+        m_SixMap[port] = platform::SixMap();
+        if (!platform::joySixButton(joy)) {
+            if (map[0] != 0)
+                m_Logger.Write(FromMachine, LogNotice, "joy%d_map: not used (joystick %d is %s)", port + 1, port + 1,
+                               platform::joyDeviceName(joy));
+        } else if (!m_SixMap[port].set(map, joy == platform::JOY_MEGADRIVE)) {
+            m_Logger.Write(FromMachine, LogWarning, "joy%d_map=%s: no such button on %s; ignored", port + 1, map,
+                           platform::joyDeviceName(joy));
+        }
+    }
+    __atomic_signal_fence(__ATOMIC_RELEASE); // 割り込みから見て、割り当てが先に決まっているように
     m_pEmulator = emu;
     // 拡張ボード (音の合成をコア 3 で始める前につなぐ)
     if (m_Settings.fpuBoard) {
@@ -2539,8 +2557,9 @@ bool CKernel::StartMachine() {
     __atomic_store_n(&m_CyberFlags, CyberFlagsOf(m_Settings), __ATOMIC_RELAXED);
     for (int port = 0; port < 2; port++) {
         if (!m_Settings.joy[port]) continue;
-        emu->machine().setJoyDevice(port, true);
-        m_Logger.Write(FromMachine, LogNotice, "joystick %d: Cyber Stick (analog mode)", port + 1);
+        emu->machine().setJoyDevice(port, (x68k::Ppi::Device)m_Settings.joy[port]);
+        m_Logger.Write(FromMachine, LogNotice, "joystick %d: %s%s", port + 1, platform::joyDeviceName(m_Settings.joy[port]),
+                       m_Settings.joy[port] == platform::JOY_CYBER ? " (analog mode)" : "");
     }
     if (m_Settings.spriteRam) {
         emu->machine().setSpriteRam(true);
@@ -2754,7 +2773,7 @@ TShutdownMode CKernel::RunMachine() {
         m_Logger.Write(FromMachine, LogWarning, "hdmi_rate: not available with hdmi_mode=; not switching the HDMI frame rate");
     SetupVsyncLock(); // コア 1 を起動する前
     // コア 0 が USB の転送で止まる間は、合成するコアが画面を写す (WithComposerPresenting())
-    m_pEmulator->setPresenter(PresentFromComposer, this);
+    m_pEmulator->setPresenter(PresentFromComposer, this, WaitFlipFromComposer);
     bool allStarted = m_Cores.Initialize();
     if (m_Cores.failFrom != 0) allStarted = false; // Initialize() が FALSE を返したのと同じに扱う
     if (!allStarted) {
@@ -2817,6 +2836,9 @@ TShutdownMode CKernel::RunMachine() {
         const auto usb = [this] {
             UpdateUsbDevices();
             ServiceUsbAudio();
+#if RASPPI == 5
+            SaveDwc2Report();
+#endif
         };
         if (m_MenuActive)
             usb();
@@ -2863,6 +2885,8 @@ TShutdownMode CKernel::RunMachine() {
         DrainNullAudio();
         ShowNextFrame();
         ExpireOsd();
+        ServiceVolumeKeys();
+        ServiceOutputVolume();
         ServiceMixer();
         ServicePadSetup();
         ServicePadOffer();
@@ -3265,7 +3289,7 @@ void CKernel::ShowLastMainFrame() {
 // fromLoop が false (ShowTakenFrame() から) なら、どちらを出すかを決めるだけで、写さない。ShowTakenFrame() はこのあと
 // 新しいフレームを写し、TS-6BGA は主ループの ShowTsFrame() が写す。ShowTakenFrame() は /screen.ppm の HTTP のタスク
 // (スタック 32KB) からも呼ばれ、renderRows() の行 (16KB) を置けないため。
-// 画面の隅の数字 (osd=on) と負荷のバー (osd_bars=on) は、X68000 の画面と同じ配置と字形で TS-6BGA の上に重ねる
+// 画面の隅の数字 (osd=on)、負荷のバー (osd_bars=on)、左下の音量の棒は、X68000 の画面と同じ配置と字形で TS-6BGA の上に重ねる
 // (TS-6BGA の VRAM とスクリーンショットの元の画像は変えない)。POST /message の字と左下のミキサーは、TS-6BGA を
 // 出している間は出ない
 void CKernel::ShowTsShared(bool fromLoop) {
@@ -3312,6 +3336,7 @@ void CKernel::ShowTsShared(bool fromLoop) {
         if (s_pTsOsd) {
             s_pTsOsd->osd.invalidate();
             s_pTsOsd->bars.invalidate();
+            s_pTsOsd->vol.invalidate();
         }
         m_TsSwitchCount++;
         break;
@@ -3342,7 +3367,10 @@ void CKernel::ShowTsShared(bool fromLoop) {
     uint32_t published, dropped;
     m_pEmulator->frameCounts(published, dropped);
     const bool newMain = m_TsMainShown != published;
-    if (!m_TsChanged && !newMain) return;
+    // 音量の棒は、X68000 のフレームが来なくても出して消す
+    const uint64_t volume = __atomic_load_n(&m_OsdVolume, __ATOMIC_RELAXED);
+    const bool volOn = platform::osdVolumeVisible(volume, CTimer::GetClockTicks64());
+    if (!m_TsChanged && !newMain && !volOn && !(s_pTsOsd && s_pTsOsd->vol.shown)) return;
     m_TsMainShown = published;
     const int sw = (int)m_TsDisplay->GetWidth(), sh = (int)m_TsDisplay->GetHeight();
     const platform::TsFit fit = platform::tsFit(sw, sh, m_TsFrame->width(), m_TsFrame->height());
@@ -3371,8 +3399,13 @@ void CKernel::ShowTsShared(bool fromLoop) {
             __atomic_load_n(&m_Settings.osdBars, __ATOMIC_RELAXED) != 0, barsValue, barsRect);
         if (osd.draw) platform::renderOsd(mem->osdImage, rect, value);
         if (bars.draw) platform::renderOsdBars(mem->barsImage, barsRect, barsValue.a);
+        const platform::OsdRect avoid[] = {mem->osd.shown ? mem->osd.rect : platform::OsdRect(),
+                                           mem->bars.shown ? mem->bars.rect : platform::OsdRect()};
+        const auto volRect = volOn ? platform::placeOsdVolume(sw, sh, fit.x, fit.y, fit.w, fit.h, avoid, 2) : platform::OsdRect();
+        const auto vol = mem->vol.update(volRect.w > 0, platform::osdVolumeValue(volume), volRect);
+        if (vol.draw) platform::renderOsdVolume(mem->volImage, volRect, platform::osdVolumeOf(volume));
         // 数字を描いた、消した、動かしたときは、TS-6BGA が変わっていなくても写し直す
-        m_TsChanged |= osd.draw || osd.erase || bars.draw || bars.erase;
+        m_TsChanged |= osd.draw || osd.erase || bars.draw || bars.erase || vol.draw || vol.erase;
     }
     if (!m_TsChanged) return;
     m_TsChanged = false;
@@ -3398,6 +3431,7 @@ void CKernel::ShowTsShared(bool fromLoop) {
             if (s_pTsOsd) {
                 overlay(s_pTsOsd->osd, s_pTsOsd->osdImage);
                 overlay(s_pTsOsd->bars, s_pTsOsd->barsImage);
+                overlay(s_pTsOsd->vol, s_pTsOsd->volImage);
             }
             platform::frame_scale_detail::storeRow<platform::DeviceStore>(dst, copied ? composed : row, n);
         }, this, nullptr, true); // 利用者が切り替えたときは、表示選択 bit が 0 でも VRAM の絵を出す
@@ -3697,7 +3731,14 @@ void CKernel::ShowTakenFrame(const Emulator::Frame* frame) {
 // 写す役を合成するコアから戻すのを待つ間 (ふつうは 1 フレーム、長くて 2 フレームを写す時間) に呼ぶ
 void CKernel::WaitComposerPresent(void* ctx) {
     CKernel* k = (CKernel*)ctx;
-    CoreSev();
+    // sev は 50us に 1 回まで。待つ間ずっと出し続けると、wfe で眠っているコア (音のコア 3 など) が眠れない (Pi 5 の hdmi_mode= で、
+    // コア 3 が 1 秒に 1200 万回起きていた。#796)。写しているコアは眠っていないので、これで遅れない
+    static u64 lastSev = 0; // 呼ぶのはコア 0 だけ
+    const u64 now = CTimer::GetClockTicks64();
+    if (single_core::ON || now - lastSev >= CLOCKHZ / 20000) {
+        lastSev = now;
+        CoreSev();
+    }
     k->DrainNullAudio();
     k->HelpArcadeCrt();
 }
@@ -3848,6 +3889,7 @@ void CKernel::SwapPaint() {
     swap(m_OsdState, o.osd);
     swap(m_BarsState, o.bars);
     swap(m_MsgState, o.msg);
+    swap(m_VolState, o.vol);
     swap(m_MixerState, o.mixer);
     swap(m_RowCache, o.rows);
     swap(m_ArcadeCrtShown, o.arcade);
@@ -4252,6 +4294,7 @@ bool CKernel::PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u
         m_OsdState.invalidate();
         m_BarsState.invalidate();
         m_MsgState.invalidate();
+        m_VolState.invalidate();
         m_MixerState.invalidate();
         m_RowCache.valid = false; // 写しを作り直す (すべての行を写す)
         // 2 枚なら、もう 1 枚を同じ大きさに変えたときは知らせない
@@ -4302,6 +4345,17 @@ bool CKernel::PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u
     const platform::OsdState::Step bars = m_BarsState.update(m_OsdState.shown && __atomic_load_n(&m_Settings.osdBars, __ATOMIC_RELAXED) != 0 &&
                                                                  !platform::mixerCovers(mixerRect, barsRect),
                                                              barsValue, barsRect);
+    // 画面の左下の音量の棒 (platform/osd_volume.h)。右下のバーと同じ描き方で、音量のホットキーを押してから 2 秒だけ出す。
+    // ミキサーと同じ場所なので、ミキサーを出している間は出さない (重ねる絵の 4 つ目の枠を、ミキサーと共用する)。
+    // 左上のメッセージが長くて棒に重なるときは、棒を出している間、メッセージを出さない
+    const uint64_t volume = __atomic_load_n(&m_OsdVolume, __ATOMIC_RELAXED);
+    platform::OsdRect volRect;
+    if (!m_MenuActive && !mixerOn && platform::osdVolumeVisible(volume, t0)) {
+        const platform::OsdRect avoid[] = {m_OsdState.shown ? m_OsdState.rect : platform::OsdRect(),
+                                           m_BarsState.shown ? m_BarsState.rect : platform::OsdRect()};
+        volRect = platform::osdMirror(
+            platform::placeOsdVolume(placeW, sh, scale.dstX, scale.dstY, picW, scale.dstH, avoid, 2), stereoHalf);
+    }
     // 画面の左上のメッセージ (POST /message)。コア 0 が新しい字形を置いていたら写し、消す時刻を過ぎたら出さない。
     // 右上の数字と同じ行に並ぶときは、数字にかからないよう右を切る。描き方は右上の数字と同じ
     // まだ 1 度も POST /message が来ていなければ (s_pMsg が nullptr)、何も出さない
@@ -4320,7 +4374,9 @@ bool CKernel::PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u
             platform::placeMessage(placeW, sh, scale.dstX, scale.dstY, picW, scale.dstH, mm->shown, ms, limitX), stereoHalf);
     }
     const platform::OsdState::Step msg =
-        m_MsgState.update(msgOn && !platform::mixerCovers(mixerRect, msgRect), m_MsgSeqLoaded, msgRect);
+        m_MsgState.update(msgOn && !platform::mixerCovers(mixerRect, msgRect) && !platform::mixerCovers(volRect, msgRect),
+                          m_MsgSeqLoaded, msgRect);
+    const platform::OsdState::Step vol = m_VolState.update(volRect.w > 0, platform::osdVolumeValue(volume), volRect);
     const platform::MixerState::Step mixer =
         m_MixerState.update(mixerOn, xm != nullptr ? xm->view : platform::MixerView(), mixerRect);
     // 消すのを先にすべて済ませてから描く (消す場所が、もう一方の新しい場所に重なることがあるため)
@@ -4346,6 +4402,10 @@ bool CKernel::PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u
         erase(msg.eraseRect);
         ForceRows(msg.eraseRect.y, msg.eraseRect.y + msg.eraseRect.h);
     }
+    if (vol.erase) {
+        erase(vol.eraseRect);
+        ForceRows(vol.eraseRect.y, vol.eraseRect.y + vol.eraseRect.h);
+    }
     if (bars.erase) {
         erase(bars.eraseRect);
         ForceRows(bars.eraseRect.y, bars.eraseRect.y + bars.eraseRect.h);
@@ -4366,20 +4426,31 @@ bool CKernel::PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u
     // 重ねる数字やメッセージを描き直したら、重なる行を写す
     if (osd.draw && osdRect.overlay) ForceRows(osdRect.y, osdRect.y + osdRect.h);
     if (msg.draw && msgRect.overlay) ForceRows(msgRect.y, msgRect.y + msgRect.h);
+    if (vol.draw && volRect.overlay) ForceRows(volRect.y, volRect.y + volRect.h);
     if (bars.draw && barsRect.overlay) ForceRows(barsRect.y, barsRect.y + barsRect.h);
     // 2 枚なら、作ってある絵はもう 1 枚に描いた中身かもしれないので、重ねるときはいつも作り直す (上のミキサーの行も同じ)
     if (osd.draw || (flip && m_OsdState.overlaid())) platform::renderOsd(s_OsdImage, osdRect, osdValue);
     if (bars.draw || (flip && m_BarsState.overlaid())) platform::renderOsdBars(s_BarsImage, barsRect, barsValue.a);
     if (msg.draw || (flip && m_MsgState.overlaid())) platform::renderMessage(mm->image, msgRect, mm->shown);
-    platform::FrameOverlay ov, ovMsg, ovBars, ovMixer;
+    if (vol.draw || (flip && m_VolState.overlaid())) platform::renderOsdVolume(s_VolImage, volRect, platform::osdVolumeOf(volume));
+    platform::FrameOverlay ov, ovMsg, ovBars, ovLeft; // ovLeft は左下 (ミキサーか音量。同時には出さない)
     if (m_MixerState.overlaid()) {
-        ovMixer.pixels = xm->image;
-        ovMixer.x = mixerRect.x;
-        ovMixer.y = mixerRect.y;
-        ovMixer.w = mixerRect.w;
-        ovMixer.h = mixerRect.h;
-        ovMixer.mirror = mixerRect.mirror;
+        ovLeft.pixels = xm->image;
+        ovLeft.x = mixerRect.x;
+        ovLeft.y = mixerRect.y;
+        ovLeft.w = mixerRect.w;
+        ovLeft.h = mixerRect.h;
+        ovLeft.mirror = mixerRect.mirror;
     }
+    if (m_VolState.overlaid()) {
+        ovLeft.pixels = s_VolImage;
+        ovLeft.x = volRect.x;
+        ovLeft.y = volRect.y;
+        ovLeft.w = volRect.w;
+        ovLeft.h = volRect.h;
+        ovLeft.mirror = volRect.mirror;
+    }
+    const bool leftOverlaid = m_MixerState.overlaid() || m_VolState.overlaid();
     if (m_OsdState.overlaid()) {
         ov.pixels = s_OsdImage;
         ov.x = osdRect.x;
@@ -4427,7 +4498,7 @@ bool CKernel::PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u
                 if (m_OsdState.overlaid()) lap.add(ov, scale);
                 if (m_MsgState.overlaid()) lap.add(ovMsg, scale);
                 if (m_BarsState.overlaid()) lap.add(ovBars, scale);
-                if (m_MixerState.overlaid()) lap.add(ovMixer, scale);
+                if (leftOverlaid) lap.add(ovLeft, scale);
                 const auto copyRows = [&](const u32* rows, int y0, int y1) {
                     platform::presentOverlayRows((const uint32_t*)rows, y0, y1, base, pitch, scale, m_ScaleLine, lap.over, lap.overlays);
                 };
@@ -4450,19 +4521,19 @@ bool CKernel::PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u
         platform::presentArcadeCrt(frame.pixels, m_pEmulator->framePitch(), base, pitch, scale, m_ArcadeCrtMap, m_ArcadeCrtShown, m_ScaleLine,
                               m_OsdState.overlaid() ? &ov : nullptr, m_RowCache.pixels != nullptr ? &m_RowCache : nullptr,
                               m_MsgState.overlaid() ? &ovMsg : nullptr, shownBezel != nullptr ? &cb : nullptr,
-                              m_BarsState.overlaid() ? &ovBars : nullptr, m_MixerState.overlaid() ? &ovMixer : nullptr,
+                              m_BarsState.overlaid() ? &ovBars : nullptr, leftOverlaid ? &ovLeft : nullptr,
                               m_pArcadeCrtPool, gpuFrame);
     else if (useMap)
         platform::presentCrt(frame.pixels, m_pEmulator->framePitch(), base, pitch, scale, m_CrtMap, m_ScaleLine, m_ScaleLine2,
                              m_OsdState.overlaid() ? &ov : nullptr, m_RowCache.pixels != nullptr ? &m_RowCache : nullptr,
                              m_MsgState.overlaid() ? &ovMsg : nullptr, shownBezel != nullptr ? &cb : nullptr,
-                             m_BarsState.overlaid() ? &ovBars : nullptr, m_MixerState.overlaid() ? &ovMixer : nullptr);
+                             m_BarsState.overlaid() ? &ovBars : nullptr, leftOverlaid ? &ovLeft : nullptr);
     else
         platform::presentScaled(frame.pixels, m_pEmulator->framePitch(), base, pitch, scale, m_ScaleLine,
                                 m_OsdState.overlaid() ? &ov : nullptr,
                                 m_RowCache.pixels != nullptr ? &m_RowCache : nullptr, scanline,
                                 m_MsgState.overlaid() ? &ovMsg : nullptr, m_BarsState.overlaid() ? &ovBars : nullptr,
-                                m_MixerState.overlaid() ? &ovMixer : nullptr);
+                                leftOverlaid ? &ovLeft : nullptr);
     // 写した行と省いた行の数 (ログ用。コア 0 が読む)
     __atomic_store_n(&m_RowsCopied, m_RowCache.copied + m_PaintOther.rows.copied, __ATOMIC_RELAXED);
     __atomic_store_n(&m_RowsSkipped, m_RowCache.skipped + m_PaintOther.rows.skipped, __ATOMIC_RELAXED);
@@ -4481,6 +4552,7 @@ bool CKernel::PaintFrame(const Emulator::Frame& frame, bool stopped, u8* dest, u
     };
     if (osd.draw) drawImage(osdRect, s_OsdImage);
     if (msg.draw) drawImage(msgRect, mm->image);
+    if (vol.draw) drawImage(volRect, s_VolImage);
     if (bars.draw) drawImage(barsRect, s_BarsImage);
     // ミキサーがすべて写した範囲の中なら、写したときに書いてあるので、もう一度は書かない (枠の絵を写していなければ)
     const bool mixerInside = shownBezel == nullptr && mixerRect.x >= scale.dstX && mixerRect.y >= scale.dstY &&
@@ -4742,6 +4814,13 @@ bool CKernel::netMessage(const char* text, unsigned n, unsigned sec) {
     return true;
 }
 
+// 画面の左下に出力先の音量 v (dB か Settings::VOLUME_OFF) の棒を短い間出す (ServiceVolumeKeys())。左上のメッセージには触らない
+void CKernel::ShowVolume(int v) {
+    m_VolExpireTicks = CTimer::GetClockTicks64() + (u64)platform::OSD_VOLUME_SEC * CLOCKHZ;
+    __atomic_store_n(&m_OsdVolume, platform::packOsdVolume(v, m_VolExpireTicks), __ATOMIC_RELAXED);
+    m_MsgRedraw = true;
+}
+
 bool CKernel::MessageShown() const {
     return s_pMsg != nullptr && s_pMsg->build.lines != 0 && (m_MsgUntil == 0 || CTimer::GetClockTicks64() < m_MsgUntil);
 }
@@ -4784,6 +4863,10 @@ void CKernel::WarnBootSector(int drive) {
 void CKernel::ServiceMessage() {
     if (m_pEmulator == nullptr || m_MenuActive || m_ComposerPresenting) return;
     bool need = m_MsgRedraw;
+    if (m_VolExpireTicks != 0 && CTimer::GetClockTicks64() >= m_VolExpireTicks) {
+        m_VolExpireTicks = 0;
+        need = true;
+    }
     if (m_MsgExpireTicks != 0 && CTimer::GetClockTicks64() >= m_MsgExpireTicks) {
         m_MsgExpireTicks = 0;
         need = true;
@@ -4816,10 +4899,11 @@ platform::AudioSource* CKernel::SoundSource() {
 #if RASPPI >= 4
     m_UsbAudio.SetSource(m_pEmulator->audioSource(), [](void* emu) { return static_cast<Emulator*>(emu)->audioFill(); },
                          [](void* emu) { return static_cast<Emulator*>(emu)->trimAudio(); }, m_pEmulator);
-    return m_UsbAudio.Base();
+    m_BaseVolume.setSource(m_UsbAudio.Base());
 #else
-    return m_pEmulator->audioSource();
+    m_BaseVolume.setSource(m_pEmulator->audioSource());
 #endif
+    return &m_BaseVolume;
 }
 
 // メニューの USB audio。切り替えるのは次の ServiceUsbAudio()
@@ -4832,12 +4916,13 @@ void CKernel::usbAudioChanged(int on) {
 void CKernel::ServiceUsbAudio() {
 #if RASPPI >= 4
     if (m_pSound == nullptr && !m_NullAudio) return; // 音を作っていない
-    m_UsbAudio.Service(m_Logger, m_Settings.usbAudio != 0);
+    m_UsbAudio.Service(m_Logger, m_Settings.usbAudio != 0, m_OutputVolume);
 #endif
 }
 
 // 音のデバイスを用意して動かす (コア 1 を動かす前に、Machine の音の出力を有効にする)
 void CKernel::StartSound() {
+    LoadOutputVolume();
 #ifdef PIX68K_QEMU
     const char* def = "off";
 #else
@@ -4866,6 +4951,7 @@ void CKernel::StartSound() {
         // 試験用: 音のデバイスを使わず、コア 0 が実時間に合わせて音を取り出して捨てる (DrainNullAudio())。
         // QEMU には音のデバイスがないので、音を作る経路 (コア 3 か、コア 1) をこれで動かす
         discard();
+        m_BaseVolumeKey = "null";
         m_Logger.Write(FromMachine, LogNotice, "sound: null (discarded), %u Hz", pix68k_sound::RATE);
         return;
     }
@@ -4881,7 +4967,10 @@ void CKernel::StartSound() {
     // リングバッファのたまり具合の最小値の目標は、ふつう 20ms (音のデバイスは 11-16ms ずつ取り出す)
     m_pEmulator->enableSound(pix68k_sound::RATE, pix68k_sound::RATE * bufferMs / 1000);
     pix68k_dma_refill_reset();
+    m_BaseVolumeKey = strcmp(mode, "hdmi") == 0 ? "hdmi" : strcmp(mode, "pwm") == 0 ? "pwm" : "i2s";
+    m_BaseVolume.jump(platform::volumeGain16(m_OutputVolume.levelOf(m_BaseVolumeKey, false) * 256)); // はじめの音から
     if (!dev->Start()) {
+        m_BaseVolumeKey = "";
         m_Logger.Write(FromMachine, LogWarning, "sound: cannot start %s output; %s", mode,
                        m_Settings.usbAudio != 0 ? "usb only" : "sound off");
         delete dev;
@@ -6267,6 +6356,11 @@ void CKernel::LogVsync() {
 // (platform/key_merge.h)。ErrorRollOver などを含むレポートは無視する (そのキーボードの前の状態のまま)
 void CKernel::KeyReport(int slot, unsigned char modifiers, const unsigned char rawKeys[6]) {
     if (slot < 0 || slot >= MaxKeyboards) return;
+    // 音量のキー。ZUIKI のキーボード (keyboard= で種類を変えていても) では X68000 のキー (kZuikiMap) なので使わない。
+    // ほかの種類では、X68000 のどのキーにもならない
+    uint8_t volume;
+    if (!m_KbdZuiki[slot] && m_KeyRemap[slot].layout() != platform::KeyLayout::ZUIKI && platform::keyboardVolumeKeys(rawKeys, volume))
+        m_VolumeKeys.set(slot, volume);
     unsigned char mods, keys[platform::KeyRemap::MAX_OUT];
     const int n = m_KeyRemap[slot].applyAll(modifiers, rawKeys, mods, keys);
     if (!m_KeyMerge.set(slot, mods, keys, n)) return;
@@ -6289,6 +6383,9 @@ void CKernel::DispatchKeys() {
 void CKernel::ReleaseMouse() {
     Emulator* emu = m_pEmulator;
     for (platform::TouchMouse& t : m_TouchMouse) t.release();
+#if RASPPI == 5
+    m_PtpMouse.release();
+#endif
     m_TouchPacer.clear();
     m_MouseButtons.clear();
     m_Mouse.releaseAll([emu](int x, int y, uint8_t b) { return emu->mouseEvent(x, y, b); });
@@ -6487,11 +6584,13 @@ void CKernel::ResendKeys() {
 // ゲームパッドのジョイスティックのビットが、コア 1 に送ったものと違えば送る
 // (USB の割り込みか、割り込みを止めたコア 0 から呼ぶ)
 void CKernel::SendGamePad(int slot) {
-    // 下位 8 ビットがジョイスティックのビット、その上が連射にするトリガ
-    const int want = m_PadWant[slot] | (m_PadTurbo[slot] & m_PadWant[slot]) << 8;
+    const int want = PadWanted(slot);
     if (m_PadSent[slot] == want) return;
-    if (m_pEmulator->joystickEvent(slot, m_PadWant[slot], (u8)(want >> 8))) m_PadSent[slot] = want;
+    if (m_pEmulator->joystickEvent(slot, m_PadWant[slot], (u16)(want >> 16))) m_PadSent[slot] = want;
 }
+
+// 送りたい状態 (m_PadSent と比べる)。下位 16 ビットがジョイスティックのビット、その上が連射にするトリガ
+int CKernel::PadWanted(int slot) const { return m_PadWant[slot] | (m_PadTurbo[slot] & m_PadWant[slot]) << 16; }
 
 // ゲームパッドの Start + Select を押したとき (コア 0 の主ループ)。設定メニューの Reset と同じく、X68000 を止めて
 // ディスクを書いてからリセットし (resetMachine())、動かし直す。止まらなければリセットしない
@@ -6522,7 +6621,7 @@ void CKernel::ResetFromGamePad() {
 
 bool CKernel::InputPending() const {
     for (int s = 0; s < 2; s++)
-        if (m_PadSent[s] != (m_PadWant[s] | (m_PadTurbo[s] & m_PadWant[s]) << 8)) return true;
+        if (m_PadSent[s] != PadWanted(s)) return true;
     return m_Mouse.pending() || TouchMouseReady(); // タッチパッドの続きは、前の分がパケットになってから送る
 }
 

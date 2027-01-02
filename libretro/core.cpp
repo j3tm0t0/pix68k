@@ -33,6 +33,10 @@ retro_audio_sample_batch_t audioBatchCallback = nullptr;
 retro_input_poll_t pollCallback = nullptr;
 retro_input_state_t inputCallback = nullptr;
 unsigned controllers[2] = {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_JOYPAD};
+// 6 ボタンのコントローラー (docs/six-button-pad.md)。フロントエンドの Device Type で選ぶ
+constexpr unsigned DEVICE_CAPCOM = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0);
+constexpr unsigned DEVICE_MEGADRIVE = RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 1);
+x68k::Ppi::Device joyDevices[2] = {x68k::Ppi::DIGITAL, x68k::Ppi::DIGITAL};
 constexpr int rate = 48000;
 #if defined(__vita__) && defined(PIX68K_VITA_GPU_LAYERS)
 std::atomic<bool> gpuFrontendReady{false};
@@ -238,7 +242,7 @@ struct Session : x68k::LineListener {
         }
         if ((pendingEject[0] || pendingEject[1]) && (requested || flushFrames == 0) && flushMedia()) {
             for (unsigned d = 0; d < 2; d++) if (pendingEject[d]) {
-                machine->ejectDisk((int)d, true); // ソフトウェアが指示した取り出し: FDD の割り込みを立てる
+                machine->ejectDisk((int)d, true); // ソフトウェアが指示した取り出し: 割り込みは指示のときに立っているので、ここでは立たない
                 ejected[d] = true;
                 pendingEject[d] = false;
             }
@@ -294,8 +298,9 @@ struct Session : x68k::LineListener {
                 if (usage && inputCallback(0, RETRO_DEVICE_KEYBOARD, 0, key)) down[usage] = true;
             }
         }
+        // ポート 1 が 6 ボタンのコントローラーなら、L / R / SELECT もゲームのボタンなので、キーボードとマウスの代わりには使わない
         auto pad = [](unsigned id) {
-            return inputCallback && controllers[0] == RETRO_DEVICE_JOYPAD &&
+            return inputCallback && controllers[0] == RETRO_DEVICE_JOYPAD && joyDevices[0] == x68k::Ppi::DIGITAL &&
                    inputCallback(0, RETRO_DEVICE_JOYPAD, 0, id);
         };
         const bool keyboardMode = std::strcmp(option("pix68k_pad_keyboard", padDefault), "enabled") == 0 &&
@@ -317,12 +322,18 @@ struct Session : x68k::LineListener {
         using Sink = platform::InputSink;
         const unsigned ids[] = {RETRO_DEVICE_ID_JOYPAD_UP, RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_LEFT,
                                 RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_B, RETRO_DEVICE_ID_JOYPAD_A};
+        // 6 ボタンのコントローラーは位置のとおり (InputSink::JOY_* の順)
+        const unsigned sixIds[] = {RETRO_DEVICE_ID_JOYPAD_UP, RETRO_DEVICE_ID_JOYPAD_DOWN, RETRO_DEVICE_ID_JOYPAD_LEFT,
+                                   RETRO_DEVICE_ID_JOYPAD_RIGHT, RETRO_DEVICE_ID_JOYPAD_A, RETRO_DEVICE_ID_JOYPAD_B,
+                                   RETRO_DEVICE_ID_JOYPAD_X, RETRO_DEVICE_ID_JOYPAD_Y, RETRO_DEVICE_ID_JOYPAD_L,
+                                   RETRO_DEVICE_ID_JOYPAD_R, RETRO_DEVICE_ID_JOYPAD_START, RETRO_DEVICE_ID_JOYPAD_SELECT};
         for (unsigned port = 0; port < 2; port++) {
-            uint8_t bits = 0;
+            uint16_t bits = 0;
             if (controllers[port] == RETRO_DEVICE_JOYPAD && inputCallback) {
-                for (unsigned i = 0; i < 6; i++)
-                    if (!(port == 0 && keyboardMode) && inputCallback(port, RETRO_DEVICE_JOYPAD, 0, ids[i]))
-                        bits |= (uint8_t)(1u << i);
+                const bool six = joyDevices[port] != x68k::Ppi::DIGITAL;
+                for (unsigned i = 0; i < (six ? 12u : 6u); i++)
+                    if (!(port == 0 && keyboardMode) && inputCallback(port, RETRO_DEVICE_JOYPAD, 0, six ? sixIds[i] : ids[i]))
+                        bits |= (uint16_t)(1u << i);
             }
             machine->input().onJoystick(port, bits);
         }
@@ -503,8 +514,9 @@ void retro_set_environment(retro_environment_t cb) {
         {nullptr, nullptr}
     };
     environment(RETRO_ENVIRONMENT_SET_VARIABLES, const_cast<retro_variable*>(variables));
-    static const retro_controller_description types[] = {{"X68000 joystick", RETRO_DEVICE_JOYPAD}};
-    static const retro_controller_info ports[] = {{types, 1}, {types, 1}, {nullptr, 0}};
+    static const retro_controller_description types[] = {
+        {"X68000 joystick", RETRO_DEVICE_JOYPAD}, {"Capcom 6-button", DEVICE_CAPCOM}, {"Mega Drive 6-button", DEVICE_MEGADRIVE}};
+    static const retro_controller_info ports[] = {{types, 3}, {types, 3}, {nullptr, 0}};
     environment(RETRO_ENVIRONMENT_SET_CONTROLLER_INFO, const_cast<retro_controller_info*>(ports));
 }
 void retro_set_video_refresh(retro_video_refresh_t cb) { videoCallback = cb; }
@@ -520,6 +532,7 @@ void retro_init() {
         if (environment(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &logging)) logger = logging.log;
     }
     controllers[0] = controllers[1] = RETRO_DEVICE_JOYPAD;
+    joyDevices[0] = joyDevices[1] = x68k::Ppi::DIGITAL;
     registerDisks();
 }
 void retro_deinit() {
@@ -540,7 +553,13 @@ void retro_get_system_av_info(retro_system_av_info* info) {
     else defaultAv(info);
 }
 void retro_set_controller_port_device(unsigned port, unsigned device) {
-    if (port < 2) controllers[port] = device & RETRO_DEVICE_MASK;
+    if (port >= 2) return;
+    controllers[port] = device & RETRO_DEVICE_MASK;
+    const x68k::Ppi::Device joy = device == DEVICE_CAPCOM ? x68k::Ppi::CAPCOM
+                                  : device == DEVICE_MEGADRIVE ? x68k::Ppi::MEGADRIVE : x68k::Ppi::DIGITAL;
+    if (joy == joyDevices[port]) return;
+    joyDevices[port] = joy; // ゲームを読む前に呼ばれたら、retro_load_game() がつなぐ
+    if (session) session->machine->setJoyDevice((int)port, joy);
 }
 void retro_reset() { if (session) session->reset(); }
 void retro_run() {
@@ -673,6 +692,7 @@ bool retro_load_game(const retro_game_info* game) {
     next->machine->setLineListener(next.get());
     next->machine->sound().setOutputRate(rate);
     next->machine->setTime(std::strcmp(option("pix68k_rtc", "host"), "fixed") == 0 ? 1700000000 : localSeconds());
+    for (int i = 0; i < 2; i++) next->machine->setJoyDevice(i, joyDevices[i]);
     next->machine->powerOn();
     next->av = next->currentAv();
 #if defined(__vita__) && defined(PIX68K_VITA_GPU_LAYERS)

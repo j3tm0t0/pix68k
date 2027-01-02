@@ -47,8 +47,9 @@ Socket connectTo(unsigned port) {
 }
 
 // carrier() が want になるまで待つ (X68000 の側は周辺機器を進めるたびに carrier() を呼ぶ)
+// 待つのは失敗したときだけなので、混んだ機械でも落ちないよう長めにする
 bool waitCarrier(x68k::SerialLink* l, bool want) {
-    const auto end = Clock::now() + std::chrono::seconds(5);
+    const auto end = Clock::now() + std::chrono::seconds(30);
     while (Clock::now() < end) {
         if (l->carrier() == want) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -56,11 +57,11 @@ bool waitCarrier(x68k::SerialLink* l, bool want) {
     return false;
 }
 
-// n バイト受け取るか、届かなくなって 2 秒たつまで読む (負荷の高い機械でも落ちないよう長めにする)
+// n バイト受け取るか、届かなくなって 20 秒たつまで読む (負荷の高い機械でも落ちないよう長めにする)
 std::string readFor(x68k::SerialLink* l, size_t n) {
     std::string got;
     auto last = Clock::now();
-    while (got.size() < n && Clock::now() - last < std::chrono::seconds(2)) {
+    while (got.size() < n && Clock::now() - last < std::chrono::seconds(20)) {
         l->carrier();
         const int b = l->receive();
         if (b < 0) {

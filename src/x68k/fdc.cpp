@@ -69,7 +69,9 @@ void Fdc::insert(int drive, FloppyImage* image, bool notify) {
     const bool loaded = image && image->loaded();
     swapLines_[drive] = (notify && loaded) ? SWAP_LINES : 0;
     inserted_[drive] = loaded && swapLines_[drive] == 0;
-    ejectReq_ &= (uint8_t)~(1 << drive); // 前のディスクへの排出の指示は、新しいディスクには効かない
+    // 前のディスクへの排出の指示は、新しいディスクには効かない
+    ejectReq_ &= (uint8_t)~(1 << drive);
+    softEjected_ &= (uint8_t)~(1 << drive);
 }
 
 void Fdc::eject(int drive, bool notify) {
@@ -82,6 +84,15 @@ void Fdc::eject(int drive, bool notify) {
     drive_[drive] = nullptr;
     inserted_[drive] = false;
     swapLines_[drive] = 0;
+    ejectReq_ &= (uint8_t)~(1 << drive);
+    softEjected_ &= (uint8_t)~(1 << drive);
+}
+
+void Fdc::reinsertEjected() {
+    for (int d = 0; d < DRIVES; d++)
+        if (softEjected(d)) inserted_[d] = drive_[d] && drive_[d]->loaded();
+    softEjected_ = 0;
+    ejectReq_ = 0; // 環境がまだ受け取っていない指示も、なかったことにする
 }
 
 unsigned Fdc::swapMask() const {
@@ -199,16 +210,31 @@ void Fdc::write(uint32_t offset, uint8_t v) {
         break;
     case 0x5: {
         // ドライブ制御: bit0-3 ドライブの選択、bit5 排出、bit6 排出禁止、bit7 LED 点滅。
-        // 選択のビットが 1 → 0 になったとき、そのドライブに対して実行される
+        // 選択のビットが 1 → 0 になったとき、そのドライブに対して実行される (Inside X68000 の PDF 396 ページ。
+        // bit6 はイジェクトボタンを無効にするだけなので、bit5 の排出は止めない)。
+        // 排出すると、状態の bit7 が 0 になり、出し入れの割り込みが立つ (PDF 395 ページ)。実機では排出に時間がかかるが、
+        // その時間は分からないので、すぐに出たことにする。ドライブの状態を見続けて、出るのを待つソフトがある (#818)。
+        // イメージ (drive_) は指したままにし、環境が外すか (takeEjectRequest())、入れ直すまで、ないものとして扱う。
+        // 入れ替えたディスクがまだ入っていないように見えている間 (swapLines_) の指示は、空のドライブへの指示と同じで無視する
+        bool ejected = false;
         for (int d = 0; d < 4; d++) {
             if ((driveCtrl_ >> d) & 1 && !((v >> d) & 1)) {
-                if ((driveCtrl_ & 0x20) && inserted_[d]) ejectReq_ |= (uint8_t)(1 << d);
+                if ((driveCtrl_ & 0x20) && inserted_[d]) {
+                    if (d == us()) {
+                        sector_ = nullptr;
+                        abortForMediaChange();
+                    }
+                    ejectReq_ |= (uint8_t)(1 << d);
+                    softEjected_ |= (uint8_t)(1 << d);
+                    inserted_[d] = false;
+                    ejected = true;
+                }
                 if (driveCtrl_ & 0x40) ejectMask_ |= (uint8_t)(1 << d);
                 else ejectMask_ &= (uint8_t)~(1 << d);
             }
         }
         driveCtrl_ = v;
-        fddIrq_ = false;
+        fddIrq_ = ejected;
         break;
     }
     case 0x7:

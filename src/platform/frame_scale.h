@@ -294,7 +294,7 @@ struct OverlaySpan {
     int x0, x1;
     int shift; // 絵の左端が img->x からいくつ右か (0 か img->mirror)
 };
-static constexpr int MAX_OVERLAYS = 4; // presentScaled() と presentCrt() に渡せる重ねる絵の数 (右上の数字、左上のメッセージ、右下のバー、左下のミキサー)
+static constexpr int MAX_OVERLAYS = 4; // presentScaled() と presentCrt() に渡せる重ねる絵の数 (右上の数字、左上のメッセージ、右下のバー、左下のミキサーか音量)
 static constexpr int MAX_SPANS = MAX_OVERLAYS * 2; // 重ねる範囲の数 (mirror のある絵は 2 つ)
 // ovs の n 個 (MAX_OVERLAYS まで。nullptr は飛ばす) のうち、写す範囲に横に重なるものを out (MAX_SPANS 個) に入れ、
 // 左にあるものを先に並べる。mirror のある絵は、x + mirror の位置のものも入れる。入れた数を返す

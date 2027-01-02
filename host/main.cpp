@@ -54,7 +54,10 @@
 //   --mercury-rhythm DIR  YMF288 のリズム音源の音 (2608_BD.WAV など 6 つの WAV。platform/opn_rhythm.h) を置いたディレクトリ。
 //                    指定しなければ ROM のディレクトリから探す。なければリズムは鳴らない
 //   --joy1 D / --joy2 D  ジョイスティックのポート 1 / 2 につなぐもの (設定ファイルの joy1= / joy2=)。digital (既定) はふつうの
-//                    ジョイスティック、cyber はサイバースティックのアナログモード (ゲームコントローラの右スティックと、スロットルに左スティックの上下とタッチパッド)
+//                    ジョイスティック、cyber はサイバースティックのアナログモード (ゲームコントローラの右スティックと、スロットルに左スティックの上下とタッチパッド)、
+//                    capcom はカプコンの 6 ボタンのコントローラー、megadrive はメガドライブの 6 ボタンのパッド (docs/six-button-pad.md)
+//   --joy1-map M / --joy2-map M  capcom か megadrive にしたポートで、ゲームパッドの位置ごとに送るボタン
+//                    (設定ファイルの joy1_map= / joy2_map=。「right:b down:c left:a up:b*」のように書く。docs/six-button-pad.md)
 //   --cyber-swap     サイバースティックにしたポートで、左スティックをスティック、右スティックの上下をスロットルにする
 //                    (設定ファイルの cyber_swap=on。既定は右スティックがスティック)
 //   --cyber-invert-y サイバースティックにしたポートで、スティックの上下を反転する (設定ファイルの cyber_invert_y=on)
@@ -143,6 +146,8 @@
 //                    2hd0-2hd3、rom$XXXXXX、ram$XXXXXX。既定 keep は変えない)。SRAM のファイルにも保存される
 //                    (設定ファイルの sram_boot=)
 //   --joy-keys       カーソルキーと Z / X をジョイスティック 1 (上下左右とトリガ A / B) にする。
+//   --joy-menu-ok circle|cross  ソニーのゲームパッドの、設定メニューの決定のボタン (設定ファイルの joy_menu_ok=。
+//                    既定は circle (○)。ゲームのトリガは変わらない)
 //                    これらのキーは X68000 のキーボードには送らない (既定では送る)
 //   --config FILE    設定ファイル (ベアメタル版の pix68k.cfg と同じ形式と項目。platform/settings.h)。
 //                    コマンドラインのほうが優先する。ファイル名の値は、/ で始まらなければ設定ファイルのディレクトリから。
@@ -151,6 +156,7 @@
 //                    (ネットワーク、画面の出し方など) に重ねて読む (platform/boot_profile.h。ベアメタル版の起動時の
 //                    メニューで選ぶのと同じ)。autotype= があれば --type / --type-after (autotype_wait= 秒を 55 フレーム / 秒で
 //                    数える) にする。メニューの「Save settings」は、共通の項目を --config に、そのほかを pix68k-NAME.cfg に書く
+//                    (「Save as new」なら、新しい pix68k-NAME.cfg を作って切り替える。--profile がなくても選べる)
 //                    組み合わせはメニューの「Boot profile」でも切り替えられる
 //   --image-dir DIR  メニューでディスクのイメージを選ぶディレクトリ (既定は --config のディレクトリ、
 //                    なければ ~/.cache/pix68k/disk)
@@ -160,7 +166,7 @@
 //                    2 回に 1 つずつ押して離す。shift+ か alt+ を前に付けると、左 Shift か左 Alt を押しながら押す (例 shift+f12)。
 //                    メニューを開いている間も数える
 //   --pad-press LIST 試験用。仮想のゲームパッドをつなぎ、LIST (コンマで区切った 回:ボタン) のとおりに押す。その回から、書いた
-//                    ボタンだけを押したままにする (ボタンは back start a up down を + でつなぐ。- は全部離す。例 200:back,240:back+start,250:-)
+//                    ボタンだけを押したままにする (ボタンは back start a b x y l r up down left right を + でつなぐ。- は全部離す。例 200:back,240:back+start,250:-)
 // 設定メニュー: F12 (か Scroll Lock、Application) で開く (platform/menu.h)。開いている間は X68000 を止める。
 // 音を鳴らしたまま変えるミキサー (#364): Shift + F12 (か Scroll Lock、Application) で開く / 閉じる (platform/mixer.h)。
 // X68000 は止めないが、開いている間、キー、マウス、ゲームコントローラは X68000 に送らない。
@@ -382,7 +388,7 @@ public:
     void setVideo(int scale, int filter, int glow) {
         scale_ = scale;
         arcadeGlow_ = glow;
-        arcadeCrt_ = platform::kArcadeCrtOnHost && (filter & platform::CRT_ARCADE) != 0;
+        arcadeCrt_ = platform::arcadeCrtOnHost() && (filter & platform::CRT_ARCADE) != 0;
         crt_ = arcadeCrt_ ? 0 : filter & platform::CRT_EFFECT_BITS; // arcade_crt とほかの効果は一緒に掛けない
     }
     // 拡大と縮小の補間の仕方 (scale_up= と scale_down= の platform::Resample)。次の present() から使う
@@ -1009,7 +1015,7 @@ public:
                 for (int i = 0; i < 2; i++)
                     if (pads_[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) == e.cbutton.which &&
                         e.cbutton.button < 32 && !cyberUsb_[i])
-                        padTap_[i] |= 1u << e.cbutton.button;
+                        padTap_[i] |= 1u << e.cbutton.button, padOrder_[i].down(1u << e.cbutton.button);
                 touchButton(e.cbutton);
                 updateJoysticks();
                 break;
@@ -1046,6 +1052,10 @@ public:
                 updateJoysticks();
                 break;
             case SDL_CONTROLLERBUTTONUP:
+                for (int i = 0; i < 2; i++)
+                    if (pads_[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads_[i])) == e.cbutton.which &&
+                        e.cbutton.button < 32)
+                        padOrder_[i].up(1u << e.cbutton.button);
                 touchButton(e.cbutton);
                 updateJoysticks();
                 break;
@@ -1165,11 +1175,18 @@ public:
     }
 
     // 最後にメニューを操作した機器 (操作の案内に使う)
-    platform::MenuGuide guide() const { return guide_; }
+    platform::MenuGuide guide() const {
+        if (guide_ == platform::MENU_GUIDE_PAD_SONY && joyMenuOk_ && *joyMenuOk_) return platform::MENU_GUIDE_PAD_SONY_CROSS;
+        return guide_;
+    }
     // メニューかミキサーを閉じたあとに呼ぶ (ゲームコントローラの今の状態を X68000 に送り直す)
     void refresh() { updateJoysticks(); }
+    // ステートを読んだあとに、ジョイスティックのいまのボタンを入れ直す
+    void resendJoysticks() { platform::resendJoysticks(sink_, joy_); }
     // サイバースティックにしたポート (joy1= / joy2= が cyber)
     void setCyber(int port, bool on) { cyber_[port & 1] = on; }
+    // 6 ボタンのコントローラーにしたポート (joy1= / joy2= が capcom か megadrive)
+    void setSixButton(int port, bool on, const platform::SixMap& map) { six_[port & 1] = on, sixMap_[port & 1] = map; }
     void setCyberDebug(bool on) { cyberDebug_ = on; }
     // X68000 のフレームごとに呼ぶ。連射のボタンを押していれば、押す / 離すの切り替わりで X68000 に渡し直す
     void tickCyber(unsigned long frame) {
@@ -1209,6 +1226,9 @@ public:
     void setCyberFlags(unsigned flags) { cyberFlags_ = flags; } // platform::CyberFlag (cyber_swap= / cyber_invert_y=)
     // cursor_numpad= の値。設定メニューが書き換えたら次のキーから反映するよう、キーを送るたびに読む
     void setCursorNumpad(const bool* on) { cursorNumpadOn_ = on; }
+    // joy_menu_ok=cross: ソニーのゲームパッドのメニューで、× を決定、○ を戻るにする
+    // 設定メニューが書き換えたら、次の操作から反映するよう、使うたびに読む
+    void setJoyMenuOk(const int* cross) { joyMenuOk_ = cross; }
     void setCyberUsbDeadzone(int percent) { cyberUsbDeadzone_ = percent; } // cyber_usb_deadzone=
     // ゲームコントローラの Start + Select (Back) を押したときに呼ぶもの (X68000 のリセット)
     void setPadReset(std::function<void()> onReset) { onPadReset_ = onReset; }
@@ -1391,6 +1411,10 @@ private:
                                                             SDL_GameControllerGetProduct(pads_[i]));
             cyberUsbLast_[i] = platform::CyberUsbReport();
             cyberUsbTap_[i] = cyberUsbPending_[i] = 0;
+            uint32_t held = 0;
+            for (int b = 0; pads_[i] && b < SDL_CONTROLLER_BUTTON_MAX && b < 32; b++)
+                if (SDL_GameControllerGetButton(pads_[i], (SDL_GameControllerButton)b)) held |= 1u << b;
+            padOrder_[i].reset(held);
             padInput_.reset(i);
             if (pads_[i]) printf("joystick %d: %s\n", i + 1, SDL_GameControllerName(pads_[i]));
             updateJoysticks();
@@ -1411,6 +1435,7 @@ private:
             touchPacer_.disconnect(i);
             pumpTouchMouse();
             cyberCenter_[i].forget();
+            padOrder_[i].reset();
             padInput_.reset(i);
             printf("joystick %d removed\n", i + 1);
         }
@@ -1468,6 +1493,29 @@ private:
 #endif
         (void)p;
         return sony;
+    }
+
+    // 6 ボタンのコントローラーにしたポートに送るボタン (platform::sixButtonBits() の入力)。bits は padBits() の値 (方向だけ使う)。
+    // Start と Back も、短い押下を 1 フレームは送る (組み合わせの判定との違いは platform::sixStartSelect() がそろえる)
+    // tapOnly なら、いま押しているかは見ず、tap のボタンだけにする
+    static platform::GamePadInput padSix(SDL_GameController* p, uint32_t tap, uint8_t bits, bool tapOnly = false) {
+        using namespace platform::pad_bit;
+        platform::GamePadInput in;
+        in.known = true;
+        in.eastA = padNintendo(p);
+        const struct {
+            SDL_GameControllerButton sdl;
+            uint32_t bit;
+        } kMap[] = {{SDL_CONTROLLER_BUTTON_A, A}, {SDL_CONTROLLER_BUTTON_B, B}, {padTop(p), Y}, {padLeft(p), X},
+                    {SDL_CONTROLLER_BUTTON_LEFTSHOULDER, LB}, {SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, RB},
+                    {SDL_CONTROLLER_BUTTON_START, START}, {SDL_CONTROLLER_BUTTON_BACK, SELECT}};
+        for (const auto& m : kMap)
+            if (tapOnly ? (tap >> (unsigned)m.sdl & 1) != 0 : padPressed(p, tap, m.sdl)) in.buttons |= m.bit;
+        if (bits & Sink::JOY_UP) in.buttons |= UP;
+        if (bits & Sink::JOY_DOWN) in.buttons |= DOWN;
+        if (bits & Sink::JOY_LEFT) in.buttons |= LEFT;
+        if (bits & Sink::JOY_RIGHT) in.buttons |= RIGHT;
+        return in;
     }
 
     static uint8_t padBits(SDL_GameController* p, uint32_t tap, uint8_t* turbo = nullptr) {
@@ -1586,25 +1634,47 @@ private:
     void updateJoysticks() {
         const bool wasOpen = inputToMenu();
         platform::PadPairInput::Pad in[2];
+        platform::GamePadInput press[2], before[2]; // いま届いた「押した」イベントのボタンと、その直前に押していたボタン
         for (int i = 0; i < 2; i++) {
+            uint32_t down = 0, held = 0;
+            if (padOrder_[i].take(down, held) && pads_[i]) {
+                press[i] = padSix(pads_[i], down, 0, true);
+                before[i] = padSix(pads_[i], held, 0, true);
+            }
             in[i].present = pads_[i] != nullptr;
             in[i].buttons = padButtons(pads_[i], padTap_[i]);
             // Back を押している間は、方向もいま押しているかだけを見る (Back + 上でメニューを開く判定に、前に短く押した
             // 上が残らないように)
             const bool back = pads_[i] && SDL_GameControllerGetButton(pads_[i], SDL_CONTROLLER_BUTTON_BACK);
-            in[i].bits = padBits(pads_[i], back ? 0 : padTap_[i], &joyTurbo_[i]);
+            uint8_t turbo = 0;
+            in[i].bits = padBits(pads_[i], back ? 0 : padTap_[i], &turbo);
+            joyTurbo_[i] = turbo;
+            in[i].sixPort = six_[i];
+            // ゲームに送る方向には、Back を押している間の短い押下も入れる (Back もゲームのボタンなので)
+            if (six_[i] && pads_[i])
+                in[i].six = platform::sixButtonBits(padSix(pads_[i], padTap_[i], padBits(pads_[i], padTap_[i])));
+            if (joyMenuOk_ && *joyMenuOk_ && pads_[i] && !cyberUsb_[i] && padSony(pads_[i])) {
+                // SDL の B は右のボタン (○)、A は下のボタン (×)
+                in[i].crossOk = true;
+                in[i].circle = padPressed(pads_[i], padTap_[i], SDL_CONTROLLER_BUTTON_B);
+                in[i].cross = padPressed(pads_[i], padTap_[i], SDL_CONTROLLER_BUTTON_A);
+            }
             // USB の CYBER STICK は、ベアメタル版と同じ割り当て (platform::cyberUsbPadInput()。スティックの遊びが広い)
             // (メニューを開く SELECT とリセットの START + SELECT も、同じ割り当てのボタンで決める)
             if (cyberUsb_[i]) {
                 const platform::GamePadInput pin = platform::cyberUsbPadInput(cyberUsbState(i));
                 in[i].bits = platform::joystickBits(pin);
                 in[i].buttons = pin.buttons;
+                in[i].six = platform::sixButtonBits(pin);
                 joyTurbo_[i] = 0;
             }
         }
         const platform::PadPairInput::Result r = padInput_.update(in, wasOpen, inputClockMs());
         for (int i = 0; i < 2; i++) {
             if (r.combo[i] == platform::PadResetCombo::NONE) continue;
+            // 組み合わせに使った Start と Back は、短い押下としても残さない。残すと、離したあともフレームが終わるまで押したことになり、
+            // 押し直しがゲームに届かない (PadMenuInput::comboPressed())
+            if (six_[i]) padTap_[i] &= ~(1u << SDL_CONTROLLER_BUTTON_START | 1u << SDL_CONTROLLER_BUTTON_BACK);
             char text[96];
             platform::MenuText t(text, sizeof text);
             padInput_.describe(i, r.combo[i], t);
@@ -1622,12 +1692,24 @@ private:
             padLastKey_ = r.events[e];
         }
         for (int i = 0; i < 2; i++) {
-            uint8_t v = r.joy[i];
+            uint16_t v = r.joy[i];
+            // 連射のボタンを離して押し直すのが 1 回の poll() に収まると、いまの状態ではずっと押していたように見えるので、
+            // 押したイベントで「押す」から始め直す (ベアメタル版の Emulator::joyTurboPressed_ と同じ)
+            // (digital では、padSix() の上と左のボタンのビットが、そのまま連射のトリガになる)
+            static_assert(platform::pad_bit::Y == platform::JOY_TURBO_A_BUTTON && platform::pad_bit::X == platform::JOY_TURBO_B_BUTTON,
+                          "padSix() と joystickTurboBits() のビットが違う");
+            uint16_t again = platform::joystickTurboBits(press[i]);
+            if (six_[i]) { // 6 ボタンのポートの連射は joy1_map= / joy2_map= で決める
+                // メニューを閉じたあとの抑えなどで、押していても X68000 に送っていない位置は、押していなかったことにする
+                const uint16_t unsent = (uint16_t)(in[i].six & ~v);
+                again = sixMap_[i].again(platform::sixButtonBits(press[i]), (uint16_t)(platform::sixButtonBits(before[i]) & ~unsent));
+                v = sixMap_[i].apply(v, joyTurbo_[i]);
+            }
             // 連射のトリガ: 2 フレーム押して 2 フレーム離す (キーボードで同じトリガを押していれば、押したまま)
             joyTurbo_[i] &= v;
-            if (i == 0 && !wasOpen) joyTurbo_[i] &= (uint8_t)~keyJoy_;
+            if (i == 0 && !wasOpen) joyTurbo_[i] &= (uint16_t)~keyJoy_;
             // 押したフレームから「押す」で始める
-            v = (uint8_t)((v & ~joyTurbo_[i]) | joyPhase_[i].on(joyTurbo_[i], cyberFrame_));
+            v = (uint16_t)((v & ~joyTurbo_[i]) | joyPhase_[i].on(joyTurbo_[i], cyberFrame_, again));
             if (i == 0 && !wasOpen) v |= keyJoy_;
             if (v != joy_[i]) {
                 joy_[i] = v;
@@ -1793,13 +1875,16 @@ private:
     platform::MenuGuide guide_ = platform::MENU_GUIDE_KEYBOARD; // 最後にメニューを操作した機器
     platform::MenuKeyRepeat padRepeat_;
     uint8_t padLastKey_ = 0; // メニューに最後に渡した、ゲームコントローラのキー
+    const int* joyMenuOk_ = nullptr; // joy_menu_ok= (0 circle、1 cross)
     bool canCapture_ = true;
     bool captured_ = false;
     uint8_t buttons_ = 0;
     uint8_t keyJoy_ = 0;
-    uint8_t joy_[2] = {0, 0};
+    uint16_t joy_[2] = {0, 0};
     platform::TurboPhase joyPhase_[2], cyberPhase_[2]; // 連射の押す / 離す
-    uint8_t joyTurbo_[2] = {0, 0}; // 連射にしているトリガ (連射のボタンだけで押している間)
+    uint16_t joyTurbo_[2] = {0, 0}; // 連射にしているボタン (連射のボタンだけで押している間)
+    bool six_[2] = {false, false};   // 6 ボタンのコントローラーにしたポート (setSixButton())
+    platform::SixMap sixMap_[2];     // そのポートで、位置ごとに送るボタン (joy1_map= / joy2_map=)
     bool cyber_[2] = {false, false}; // サイバースティックにしたポート (setCyber())
     Sink::AnalogStick analog_[2];
     platform::CyberStickHold cyberHold_[2];
@@ -1820,6 +1905,7 @@ private:
     // padTap_ のうち、ボタンではないもの: LT / RT を引いた (SDL_GameControllerButton は 21 個ほどで、上のビットは空いている)
     static constexpr uint32_t TAP_LT = 1u << 30, TAP_RT = 1u << 31;
     uint32_t padTap_[2] = {0, 0}; // 前のフレームのあとに押したボタン (SDL_GameControllerButton のビット)
+    platform::PadPressOrder padOrder_[2]; // 届いた順に追ったボタン (SDL_GameControllerButton のビット。updateJoysticks() が使う)
     bool padTapRelease_ = false;  // 前のフレームで padTap_ を使った (次のフレームで、離したことを渡す)
     bool touchClick_[2] = {false, false}; // タッチパッドを押し込んでいる
     platform::CyberTouchThrottle touchThrottle_[2]; // タッチパッドで決めたスロットルの位置
@@ -1951,6 +2037,18 @@ bool syncDirOf(const char* path) {
 #endif
 }
 
+// from の名前を to に変える。to があれば、一度に置き換える (途中で止まっても、to は前の中身か新しい中身のどちらか)
+bool renameOver(const char* from, const char* to) {
+#ifdef _WIN32
+    // Windows の rename は置き換え先があると失敗する。MOVEFILE_REPLACE_EXISTING (1) | MOVEFILE_WRITE_THROUGH (8)
+    if (MoveFileExA(from, to, 1 | 8)) return true;
+    errno = EACCES;
+    return false;
+#else
+    return rename(from, to) == 0;
+#endif
+}
+
 // 書いている途中で止まっても元のファイルが壊れないよう、同じディレクトリの一時ファイルに書いて
 // fsync してから rename で置き換え、ディレクトリも fsync する
 bool saveFile(const char* path, const uint8_t* buf, size_t size) {
@@ -1977,15 +2075,7 @@ bool saveFile(const char* path, const uint8_t* buf, size_t size) {
     }
     if (ok && fsync(fd) != 0) ok = false;
     if (close(fd) != 0) ok = false;
-#ifdef _WIN32
-    // Windows の rename は置き換え先があると失敗する。MOVEFILE_REPLACE_EXISTING (1) | MOVEFILE_WRITE_THROUGH (8)
-    if (ok && !MoveFileExA(tmp, path, 1 | 8)) {
-        errno = EACCES;
-        ok = false;
-    }
-#else
-    if (ok && rename(tmp, path) != 0) ok = false;
-#endif
+    if (ok && !renameOver(tmp, path)) ok = false;
     if (!ok) {
         int e = errno;
         unlink(tmp);
@@ -2126,11 +2216,13 @@ struct Options {
     long holdAfter = 0;
     bool cyberDebug = false; // --cyber-debug
     bool cursorNumpad = false; // --cursor-numpad (設定ファイルの cursor_numpad=)
+    int joyMenuOk = 0;         // --joy-menu-ok (設定ファイルの joy_menu_ok=。0 circle、1 cross)
     bool cyberSwap = false;    // --cyber-swap (設定ファイルの cyber_swap=)
     bool cyberInvertY = false; // --cyber-invert-y (設定ファイルの cyber_invert_y=)
     int cyberUsbDeadzone = 12; // 設定ファイルの cyber_usb_deadzone= (USB の CYBER STICK のスティックの遊び、%)
     int cyberTest[2][4] = {{-1, 0, 0, 0}, {-1, 0, 0, 0}}; // --cyber-test (先頭が -1 なら使わない)
-    bool joyCyber[2] = {false, false}; // ジョイスティックのポートをサイバースティック (アナログモード) にする (joy1= / joy2=)
+    int joy[2] = {0, 0}; // ジョイスティックのポートにつなぐもの (joy1= / joy2=。platform::JoyDevice)
+    char joyMap[2][platform::Settings::PATH_SIZE] = {{0}, {0}}; // --joy1-map / --joy2-map (joy1_map= / joy2_map=。platform::SixMap)
     char neptuneMac[platform::Settings::PATH_SIZE] = {0};  // その MAC アドレス (空なら既定)
     char neptuneLink[platform::Settings::PATH_SIZE] = {0}; // フレームの送受信の先 (空なら echo)
     char rs232c[platform::Settings::PATH_SIZE] = {0};      // RS-232C の相手 (空ならつながない)
@@ -2465,9 +2557,11 @@ void applySettings(const platform::Settings& s, Options& opt) {
     opt.spriteRam = s.spriteRam != 0;
     opt.stereo = s.stereo;
     opt.stereoSwap = s.stereoSwap != 0;
-    for (int i = 0; i < 2; i++) opt.joyCyber[i] = s.joy[i] != 0;
+    for (int i = 0; i < 2; i++) opt.joy[i] = s.joy[i];
+    for (int i = 0; i < 2; i++) platform::copyString(opt.joyMap[i], sizeof opt.joyMap[i], s.joyMap[i]);
     opt.cyberSwap = s.cyberSwap != 0;
     opt.cursorNumpad = s.cursorNumpad != 0;
+    opt.joyMenuOk = s.joyMenuOk;
     opt.cyberInvertY = s.cyberInvertY != 0;
     opt.cyberUsbDeadzone = s.cyberUsbDeadzone;
     platform::copyString(opt.neptuneMac, sizeof opt.neptuneMac, s.neptuneMac);
@@ -2666,9 +2760,11 @@ platform::Settings runningSettings(const Options& opt) {
     s.spriteRam = opt.spriteRam;
     s.stereo = opt.stereo;
     s.stereoSwap = opt.stereoSwap;
-    for (int i = 0; i < 2; i++) s.joy[i] = opt.joyCyber[i];
+    for (int i = 0; i < 2; i++) s.joy[i] = opt.joy[i];
+    for (int i = 0; i < 2; i++) platform::copyString(s.joyMap[i], sizeof s.joyMap[i], opt.joyMap[i]);
     s.cyberSwap = opt.cyberSwap;
     s.cursorNumpad = opt.cursorNumpad;
+    s.joyMenuOk = opt.joyMenuOk;
     s.cyberInvertY = opt.cyberInvertY;
     s.cyberUsbDeadzone = opt.cyberUsbDeadzone;
     platform::copyString(s.neptuneMac, sizeof s.neptuneMac, opt.neptuneMac);
@@ -2702,7 +2798,7 @@ platform::Settings runningSettings(const Options& opt) {
 bool isLiveSettingKey(const char* key) {
     static const char* const kLive[] = {"fd0",       "fd1",        "osd",      "osd_bars",   "usb_audio",  "video_scale",
                                         "video_filter", "arcade_crt_glow", "scale_up", "scale_down", "cyber_swap", "cyber_invert_y",
-                                        "cursor_numpad"};
+                                        "cursor_numpad", "joy_menu_ok"};
     for (const char* k : kLive)
         if (strcmp(k, key) == 0) return true;
     return strncmp(key, "vol_", 4) == 0;
@@ -2895,7 +2991,9 @@ public:
             static const struct {
                 const char* name;
                 int button;
-            } kButtons[] = {{"+back+", SDL_CONTROLLER_BUTTON_BACK}, {"+start+", SDL_CONTROLLER_BUTTON_START}, {"+a+", SDL_CONTROLLER_BUTTON_A}, {"+up+", SDL_CONTROLLER_BUTTON_DPAD_UP}, {"+down+", SDL_CONTROLLER_BUTTON_DPAD_DOWN}};
+            } kButtons[] = {{"+back+", SDL_CONTROLLER_BUTTON_BACK}, {"+start+", SDL_CONTROLLER_BUTTON_START}, {"+a+", SDL_CONTROLLER_BUTTON_A}, {"+up+", SDL_CONTROLLER_BUTTON_DPAD_UP}, {"+down+", SDL_CONTROLLER_BUTTON_DPAD_DOWN},
+                          {"+left+", SDL_CONTROLLER_BUTTON_DPAD_LEFT}, {"+right+", SDL_CONTROLLER_BUTTON_DPAD_RIGHT}, {"+b+", SDL_CONTROLLER_BUTTON_B}, {"+x+", SDL_CONTROLLER_BUTTON_X}, {"+y+", SDL_CONTROLLER_BUTTON_Y},
+                          {"+l+", SDL_CONTROLLER_BUTTON_LEFTSHOULDER}, {"+r+", SDL_CONTROLLER_BUTTON_RIGHTSHOULDER}};
 #if SDL_VERSION_ATLEAST(2, 0, 14)
             for (const auto& b : kButtons) SDL_JoystickSetVirtualButton(pad_, b.button, names.find(b.name) != std::string::npos);
 #endif
@@ -3170,6 +3268,7 @@ public:
     // --image-dir の中のイメージは、--image-dir からの相対パス (メニューの一覧と同じ。Settings の 128 バイトに
     // --image-dir の分まで入れて切れないように)。ほかは opt_.diskPath のまま
     // --image-dir の外の相対パス (-0 で今のディレクトリから渡したものなど) は絶対パスにして、メニューの値と見分ける
+    bool diskEjected(int drive) override { return m_.fdc().softEjected(drive); }
     const char* diskName(int drive) override {
         snprintf(diskAbs_[drive], sizeof diskAbs_[drive], "%s", opt_.diskPath[drive]);
         absolutePath(diskAbs_[drive], sizeof diskAbs_[drive]);
@@ -3382,10 +3481,39 @@ public:
     }
     bool saveSettings(const platform::Settings& s, platform::MenuText& msg) override {
         if (!writeSettingsFile(s, msg)) return false;
+        settingsWritten(s);
+        return true;
+    }
+    // s を保存したあと。メニューで替えて保存した項目は、もうコマンドラインの指定とみなさない
+    void settingsWritten(const platform::Settings& s) {
         for (int i = 0; i < platform::kSettingKeyCount; i++)
             if (!platform::sameSetting(s, opt_.commandLine, platform::kSettingKeys[i])) opt_.fromCommandLine[i] = false;
         opt_.menuSettings = s;
-        return true;
+    }
+    // メニューの設定 s を、ファイルに書く値にする。コマンドラインで指定しただけの値は書かない (メニューで替えた値は書く)
+    platform::Settings valuesToWrite(const platform::Settings& s) const {
+        platform::Settings fileValues = settingsForFile(opt_, s);
+        for (int i = 0; i < platform::kSettingKeyCount; i++) {
+            const platform::SettingKey& k = platform::kSettingKeys[i];
+            if (opt_.fromCommandLine[i] && platform::sameSetting(s, opt_.commandLine, k))
+                copySetting(fileValues, opt_.fileSettings, k);
+        }
+        return fileValues;
+    }
+    // --config のファイルを text に読む。ないか空なら、空の text。あるのに読めなければ false (空のファイルとして書くと、
+    // ほかの設定が消える)
+    bool loadBaseConfig(platform::ConfigText& text) const {
+        size_t size = 0;
+        uint8_t* data = loadWhole(opt_.config, size);
+        if (!data) {
+            struct stat st;
+            const int r = stat(opt_.config, &st);
+            const bool missing = r != 0 && errno == ENOENT, empty = r == 0 && st.st_size == 0;
+            if (!missing && !empty) return false;
+        }
+        const bool ok = text.load(data ? (const char*)data : "", data ? size : 0);
+        free(data);
+        return ok;
     }
     bool writeSettingsFile(const platform::Settings& s, platform::MenuText& msg) {
         if (!opt_.config[0]) {
@@ -3393,32 +3521,17 @@ public:
             return false;
         }
         // 知らない行と注釈を残すため、ファイルを読み直してから、変えた項目の行だけを書き換える。
-        // ファイルがあるのに読めなければ、書かない (空のファイルとして書くと、ほかの設定が消える)
-        size_t size = 0;
-        uint8_t* data = loadWhole(opt_.config, size);
-        if (!data) {
-            struct stat st;
-            const int r = stat(opt_.config, &st);
-            const bool missing = r != 0 && errno == ENOENT, empty = r == 0 && st.st_size == 0;
-            if (!missing && !empty) {
-                msg.add("cannot read the settings file");
-                fprintf(stderr, "menu: cannot read %s; settings not saved\n", opt_.config);
-                return false;
-            }
-        }
         platform::ConfigText text;
-        text.load(data ? (const char*)data : "", data ? size : 0);
-        free(data);
-        platform::Settings fileValues = settingsForFile(opt_, s);
-        // コマンドラインで指定しただけの値は書かない (メニューで替えた値は書く)
-        for (int i = 0; i < platform::kSettingKeyCount; i++) {
-            const platform::SettingKey& k = platform::kSettingKeys[i];
-            if (opt_.fromCommandLine[i] && platform::sameSetting(s, opt_.commandLine, k))
-                copySetting(fileValues, opt_.fileSettings, k);
+        if (!loadBaseConfig(text)) {
+            msg.add("cannot read the settings file");
+            fprintf(stderr, "menu: cannot read %s; settings not saved\n", opt_.config);
+            return false;
         }
+        const platform::Settings fileValues = valuesToWrite(s);
+        size_t size = 0;
         if (opt_.profile[0]) {
             // --profile のときは、共通の項目を --config に、そのほかを組み合わせのファイルに書く (platform/boot_profile.h)
-            data = loadWhole(opt_.profilePath, size);
+            uint8_t* data = loadWhole(opt_.profilePath, size);
             if (!data) {
                 msg.add("cannot read the profile");
                 fprintf(stderr, "menu: cannot read %s; settings not saved\n", opt_.profilePath);
@@ -3453,11 +3566,165 @@ public:
         msg.add("settings saved");
         return true;
     }
+    // 「Save settings」の「Save as new」。動いている組み合わせ (なければ --config のファイル) の中身を写して、--config の
+    // ディレクトリに pix68k-<name>.cfg を作り、それを動いている組み合わせにする (#696 のベアメタル版と同じ。手順は
+    // platform/boot_profile.h の saveAsProfile())。profile.sel はないので、次の起動では --profile で選んでもらう
+    bool canSaveProfile() const override { return opt_.config[0] != 0; }
+    platform::ProfileFound findProfile(const char* name) override {
+        char actual[platform::PROFILE_NAME_MAX + 1], path[1200];
+        const platform::ProfileFound f = lookUpProfile(name, actual, path, sizeof path);
+        platform::copyString(askedPath_, sizeof askedPath_, f == platform::ProfileFound::YES ? path : "");
+        return f;
+    }
+    // 試験用: 環境変数 PIX68K_TEST_NEW_PROFILE=<時>=<ファイル名> の時 (ask: 「Replace?」に答えたとき、commit: 新しいファイルに名前を
+    // 付ける直前) に、ほかのプログラムが --config のディレクトリにそのファイルを作ったことにする。あるファイルは変えない
+    void testNewProfile(const char* when) const {
+        const char* e = getenv("PIX68K_TEST_NEW_PROFILE");
+        const size_t n = strlen(when);
+        if (!e || strncmp(e, when, n) != 0 || e[n] != '=' || !e[n + 1]) return;
+        char path[1200];
+        if (!configPath(opt_.config, e + n + 1, path, sizeof path)) return;
+        const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (fd < 0) return;
+        if (write(fd, "other", 5) != 5) perror(path);
+        close(fd);
+    }
+    // 組み合わせ name を探し、ファイルの名前どおりの綴りを actual に、パスを path に入れる (なければ name のまま)。一覧
+    // (ProfileList) と FAT は大文字と小文字を区別しないので、綴りの大文字と小文字だけが違うファイルも、同じ組み合わせとみなす。
+    // --config のファイル自身になる名前 (pix68k-game.cfg の game。新しい組み合わせで置き換えると、もとの設定が消える)、
+    // ファイルでないもの、リンク先のないシンボリックリンクは BLOCKED
+    platform::ProfileFound lookUpProfile(const char* name, char (&actual)[platform::PROFILE_NAME_MAX + 1], char* path, size_t size) const {
+        using platform::ProfileFound;
+        using platform::profile_detail::equalNoCase;
+        platform::copyString(actual, sizeof actual, name);
+        if (!profilePathOf(name, path, size) || strlen(path) >= sizeof opt_.profilePath) return ProfileFound::BLOCKED;
+        const char* base = opt_.config;
+        for (const char* p = base; *p; p++) {
+            if (*p == '/') base = p + 1;
+#ifdef _WIN32
+            if (*p == '\\') base = p + 1;
+#endif
+        }
+        char found[platform::PROFILE_NAME_MAX + 1];
+        if (platform::profileNameFromFile(base, found, sizeof found) && equalNoCase(found, name))
+            return ProfileFound::BLOCKED;
+        // 同じ綴りのファイルがあればそれ、なければ大文字と小文字だけが違うもの
+        char dir[1024];
+        dirName(opt_.config, dir, sizeof dir);
+        if (DIR* d = opendir(dir)) {
+            while (dirent* e = readdir(d)) {
+                char other[1200];
+                if (!platform::profileNameFromFile(e->d_name, found, sizeof found) || !equalNoCase(found, name)) continue;
+                const bool exact = strcmp(found, name) == 0;
+                if (!exact && strcmp(actual, name) != 0) continue; // 一覧と同じく、先に見つけたほう
+                if (!profilePathOf(found, other, sizeof other) || !host::nameTaken(other)) continue;
+                platform::copyString(actual, sizeof actual, found);
+                if (exact) break;
+            }
+            closedir(d);
+        }
+        profilePathOf(actual, path, size);
+        if (!host::nameTaken(path)) return ProfileFound::NO;
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || host::sameFile(path, opt_.config)) return ProfileFound::BLOCKED;
+        return ProfileFound::YES;
+    }
+    bool saveSettingsAs(const platform::Settings& s, const char* typed, const char* title, bool replace, platform::MenuText& msg) override {
+        char name[platform::PROFILE_NAME_MAX + 1], path[1200], work[1300];
+        if (replace) testNewProfile("ask");
+        // どのファイルにも書かないうちに断る
+        const platform::ProfileFound found = lookUpProfile(typed, name, path, sizeof path);
+        if (found != platform::ProfileFound::NO && found != platform::ProfileFound::YES) {
+            msg.add(platform::PROFILE_BLOCKED_TEXT);
+            return false;
+        }
+        // 「Replace?」で尋ねたときのファイルでなければ置き換えない (大文字と小文字だけが違うファイルが、答えるまでの間にできたなど)。
+        // メニューは名前のページに戻るので、もう一度 Save を選べば尋ね直す
+        if (found == platform::ProfileFound::YES && replace && strcmp(path, askedPath_) != 0) {
+            msg.add("not saved; the files changed. Try again");
+            return false;
+        }
+        // 動いている組み合わせと同じファイルなら、上書きと同じ
+        if (found == platform::ProfileFound::YES && platform::profile_detail::equalNoCase(name, opt_.profile) && host::sameFile(path, opt_.profilePath))
+            return saveSettings(s, msg);
+        if (found == platform::ProfileFound::YES && !replace) { // 名前を確かめたあとにできた
+            msg.add("not saved; already exists: pix68k-").add(name).add(".cfg");
+            return false;
+        }
+        snprintf(work, sizeof work, "%s.save%ld", path, (long)getpid()); // 組み合わせの一覧に出ない名前
+        struct {
+            HostMenu& h;
+            const char *name, *path, *work;
+            bool replace, exists, left;
+            bool loadBase(platform::ConfigText& t) { return h.loadBaseConfig(t); }
+            bool loadCurrent(platform::ConfigText& t) {
+                size_t size = 0;
+                uint8_t* data = loadWhole(h.opt_.profilePath, size);
+                const bool ok = data && t.load((const char*)data, size);
+                free(data);
+                return ok;
+            }
+            bool prepareProfile(const platform::ConfigText& t) { return saveFile(work, (const uint8_t*)t.data(), t.size()); }
+            bool writeBase(const platform::ConfigText& t) { return saveFile(h.opt_.config, (const uint8_t*)t.data(), t.size()); }
+            platform::CommitResult commitProfile() {
+                // 確かめのあとに変わっていないか、もう一度見る。置き換えるのは、置き換えてよいと答えたファイルがまだあるときだけ。
+                // なければ、できていたら失敗する方法で作る (見たあとに、ほかのプログラムが作ることもある)
+                char now[platform::PROFILE_NAME_MAX + 1], nowPath[1200];
+                const platform::ProfileFound f = h.lookUpProfile(name, now, nowPath, sizeof nowPath);
+                if (f == platform::ProfileFound::YES && replace && strcmp(path, nowPath) == 0) {
+                    if (!renameOver(work, path)) return platform::CommitResult::KEPT;
+                } else if (f == platform::ProfileFound::NO) {
+                    h.testNewProfile("commit");
+                    const host::MoveNew r = host::moveNew(work, path);
+                    exists = r == host::MoveNew::EXISTS;
+                    left = r == host::MoveNew::LEFT;
+                    if (r != host::MoveNew::OK) return platform::CommitResult::KEPT;
+                } else {
+                    exists = true;
+                    return platform::CommitResult::KEPT;
+                }
+                (void)syncDirOf(path);
+                return platform::CommitResult::DONE;
+            }
+            void discardProfile() { unlink(work); }
+            bool choose() { return true; }
+        } ops = {*this, name, path, work, replace, false, false};
+        const platform::Settings fileValues = valuesToWrite(s);
+        switch (platform::saveAsProfile(ops, opt_.profile[0] == 0, title, fileValues, opt_.fileSettings, hostDefaultSettings())) {
+        case platform::ProfileSave::OK:
+        case platform::ProfileSave::CHOICE_FAILED: break;
+        case platform::ProfileSave::NOT_READ: msg.add("cannot read the settings file; not saved"); break;
+        case platform::ProfileSave::BAD_VALUE: msg.add("cannot write a value (# in a name?); not saved"); break;
+        case platform::ProfileSave::PROFILE_FAILED:
+            if (ops.exists) msg.add("not saved; already exists: pix68k-").add(name).add(".cfg");
+            else if (ops.left) msg.add("not saved; a file is left (see the log)");
+            else msg.add("not saved; cannot write pix68k-").add(name).add(".cfg");
+            break;
+        case platform::ProfileSave::BASE_FAILED: msg.add("not saved; cannot write the settings file"); break;
+        case platform::ProfileSave::BASE_LEFT: msg.add("not saved; the settings file may have changed"); break;
+        case platform::ProfileSave::UNKNOWN: msg.add("cannot check whether it was saved"); break;
+        }
+        if (msg.str()[0]) {
+            fprintf(stderr, "menu: %s: %s\n", path, msg.str());
+            return false;
+        }
+        // これからの保存と、メニューの Restart は、新しい組み合わせを使う
+        platform::copyString(opt_.profile, sizeof opt_.profile, name);
+        platform::copyString(opt_.profilePath, sizeof opt_.profilePath, path);
+        opt_.fileSettings = fileValues;
+        fileSettingsPaths(opt_, opt_.fileSettings);
+        settingsWritten(s);
+        hasProfiles_ = true;
+        printf("menu: settings saved to %s; now using profile %s (start with --profile %s next time)\n", path, name, name);
+        msg.add("saved; start with --profile ").add(name);
+        return true;
+    }
     bool restart(const platform::Settings& s, platform::MenuText&) override {
         restart_ = s;
         return true;
     }
     const platform::Settings& restartSettings() const { return restart_; }
+    bool hasQuit() const override { return true; }
     // 起動の組み合わせ。--config のディレクトリに pix68k-NAME.cfg があるときだけ、メニューに「Boot profile」を出す。
     // ディレクトリは、メニューを開くときに refreshProfiles() で見る (bootProfile() は描くたびに呼ばれる)
     void refreshProfiles() { hasProfiles_ = opt_.config[0] && (opt_.profile[0] || scanProfiles(nullptr)); }
@@ -3521,6 +3788,8 @@ public:
     }
     void osdChanged(int osd) override { opt_.osd = osd; }
     void cursorNumpadChanged(int on) override { opt_.cursorNumpad = on != 0; } // HostInput がキーを送るたびに読む
+    bool hasJoyMenuOk() const override { return true; }
+    void joyMenuOkChanged(int cross) override { opt_.joyMenuOk = cross != 0; } // HostInput が使うたびに読む
     void cyberOptionsChanged(int swap, int invertY) override { // 主ループが HostInput に渡す
         opt_.cyberSwap = swap != 0;
         opt_.cyberInvertY = invertY != 0;
@@ -3584,7 +3853,7 @@ public:
     x68k::Sound::Levels mixerLevels_ = {}; // ミキサーがまだ取っていない分
     // ホスト版はどの組み合わせも選べる (CRT_ARCADE は、計算が間に合う CPU 向けのビルドだけ)
     bool hasVideo() const override { return true; }
-    bool hasArcadeCrt() const override { return platform::kArcadeCrtOnHost; }
+    bool hasArcadeCrt() const override { return platform::arcadeCrtOnHost(); }
     void videoChanged(int scale, int filter) override {
         opt_.videoScale = scale;
         opt_.videoFilter = filter;
@@ -3612,6 +3881,7 @@ private:
     platform::Settings restart_;
     bool hasProfiles_ = false, listed_ = false, switchProfile_ = false;
     char nextProfile_[platform::PROFILE_NAME_MAX + 1] = {};
+    char askedPath_[1200] = {}; // 直前の findProfile() で見つけたファイル (なければ空)。「Replace?」はこれについて尋ねる
     char rootName_[1100] = {};
     char diskAbs_[2][1100] = {};
 };
@@ -3957,12 +4227,15 @@ int runMachine(Options& opt) {
         return 1;
     }
     for (int i = 0; i < 2; i++) {
-        if (opt.cyberTest[i][0] >= 0 && !opt.joyCyber[i])
+        if (opt.cyberTest[i][0] >= 0 && opt.joy[i] != platform::JOY_CYBER)
             fprintf(stderr, "--cyber-test %d:...: joystick %d is not a Cyber Stick (add --joy%d cyber); ignored\n", i + 1, i + 1, i + 1);
-        if (!opt.joyCyber[i]) continue;
-        m->setJoyDevice(i, true);
-        printf("joystick %d: Cyber Stick (analog mode)\n", i + 1);
-        if (opt.cyberTest[i][0] >= 0) {
+        if (opt.joyMap[i][0] && !platform::joySixButton(opt.joy[i]))
+            fprintf(stderr, "joy%d_map: not used (joystick %d is %s)\n", i + 1, i + 1, platform::joyDeviceName(opt.joy[i]));
+        if (!opt.joy[i]) continue;
+        m->setJoyDevice(i, (x68k::Ppi::Device)opt.joy[i]);
+        if (opt.joy[i] == platform::JOY_CYBER) printf("joystick %d: Cyber Stick (analog mode)\n", i + 1);
+        else printf("joystick %d: %s\n", i + 1, platform::joyDeviceName(opt.joy[i]));
+        if (opt.joy[i] == platform::JOY_CYBER && opt.cyberTest[i][0] >= 0) {
             platform::InputSink::AnalogStick st;
             for (int c = 0; c < 3; c++) st.ch[c] = (uint8_t)opt.cyberTest[i][c];
             st.buttons = (uint16_t)opt.cyberTest[i][3];
@@ -4156,8 +4429,8 @@ int runMachine(Options& opt) {
     uint32_t* overlay = (uint32_t*)calloc((size_t)kMenuWidth * kMenuHeight, 4);
     SdlVideo* video = new SdlVideo;
     // 設定は残し (保存しても消さない)、掛けない (SdlVideo::setVideo())
-    if (!platform::kArcadeCrtOnHost && (opt.videoFilter & platform::CRT_ARCADE) != 0)
-        fprintf(stderr, "video_filter=" PIX68K_ARCADE_CRT_VALUE ": too slow on this CPU; ignored\n");
+    if (!platform::arcadeCrtOnHost() && (opt.videoFilter & platform::CRT_ARCADE) != 0)
+        fprintf(stderr, "video_filter=" PIX68K_ARCADE_CRT_VALUE ": too slow on this CPU (needs AVX2, FMA and F16C, or FP16); ignored\n");
     // stereo=sbs (#541): 左右の目の絵を並べた絵 (1 行 kStereoPitch 画素)。並べないフレームは screen をそのまま出す
     static constexpr int kStereoPitch = 2048;
     bool stereoOn = opt.stereo == platform::STEREO_SBS;
@@ -4333,10 +4606,17 @@ int runMachine(Options& opt) {
     }, &mixer);
     menuHost.input = &input;
     // --cyber-test で値を固定したポートには、ゲームコントローラの値を渡さない
-    for (int i = 0; i < 2; i++) input.setCyber(i, opt.joyCyber[i] && opt.cyberTest[i][0] < 0);
+    for (int i = 0; i < 2; i++) input.setCyber(i, opt.joy[i] == platform::JOY_CYBER && opt.cyberTest[i][0] < 0);
+    for (int i = 0; i < 2; i++) {
+        platform::SixMap map;
+        if (platform::joySixButton(opt.joy[i]) && !map.set(opt.joyMap[i], opt.joy[i] == platform::JOY_MEGADRIVE))
+            fprintf(stderr, "joy%d_map=%s: no such button on %s; ignored\n", i + 1, opt.joyMap[i], platform::joyDeviceName(opt.joy[i]));
+        input.setSixButton(i, platform::joySixButton(opt.joy[i]), map);
+    }
     input.setCyberFlags(cyberFlagsOf(opt));
     input.setCyberUsbDeadzone(opt.cyberUsbDeadzone);
     input.setCursorNumpad(&opt.cursorNumpad);
+    input.setJoyMenuOk(&opt.joyMenuOk);
     input.setCyberDebug(opt.cyberDebug || getenv("PIX68K_CYBER_DEBUG") != nullptr);
     input.openConnectedPads();
     input.setMousePackets([&]() { return m->mouse().packets(); });
@@ -4385,6 +4665,13 @@ int runMachine(Options& opt) {
     bool shownCapture = false;
     bool quit = false;
     bool menuWasOpen = false, mixerWasOpen = false;
+    // メニューを開いていた間 (X68000 は止まっている) の時間、サイクル数 (ステートを読むと変わる)、フレーム数。終わるときに出す速さから除く
+    uint64_t menuTicks = 0, menuCycles = 0, menuOpenTicks = 0, menuOpenCycles = 0;
+    long menuFrames = 0;
+    const auto countMenu = [&] {
+        menuTicks += SDL_GetPerformanceCounter() - menuOpenTicks;
+        menuCycles += m->totalCycles() - menuOpenCycles;
+    };
     uint32_t mixerTicks = 0;
     // ミキサーの画面の直近 10 秒 (menuHost.tickSound()) は、X68000 の時間 (CPU のサイクル数) の 1 秒ごとに進める。
     platform::SoundRunTimer soundTimer;
@@ -4442,6 +4729,11 @@ int runMachine(Options& opt) {
             if (!menuWasOpen && hostMidi) (void)hostMidi->requestSilence();
             // Linux (host/alsa_midi.cpp) は音を作るのもこのスレッドなので、そのまま止めるバイトを送る
             if (!menuWasOpen && alsaMidi) alsaMidi->midiReset();
+            if (!menuWasOpen) {
+                menuOpenTicks = SDL_GetPerformanceCounter();
+                menuOpenCycles = m->totalCycles();
+            }
+            menuFrames++;
             menuWasOpen = true;
             composeMenu(screen, renderer.width(), renderer.height(), overlay, menu, haveCg ? cg : nullptr,
                         haveCg ? sizeof cg : 0);
@@ -4477,12 +4769,16 @@ int runMachine(Options& opt) {
         }
         if (menuWasOpen) {
             menuWasOpen = false;
+            countMenu();
             menuStereo = false;
             // メニューでステートを読んだりリセットしたりしたあとは、前の目の絵と並べない
             // (最初に終わるフレームは使わない。上のほうに、読む前のラインが残っていることがある)。
             // そのほかで閉じたときは、目の絵を捨てない (捨てると、そろうまでの 2 フレームが 1 枚の絵で出て、HMD では
             // 左右の目に画面の別々の半分が見える)
-            if (menuHost.machineChanged) stereo.sbs.reset(1);
+            if (menuHost.machineChanged) {
+                stereo.sbs.reset(1);
+                input.resendJoysticks();
+            }
             menuHost.machineChanged = false;
             if (menuHost.undoMissed) {
                 showMessage(platform::kNoLoadUndo, platform::STATE_MESSAGE_SEC);
@@ -4496,6 +4792,7 @@ int runMachine(Options& opt) {
                 restart = true;
                 break;
             }
+            if (menu.quitRequested()) break; // ウィンドウを閉じたときと同じ後始末をして終わる
             // 止めていた間は数えない
             baseTicks = SDL_GetPerformanceCounter();
             baseCycles = m->totalCycles();
@@ -4614,10 +4911,13 @@ int runMachine(Options& opt) {
         }
     }
     if (opt.cpuDiagnostics) printCpuDiagnostics(*m);
-    double emuSec = (double)(m->totalCycles() - startCycles) / cpuHz;
-    double wallSec = (double)(SDL_GetPerformanceCounter() - startTicks) / (double)freq;
-    printf("%ld frames: emulated %.3f s, wall %.3f s (%.1f%% of real time), %.2f frames/s emulated\n", frame, emuSec,
-           wallSec, wallSec > 0 ? emuSec / wallSec * 100.0 : 0.0, emuSec > 0 ? frame / emuSec : 0.0);
+    if (menuWasOpen) countMenu(); // メニューを開いたまま終わった
+    double emuSec = (double)(m->totalCycles() - startCycles - menuCycles) / cpuHz;
+    double wallSec = (double)(SDL_GetPerformanceCounter() - startTicks - menuTicks) / (double)freq;
+    printf("%ld frames: emulated %.3f s, wall %.3f s (%.1f%% of real time), %.2f frames/s emulated", frame, emuSec,
+           wallSec, wallSec > 0 ? emuSec / wallSec * 100.0 : 0.0, emuSec > 0 ? (frame - menuFrames) / emuSec : 0.0);
+    if (menuFrames > 0) printf(" (menu: %ld frames, %.3f s, not counted)", menuFrames, (double)menuTicks / (double)freq);
+    printf("\n");
     for (int i = 0; i < 2; i++)
         if (opt.cyberTest[i][0] >= 0)
             printf("joystick %d: Cyber Stick: %u transfers, speed %d\n", i + 1, m->ppi().stickTransfers(i), m->ppi().stickSpeed(i));
@@ -4764,7 +5064,9 @@ int runMachine(Options& opt) {
         applyRestartSettings(menuHost.restartSettings(), opt);
         opt.menuSettings = menuHost.restartSettings();
         opt.press[0] = 0; // --press は最初の起動だけ
-        printf("restarting with the new settings\n");
+        printf("restarting with the new settings");
+        if (opt.profile[0]) printf(" (profile %s)", opt.profile);
+        printf("\n");
         return kRestart;
     }
     return ts6bgaShotFailed ? 1 : 0;
@@ -4774,7 +5076,7 @@ void usage(const char* argv0) {
     fprintf(stderr,
             "usage: %s [-r romdir] [-0 fd0] [-1 fd1] [-h hdf] [--write-back | --read-only] [--frames N] [--no-wait]\n"
             "          [--sram file | --sram-dir dir | --no-sram] [--screenshot out.ppm] [--type text] [--type-after N]\n"
-            "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--clock 10|16|24|25..196]\n"
+            "          [--no-audio] [--wav out.wav] [--time seconds] [--cpu-diagnostics] [--dump-text] [--test-pattern] [--joy-keys] [--joy-menu-ok circle|cross] [--clock 10|16|24|25..196]\n"
             "          [--sram-memsize fix|keep] [--sram-boot keep|std|hdN|scsiN|2hdN|rom$ADDR|ram$ADDR] [--cpu 68000|68030|68060] [--ipl file] [--high-mem MB]\n"
             "          [--local-mem MB] [--ram MB] [--max-speed] [--scsi-ex | --no-scsi-ex] [--scsi-ex-rom file]\n"
             "          [--speed060 percent] [--max-speed-limit percent] [--bus-sync-sprite] [--fc2-cut] [--internal-scsi auto|on|off] [--ts6bga 0|1|2] [--ts6bga-screenshot out.ppm]\n"
@@ -4830,7 +5132,7 @@ static int runWithArgs(int argc, char** argv, const char* profile, char* nextPro
         "--cd", "--cd-id", "--image-dir", "--state-dir", "--press", "--press-after", "--pad-press", "--midi-sf2", "--midi-voices", "--vol", "--midi-out",
         "--midi-mt32-ctrl", "--midi-mt32-pcm", "--midi-sc55", "--midi-host-port", "--mercury-rhythm", "--midi-dump", "--midi-uart-family", "--midi-delay", "--speed060",
         "--max-speed-limit", "--scale-up", "--scale-down", "--video-filter", "--video-scale", "--arcade-crt-glow", "--osd", "--cyber-usb-deadzone", "--fuk-lead", "--window-size", "--message", "--message-sec", "--message-dump", "--profile", "--sprite-ram", "--ts6bga",
-        "--ts6bga-screenshot", "--internal-scsi", "--cpu32-core", "--cpu060-wait"};
+        "--ts6bga-screenshot", "--internal-scsi", "--cpu32-core", "--cpu060-wait", "--joy-menu-ok"};
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--sc")) {
             i += 2;
@@ -4944,10 +5246,18 @@ static int runWithArgs(int argc, char** argv, const char* profile, char* nextPro
             platform::Settings tmp;
             const int port = a[5] - '1';
             if (platform::applySetting(tmp, a + 2, argv[++i]) != platform::SettingResult::OK) {
-                fprintf(stderr, "%s: must be digital or cyber: %s\n", a, argv[i]);
+                fprintf(stderr, "%s: must be digital, cyber, capcom or megadrive: %s\n", a, argv[i]);
                 return 2;
             }
-            opt.joyCyber[port] = tmp.joy[port] != 0;
+            opt.joy[port] = tmp.joy[port];
+        } else if ((!strcmp(a, "--joy1-map") || !strcmp(a, "--joy2-map")) && hasArg) { // 設定ファイルの joy1_map= / joy2_map= と同じ値
+            platform::Settings tmp;
+            const int port = a[5] - '1';
+            if (platform::applySetting(tmp, port ? "joy2_map" : "joy1_map", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "%s: must be like \"right:b down:c left:a up:b*\": %s\n", a, argv[i]);
+                return 2;
+            }
+            platform::copyString(opt.joyMap[port], sizeof opt.joyMap[port], tmp.joyMap[port]);
         } else if (!strcmp(a, "--sprite-ram") && hasArg) { // 設定ファイルの sprite_ram= と同じ値
             platform::Settings tmp;
             if (platform::applySetting(tmp, "sprite_ram", argv[++i]) != platform::SettingResult::OK) {
@@ -5194,6 +5504,13 @@ static int runWithArgs(int argc, char** argv, const char* profile, char* nextPro
             opt.testPattern = true;
         } else if (!strcmp(a, "--joy-keys")) {
             opt.joyKeys = true;
+        } else if (!strcmp(a, "--joy-menu-ok") && hasArg) { // 設定ファイルの joy_menu_ok= と同じ値
+            platform::Settings tmp;
+            if (platform::applySetting(tmp, "joy_menu_ok", argv[++i]) != platform::SettingResult::OK) {
+                fprintf(stderr, "--joy-menu-ok: circle or cross\n");
+                return 2;
+            }
+            opt.joyMenuOk = tmp.joyMenuOk;
         } else if (!strcmp(a, "--sram-boot") && hasArg) { // 設定ファイルの sram_boot= と同じ値
             platform::Settings tmp;
             if (platform::applySetting(tmp, "sram_boot", argv[++i]) != platform::SettingResult::OK) {

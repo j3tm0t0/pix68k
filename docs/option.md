@@ -115,7 +115,7 @@ SRAM を保存しない場合 (どれも警告を出す):
 | `--window-size WxH` | - | 起動したときのウィンドウの大きさ (`1280x960` のように書く。320x240〜7680x4320、既定 768x512)。タイトルバーと枠は含まない。Mac の Retina など、OS が画面を拡大して出しているときは、拡大する前の大きさ。起動したあとも、ふつうに大きさを変えられる |
 | `--fullscreen` | - | 枠なしのフルスクリーンで起動する。動いている間は Alt + Enter (Mac は option + return) で切り替える (下の「フルスクリーン」) |
 | `--video-scale S` | `video_scale` | X68000 の画面の拡大の仕方。`off`、`integer`、`aspect` (既定)、`full` ([README の「画面の出し方」](../README.md#画面の出し方-video_scalevideo_filter)) |
-| `--video-filter F` | `video_filter` | ブラウン管のように見せる効果。`scanline`、`curve`、`mask` を `,` でつなぐか、`arcade_crt` (Mac の Apple シリコンだけ。[video.md](video.md))。`none` (既定) で効果なし。モニタの枠 (`cz-600de`、`cz-600db`) はベアメタル版だけ |
+| `--video-filter F` | `video_filter` | ブラウン管のように見せる効果。`scanline`、`curve`、`mask` を `,` でつなぐか、`arcade_crt` (Mac の Apple シリコンと、AVX2、FMA、F16C に対応した x86_64 の CPU。[video.md](video.md))。`none` (既定) で効果なし。モニタの枠 (`cz-600de`、`cz-600db`) はベアメタル版だけ |
 | `--arcade-crt-glow G` | `arcade_crt_glow` | `video_filter=arcade_crt` の、明るい所のまわりに広がる光の強さ。`normal` (既定)、`strong` ([video.md](video.md)) |
 | `--scale-up F` | `scale_up` | 拡大して出すときの補間。`nearest`、`linear`、`sharp` (既定) |
 | `--scale-down F` | `scale_down` | 縮小して出すときの補間。`nearest`、`linear`、`area` (既定) |
@@ -152,7 +152,9 @@ SRAM を保存しない場合 (どれも警告を出す):
 | オプション | 設定ファイルのキー | 内容 |
 |---|---|---|
 | `--joy-keys` | - | カーソルキーと Z / X をジョイスティック 1 (上下左右とトリガ A / B) にする。これらのキーは X68000 のキーボードには送らない |
-| `--joy1 D`、`--joy2 D` | `joy1`、`joy2` | ジョイスティックのポート 1 / 2 につなぐもの。`digital` (既定) か `cyber` (サイバースティックのアナログモード。[cyberstick.md](cyberstick.md)) |
+| `--joy-menu-ok circle\|cross` | `joy_menu_ok` | ソニーのゲームパッド (DualShock、DualSense) の、設定メニューの決定のボタン。`circle` (既定) は ○ が決定で × が戻る、`cross` はその逆。△ と □、ゲームのトリガは変わらない |
+| `--joy1 D`、`--joy2 D` | `joy1`、`joy2` | ジョイスティックのポート 1 / 2 につなぐもの。`digital` (既定)、`cyber` (サイバースティックのアナログモード。[cyberstick.md](cyberstick.md))、`capcom` と `megadrive` (6 ボタンのコントローラー。[six-button-pad.md](six-button-pad.md)) |
+| `--joy1-map M`、`--joy2-map M` | `joy1_map`、`joy2_map` | `capcom` か `megadrive` にしたポートで、ゲームパッドの位置ごとに送るボタン (例: `"right:b down:c left:a"`。[six-button-pad.md](six-button-pad.md)) |
 | `--cyber-swap` | `cyber_swap` | サイバースティックのポートで、左スティックをスティック、右スティックの上下をスロットルにする |
 | `--cyber-invert-y` | `cyber_invert_y` | サイバースティックのポートで、スティックの上下を反転する |
 | `--cursor-numpad`、`--no-cursor-numpad` | `cursor_numpad` | カーソルキーを、テンキーの 8 / 2 / 4 / 6 (上 / 下 / 左 / 右) として X68000 に送る / 送らない (既定は送らない。[keyboard.md](keyboard.md)) |
@@ -197,7 +199,7 @@ SRAM を保存しない場合 (どれも警告を出す):
 | OSD | `osd` | 画面の右上の数字。`off`、`on`、`fps` |
 | Load state、Save state、State slot | - | ステートの保存と読み込み (スロット 0〜9) |
 | Reset | - | X68000 をリセットする |
-| Save settings | - | 設定ファイルに保存する |
+| Save settings | - | 設定ファイルに保存する。「Overwrite」はいまのファイルに書き、「Save as new」は `--config` のディレクトリに新しい組み合わせ `pix68k-NAME.cfg` を作ってそれに切り替える。次に起動するときは `--profile NAME` を付ける |
 | Boot profile | - | 起動の組み合わせを選んで再起動する。ホスト版では、`--config` のディレクトリに `pix68k-NAME.cfg` があるときに出る。`--profile` をその組み合わせに替えて起動し直すので、ほかのコマンドラインの指定は組み合わせより優先する。設定は保存しない (残すなら、先に Save settings) |
 | Restart | - | 電源を入れ直す |
 | Close | - | メニューを閉じる |
@@ -206,7 +208,7 @@ SRAM を保存しない場合 (どれも警告を出す):
 
 | ページ | 項目 |
 |---|---|
-| Input | Joystick 1、Joystick 2 (`joy1`、`joy2`。`digital` か Cyber Stick)、Cyber Stick: swap sticks (`cyber_swap`)、Cyber Stick: invert Y (`cyber_invert_y`)、Cursor keys as numpad (`cursor_numpad`) |
+| Input | Joystick 1、Joystick 2 (`joy1`、`joy2`。`digital`、Cyber Stick、Capcom 6B、Mega Drive)、Cyber Stick: swap sticks (`cyber_swap`)、Cyber Stick: invert Y (`cyber_invert_y`)、Cursor keys as numpad (`cursor_numpad`)、Menu OK button (`joy_menu_ok`) |
 | Boards | FPU board (`fpu_board`)、Mercury Unit (`mercury`)、Neptune-X (`neptune`)、MIDI board (`midi`)、MIDI out (`midi_out`。MIDI board をつなぐときだけ)、MIDI device (`midi_usb_device`。MIDI out が USB MIDI のときだけ)、Sprite RAM (`sprite_ram`) |
 | Display | Scale (`video_scale`。off、integer、aspect、full)、Scale up (`scale_up`。nearest、linear、sharp)、Scale down (`scale_down`。nearest、linear、area)、Scanlines、Curve、Mask、Arcade CRT (`video_filter`。それぞれ on / off。Arcade CRT は選べる環境だけ) |
 | Sound mixer | OPM、ADPCM、Mercury PCM、YMF288、MIDI、CD、Master (`vol_*`。-40〜12dB、または off) |

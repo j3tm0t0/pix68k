@@ -989,6 +989,19 @@ void testCursorNumpadKeys() {
 }
 
 int main() {
+    {
+        platform::KeyMerger<2> m; // その枠で押しているキーがあるか (修飾キーも)
+        const uint8_t a[6] = {0, 0, 4}, none[6] = {};
+        CHECK_EQ(m.any(0), false);
+        m.set(0, 0, a);
+        CHECK_EQ(m.any(0), true);
+        CHECK_EQ(m.any(1), false);
+        m.set(0, 2, none);
+        CHECK_EQ(m.any(0), true);
+        m.set(0, 0, none);
+        CHECK_EQ(m.any(0), false);
+        CHECK_EQ(m.any(-1) || m.any(2), false);
+    }
     testCursorNumpad();
     testCursorNumpadMenu();
     testCursorNumpadOnlyX68k();

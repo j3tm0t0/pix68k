@@ -69,6 +69,9 @@ struct FakeFs {
     Event log[256];
     int logLen = 0;
     uint64_t now = 0;
+    // 1 回の readAt にかかる時間 (us) と、読むと進む時計 (DiskSync::serviceLoads() の区切り)
+    uint64_t readUs = 0, us = 0;
+    uint64_t nowUs() const { return us; }
     // ディスク disk の事象 e が起きた時刻を、起きた順に out に入れる (max 個まで)。個数を返す
     int times(int disk, DiskEvent e, uint64_t* out, int max) const {
         int n = 0;
@@ -97,6 +100,7 @@ struct FakeFs {
         return nullptr;
     }
     bool readAt(File* f, uint64_t off, void* buf, uint32_t len) {
+        us += readUs;
         if (f->err) return false;
         if (failReads > 0) {
             failReads--;
@@ -985,177 +989,175 @@ void testWholeImageCache() {
     }
 }
 
-// すべてのチャンクの枠があるキャッシュは、フレームの切れ目の fillAhead() で残りのチャンクを順に読み、全体がメモリに入る。
-// コマンドの読み込みが待っている間は足さず、枠の足りないキャッシュでは何もしない
-void testFillAhead() {
-    printf("cache: the whole image is read in the background\n");
+// 使っていないチャンクは読まない (#801): すべてのチャンクの枠があっても、頼まれなければフレームを何回進めても読まず、
+// コア 0 に読み書きが残っていることにもならない。頼まれた所だけを読み、2 回目は読まない
+void testOnlyRequestedChunks() {
+    printf("cache: chunks that nobody asked for are not read\n");
     const uint32_t chunks = 100;
-    const uint32_t size = chunks * CHUNK - 300;
-    static uint8_t file[100 * CHUNK];
-    fillPattern(file, size, 23);
+    const uint32_t size = chunks * CHUNK;
     static uint8_t data[100 * CHUNK]; // 枠の中身を外から渡す (ベアメタル版の 1GB より上のヒープの代わり)
     static int released;
     released = 0;
-    unsigned loads = 0;
-    bool fail = false;
+    FakeFs fs;
+    platform::DiskChannel ch;
+    platform::DiskSync<FakeFs> sync(fs, ch);
+    FakeFs::File* f = fs.make("a.hds", size);
+    fillPattern(f->data, size, 23);
     {
         x68k::DiskCache cache;
         CHECK_EQ(cache.init(size, chunks, data, [](uint8_t* p) { released += p == data; }), true);
         CHECK_EQ(cache.whole(), true);
-        auto serve = [&]() {
-            unsigned slot, n = 0;
-            uint32_t c, len;
-            uint8_t* buf;
-            while (cache.nextLoad(slot, c, buf, len)) {
-                if (!fail) memcpy(buf, file + (size_t)c * CHUNK, len);
-                cache.loaded(slot, !fail);
-                loads++;
-                n++;
+        x68k::HardDiskImage img;
+        CHECK_EQ(img.loadCached(&cache, size, 512, false), true);
+        sync.addHard(3, &img, f, &cache);
+        auto frames = [&](int n) {
+            for (int i = 0; i < n; i++) {
+                ch.serviceCore1();
+                CHECK_EQ(sync.ioPending(), cache.loadQueued());
+                while (sync.serviceLoads(4) != 0) {}
+                sync.service(fs.now += 18);
             }
-            return n;
         };
-        bool failed = false;
-        // 1 回に 8 チャンクまで。頼みが残っている間は足さない
-        cache.fillAhead(8);
-        cache.fillAhead(8);
-        CHECK_EQ(serve(), 8u);
-        CHECK_EQ(cache.fillDone(), false);
-        // コマンドが読み込みを頼んだ (待っている) 直後の回は足さない。その次からは続ける
-        CHECK_EQ(cache.lookup(50, true, failed) == nullptr, true);
-        CHECK_EQ(serve(), 1u);
-        cache.fillAhead(8);
-        CHECK_EQ(serve(), 0u);
-        CHECK_EQ(cache.lookup(50, true, failed) != nullptr, true);
-        cache.fillAhead(8);
-        CHECK_EQ(serve(), 8u);
-        // 読めなかったチャンクは、あとでコマンドが読むときに読み直す (先読みと同じ)
-        fail = true;
-        cache.fillAhead(4);
-        CHECK_EQ(serve(), 4u); // チャンク 16-19
-        fail = false;
-        for (int i = 0; i < 40 && !cache.fillDone(); i++) {
-            cache.fillAhead(8);
-            serve();
+        frames(300);
+        CHECK_EQ(fs.reads, 0u);
+        CHECK_EQ(sync.ioPending(), false);
+        // 1 ブロックを読む: そのチャンクと、後ろの 2 チャンクだけ
+        for (int round = 0; round < 2; round++) {
+            x68k::DiskCursor cur;
+            cur.start(&img, 50 * (uint64_t)CHUNK, 512);
+            cur.ready(0);
+            frames(300);
+            CHECK_EQ(cur.ready(0), true);
+            CHECK_EQ(memcmp(&cur.at(0), f->data + 50 * (size_t)CHUNK, 512), 0);
+            CHECK_EQ(fs.reads, 3u);
         }
-        CHECK_EQ(cache.fillDone(), true);
-        CHECK_EQ(cache.allLoaded(), false); // 頼み終えたが、読めなかったチャンクが 4 つ残っている
-        CHECK_EQ(loads, chunks); // 読んであるチャンク (50) は飛ばし、同じチャンクを 2 回読まない
-        cache.fillAhead(8);
-        CHECK_EQ(serve(), 0u);
-        // 全体がメモリにある: 読めなかった 4 つのほかは、もう頼まない
-        unsigned waits = 0;
-        for (uint32_t c = 0; c < chunks; c++) {
-            uint8_t* p = cache.lookup(c, true, failed);
-            if (p == nullptr) {
-                waits++;
-                CHECK_EQ(c >= 16 && c < 20, true);
-                CHECK_EQ(failed, false);
-                serve();
-                p = cache.lookup(c, true, failed);
+        CHECK_EQ(cache.peek(50) != nullptr && cache.peek(52) != nullptr, true);
+        CHECK_EQ(cache.peek(49) == nullptr && cache.peek(53) == nullptr, true);
+        // 残りを全部読んでも、前に読んだチャンクは残っていて、同じチャンクを 2 回読まない
+        for (int round = 0; round < 2; round++) {
+            x68k::DiskCursor cur;
+            cur.start(&img, 0, size);
+            uint32_t pos = 0;
+            for (int guard = 0; pos < size && guard < 1000; guard++) {
+                if (!cur.ready(pos)) {
+                    CHECK_EQ(round, 0); // 2 回目は待たない
+                    sync.serviceLoads(4);
+                    continue;
+                }
+                const uint32_t n = cur.avail(pos);
+                CHECK_EQ(memcmp(&cur.at(pos), f->data + pos, n), 0);
+                pos += n;
             }
-            CHECK_EQ(p != nullptr, true);
-            if (p) CHECK_EQ(memcmp(p, file + (size_t)c * CHUNK, c == chunks - 1 ? CHUNK - 300 : CHUNK), 0);
-            if (p) CHECK_EQ(p >= data && p < data + sizeof data, true);
+            CHECK_EQ(pos, size);
+            CHECK_EQ(fs.reads, chunks);
         }
-        CHECK_EQ(waits, 4u);
-        CHECK_EQ(loads, chunks + 4);
-        CHECK_EQ(cache.allLoaded(), true); // 読み直して、すべて読めた
-        // 読めなかったチャンクを読み直すときも、読めているチャンクの枠は空けない (もう一度見ても読み込みを頼まない)
-        for (uint32_t c = 0; c < chunks; c++) CHECK_EQ(cache.lookup(c, true, failed) != nullptr, true);
-        CHECK_EQ(serve(), 0u);
-        // 別のイメージに作り直すと、最初から読み直す
-        CHECK_EQ(cache.reinit(40 * CHUNK), true);
-        CHECK_EQ(cache.fillDone(), false);
-        CHECK_EQ(cache.allLoaded(), false);
-        cache.fillAhead(8);
-        CHECK_EQ(serve(), 8u);
-        // 枠より大きいイメージに作り直すと、裏では読まない
-        CHECK_EQ(cache.reinit(101 * CHUNK), true);
-        CHECK_EQ(cache.whole(), false);
-        cache.fillAhead(8);
-        CHECK_EQ(serve(), 0u);
+        sync.remove(3);
         CHECK_EQ(released, 0);
     }
     CHECK_EQ(released, 1); // 外から渡した枠の中身は、捨てるときに返す
-    // 読めないことが続いている間は頼まない
-    {
-        x68k::DiskCache cache;
-        CHECK_EQ(cache.init(size, chunks), true);
-        bool failed = false;
-        for (unsigned i = 0; i < x68k::DiskCache::FAIL_STREAK; i++) {
-            CHECK_EQ(cache.lookup(i, true, failed) == nullptr, true);
-            unsigned slot;
-            uint32_t c, len;
-            uint8_t* buf;
-            while (cache.nextLoad(slot, c, buf, len)) cache.loaded(slot, false);
-            CHECK_EQ(cache.lookup(i, true, failed) == nullptr, true);
-            CHECK_EQ(failed, true);
+}
+
+// 書き戻さないディスク (write_back=off): すべてのチャンクの枠があれば、使うチャンクだけを読む形でも、書いた内容が
+// メモリに残る。ファイルには書かない
+void testWritesKeptWithoutWriteBack() {
+    printf("cache: without write-back, writes stay in memory\n");
+    const uint32_t chunks = 40, size = chunks * CHUNK;
+    FakeFs fs;
+    platform::DiskChannel ch;
+    platform::DiskSync<FakeFs> sync(fs, ch);
+    FakeFs::File* f = fs.make("a.hds", size);
+    fillPattern(f->data, size, 5);
+    static uint8_t ref[40 * CHUNK];
+    memcpy(ref, f->data, size);
+    x68k::DiskCache cache;
+    CHECK_EQ(cache.init(size, chunks), true);
+    x68k::HardDiskImage img;
+    CHECK_EQ(img.loadCached(&cache, size, 512, false), true);
+    sync.addHard(3, nullptr, f, &cache);
+    auto access = [&](uint32_t off, bool write) {
+        x68k::DiskCursor cur;
+        cur.start(&img, off, 512);
+        for (int guard = 0; !cur.ready(0) && guard < 100; guard++) sync.serviceLoads(4);
+        CHECK_EQ(cur.ready(0), true);
+        if (!write) return memcmp(&cur.at(0), ref + off, 512) == 0;
+        memset(&cur.at(0), 0xa5, 512);
+        memset(ref + off, 0xa5, 512);
+        img.markDirtyRange(off, 512);
+        return true;
+    };
+    for (uint32_t c = 0; c < chunks; c += 3) access(c * CHUNK + 1024, true);
+    for (uint32_t off = 0; off < size; off += 4096) CHECK_EQ(access(off, false), true);
+    for (uint32_t c = 0; c < chunks; c++) CHECK_EQ(access(c * CHUNK + 1024, false), true);
+    sync.service(fs.now += 60000);
+    CHECK_EQ(fs.reads, chunks);
+    CHECK_EQ(fs.writes, 0u);
+}
+
+// serviceLoads() は LOAD_SLICE_US で区切り、ディスクを 1 チャンクずつ順に読む
+void testLoadSlice() {
+    printf("cache: loads are cut into short slices and shared between the disks\n");
+    const uint32_t chunks = 40, size = chunks * CHUNK;
+    FakeFs fs;
+    platform::DiskChannel ch;
+    platform::DiskSync<FakeFs> sync(fs, ch);
+    FakeFs::File* f = fs.make("a.hds", size);
+    x68k::DiskCache a, b;
+    CHECK_EQ(a.init(size, chunks), true);
+    CHECK_EQ(b.init(size, chunks), true);
+    sync.addHard(3, nullptr, f, &a);
+    sync.addHard(9, nullptr, f, &b);
+    for (uint32_t c = 0; c < 12; c++) a.prefetch(c);
+    fs.readUs = 21000; // 遅い USB メモリ: 1 回に 1 つ
+    CHECK_EQ(sync.serviceLoads(4), 1u);
+    CHECK_EQ(a.peek(0) != nullptr && a.peek(1) == nullptr, true);
+    // 1 台に頼みがたくさん残っていても、あとから頼んだもう 1 台はすぐに読む
+    b.prefetch(7);
+    CHECK_EQ(sync.serviceLoads(4), 1u);
+    CHECK_EQ(b.peek(7) != nullptr && a.peek(1) == nullptr, true);
+    CHECK_EQ(sync.serviceLoads(4), 1u);
+    CHECK_EQ(a.peek(1) != nullptr, true);
+    fs.readUs = 1000; // SD カード: 1 回に 4 つ
+    CHECK_EQ(sync.serviceLoads(4), 4u);
+    fs.readUs = 2500; // 4 ms を過ぎたところで戻る
+    CHECK_EQ(sync.serviceLoads(4), 2u);
+    fs.readUs = 0;
+    CHECK_EQ(sync.serviceLoads(99), 4u);
+    CHECK_EQ(sync.serviceLoads(4), 0u);
+    CHECK_EQ(sync.ioPending(), false);
+}
+
+// 長い範囲を続けて読むときは、いつも READ_AHEAD チャンク先まで頼んである。範囲の外は頼まない
+void testReadAhead() {
+    printf("cache: sequential reads keep the next chunks requested\n");
+    const uint32_t chunks = 100, size = chunks * CHUNK;
+    x68k::DiskCache cache;
+    CHECK_EQ(cache.init(size, chunks), true);
+    x68k::HardDiskImage img;
+    CHECK_EQ(img.loadCached(&cache, size, 512, true), true);
+    bool seen[100] = {};
+    auto serve = [&]() {
+        unsigned slot;
+        uint32_t c, len;
+        uint8_t* buf;
+        while (cache.nextLoad(slot, c, buf, len)) {
+            seen[c] = true;
+            cache.loaded(slot, true);
         }
-        cache.fillAhead(8);
-        cache.fillAhead(8);
-        CHECK_EQ(cache.loadQueued(), false);
+    };
+    const uint32_t A = x68k::HardDiskImage::READ_AHEAD;
+    uint32_t got;
+    bool failed;
+    for (uint32_t c = 60; c < 80; c++) {
+        img.window(c * (uint64_t)CHUNK, (80 - c) * CHUNK, got, failed); // 80 の手前まで読む
+        serve();
+        CHECK_EQ(img.window(c * (uint64_t)CHUNK, (80 - c) * CHUNK, got, failed) != nullptr, true);
+        serve();
+        for (uint32_t k = 0; k <= A; k++)
+            if (c + k < 80) CHECK_EQ(seen[c + k], true);
+        if (c + A + 1 < chunks) CHECK_EQ(seen[c + A + 1], false);
     }
-    // 裏の読み込みが FAIL_STREAK 回続けて読めなければ、やめる (読めるようになっても、作り直すまで戻さない)
-    {
-        x68k::DiskCache cache;
-        CHECK_EQ(cache.init(size, chunks), true);
-        auto serveAll = [&](bool ok) {
-            unsigned slot, n = 0;
-            uint32_t c, len;
-            uint8_t* buf;
-            while (cache.nextLoad(slot, c, buf, len)) {
-                cache.loaded(slot, ok);
-                n++;
-            }
-            return n;
-        };
-        cache.fillAhead(2);
-        cache.fillAhead(2); // コア 0 がまだ読んでいない間は足さない
-        CHECK_EQ(serveAll(false), 2u);
-        cache.fillAhead(2);
-        CHECK_EQ(serveAll(true), 2u); // 読めたら数え直す
-        for (unsigned i = 0; i < x68k::DiskCache::FAIL_STREAK; i++) {
-            cache.fillAhead(2);
-            CHECK_EQ(serveAll(false), 2u);
-        }
-        cache.fillAhead(2);
-        CHECK_EQ(serveAll(true), 0u);
-        CHECK_EQ(cache.fillDone(), false);
-        CHECK_EQ(cache.reinit(size), true);
-        cache.fillAhead(2);
-        CHECK_EQ(serveAll(true), 2u);
-    }
-    // DiskSync につないだキャッシュは、コア 1 のフレームの切れ目 (serviceCore1()) で進む。外すと進まない
-    {
-        FakeFs fs;
-        platform::DiskChannel ch;
-        platform::DiskSync<FakeFs> sync(fs, ch);
-        FakeFs::File f;
-        f.data = file;
-        f.size = sizeof file; // イメージをつないでいないキャッシュは、最後のチャンクも 16KB で読む
-        x68k::DiskCache cache;
-        CHECK_EQ(cache.init(size, chunks), true);
-        sync.addHard(3, nullptr, &f, &cache);
-        unsigned total = 0;
-        for (int frame = 0; frame < 30; frame++) {
-            ch.serviceCore1();
-            CHECK_EQ(sync.ioPending(), !cache.fillDone() || cache.loadQueued());
-            unsigned n;
-            while ((n = sync.serviceLoads(4)) != 0) total += n;
-        }
-        CHECK_EQ(total, chunks);
-        CHECK_EQ(cache.fillDone(), true);
-        CHECK_EQ(cache.allLoaded(), true);
-        bool failed = false;
-        const uint8_t* p = cache.lookup(77, true, failed);
-        CHECK_EQ(p != nullptr && memcmp(p, file + 77 * (size_t)CHUNK, CHUNK) == 0, true);
-        x68k::DiskCache other;
-        CHECK_EQ(other.init(size, chunks), true);
-        sync.addHard(4, nullptr, &f, &other);
-        sync.remove(4);
-        ch.serviceCore1();
-        CHECK_EQ(other.loadQueued(), false);
-    }
+    CHECK_EQ(seen[80], false);
+    CHECK_EQ(seen[59], false);
 }
 
 // 書けなかったあとは、間 (1 秒) を空けるまで書き直さない
@@ -1480,7 +1482,10 @@ int main() {
     testRemoveDropsRecords();
     testCachePinned();
     testWholeImageCache();
-    testFillAhead();
+    testOnlyRequestedChunks();
+    testWritesKeptWithoutWriteBack();
+    testLoadSlice();
+    testReadAhead();
     testRetryWait();
     testRetryPerDiskHard();
     testFloppyReplacedWhileHardStuck();

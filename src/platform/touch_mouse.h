@@ -60,8 +60,9 @@ public:
         buttons_ = 0;
         tracking_ = false;
     }
-    // レポートを受け取る。click は押し込んでいるか。blocked の間は、覚えるだけで何も出さない
-    Move update(const Finger fingers[2], bool click, bool blocked) {
+    // レポートを受け取る。click は押し込んでいるか。blocked の間は、覚えるだけで何も出さない。button は、押し込んだときのボタン
+    // (0 なら指の位置で決める)、start は、置いてから動き出すまでの刻み (platform/ptp_mouse.h が使う)
+    Move update(const Finger fingers[2], bool click, bool blocked, uint8_t button = 0, int start = START) {
         Move out;
         const uint8_t before = buttons_;
         // あとから置いた指を覚える (押し込んだのはその指とみなす)
@@ -92,14 +93,14 @@ public:
                 id_ = f->id;
                 lastX_ = f->x;
                 lastY_ = f->y;
-                hold(START);
+                hold(start);
             }
         }
 
         if (click != wasClick) {
             // 左右は押し込んだときに決め、離すまで変えない (真ん中をまたいでドラッグできる)。指が分からなければ左
             const Finger& at = fingers[newest_];
-            if (click) buttons_ = at.down && at.x >= WIDTH / 2 ? InputSink::MOUSE_RIGHT : InputSink::MOUSE_LEFT;
+            if (click) buttons_ = button != 0 ? button : at.down && at.x >= WIDTH / 2 ? InputSink::MOUSE_RIGHT : InputSink::MOUSE_LEFT;
             else buttons_ = 0;
             if (f != nullptr) hold(CLICK);
         }
@@ -164,13 +165,14 @@ private:
     int x_ = 0, y_ = 0, restX_ = 0, restY_ = 0, hold_ = 0;
 };
 
-// タッチパッド 2 枚分の動きをためて、X68000 のマウスの 1 パケットに入る分 (±127) ずつ送る。X68000 のマウスは入らない分を捨てる
+// タッチパッド 3 枚分 (ゲームパッド 2 台と、USB のタッチパッド) の動きをためて、X68000 のマウスの 1 パケットに入る分 (±127) ずつ送る。X68000 のマウスは入らない分を捨てる
 // (x68k/mouse.h) ので、前に送った分がパケットになるのを待って、続きを送る。ボタンの変化も順番どおりに、1 パケットに 1 つずつ送る
 // (速く動かしてから押したクリックやドラッグの終わりが、動いている途中の位置にならないように)。
 // ためるのは決まった量までで、X68000 がマウスを読んでいない間 (MouseReading) とパッドが切れたときは、最後のボタンの状態だけを残して捨てる
 // (ゲーム中に触れた動きやクリックが、あとでマウスを使うソフトに届かないように)
 class TouchMousePacer {
 public:
+    static constexpr int PADS = 3, USB_PAD = 2; // add() などの pad: 0 と 1 はゲームパッドのポート、2 は USB のタッチパッド
     static constexpr int PACKET = 127;
     static constexpr int BACKLOG = 4 * PACKET; // ためる移動量の上限 (行きと帰りも足して数える)。移動だけで 4 パケット分 (ボタンの変化は別に、1 つに 1 パケット)
     static constexpr unsigned STEPS = 8;       // ためるボタンの変化の数。あふれたら途中の変化を省く (最後の状態は必ず送る)
@@ -185,7 +187,7 @@ public:
             last().dy = clamp(last().dy + dy, room);
         }
         pad_[pad] = buttons;
-        const uint8_t b = (uint8_t)(pad_[0] | pad_[1]);
+        const uint8_t b = held();
         if (b == (n_ == 0 ? sent_ : last().buttons)) return;
         if (n_ < STEPS) push(b);
         else last().buttons = b;
@@ -198,7 +200,8 @@ public:
     // ためたものを捨て、どのボタンも離したことにする (離したことは、呼んだ側が MouseTracker::releaseAll() で送る)
     void clear() {
         n_ = 0;
-        pad_[0] = pad_[1] = sent_ = 0;
+        for (uint8_t& p : pad_) p = 0;
+        sent_ = 0;
         releaseNow_ = false;
     }
     // パッドが切れた。ためたものは (もう 1 台の分も) 捨て、そのパッドのボタンを離す
@@ -271,7 +274,7 @@ private:
     // ためた動きと途中のボタンの変化を捨て、最後のボタンの状態だけを残す
     void drop() {
         n_ = 0;
-        const uint8_t b = (uint8_t)(pad_[0] | pad_[1]);
+        const uint8_t b = held();
         if (b != sent_) push(b);
     }
     void push(uint8_t buttons) {
@@ -284,7 +287,12 @@ private:
 
     Step q_[STEPS];
     unsigned head_ = 0, n_ = 0;
-    uint8_t pad_[2] = {0, 0};
+    uint8_t held() const {
+        uint8_t v = 0;
+        for (uint8_t p : pad_) v |= p;
+        return v;
+    }
+    uint8_t pad_[PADS] = {};
     uint8_t sent_ = 0;
     int flyX_ = 0, flyY_ = 0;  // 渡したが、まだパケットになっていない量
     bool releaseNow_ = false;  // パッドが切れたので、次の pump() ですぐに離す

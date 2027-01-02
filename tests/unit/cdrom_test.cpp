@@ -2627,7 +2627,7 @@ void testAudioPageState() {
         size_t len = 0;
         CHECK_EQ(x68k::saveState(*m, bad, cap, len, version), true);
         CHECK_EQ(bad[8], version);
-        CHECK_EQ(len + x68k::STATE_GRAPHIC_CLEAR_BYTES, size);
+        CHECK_EQ(len + x68k::STATE_GRAPHIC_CLEAR_BYTES + x68k::STATE_SOFT_EJECT_BYTES + x68k::STATE_SIX_BUTTON_BYTES, size);
         cd.reset();
         CHECK_EQ(x68k::loadState(*m, bad, len, err), true);
         page(got);
@@ -2644,7 +2644,7 @@ void testAudioPageState() {
         size_t old = 0;
         CHECK_EQ(x68k::saveState(*m, bad, cap, old, version), true);
         CHECK_EQ(bad[8], version);
-        if (version >= 30) CHECK_EQ(size, old + x68k::STATE_CD_AUDIO_PAGE_BYTES + x68k::STATE_GRAPHIC_CLEAR_BYTES);
+        if (version >= 30) CHECK_EQ(size, old + x68k::STATE_CD_AUDIO_PAGE_BYTES + x68k::STATE_GRAPHIC_CLEAR_BYTES + x68k::STATE_SOFT_EJECT_BYTES + x68k::STATE_SIX_BUTTON_BYTES);
         CHECK_EQ(x68k::loadState(*m, bad, old, err), true);
         page(got);
         CHECK_EQ(memcmp(got, def, 16), 0);
@@ -2656,7 +2656,7 @@ void testAudioPageState() {
         size_t a = 0, b = 0;
         CHECK_EQ(x68k::saveState(*bare, bad, cap, a, 30), true);
         CHECK_EQ(x68k::saveState(*bare, bad, cap, b), true);
-        CHECK_EQ(a + x68k::STATE_GRAPHIC_CLEAR_BYTES, b);
+        CHECK_EQ(a + x68k::STATE_GRAPHIC_CLEAR_BYTES + x68k::STATE_SOFT_EJECT_BYTES + x68k::STATE_SIX_BUTTON_BYTES, b);
     }
     // 版 31 で、止まる位置が SOTC と TOC に合わない: 決め直す。148 から始めて、トラック 3 は 150 から
     const uint8_t tag[4] = {0x20, 0x20, 0x44, 0x43}; // "CD  "

@@ -49,6 +49,13 @@ public:
     bool holds(int slot, uint8_t u) const {
         return slot >= 0 && slot < N && ((slots_[slot].down[u >> 3] >> (u & 7)) & 1) != 0;
     }
+    // キーボード slot で押しているキー (修飾キーも) があるか
+    bool any(int slot) const {
+        if (slot < 0 || slot >= N) return false;
+        uint8_t v = slots_[slot].mods;
+        for (uint8_t b : slots_[slot].down) v |= b;
+        return v != 0;
+    }
     // すべてのキーボードを合わせた修飾キーと、押しているキー (修飾キーを除く usage ごとの 1 ビット)
     void merged(uint8_t& mods, uint8_t down[32]) const {
         mods = 0;

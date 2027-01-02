@@ -32,6 +32,18 @@
 //   軸とボタンは REQ の立ち下がりで取り込む。CH3 は渡された値をそのまま出す。
 //   時間は X68000 の時間 (read() / write() に渡す CPU の時刻) で進む。CPU が速くても延ばさない。
 //
+// 6 ボタンのコントローラー (#822。根拠と、推測のままの所は docs/six-button-pad.md)。8 番ピンで、線の意味が変わる:
+//   カプコンの 6 ボタンのコントローラー + アダプター (CAPCOM)。8 番ピンの値だけで決まる:
+//     8 番ピン = 0: bit0-3 上下左右、bit5 A、bit6 B       1: bit0 R、bit1 Y、bit2 X、bit3 SELECT、bit5 L、bit6 START
+//   メガドライブの 6 ボタンのパッド + 通称チェルノブアダプタ (MEGADRIVE)。本体の 7 / 8 / 9 番ピンがパッドの 9 / 7 / 8 番ピンに
+//   つながるので、8 番ピンがパッドの TH、bit5 がパッドの 6 番ピン、bit6 が 9 番ピンになる:
+//     TH = 1: bit0-3 上下左右、bit5 B、bit6 C             0: bit0-1 上下、bit2-3 は 0、bit5 A、bit6 START
+//     TH が 2 回上がったあとの TH = 0 は bit0-3 が 0、次の TH = 1 は bit0 Z、bit1 Y、bit2 X、bit3 MODE、
+//     その次の TH = 0 は bit0-3 が 1。そのあとは、数え始めに戻るまで上の 2 行 (3 ボタンのパッドと同じ)
+//     最初に TH が上がってから MD_WINDOW_NS たつと、数え始めに戻る
+//   どちらも、8 番ピンを 0 のままにするソフトでは 2 ボタンのパッドと同じ読み方をする。MEGADRIVE では左と右が同時に押された
+//   ように見える (実物と同じく、対応したソフトだけで使える)。
+//
 // ベアメタルでも使えるよう、例外、RTTI、STL は使わない。
 #pragma once
 
@@ -45,10 +57,20 @@ class Ppi {
 public:
     void state(StateIO& s); // 状態の保存と復元 (x68k/state.h、state.cpp)
     // setJoystick() の bits (押していれば 1。platform::InputSink と同じ)
-    enum Joy : uint8_t { JOY_UP = 0x01, JOY_DOWN = 0x02, JOY_LEFT = 0x04, JOY_RIGHT = 0x08, JOY_A = 0x10, JOY_B = 0x20 };
+    // JOY_X から下は、6 ボタンのコントローラーをつないだポートだけが見る。そのポートでは、スーパーファミコンの
+    // コントローラーの位置で A が右、B が下、X が上、Y が左のボタン
+    enum Joy : uint16_t {
+        JOY_UP = 0x01, JOY_DOWN = 0x02, JOY_LEFT = 0x04, JOY_RIGHT = 0x08, JOY_A = 0x10, JOY_B = 0x20,
+        JOY_X = 0x040, JOY_Y = 0x080, JOY_L = 0x100, JOY_R = 0x200, JOY_START = 0x400, JOY_SELECT = 0x800,
+        JOY_MASK = 0xfff
+    };
 
     // ポートにつなぐもの
-    enum Device : uint8_t { DIGITAL = 0, CYBER = 1 };
+    enum Device : uint8_t { DIGITAL = 0, CYBER = 1, CAPCOM = 2, MEGADRIVE = 3 };
+    static constexpr int DEVICES = 4;
+    // メガドライブの 6 ボタンのパッドが、最初に TH が上がってから数え始めに戻るまで。実測は 1.6 ミリ秒までは続きが読め、
+    // 1.8 ミリ秒からは初めから読める (docs/six-button-pad.md)。その間は決めごと
+    static constexpr uint32_t MD_WINDOW_NS = 1700000;
     // サイバースティックのボタン (押していれば 1)
     enum Button : uint16_t {
         BTN_A = 0x001, BTN_B = 0x002, BTN_C = 0x004, BTN_D = 0x008, BTN_E1 = 0x010, BTN_E2 = 0x020,
@@ -94,9 +116,12 @@ public:
     static uint8_t nibble(const Analog& a, int n);
 
     // ジョイスティックの状態 (port は 0 か 1、bits は JOY_* の組み合わせ)
-    void setJoystick(int port, uint8_t bits);
+    void setJoystick(int port, uint16_t bits);
     // ジョイスティックの状態をポートの値 (押すと 0) に変える
     static uint8_t portValue(uint8_t bits);
+    // 6 ボタンのコントローラーの線 (ポートの値)。pin8 は 8 番ピン、rises は数え始めてから 8 番ピンが上がった回数
+    static uint8_t capcomPins(uint16_t bits, bool pin8);
+    static uint8_t megaDrivePins(uint16_t bits, bool pin8, int rises);
 
     uint8_t portC() const { return portC_; }
     uint8_t control() const { return control_; }
@@ -119,8 +144,16 @@ private:
     void reqEdge(int port, bool level, uint64_t now);
     void sampleReq(Stick& st, bool level, uint64_t now);
     uint8_t stickPins(int port, uint64_t now);
+    uint8_t pins(int port, uint64_t now); // つないだものが出している線
+    // メガドライブのパッドが数えた、8 番ピンが上がった回数 (ステートに入れる)
+    struct MdCounter {
+        uint64_t first = 0; // 最初に上がった時刻
+        uint8_t rises = 0;  // MD_RISES_MAX で止まる
+    };
+    static constexpr uint8_t MD_RISES_MAX = 4;
+    void expireMd(MdCounter& c, uint64_t now) const;
 
-    uint8_t joy_[2] = {0, 0};
+    uint8_t joy_[2] = {0, 0}; // 今の状態の下の 8 ビット
     uint8_t portC_ = 0;
     uint8_t control_ = 0x9b; // リセット後はすべて入力
     // ここから下はステートの版 26 (STATE_CYBER_STICK) から
@@ -129,6 +162,9 @@ private:
     Analog analog_[2];                       // 今の状態 (ステートには入れない。フロントエンドが入れ直す)
     Stick stick_[2];
     uint32_t transfers_[2] = {0, 0};
+    uint8_t joyHigh_[2] = {0, 0}; // 今の状態の上の 8 ビット (ステートには入れない。読んだあとに、フロントエンドが
+                                  // joy_ と一緒に入れ直す。platform::resendJoysticks())
+    MdCounter md_[2];             // ステートの版 38 (STATE_SIX_BUTTON) から
 };
 
 } // namespace x68k

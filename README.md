@@ -164,6 +164,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `net_token` | 文字列 | なし | 書き込みとファイルの読み出しに要るトークン | - |
 | `syslog` | `アドレス:ポート` | なし | ログを UDP の syslog で送る先 (ポートを省くと 514) | - |
 | `keyboard` | `auto`、`usb`、`pi400us`、`pi400jp`、`zuiki` | `auto` | キーボードの種類。`auto` は VID:PID から決める。Pi 400 の英語 (US) 版と日本語版は、ファームウェアが渡す配列の番号か、キーボードが返す国のコードで見分ける (ほかの国の配列は US 版として扱う)。`zuiki` は ZUIKI X68000 Z のキーボード (`33dd:0011`。`auto` でも見つける) ([keyboard.md](docs/keyboard.md)) | - |
+| `joy_menu_ok` | `circle`、`cross` | `circle` | ホスト版だけ。ソニーのゲームパッド (DualSense など) の、設定メニューの決定のボタン。`cross` なら × が決定、○ が戻る。ゲームのトリガは変わらない | ○ |
 | `cursor_numpad` | `on`、`off` | `off` | カーソルキーをテンキーの 8 / 2 / 4 / 6 として X68000 に送る。テンキーのないキーボード用 ([keyboard.md](docs/keyboard.md)) | ○ |
 | `hat` | `auto`、`0`、`1` | `auto` | ゲームパッドのハットの値の範囲を 0-7 / 1-8 に固定する | - |
 | `pad_log` | `on`、`off` | `off` | ゲームパッドのボタンとハットの生の値が変わるたびにログに出す (配置の分からないゲームパッドの並びを調べるため。調べ終えたら `off` に戻す) | - |
@@ -173,7 +174,7 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `video_filter` | `scanline`、`curve`、`mask`、`arcade_crt`、`cz-600de`、`cz-600db` を `,` で並べる。`none` | `none` | ブラウン管のように見せる効果と、モニタの枠 (同上) | ○ |
 | `arcade_crt_glow` | `normal`、`strong` | `normal` | `video_filter=arcade_crt` の、明るい所のまわりに広がる光の強さ。`strong` は v0.2.15 までの強さ | ○ |
 | `osd` | `on`、`fps`、`off` | `on` | 画面の右上に fps、速さ、温度、IP アドレスなどを出す。ベアメタル版は余白が足りなければ `on` でも画面に重ねる。ホスト版は `fps` のときだけ重ねる | ○ |
-| `hdmi_mode` | `off`、`2560x1080`、`2880x1200`、`3840x1600`、`3840x2160` | `off` | ウルトラワイドや 4K のモニターに合わせた解像度で出す。Raspberry Pi 5 で、モニターを 1 台だけ HDMI0 につないだときに使える ([baremetal.md](docs/baremetal.md) の「ウルトラワイドと 4K のモニターに出す」) | - |
+| `hdmi_mode` | `off`、`2560x1080`、`2880x1200`、`3840x1600`、`3840x2160`、`native`、`native-55` | `off` | ウルトラワイドや 4K のモニターに合わせた解像度で出す。`native` はモニターの推奨の解像度、`native-55` はその周期を X68000 の 55.46Hz に合わせたもの。Raspberry Pi 5 で、モニターを 1 台だけつないだときに使える (HDMI1 はチップの版が D0 のものだけ。[baremetal.md](docs/baremetal.md) の「ウルトラワイドと 4K のモニターに出す」) | - |
 | `hdmi_rate` | `off`、`auto` | `off` | `auto` で、HDMI の周期を X68000 の画面モードに合わせて切り替える。Raspberry Pi 5 では、モニターを 1 台だけ HDMI0 につないだときに使える ([baremetal.md](docs/baremetal.md) の「動いている最中に HDMI の周期を切り替える」) | - |
 | `vsync_lock` | `on`、`off` | `off` | HDMI の周期が X68000 とほぼ同じとき、画面を写すのを HDMI の vsync に合わせる。Raspberry Pi 5 で使える条件は `hdmi_rate` と同じ ([baremetal.md](docs/baremetal.md) の「`vsync_lock=on` のときの動き」) | - |
 | `usb_audio` | `on`、`off` | `off` | `on` で、USB DAC をつないでいる間、音を HDMI の代わりに USB DAC に出す。Raspberry Pi 4 / 400 / 5 だけ ([baremetal.md](docs/baremetal.md) の「USB DAC」) | - |
@@ -214,13 +215,13 @@ IPL ROM、CGROM、ディスクのイメージは zip にもリポジトリにも
 | `scanline` | スキャンライン (元の 1 行から作る表示の行のうち、最後の 1 行を半分の明るさにする。縦 2 倍以上に拡大したときだけ) |
 | `curve` | たる型のゆがみ (四隅が内側に寄り、外は黒) と、四隅を暗くする |
 | `mask` | アパーチャーグリル (横 3 画素ごとの R、G、B の縦じま) と、横の少しのにじみ |
-| `arcade_crt` | 80 年代のアーケードのモニタのように、光の点と、明るい所のまわりに広がる光を出す。Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) のホスト版。Raspberry Pi 3 / 4 系は [GPU 版の試作](docs/gpu-crt.md) を使うときだけ。下の説明と [video.md](docs/video.md) を参照 |
+| `arcade_crt` | 80 年代のアーケードのモニタのように、光の点と、明るい所のまわりに広がる光を出す。Raspberry Pi 5 のベアメタル版と、Mac (Apple シリコン) か AVX2、FMA、F16C に対応した x86_64 の CPU で動くホスト版。Raspberry Pi 3 / 4 系は [GPU 版の試作](docs/gpu-crt.md) を使うときだけ。下の説明と [video.md](docs/video.md) を参照 |
 | `cz-600de` | モニタの枠 (グレー)。下の「モニタの枠」 |
 | `cz-600db` | モニタの枠 (黒) |
 
 `video_filter=scanline,curve,mask` のように `,` で並べる (順番は問わない)。`none` か空なら効果なし (既定)。知らない名前は飛ばして、知っている名前だけを使い、ログに `video_filter=scanline,foo: unknown names ignored` のように出す (後の版で名前が増えても、そのファイルを前の版で読めるように)。
 `arcade_crt` (設定メニューでは「Arcade CRT」) は、`scanline`、`curve`、`mask` とは一緒に掛けない (両方書いてあれば `arcade_crt` だけを掛ける)。モニタの枠とは一緒に使える。画面を並べて出しているとき (`stereo=sbs`) と、枠が元の画面より小さいときは掛けない。ベアメタル版では、枠の画素数が 1920x1200 を超えるときも掛けない (Raspberry Pi 5 の [GPU 版の試作](docs/gpu-crt.md) では 2880x2160)。Raspberry Pi 4 で使えるウルトラワイドは 2560x1080 まで ([設定](docs/baremetal.md#raspberry-pi-4-で-2560x1080-のウルトラワイドに出す))。それより大きい解像度は Raspberry Pi 5 で使う。広がる光の強さは `arcade_crt_glow` で選ぶ。
-ほかの Raspberry Pi、x86 の Mac と PC (Windows、Linux)、aarch64 の Linux では、計算が 1 フレームの時間に収まらないので選べない (Raspberry Pi 3 / 4 系は、`cmdline.txt` に `pix68k_gpu_crt=1` を書いて GPU 版の試作が動けば選べる。Raspberry Pi 4 では間に合わないので、モニタの枠とは一緒に使わない)。設定に書いてあっても `arcade_crt` は掛けず、ベアメタル版はログに知らせ、ホスト版は `video_filter=arcade_crt: too slow on this CPU; ignored` と出す。設定メニューでほかの項目を保存しても、`pix68k.cfg` の `arcade_crt` は消さない。
+ほかの Raspberry Pi、AVX2、FMA、F16C のどれかに対応していない x86_64 の CPU、aarch64 の Linux では、計算が 1 フレームの時間に収まらないので選べない (Raspberry Pi 3 / 4 系は、`cmdline.txt` に `pix68k_gpu_crt=1` を書いて GPU 版の試作が動けば選べる。Raspberry Pi 4 では間に合わないので、モニタの枠とは一緒に使わない)。設定に書いてあっても `arcade_crt` は掛けず、ベアメタル版はログに知らせ、ホスト版は `video_filter=arcade_crt: too slow on this CPU (needs AVX2, FMA and F16C, or FP16); ignored` と出す。設定メニューでほかの項目を保存しても、`pix68k.cfg` の `arcade_crt` は消さない。
 
 X68000 の画面の中身は変えないので、`/screen.ppm`、`--screenshot`、ステートには入らない。右上の数字 (`osd=`) と左上のメッセージには掛けない。右上の数字と左上のメッセージは、`video_scale=` の枠の外の余白に置く (余白が足りないとき、ベアメタル版は X68000 の画面に重ねる。`full` には余白がない)。
 
@@ -276,7 +277,7 @@ autotype_wait = 15
   何か押すと待つのをやめる (Shift などの修飾キーだけと、ゲームパッドの左右では止まらない。起動したときから押したままのゲームパッドのボタンも数えない)。組み合わせが 1 つもなければメニューは出さず、今までどおり `pix68k.cfg` で起動する。
   メニューを出すときは、その分 (`profile_wait=` 秒ほど) 起動が遅くなる。キーボードとゲームパッドのために USB の装置を X68000 を動かす前に探し、探し終えてから少なくとも 2 秒は待つ
 - **pix68k.cfg との重ね方**: 組み合わせを選んだときは、`pix68k.cfg` からは共通の項目 (`net`、`net_*`、`mdns`、`vnc`、`wifi`、`syslog`、`keyboard`、`cursor_numpad`、`hat`、`pad_log`、
-  `video_filter`、`video_scale`、`scale_up`、`scale_down`、`osd`、`osd_bars`、`usb_audio`、`vsync_lock`、`hdmi_rate`、`hdmi_mode`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`midi_usb_device`、`midi_usb_cable`、`midi_sync`、`midi_delay`、`write_back`、`boot_warn`、`experimental_usb_fdd_write`、`sram`、`sram_dir`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
+  `video_filter`、`video_scale`、`scale_up`、`scale_down`、`osd`、`osd_bars`、`usb_audio`、`vsync_lock`、`hdmi_rate`、`hdmi_mode`、`render_core`、`sound_core`、`midi_uart`、`midi_uart_family`、`midi_usb_device`、`midi_usb_cable`、`midi_sync`、`midi_delay`、`write_back`、`boot_warn`、`experimental_usb_fdd_write`、`sram`、`sram_dir`、`joy_menu_ok`、`profile_wait`、`bluetooth`。前の `scale`、`scanline`、`crt` も) だけを受け継ぎ、
   X68000 の構成 (CPU、メモリ、ディスク、拡張ボード、MIDI、`autotype`) は組み合わせのファイルだけから読む。書いていない項目は既定の値になる。
   `pix68k.cfg` の `fd0=` などが組み合わせに混ざらないようにするためで、`pix68k.cfg` に写して使っていた控えのファイルは、そのまま置けば写したときと同じ構成になる。
   組み合わせのファイルに共通の項目を書けば、そちらを使う。`hdmi_mode` だけは逆で、`pix68k.cfg` に書いてあれば (`off` でも) そちらを使う
@@ -285,7 +286,7 @@ autotype_wait = 15
 - **autotype**: `autotype=` の文字列を、X68000 を動かし始めて `autotype_wait=` 秒 (既定 10) たったら打つ。書き方は HTTP の `POST /type` と同じ
   (`\n` は Enter、`\e` は ESC。`#` は注釈になるので書けない)。`pix68k.cfg` に書けば、組み合わせなしで起動したときに打つ
 - **HTTP**: `POST /reboot?profile=<名前>` で、`pix68k.cfg` を書き換えずにその組み合わせで再起動する (メニューは出さない)。[network-api.md](docs/network-api.md)
-- **設定メニューの「Save settings」**は、組み合わせで動いているときは、共通の項目を `pix68k.cfg` に、そのほかを組み合わせのファイルに書く (共通の項目でも、組み合わせのファイルにその行があれば組み合わせのファイルに書く)。ベアメタル版では「Save as new」を選ぶと、いまの設定で新しい組み合わせのファイルを作れる
+- **設定メニューの「Save settings」**は、組み合わせで動いているときは、共通の項目を `pix68k.cfg` に、そのほかを組み合わせのファイルに書く (共通の項目でも、組み合わせのファイルにその行があれば組み合わせのファイルに書く)。「Save as new」を選ぶと、いまの設定で新しい組み合わせのファイルを作れる
 - ホスト版は `--profile <名前>` で、`--config` のファイルと同じディレクトリの `pix68k-<名前>.cfg` を同じように重ねて読む。起動時のメニューは出さない。動かしている間は、設定メニューの「Boot profile」で切り替えられる ([option.md](docs/option.md))
 
 ### cmdline.txt (ベアメタル版)
@@ -317,6 +318,7 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
 | `--max-speed` | 最高速モード |
 | `--no-audio`、`--wav FILE` | 音を出さない / WAV に書く |
 | `--joy-keys` | カーソルキーと Z / X をジョイスティック 1 にする |
+| `--joy-menu-ok circle\|cross` | ソニーのゲームパッドの、設定メニューの決定のボタン |
 | `--time N` | RTC の時刻を決める (前の版と画面や音を比べるとき) |
 
 全部の一覧は `host/main.cpp` の先頭の注釈にある。
@@ -338,9 +340,10 @@ SD カードのルートの `cmdline.txt` に書く。主なもの:
   英語 (US) 版と日本語版は自動で見分ける (日本語版では 半角/全角 のキーが 全角 になる)。ほかの国の配列の Pi 400 は US 版として扱う
 - マウスとゲームパッド: USB マウスは X68000 のマウス、USB ゲームパッドはジョイスティック 1、2 になる。DualShock 4 と DualSense のタッチパッドも、X68000 のマウスになる。
   `joy1=cyber` / `joy2=cyber` で、そのポートをサイバースティックのアナログモードにし、ゲームパッドの右スティック (スロットルは左スティックの上下など) で操作する ([docs/cyberstick.md](docs/cyberstick.md))。
+  `joy1=capcom` / `joy1=megadrive` で、ゲームパッドを 6 ボタンのコントローラーとして使える (対応したソフトの側でも選ぶ。[docs/six-button-pad.md](docs/six-button-pad.md))。
   ゲームパッドの Start を押しながら Select を押すと、X68000 をリセットする。Select を押しながら Start を押すと、選んでいるスロットにステートを保存する。同時に押すと、どちらもせずに押し方の案内を出す
   (前は押す順番に関係なくリセットだったが、**Select を先に押すか同時に押すと、リセットではなくなった**。上書きする前のステートは 1 つ残り、設定メニューの State で戻せる。読み込みも State から。[docs/settings-menu.md](docs/settings-menu.md#ゲームパッドで保存する))。
-  リセットは設定メニューの Reset と同じ (どちらも、ベアメタル版では、Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S と PCEngine PAD) か、`pads.txt` に Start と Select を割り当てたゲームパッドで使える。`pads.txt` は設定メニューの Gamepad setup で作れる ([docs/settings-menu.md](docs/settings-menu.md)))
+  リセットは設定メニューの Reset と同じ (どちらも、ベアメタル版では、Circle が配置を知っているゲームパッドか、pix68k の表にあるゲームパッド (今は HORIPAD S、PCEngine PAD、iBuffalo の 2 軸 8 ボタンのゲームパッド、USB の DualSense) か、`pads.txt` に Start と Select を割り当てたゲームパッドで使える。`pads.txt` は設定メニューの Gamepad setup で作れる ([docs/settings-menu.md](docs/settings-menu.md)))
   ホスト版では、ウィンドウの中を左クリックするとマウスを取り込み、中ボタンのクリックか Ctrl + Alt で戻す ([build-and-test.md](docs/build-and-test.md))
 
 ## ネットワークの口

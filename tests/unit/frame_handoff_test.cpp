@@ -104,6 +104,42 @@ void testNormal() {
     CHECK_EQ(h.take() >= 0, true);
 }
 
+// 写し始める前の待ち (publish() の before()) の間は、コア 0 がすぐに役を取り戻せる
+void testBeforePresent() {
+    printf("wait before presenting\n");
+    platform::FrameHandoff h;
+    int before = 0, shown = 0, waits = 0;
+    auto present = [&](unsigned) { shown++; };
+    h.publish(present, [&] { before++; }); // コア 0 が写す役を持っている: 呼ばない
+    CHECK_EQ(before, 0);
+    CHECK_EQ(shown, 0);
+    CHECK_EQ(h.take() >= 0, true);
+    h.begin();
+    h.publish(present, [&] {
+        CHECK_EQ(shown, 0);
+        CHECK_EQ(h.presentSeq() & 1, 0u); // まだ写していない
+        before++;
+    });
+    CHECK_EQ(before, 1);
+    CHECK_EQ(shown, 1);
+    // 待っている間に取り戻された: 待たせず、写さずにコア 0 に渡す
+    const unsigned w = h.writer();
+    h.publish(present, [&] { h.end([&] { waits++; }); });
+    CHECK_EQ(waits, 0);
+    CHECK_EQ(shown, 1);
+    CHECK_EQ(h.take(), (int)w);
+    CHECK_EQ(h.dropped(), 0u);
+    // 取り戻して、また任された: 自分で写す
+    h.begin();
+    h.publish(present, [&] {
+        h.end([&] { waits++; });
+        CHECK_EQ(h.take(), -1);
+        h.begin();
+    });
+    CHECK_EQ(waits, 0);
+    CHECK_EQ(shown, 2);
+}
+
 // 受け渡し中に残っていたフレームは、合成するスレッドが先に写す
 void testPendingFrame() {
     printf("pending frame at begin\n");
@@ -622,6 +658,7 @@ int main() {
     testRetainThreads();
     testNormal();
     testPendingFrame();
+    testBeforePresent();
     testEndBeforePublish();
     testHandbackWhileBusy();
     testTakeWhileHanded();

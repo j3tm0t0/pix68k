@@ -24,8 +24,10 @@ public:
     // onMouse() の buttons (今押しているボタン)
     enum MouseButton : uint8_t { MOUSE_LEFT = 0x01, MOUSE_RIGHT = 0x02, MOUSE_MIDDLE = 0x04 };
     // onJoystick() の bits (押していれば 1)。A / B は ATARI 規格のトリガ A / B
-    enum JoyBit : uint8_t {
+    // JOY_X から下は、6 ボタンのコントローラーにしたポートだけで使う。そのポートでは、A が右、B が下、X が上、Y が左のボタン
+    enum JoyBit : uint16_t {
         JOY_UP = 0x01, JOY_DOWN = 0x02, JOY_LEFT = 0x04, JOY_RIGHT = 0x08, JOY_A = 0x10, JOY_B = 0x20,
+        JOY_X = 0x040, JOY_Y = 0x080, JOY_L = 0x100, JOY_R = 0x200, JOY_START = 0x400, JOY_SELECT = 0x800,
     };
 
     // onAnalogStick() の状態 (サイバースティック CZ-8NJ2 / XE-1AJ のアナログモード)。
@@ -53,7 +55,7 @@ public:
         (void)buttons;
     }
     // ジョイスティックの状態が変わった (port は 0 か 1)
-    virtual void onJoystick(int port, uint8_t bits) {
+    virtual void onJoystick(int port, uint16_t bits) {
         (void)port;
         (void)bits;
     }

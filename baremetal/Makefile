@@ -20,7 +20,7 @@ X68K_OBJS = x68k_machine.o x68k_mfp.o x68k_rtc.o x68k_video.o x68k_devices.o x68
 	x68k_scc.o x68k_mouse.o x68k_ppi.o x68k_sasi.o x68k_spc.o x68k_scsi_disk.o x68k_cd_drive.o x68k_opm.o x68k_adpcm.o x68k_sound.o x68k_video_replay.o x68k_sound_replay.o x68k_state.o \
 	x68k_ts6bga.o $(FPU_BOARD_OBJS) x68k_mercury.o x68k_opn3.o x68k_neptune.o x68k_ym3802.o
 
-OBJS	= main.o mem_fast.o single_core.o kernel.o emulator.o machine_run.o hdmi_rate.o hdmi_mode.o hdmi_signal.o machine_menu.o boot_menu.o update_menu.o wifi_menu.o config_switch.o bt_pads.o bt_menu.o bt_uart_pl011.o bt_uart_2712.o net_bridge.o host_net.o mdns_task.o fuk_usb.o usb_removing.o usb_midi_out.o usb_audio.o pi5_fan.o m68k.o yac68k_m68k_state.o $(X68K_OBJS) \
+OBJS	= main.o mem_fast.o single_core.o kernel.o emulator.o machine_run.o hdmi_rate.o hdmi_mode.o hdmi_signal.o machine_menu.o boot_menu.o update_menu.o wifi_menu.o config_switch.o bt_pads.o bt_menu.o bt_uart_pl011.o bt_uart_2712.o net_bridge.o host_net.o mdns_task.o fuk_usb.o usb_removing.o usb_midi_out.o usb_audio.o usb_hid.o pi5_fan.o m68k.o yac68k_m68k_state.o $(X68K_OBJS) \
 	platform_sf2_synth.o platform_mt32_synth.o munt_libc.o $(MUNT_OBJS) platform_sc55_synth.o $(NUKED_OBJS)
 
 # MT-32 の音源 Munt (external/munt、LGPL 2.1 以降)。ソースは変えずに、C++ の標準ライブラリと libm のかわりに
@@ -253,8 +253,8 @@ ota_net.o ota_update.o: $(wildcard $(PIX68K_SRC)/platform/*.h) ota_net.h ota_upd
 endif
 
 kernel.o: $(wildcard $(PIX68K_SRC)/bench/*.h $(PIX68K_SRC)/m68k/*.h)
-kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o host_net.o fuk_usb.o usb_removing.o usb_midi_out.o usb_audio.o pi5_fan.o: $(X68K_DEPS) $(wildcard $(PIX68K_SRC)/platform/*.h) emulator.h kernel.h sound_out.h host_net.h pi5_fan.h fuk_usb.h usb_removing.h usb_midi_out.h usb_audio.h
+kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o host_net.o fuk_usb.o usb_removing.o usb_midi_out.o usb_audio.o usb_hid.o pi5_fan.o: $(X68K_DEPS) $(wildcard $(PIX68K_SRC)/platform/*.h) emulator.h kernel.h sound_out.h host_net.h pi5_fan.h fuk_usb.h usb_removing.h usb_midi_out.h usb_audio.h usb_hid.h
 # Machine など (pi5_fan.o は CGPIOClock と CGPIOPin) を new するので、確保の失敗を nullptr で受け取れるようにする
-kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o pi5_fan.o usb_audio.o: CPPFLAGS += -fcheck-new
+kernel.o emulator.o machine_run.o machine_menu.o boot_menu.o pi5_fan.o usb_audio.o usb_hid.o: CPPFLAGS += -fcheck-new
 
 -include $(DEPS)
